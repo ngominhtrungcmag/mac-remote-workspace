@@ -1,0 +1,5 @@
+packages:
+  - apps/desktop
+minimumReleaseAge: 1440
+minimumReleaseAgeStrict: true
+ignoreScripts: true

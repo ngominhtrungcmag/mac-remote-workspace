@@ -1,0 +1,17 @@
+node_modules/
+dist/
+coverage/
+**/target/
+apps/desktop/src-tauri/gen/schemas/
+apps/desktop/vite.config.js
+apps/desktop/vite.config.d.ts
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+!.env.example
+*.local
+*.log
+
+__pycache__/
+*.pyc
