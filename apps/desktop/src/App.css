@@ -1,0 +1,223 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+:root {
+  color-scheme: light dark;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  --surface-canvas: #f3f6fa;
+  --surface-panel: #ffffff;
+  --surface-elevated: #f8fafd;
+  --surface-terminal: #0f1724;
+  --text-primary: #142033;
+  --text-secondary: #4a5b70;
+  --text-muted: #687a8f;
+  --text-terminal: #e6edf7;
+  --border-subtle: #d6e0ec;
+  --border-strong: #b2c2d6;
+  --accent-primary: #0f5cc0;
+  --accent-primary-hover: #0b4899;
+  --accent-on-primary: #ffffff;
+  --status-success-bg: #e7f6ed;
+  --status-success-fg: #136337;
+  --status-warning-bg: #fff4db;
+  --status-warning-fg: #854d0b;
+  --status-error-bg: #fdeaea;
+  --status-error-fg: #9f1d20;
+  --prod-badge-bg: #b91c1c;
+  --prod-badge-fg: #ffffff;
+
+  color: var(--text-primary);
+  background-color: var(--surface-canvas);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface-canvas: #0d1522;
+    --surface-panel: #152033;
+    --surface-elevated: #1c2a42;
+    --surface-terminal: #080d16;
+    --text-primary: #e7edf6;
+    --text-secondary: #b0bfd1;
+    --text-muted: #8496ad;
+    --text-terminal: #eaf1fb;
+    --border-subtle: #283852;
+    --border-strong: #3c5173;
+    --accent-primary: #4b96ff;
+    --accent-primary-hover: #72adff;
+    --accent-on-primary: #071326;
+    --status-success-bg: #133926;
+    --status-success-fg: #7ee2a8;
+    --status-warning-bg: #3e2b0d;
+    --status-warning-fg: #f8c66c;
+    --status-error-bg: #45181c;
+    --status-error-fg: #fca5a5;
+    --prod-badge-bg: #dc2626;
+    --prod-badge-fg: #ffffff;
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --surface-canvas: light-dark(#f3f6fa, #0d1522);
+    --surface-panel: light-dark(#ffffff, #152033);
+    --surface-elevated: light-dark(#f8fafd, #1c2a42);
+    --text-primary: light-dark(#142033, #e7edf6);
+    --text-secondary: light-dark(#4a5b70, #b0bfd1);
+    --text-muted: light-dark(#687a8f, #8496ad);
+    --border-subtle: light-dark(#d6e0ec, #283852);
+    --border-strong: light-dark(#b2c2d6, #3c5173);
+  }
+}
+
+:root {
+  --background: var(--surface-panel);
+  --foreground: var(--text-primary);
+  --card: var(--surface-panel);
+  --card-foreground: var(--text-primary);
+  --popover: var(--surface-panel);
+  --popover-foreground: var(--text-primary);
+  --primary: var(--accent-primary);
+  --primary-foreground: var(--accent-on-primary);
+  --secondary: var(--surface-elevated);
+  --secondary-foreground: var(--text-primary);
+  --muted: var(--surface-elevated);
+  --muted-foreground: var(--text-secondary);
+  --accent: color-mix(in srgb, var(--border-subtle) 60%, var(--surface-panel));
+  --accent-foreground: var(--text-primary);
+  --destructive: var(--status-error-fg);
+  --border: var(--border-subtle);
+  --input: var(--border-subtle);
+  --ring: var(--accent-primary);
+  --radius: 0.5rem;
+}
+@theme inline {
+  --color-canvas: var(--surface-canvas);
+  --color-terminal: var(--surface-terminal);
+  --color-terminal-foreground: var(--text-terminal);
+  --color-warning: var(--status-warning-bg);
+  --color-warning-foreground: var(--status-warning-fg);
+  --color-production: var(--prod-badge-bg);
+  --color-production-foreground: var(--prod-badge-fg);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: 0.25rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 0.75rem;
+}
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-subtle);
+  }
+  body {
+    margin: 0;
+    min-width: 320px;
+    color: var(--text-primary);
+    background: var(--surface-panel);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+  button,
+  input {
+    font: inherit;
+  }
+  h1 {
+    font-size: 20px;
+    font-weight: 600;
+  }
+  h2 {
+    font-size: 18px;
+    font-weight: 600;
+  }
+  h3 {
+    font-size: 16px;
+    font-weight: 600;
+  }
+}
+* {
+  --scrollbar-thumb: transparent;
+}
+*:hover {
+  --scrollbar-thumb: color-mix(in srgb, var(--foreground) 16%, transparent);
+}
+.is-scrolling {
+  --scrollbar-thumb: color-mix(in srgb, var(--foreground) 28%, transparent);
+}
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--foreground) 40%, transparent);
+}
+
+/* Firefox. ⚠️ PHẢI nằm trong @supports: từ Chrome 121, phần tử có
+   scrollbar-width/scrollbar-color là Chrome BỎ QUA toàn bộ ::-webkit-scrollbar
+   và vẽ thanh "thin" gốc ~8-11px chiếm chỗ. Để trần thì bản 4px ở trên chỉ còn
+   chạy trên Safari. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+  *:hover {
+    scrollbar-color: color-mix(in srgb, var(--foreground) 18%, transparent)
+      transparent;
+  }
+  .is-scrolling {
+    scrollbar-color: color-mix(in srgb, var(--foreground) 28%, transparent)
+      transparent;
+  }
+}
+/* ===================================================== */
+
+/* Ẩn HẲN, không bao giờ hiện: chỉ cho hàng chip / tab cuộn ngang, nơi thanh
+   cuộn dưới đáy hàng trông như lỗi. Máy có chuột thì hàng đó phải có nút mũi
+   tên hai đầu (responsive.md, sau R10). Vùng cuộn dọc (sidebar, danh sách, modal)
+   thì KHÔNG dùng, để thanh tự ẩn ở trên lo. */
+.scrollbar-clean {
+  scrollbar-width: none;
+}
+.scrollbar-clean::-webkit-scrollbar {
+  display: none;
+}
+
+/* Chữ mảnh và sạch hơn. Một dòng, đặt một lần cho cả trang. Xem luật T1. */
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
