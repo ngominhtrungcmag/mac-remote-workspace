@@ -1,0 +1,21 @@
+[package]
+name = "mrw-feasibility"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[features]
+vendored-openssl = ["ssh2/vendored-openssl"]
+
+[dependencies]
+base64 = "=0.23.1"
+ssh2 = "=0.9.6"
+uuid = { version = "=1.29.0", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rusqlite = { version = "=0.40.1", default-features = false, features = ["bundled"] }
+security-framework = "=3.7.0"
+tempfile = "=3.27.0"
