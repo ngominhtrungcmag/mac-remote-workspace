@@ -4,13 +4,15 @@
 Build a macOS-first local-first SSH/SFTP desktop application based on the Design Kit v1.0. Prioritize safe, working vertical slices over simulated UI. React 19 + TypeScript + Tauri 2 + Rust + SQLite + macOS Keychain.
 
 ## Required reading (in order)
-1. `README.md`
+1. `README.md`, `docs/README.md`, and `docs/00-document-guide.md`
 2. `docs/01-vision-prd.md`, `docs/02-srs.md`
 3. `docs/05-architecture.md`, `docs/06-data-model.md`
 4. `docs/07-protocols-sessions.md`, `docs/08-ipc-contracts.md`
 5. `docs/09-security.md`, `docs/10-test-plan.md`
 6. `docs/12-roadmap-backlog.md`, `docs/13-adr-risks.md`, `docs/16-implementation-blueprint.md`
-7. `specs/schema.sql`, `specs/ipc.types.ts`, `checklists/release-gates.md`
+7. Read `docs/implementation/IMPLEMENTATION_PLAYBOOK.md` and the scoped task under `docs/implementation/` before implementation.
+
+The design references `specs/schema.sql`, `specs/ipc.types.ts`, `checklists/release-gates.md`, and `checklists/requirements-traceability.csv`, but those annex files were not included in the supplied source. See `README.md`; do not assume they exist.
 
 ## Project boundaries
 - **MVP P0**: host/group/workspace inventory, SQLite, Keychain, strict host-key verification, SSH PTY terminal, SFTP browser/transfers, session lifecycle, tests, macOS beta.
@@ -24,7 +26,7 @@ Build a macOS-first local-first SSH/SFTP desktop application based on the Design
 - Domain services behind traits for SSH transport, SFTP transport, secret store and host repository.
 - All DB schema modifications through versioned migrations; foreign keys enabled on each connection.
 - Use bounded queues, cancellation and explicit session lifecycle. Do not run blocking libssh2 on the UI thread.
-- The existing `specs` files are baseline designs, not necessarily drop-in production implementation. Reconcile mismatch through small ADRs and contract tests.
+- Any spec artifacts created from the design are baseline, not necessarily drop-in production implementation. Reconcile mismatch through small ADRs and contract tests.
 
 ## Never do
 - Never put passwords, private keys, passphrases, auth tokens or terminal transcripts into SQLite, logs, exports, crash reports, git or process argv.

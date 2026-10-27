@@ -1,12 +1,12 @@
 # TASK-00 — Kickoff for AI coding agent
 
-You are the lead engineer for **Mac Remote Workspace**, an open-source, macOS-first, local-first desktop SSH/SFTP manager. Our approved baseline documents are present in `README.md`, `docs/`, `specs/`, `diagrams/`, `checklists/` and `AGENTS.md`.
+You are the lead engineer for **Mac Remote Workspace**, an open-source, macOS-first, local-first desktop SSH/SFTP manager. The design baseline is indexed in `README.md` and `docs/README.md`, with project guidance in root `AGENTS.md`. The supplied source does not include separate `specs/`, `diagrams/`, or `checklists/` annex files; see `README.md`.
 
 ## One-task-only instruction
 Implement **Iteration 00: feasibility + reproducible bootstrap**. Do NOT implement inventory/SSH UI/SFTP/RDP/cloud or describe them as completed.
 
 ## Work to perform
-1. Read README, D01/D02/D05/D06/D07/D08/D09/D12/D13/D16 and the `AGENTS.md` policies. Produce a concise file `docs/implementation/00-feasibility.md` mapping technical risks to test results.
+1. Read `README.md`, `AGENTS.md`, and D01/D02/D05/D06/D07/D08/D09/D12/D13/D16 at `docs/01-vision-prd.md`, `docs/02-srs.md`, `docs/05-architecture.md`, `docs/06-data-model.md`, `docs/07-protocols-sessions.md`, `docs/08-ipc-contracts.md`, `docs/09-security.md`, `docs/12-roadmap-backlog.md`, `docs/13-adr-risks.md`, and `docs/16-implementation-blueprint.md`. Produce a concise file `docs/implementation/00-feasibility.md` mapping technical risks to test results.
 2. On the host Mac, collect environment versions (macOS, CPU architecture, Xcode CLI, Node, pnpm, Rust, Cargo); never print secrets or personally identifying environment variables.
 3. Create reproducible minimal monorepo scaffold with `apps/desktop` (Tauri 2 + React 19 + TypeScript), root scripts, dependency lockfile and minimal GitHub Actions lint/test jobs. Prefer the official create-tauri-app template and pin versions after compatibility checks.
 4. Verify `pnpm tauri dev`, frontend build, `cargo test` and package/bundle build **actually** run on the Mac. Record exact commands and output summary.
