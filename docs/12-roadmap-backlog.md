@@ -6,9 +6,9 @@ Bảng dưới là **ước lượng cho 1 developer có kinh nghiệm làm vi�
 
 | Phase | Weeks (estimate) | Deliverable | Gate |
 |---|---|---|---|
-| M0 Discovery/spikes | 1–2 | Confirm SSH2, Keychain, Tauri signing, file permissions | Spike reports pass |
-| M1 Foundation | 2–3 | Host/groups CRUD, SQLite migrations, IPC, design system | FR-001–004 baseline |
-| M2 SSH terminal | 2–3 | Trust, auth, PTY, xterm, reconnect | TC-004–007 pass |
+| M0 Native feasibility | 1–2 | SwiftUI shell, SSH/SFTP transport, Keychain, signing and storage spikes | Native feasibility ADR accepted |
+| M1 Foundation | 2–3 | Host/groups CRUD, versioned persistence, native navigation | FR-001–004 baseline |
+| M2 SSH terminal | 2–3 | Trust, auth, PTY, native terminal surface, reconnect | TC-004–007 pass |
 | M3 SFTP & transfer | 2–3 | Dual-pane, queue, atomic/fallback policy | TC-008–010 pass |
 | M4 Harden & beta | 1–2 | Import/export, accessibility, signing, E2E | Security and release gates |
 | M5 V1.0 | +3–5 | RDP external, tunnels, diagnostics | P1 tests pass |
@@ -80,36 +80,57 @@ flowchart TD
 
 ## 4. Suggested first two sprints (2 weeks each)
 
-**Sprint 1:** repo bootstrap, ADR acceptance, UI shell, workspace/host tables + CRUD, Keychain proof, signer/hardened runtime prototype. Deliverable: user can add hosts and see inventory.
+**Sprint 1:** native macOS project bootstrap, ADR acceptance, SwiftUI shell, workspace/host tables + CRUD, Keychain proof, signed app prototype. Deliverable: user can add hosts and see inventory in a native app.
 
 **Sprint 2:** known-host verification, SSH password/public key integration with test server, terminal channel + PTY, error taxonomy. Deliverable: user can safely connect to SSH server and disconnect.
 
 ## 5. Go/no-go milestones
 
-- **Gate G1:** SSH2/libssh2 works on signed/notarized arm64 + x86_64 artifact with host trust and key auth. If fails, evaluate russh/other adapter; do not hard-wire vendor into UI.
+- **Gate G1:** selected SSH/SFTP transport works in a signed macOS app with host trust and key auth. Evaluate native OpenSSH integration and embeddable libraries in a reproducible spike; do not hard-wire a vendor into views.
 - **Gate G2:** Keychain refs survive app restart, deny permission gracefully, no secrets in DB/logs.
 - **Gate G3:** SFTP cancellation/retry cannot silently corrupt/overwrite pre-existing target.
 - **Gate G4:** P1 RDP launcher safely launches installed client without secrets in argv.
 - **Gate G5:** P2 FreeRDP window interaction is validated before setting any V2.0 release date.
 
-## 6. Sample GitHub issue template
+## 6. Open-source feature plan
 
-```markdown
-### Story
-US-008: SSH password/key/agent authentication
-### Requirements
-FR-005, FR-006, SEC-xxx
-### Scope
-- Connect through SSH Transport trait
-- Verify host key before authentication
-- Emit typed errors
-### Acceptance
-- TC-004, TC-005, TC-006 pass
-- No secrets logged
-### Evidence
-- Unit/integration logs redacted; screenshot of trust dialog
-### Definition of Done
-- Code review, tests, docs updated, no unresolved security issue
-```
+The projects are product research sources only. Reuse workflows and feature ideas; do not copy source, UI assets, or text. Any later code reuse requires checking the exact upstream commit license and all dependency licenses.
+
+| Source | Idea carried into this plan | Phase | Acceptance / gate |
+|---|---|---|---|
+| Submarine | Dual-pane SFTP, transfer queue, folder mirror, SSH forwarding, optional RDP/VNC | Dual-pane and safe queue P0; loopback tunnel P1; folder mirror and embedded desktop P2 | Transfer conflict/cancel safety; tunnel binds loopback; mirror gets dry-run and deletion preview; desktop protocol spike |
+| Retoom | macOS-first local workflow, reusable host context for terminal and files, S3/R2 browsing | Host context P0; S3/R2 deferred P2 | Host profile shared by SSH/SFTP; S3/R2 only after core beta and credentials review |
+| Reach | Nested organization, searchable connections, vault, diagnostics, snippets, serial, automation | Groups/search and Keychain P0; diagnostics/snippets P1; serial P2; automation out of scope | Secrets remain Keychain-only; snippets require preview/confirm; serial hardware feasibility gate |
+| electerm | Session tabs, quick input, connection hopping, serial/RDP/VNC, themes, optional AI | Tabs P0; jump hosts P1 after trust-chain tests; serial and embedded desktop P2; AI drafts P1 | No broadcast input in MVP; AI drafts only and never executes; user confirms every command |
+
+### Phase assignment
+
+- **P0 native core:** SwiftUI host inventory with nested groups/tags, search and environment badges; Keychain vault references; strict host-key verification; multiple SSH tabs; SFTP dual-pane with queue, progress, cancellation and explicit overwrite handling; native command palette and keyboard access. Preserve no-cloud/local-first behavior.
+- **P1 workflow additions:** loopback-only local tunnels, ProxyJump with independent trust checks at every hop, external RDP launcher, redacted connection diagnostics, confirmed snippets, and optional Apple Foundation Models support for selected-error explanations and command drafts. Model access is on-device and capability-checked; unsupported devices retain all non-AI workflows.
+- **P2 after measured demand and feasibility:** embedded RDP/VNC, serial console, readonly server metrics, S3-compatible/R2 browser, folder mirroring, and AI queries over explicitly selected app data. Each requires its own security and compatibility gate.
+- **Excluded:** cloud vault/sync, unattended command execution, arbitrary remote command APIs, team credential sharing, plugin execution, and broad protocol parity for its own sake.
+
+## 7. New implementation epics
+
+### EPIC-08 Native macOS shell
+
+- **US-024 (P0):** Native SwiftUI navigation, windows, menus, keyboard shortcuts, VoiceOver and appearance; app behavior uses standard macOS conventions.
+- **US-025 (P0):** One host profile opens its SSH terminal and SFTP browser while retaining environment and identity context.
+
+### EPIC-09 Workflow additions
+
+- **US-026 (P1):** Create/stop loopback-only SSH tunnels; lifecycle follows the owning SSH session.
+- **US-027 (P1):** Configure jump hosts; verify each hop's host key before downstream authentication.
+- **US-028 (P1):** Run optional Foundation Models prompts to explain user-selected errors or draft commands; show drafts for editing and explicit confirmation; never execute model output directly.
+- **US-029 (P1):** Show redacted DNS/TCP/SSH diagnostics and confirmed connection snippets.
+
+### EPIC-10 Feasibility-gated extensions
+
+- **US-030 (P2):** Prototype embedded RDP/VNC with clipboard, resize, keyboard, TLS/NLA and multi-display test matrix.
+- **US-031 (P2):** Prototype serial console against supported USB adapters and document hardware matrix.
+- **US-032 (P2):** Evaluate S3/R2 browsing, folder mirror and readonly metrics separately; ship only features validated by user demand and safety review.
+
+## 8. Sample GitHub issue template
+
 
 

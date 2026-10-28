@@ -22,23 +22,23 @@ pub struct TauriEventSink<R: Runtime> {
 
 impl<R: Runtime> EventSink for TauriEventSink<R> {
     fn emit_session_status(&self, event: SessionStatusChangedEvent) {
-        let _ = self.app.emit("session.statusChanged", event);
+        let _ = self.app.emit("session:statusChanged", event);
     }
 
     fn emit_trust_challenge(&self, event: TrustChallengeEvent) {
-        let _ = self.app.emit("ssh.hostTrustRequired", event);
+        let _ = self.app.emit("ssh:hostTrustRequired", event);
     }
 
     fn emit_ssh_output(&self, event: SshOutputEvent) {
-        let _ = self.app.emit("ssh.output", event);
+        let _ = self.app.emit("ssh:output", event);
     }
 
     fn emit_transfer_progress(&self, event: TransferProgressEvent) {
-        let _ = self.app.emit("transfer.progress", event);
+        let _ = self.app.emit("transfer:progress", event);
     }
 
     fn emit_transfer_status(&self, event: TransferStatusChangedEvent) {
-        let _ = self.app.emit("transfer.statusChanged", event);
+        let _ = self.app.emit("transfer:statusChanged", event);
     }
 
     fn emit_notification(&self, event: NotificationEvent) {
@@ -445,11 +445,20 @@ pub fn ssh_resize(
 }
 
 #[tauri::command]
-pub fn ssh_disconnect(
+pub async fn ssh_disconnect(
     service: State<'_, Arc<AppService>>,
     request: SshDisconnectReq,
 ) -> Result<Success, AppError> {
-    service.ssh_disconnect(request.session_id)
+    let service = Arc::clone(&service);
+    tauri::async_runtime::spawn_blocking(move || service.ssh_disconnect(request.session_id))
+        .await
+        .map_err(|_| {
+            AppError::new(
+                AppErrorCode::UnexpectedInternal,
+                "Disconnect worker failed",
+                false,
+            )
+        })?
 }
 
 #[tauri::command]

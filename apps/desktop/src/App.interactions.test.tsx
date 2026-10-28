@@ -10,6 +10,8 @@ import {
   type Workspace,
 } from "./shared/ipc/client";
 
+vi.mock("./components/TerminalOutput", () => ({ TerminalOutput: () => null }));
+
 const workspace: Workspace = {
   id: "w",
   name: "Operations",
@@ -76,6 +78,28 @@ function mount() {
     <App initialState={{ workspaces: [workspace], hosts: [windows] }} />,
   );
 }
+
+describe("SSH session events", () => {
+  it("keeps a status received before the connect response", async () => {
+    const sshHost: Host = { ...windows, profiles: [{ ...windows.profiles[0], id: "ssh", protocol: "ssh", port: 22, authMethod: "password" }] };
+    let statusHandler: ((event: { sessionId: string; status: "connecting" }) => void) | undefined;
+    invoke.mockImplementation(async (command) => {
+      if (command === "ssh.connect") {
+        statusHandler?.({ sessionId: "session", status: "connecting" });
+        return { sessionId: "session", operationId: "op", status: "resolving" } as never;
+      }
+      return (command === "workspace.list" ? [workspace] : command === "host.list" ? [sshHost] : []) as never;
+    });
+    setIpcTransport({ invoke, listen: async (event, handler) => {
+      if (event === "session.statusChanged") statusHandler = handler as typeof statusHandler;
+      return () => {};
+    } });
+    render(<App initialState={{ workspaces: [workspace], hosts: [sshHost] }} />);
+    await waitFor(() => expect(statusHandler).toBeDefined());
+    await userEvent.click(screen.getByRole("button", { name: "Connect SSH" }));
+    await waitFor(() => expect(screen.getAllByText("connecting").length).toBeGreaterThan(0));
+  });
+});
 
 describe("RDP and management interactions", () => {
   it("launches only the selected profile and reports launched without claiming connected", async () => {
@@ -308,4 +332,36 @@ it("keeps background transfers cancellable outside SFTP and reports cancellation
       "Could not cancel transfer.",
     ),
   );
+});
+
+it("attaches an SSH profile using the credential saved inline, without sending its secret to the profile", async () => {
+  const credential = { id: "ssh-credential", label: "root@127.0.0.1", kind: "password" };
+  const profile = {
+    id: "ssh-new", protocol: "ssh", port: 22, username: "root",
+    authMethod: "password", hasCredentialRef: true, version: 1,
+  };
+  let inventory = [windows];
+  invoke.mockImplementation(async (command) => {
+    if (command === "credentials.store") return credential as never;
+    if (command === "profile.upsert") {
+      inventory = [{ ...windows, profiles: [...windows.profiles, profile as Host["profiles"][number]] }];
+      return profile as never;
+    }
+    return (command === "workspace.list" ? [workspace]
+      : command === "host.list" ? inventory
+      : command === "credentials.list" ? [credential] : []) as never;
+  });
+  mount();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Edit host / profiles" }));
+  await user.type(screen.getByLabelText("New SSH password"), "local-inline-test-secret");
+  await user.click(screen.getByRole("button", { name: "Save to Keychain" }));
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Keychain Credential Reference" }).textContent).toContain("root@127.0.0.1"));
+  await user.click(screen.getByRole("button", { name: "Attach SSH profile" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(invoke).toHaveBeenCalledWith("profile.upsert", {
+    hostId: "h", protocol: "ssh", port: 22, username: "root",
+    authMethod: "password", credentialRefId: "ssh-credential",
+  });
+  expect(screen.getByText("root", { selector: "dd" })).toBeDefined();
 });

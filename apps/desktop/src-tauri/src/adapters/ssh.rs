@@ -554,13 +554,24 @@ fn run_ssh_session_worker(
                 expires_at: format!("{expires_at_epoch}Z"),
             });
 
-            let decision =
-                match decision_rx.recv_timeout(Duration::from_secs(TRUST_CHALLENGE_TTL_SECS)) {
-                    Ok(d) => d,
-                    Err(_) => TrustDecisionChoice::Reject,
-                };
+            let deadline = Instant::now() + Duration::from_secs(TRUST_CHALLENGE_TTL_SECS);
+            let decision = loop {
+                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    break TrustDecisionChoice::Reject;
+                }
+                match decision_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(decision) => break decision,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break TrustDecisionChoice::Reject,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            };
+            registry.challenges.lock().unwrap().remove(&request_id);
+            if cancelled.load(Ordering::Acquire) {
+                transition(SessionStatus::Closed, None);
+                return;
+            }
 
-            if decision == TrustDecisionChoice::Reject || cancelled.load(Ordering::Acquire) {
+            if decision == TrustDecisionChoice::Reject {
                 let _ = repo.record_audit_event(
                     "ssh.trust_rejected",
                     "host",

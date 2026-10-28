@@ -2,12 +2,12 @@
 
 ## 1. Architecture decision summary
 
-**Kiến trúc đề xuất:** Desktop modular monolith, local-first; Tauri 2 WebView cho UI, Rust backend cho I/O và policy enforcement. SQLite chỉ lưu metadata. Keychain lưu small secrets. Không yêu cầu backend cloud hoặc agent chạy trên server đích.
+**Kiến trúc đề xuất (định hướng mới):** ứng dụng macOS native dạng modular monolith, local-first; SwiftUI/AppKit cho UI và app lifecycle, Swift services cho policy và I/O, SwiftData hoặc SQLite migration-backed repository cho metadata, macOS Keychain cho secrets. Dùng API hệ thống (Foundation Models, Network, Security, FileManager, NSWorkspace) khi phù hợp. Không yêu cầu backend cloud hoặc agent chạy trên server đích. Bản Tauri hiện có là prototype chuyển tiếp, không phải kiến trúc đích.
 
 ```mermaid
 flowchart LR
- U[Mac User] --> UI[React 19 + TypeScript UI]
- UI <-->|Tauri IPC commands/events| CORE[Rust Application Core]
+ U[Mac User] --> UI[SwiftUI + AppKit]
+ UI <-->|typed in-process services| CORE[Swift application core]
  CORE --> DB[(SQLite: Metadata)]
  CORE --> KV[(macOS Keychain: Secrets)]
  CORE --> SSH[SSH/SFTP Adapter]
@@ -22,8 +22,8 @@ flowchart LR
 
 **Trust zones:**
 
-1. UI WebView là untrusted relative to Rust privileged core; IPC validation bắt buộc.
-2. Rust core được phép I/O local, Keychain và remote network theo lệnh người dùng; phải áp dụng least privilege policy nội bộ.
+1. SwiftUI view không truy cập repository, Keychain hay transport trực tiếp; mọi input vẫn được validate tại service boundary.
+2. Swift core được phép I/O local, Keychain và remote network theo lệnh người dùng; áp dụng least privilege policy nội bộ.
 3. Remote hosts và file names/data là untrusted; terminal output/SFTP paths không được coi là trusted HTML/code.
 4. External RDP client là process ngoài, không thuộc quản lý session chi tiết của MRW.
 
@@ -31,32 +31,30 @@ flowchart LR
 
 | Package/module | Responsibility | Interface | Ownership |
 |---|---|---|---|
-| `ui-shell` | Layout, navigation, dialogs, command palette | hooks + feature stores | Frontend |
-| `ui-terminal` | xterm.js presentation, input/resize mapping | TerminalPort | Frontend |
-| `ui-files` | local/remote file lists + transfer queue | SftpPort | Frontend |
-| `ipc-contract` | Types, versioning, validation | typed commands/events | Shared |
-| `app-core` | Policy, orchestration, session registry | Rust commands | Rust |
-| `host-repository` | Metadata CRUD & migration | SQLite | Rust |
-| `secret-store` | Keychain refs, unlock/delete | SecretStore trait | Rust |
-| `ssh-transport` | handshake, verify, auth, shell channels | SshTransport trait | Rust |
-| `sftp-service` | operations, transfer workers | FileTransfer trait | Rust |
-| `rdp-launcher` | external RDP client integration | RdpLauncher trait | Rust (P1) |
-| `event-hub` | bounded event queue, stream lifecycle | Tauri events | Rust |
-| `audit-log` | redacted metadata and diagnostics | SQLite/log file | Rust |
+| `AppShell` | Native windows, navigation, menus, command palette | SwiftUI/AppKit | macOS UI |
+| `TerminalView` | Terminal rendering, input/resize mapping | TerminalSurface | macOS UI |
+| `FileBrowser` | Local/remote panes and transfer queue | SFTP service | macOS UI |
+| `AppCore` | Policy, orchestration, session registry | Swift services | Swift |
+| `HostRepository` | Metadata CRUD and versioned migration | SQLite/SwiftData decision spike | Swift |
+| `SecretStore` | Keychain refs, access, delete | SecretStore protocol | Swift |
+| `SSHTransport` | handshake, verify, auth, PTY | SSH transport protocol | Swift/native dependency |
+| `SFTPService` | operations and cancellable transfers | SFTP transport protocol | Swift/native dependency |
+| `RDPLauncher` | Open installed RDP application | NSWorkspace | Swift (P1) |
+| `FoundationModelService` | On-device explanation and command drafts | Foundation Models framework | Swift (optional) |
+| `AuditLog` | Redacted metadata and diagnostics | SQLite/log file | Swift |
 
 ## 4. Core design: interfaces, dependency inversion
 
 ```text
-UI (features) -> typed invoke layer -> app-core policy
-                                -> HostRepository/SessionRegistry
-                                -> SSHTransport, SFTPService, SecretStore, RdpLauncher
+SwiftUI features -> AppCore policy -> HostRepository/SessionRegistry
+                                  -> SSHTransport, SFTPService, SecretStore, RdpLauncher
 ```
 
-Core không phụ thuộc React component. UI không thao tác file/Keychain/SSH trực tiếp. Tách protocol adapters cho unit tests với fake server và khả năng thay thế libssh2 nếu có vấn đề tương thích.
+Core không phụ thuộc SwiftUI view. View không thao tác file/Keychain/SSH trực tiếp. Tách protocol adapters cho unit tests với fake server và có thể thay transport nếu spike không đạt.
 
 ## 5. Concurrency & threading
 
-- Tauri event loop luôn đáp ứng UI, không chạy blocking libssh2 trên UI thread.
+- Main thread luôn đáp ứng UI; network I/O và transfer chạy trong Swift concurrency tasks/workers.
 - Nếu dùng `ssh2` (Rust binding tới libssh2, sync), mỗi session chạy trong dedicated blocking worker/thread với bounded worker budget, message queue điều khiển, cancellation token; **không chia sẻ session handle tùy tiện giữa nhiều thread**.
 - Terminal output stream có bounded buffer; backpressure hoặc drop behavior chỉ áp dụng diagnostics event, **không bỏ dữ liệu terminal tùy ý**. Với output quá lớn cần flow control/đọc có giới hạn, đo memory.
 - SFTP transfers có concurrency mặc định 2 và cap cấu hình; mỗi transfer có cancellation token, state persist độc lập.

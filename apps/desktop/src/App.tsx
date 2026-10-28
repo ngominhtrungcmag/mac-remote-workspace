@@ -1,3 +1,5 @@
+import { TerminalOutput } from "./components/TerminalOutput";
+import { LanguageProvider, useLanguage } from "./Language";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   useEffect,
@@ -26,6 +28,7 @@ import {
 } from "./components/ui/dialog";
 import { ScrollbarAutohide } from "./components/ScrollbarAutohide";
 import { SelectField } from "./components/SelectField";
+import { InlineCredential } from "./components/InlineCredential";
 import {
   Layers,
   Server,
@@ -57,6 +60,7 @@ import {
   type LocalFileGrant,
   type RemoteFile,
   type SessionStatus,
+  type SessionStatusChangedEvent,
   type SessionSummary,
   type TransferSummary,
   type TrustChallengeEvent,
@@ -153,11 +157,8 @@ export function restoreTabsAsDisconnectedPlaceholders(
   }));
 }
 
-export default function App({
-  initialState,
-}: {
-  initialState?: AppInitialState;
-}) {
+function WorkspaceApp({ initialState }: { initialState?: AppInitialState }) {
+  const { language, setLanguage, t } = useLanguage();
   const [workspaces, setWorkspaces] = useState<Workspace[]>(
     initialState?.workspaces ?? [],
   );
@@ -276,6 +277,8 @@ export default function App({
   const [copiedEndpoint, setCopiedEndpoint] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingConnections = useRef(0);
+  const earlySessionEvents = useRef(new Map<Id, SessionStatusChangedEvent>());
 
   const ipcReady = hasNativeTauriIpc();
 
@@ -378,6 +381,8 @@ export default function App({
     async function subscribeEvents() {
       unlisteners.push(
         await listenIpcEvent("session.statusChanged", (evt) => {
+          if (pendingConnections.current > 0) earlySessionEvents.current.set(evt.sessionId, evt);
+          console.info("[SSH] session status", { sessionId: evt.sessionId, status: evt.status, errorCode: evt.error?.code });
           setTabs((prev) =>
             prev.map((tab) =>
               tab.sessionId === evt.sessionId
@@ -392,6 +397,7 @@ export default function App({
       );
       unlisteners.push(
         await listenIpcEvent("ssh.hostTrustRequired", (challenge) => {
+          console.info("[SSH] host trust required", { sessionId: challenge.sessionId });
           setPanel(null);
           setVaultForm((prev) => ({ ...prev, value: "" }));
           setTrustChallenge(challenge);
@@ -441,7 +447,7 @@ export default function App({
           if (evt.severity === "error") {
             setActiveBannerError({
               code: evt.code,
-              message: `System notification: ${evt.code}`,
+              message: `${t("System notification:")} ${evt.code}`,
               retryable: false,
               operationId: evt.operationId,
             });
@@ -789,15 +795,21 @@ export default function App({
     kind: "terminal" | "sftp",
     existingTabId?: Id,
   ) {
+    pendingConnections.current++;
     try {
+      console.info("[SSH] connect requested", { profileId, kind });
       const response = await invokeIpc("ssh.connect", { profileId });
+      const earlyEvent = earlySessionEvents.current.get(response.sessionId);
+      earlySessionEvents.current.delete(response.sessionId);
+      console.info("[SSH] connect accepted", { sessionId: response.sessionId, operationId: response.operationId, status: response.status });
       const tabId = existingTabId ?? `${kind}-${profileId}-${Date.now()}`;
       const nextTab: WorkspaceTabRuntime = {
         id: tabId,
         kind,
         profileId,
         sessionId: response.sessionId,
-        status: response.status,
+        status: earlyEvent?.status ?? response.status,
+        error: earlyEvent?.error,
         remotePath: ".",
         columns: 100,
         rows: 30,
@@ -810,7 +822,11 @@ export default function App({
       });
       setActiveTabId(tabId);
     } catch (err) {
+      console.error("[SSH] connect request failed", { errorCode: normalizeAppError(err).code });
       setActiveBannerError(normalizeAppError(err));
+    } finally {
+      pendingConnections.current--;
+      if (pendingConnections.current === 0) earlySessionEvents.current.clear();
     }
   }
 
@@ -939,7 +955,7 @@ export default function App({
               conflictPolicy: "overwrite",
             },
           },
-          `Overwrite remote file ${remoteTarget}`,
+          `${t("Overwrite remote file")} ${remoteTarget}`,
           async (confirmationToken) => {
             await invokeIpc("sftp.enqueue_transfer", {
               profileId: activeTab.profileId,
@@ -994,7 +1010,7 @@ export default function App({
               conflictPolicy: "overwrite",
             },
           },
-          `Overwrite local file when downloading ${remotePath}`,
+          `${t("Overwrite local file when downloading")} ${remotePath}`,
           async (confirmationToken) => {
             await invokeIpc("sftp.enqueue_transfer", {
               profileId: activeTab.profileId,
@@ -1081,45 +1097,45 @@ export default function App({
   return (
     <div className="min-h-screen bg-background text-foreground">
       <ScrollbarAutohide />
-      <div className="grid min-h-screen grid-cols-1 md:grid-cols-[180px_minmax(0,1fr)]">
+      <div className="grid min-h-screen grid-cols-1 md:grid-cols-[168px_minmax(0,1fr)]">
         <nav
-          className="min-w-0 border-b border-border bg-card p-4 md:border-r md:border-b-0"
-          aria-label="Workspace navigation"
+          className="min-w-0 border-b border-border bg-card p-2 md:border-r md:border-b-0 flex flex-col"
+          aria-label={t("Workspace navigation")}
         >
-          <div className="flex h-10 items-center gap-2 font-semibold mb-5">
-            <Layers className="size-4 shrink-0" aria-hidden="true" />
-            <span>Mac Remote Workspace</span>
+          <div className="flex h-8 items-center gap-2 font-semibold text-xs mb-3 px-1">
+            <Layers className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">Mac Remote Workspace</span>
           </div>
           <div className="grid grid-cols-3 gap-1 md:grid-cols-1">
             <Button
               variant="ghost"
-              className="h-auto md:h-auto min-h-10 w-full justify-start gap-2 whitespace-nowrap rounded-md px-2 py-2 text-left md:px-3 wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium bg-secondary font-medium"
+              className="h-7 w-full justify-start gap-2 whitespace-normal rounded px-2 text-left wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium bg-secondary font-medium text-xs"
               onClick={() => {
                 setSelectedGroupId("all");
                 searchInputRef.current?.focus();
               }}
             >
-              <Server />
-              Hosts
+              <Server className="size-3.5" />
+              {t("Hosts")}
             </Button>
             <Button
               variant="ghost"
-              className="h-auto md:h-auto min-h-10 w-full justify-start gap-2 whitespace-nowrap rounded-md px-2 py-2 text-left md:px-3 wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium"
+              className="h-7 w-full justify-start gap-2 whitespace-normal rounded px-2 text-left wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium text-xs"
               onClick={() =>
                 document
                   .getElementById("session-stage")
                   ?.scrollIntoView({ behavior: "smooth" })
               }
             >
-              <Terminal />
-              Sessions{" "}
-              <span className="ml-auto hidden text-xs text-muted-foreground tabular-nums sm:inline">
+              <Terminal className="size-3.5" />
+              {t("Sessions")}{" "}
+              <span className="ml-auto hidden text-[11px] text-muted-foreground tabular-nums sm:inline">
                 {activeSessionCount}
               </span>
             </Button>
             <Button
               variant="ghost"
-              className="h-auto md:h-auto min-h-10 w-full justify-start gap-2 whitespace-nowrap rounded-md px-2 py-2 text-left md:px-3 wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium"
+              className="h-7 w-full justify-start gap-2 whitespace-normal rounded px-2 text-left wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium text-xs"
               onClick={() => {
                 const fileTab = tabs.find((tab) => tab.kind === "sftp");
                 if (fileTab) setActiveTabId(fileTab.id);
@@ -1133,26 +1149,26 @@ export default function App({
                   });
               }}
             >
-              <Folder />
-              Files{" "}
-              <span className="ml-auto hidden text-xs text-muted-foreground tabular-nums sm:inline">
+              <Folder className="size-3.5" />
+              {t("Files")}{" "}
+              <span className="ml-auto hidden text-[11px] text-muted-foreground tabular-nums sm:inline">
                 {activeTransferCount}
               </span>
             </Button>
           </div>
           <div className="hidden md:contents">
-            <span className="mt-6 mb-3 block text-xs text-muted-foreground">
-              GROUPS
+            <span className="mt-3 mb-1 block px-2 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
+              {t("GROUPS")}
             </span>
             <Button
               variant="ghost"
-              className="h-auto md:h-auto min-h-10 w-full justify-start gap-2 whitespace-nowrap rounded-md px-2 py-2 text-left md:px-3 wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium"
+              className="h-7 w-full justify-start gap-2 whitespace-normal rounded px-2 text-left wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium text-xs"
               aria-pressed={selectedGroupId === "all"}
               onClick={() => setSelectedGroupId("all")}
             >
-              <FolderTree />
-              All hosts{" "}
-              <span className="ml-auto hidden text-xs text-muted-foreground tabular-nums sm:inline">
+              <FolderTree className="size-3.5" />
+              {t("All hosts")}{" "}
+              <span className="ml-auto hidden text-[11px] text-muted-foreground tabular-nums sm:inline">
                 {hosts.length}
               </span>
             </Button>
@@ -1160,41 +1176,47 @@ export default function App({
               <Button
                 key={group.id}
                 variant="ghost"
-                className="h-auto md:h-auto min-h-10 w-full justify-start gap-2 whitespace-nowrap rounded-md px-2 py-2 text-left md:px-3 wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium"
+                className="h-7 w-full justify-start gap-2 whitespace-normal rounded px-2 text-left wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium text-xs"
                 aria-pressed={selectedGroupId === group.id}
                 onClick={() => setSelectedGroupId(group.id)}
               >
-                <Folder />
+                <Folder className="size-3.5" />
                 {group.name}
               </Button>
             ))}
           </div>
-          <div className="mt-4 grid grid-cols-2 gap-1 border-t border-border pt-4 md:mt-8 md:grid-cols-1">
+          <div className="mt-2 grid grid-cols-2 gap-1 border-t border-border pt-2 md:mt-auto md:grid-cols-1">
             <Button
               variant="ghost"
-              className="h-auto md:h-auto min-h-10 w-full justify-start gap-2 whitespace-nowrap rounded-md px-2 py-2 text-left md:px-3 wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium"
+              className="h-7 w-full justify-start gap-2 whitespace-normal rounded px-2 text-left wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium text-xs"
               onClick={() => setPanel("vault")}
             >
-              <KeyRound />
-              Credentials
+              <KeyRound className="size-3.5" />
+              {t("Credentials")}
             </Button>
             <Button
               variant="ghost"
-              className="h-auto md:h-auto min-h-10 w-full justify-start gap-2 whitespace-nowrap rounded-md px-2 py-2 text-left md:px-3 wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium"
+              className="h-7 w-full justify-start gap-2 whitespace-normal rounded px-2 text-left wrap-anywhere hover:bg-accent aria-pressed:bg-secondary aria-pressed:font-medium text-xs"
               onClick={() => setPanel("settings")}
             >
-              <Settings />
-              Settings
+              <Settings className="size-3.5" />
+              {t("Settings")}
             </Button>
           </div>
         </nav>
-        <div className="min-w-0 space-y-6 bg-canvas p-4 sm:p-6">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <h1>Sessions</h1>
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="w-full min-w-0 sm:w-44">
+        <div className="min-w-0 space-y-3 bg-canvas p-2.5 sm:p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-2">
+            <div className="flex items-center gap-2">
+              <h1 className="text-sm font-semibold">{t("Sessions")}</h1>
+              <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                · {t("Local storage · macOS Keychain")}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="w-36 sm:w-44">
                 <SelectField
-                  aria-label="Active Workspace"
+                  hideLabel
+                  aria-label={t("Active Workspace")}
                   value={activeWorkspaceId ?? ""}
                   onValueChange={(value) => {
                     setActiveWorkspaceId(value || null);
@@ -1208,7 +1230,7 @@ export default function App({
                   }}
                 >
                   {workspaces.length === 0 ? (
-                    <option value="">No workspace</option>
+                    <option value="">{t("No workspace")}</option>
                   ) : (
                     workspaces.map((ws) => (
                       <option key={ws.id} value={ws.id}>
@@ -1218,32 +1240,31 @@ export default function App({
                   )}
                 </SelectField>
               </div>
-              <span className="text-xs text-muted-foreground">
-                Local storage · macOS Keychain
-              </span>
             </div>
           </div>
           {!ipcReady && (
             <p className="text-pretty text-xs text-muted-foreground">
-              Open the desktop app to manage saved hosts and connect. Browser
-              preview has no native access.
+              {t(
+                "Open the desktop app to manage saved hosts and connect. Browser preview has no native access.",
+              )}
             </p>
           )}
-          <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
+          <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-[250px_minmax(0,1fr)]">
             <aside
-              className="min-w-0 rounded-lg border border-border bg-card p-4 sm:p-5"
-              aria-label="Host inventory"
+              className="min-w-0 rounded-lg border border-border bg-card p-2.5"
+              aria-label={t("Host inventory")}
               aria-busy={inventoryLoading}
             >
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-lg font-semibold">
-                  Hosts{" "}
-                  <span className="text-sm font-normal text-muted-foreground">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold">
+                  {t("Hosts")}{" "}
+                  <span className="text-xs font-normal text-muted-foreground">
                     {filteredHosts.length}
                   </span>
                 </h2>
                 <Button
                   variant="default"
+                  size="sm"
                   disabled={!activeWorkspaceId}
                   onClick={() => {
                     setHostForm({
@@ -1265,31 +1286,31 @@ export default function App({
                     setPanel("host");
                   }}
                 >
-                  <Plus />
-                  Add host
+                  <Plus className="size-3" />
+                  {t("Add host")}
                 </Button>
               </div>
-              <div className="relative mb-4 [&_input]:pr-14">
+              <div className="relative mb-2 [&_input]:pr-10">
                 <Input
                   ref={searchInputRef}
                   type="search"
-                  aria-label="Search hosts, addresses, usernames, or tags"
-                  placeholder="Search hosts…"
+                  aria-label={t("Search hosts, addresses, usernames, or tags")}
+                  placeholder={t("Search hosts…")}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={handleSearchKeyDown}
                 />
-                <span className="pointer-events-none absolute top-3 right-3 text-xs text-muted-foreground md:top-2.5">
+                <span className="pointer-events-none absolute top-2 right-2 text-[10px] text-muted-foreground">
                   ⌘ K
                 </span>
               </div>
-              <div className="mb-4 md:hidden">
+              <div className="mb-2 md:hidden">
                 <SelectField
-                  aria-label="Host group filter"
+                  aria-label={t("Host group filter")}
                   value={selectedGroupId}
                   onValueChange={setSelectedGroupId}
                 >
-                  <option value="all">All hosts</option>
+                  <option value="all">{t("All hosts")}</option>
                   {groups.map((group) => (
                     <option key={group.id} value={group.id}>
                       {group.name}
@@ -1300,40 +1321,43 @@ export default function App({
 
               {inventoryLoading ? (
                 <div
-                  className="py-6 text-sm text-muted-foreground"
+                  className="py-4 text-xs text-muted-foreground"
                   role="status"
                 >
-                  <span>Loading hosts…</span>
-                  <div className="mt-3 h-16 rounded-md bg-muted motion-safe:animate-pulse" />
-                  <div className="mt-3 h-16 rounded-md bg-muted motion-safe:animate-pulse" />
-                  <div className="mt-3 h-16 rounded-md bg-muted motion-safe:animate-pulse" />
+                  <span>{t("Loading hosts…")}</span>
+                  <div className="mt-2 h-10 rounded-md bg-muted motion-safe:animate-pulse" />
+                  <div className="mt-2 h-10 rounded-md bg-muted motion-safe:animate-pulse" />
+                  <div className="mt-2 h-10 rounded-md bg-muted motion-safe:animate-pulse" />
                 </div>
               ) : filteredHosts.length === 0 ? (
-                <p className="py-6 text-sm text-muted-foreground">
+                <p className="py-4 text-xs text-muted-foreground">
                   {searchQuery || selectedGroupId !== "all" ? (
                     <>
-                      No matching hosts.{" "}
+                      {t("No matching hosts.")}{" "}
                       <Button
                         variant="link"
+                        size="xs"
                         onClick={() => {
                           setSearchQuery("");
                           setSelectedGroupId("all");
                         }}
                       >
-                        Clear filters
+                        {t("Clear filters")}
                       </Button>
                     </>
                   ) : (
-                    "No hosts in this workspace. Use Add host to get started."
+                    t(
+                      "No hosts in this workspace. Use Add host to get started.",
+                    )
                   )}
                 </p>
               ) : (
-                <ul className="m-0 grid list-none gap-1 p-0">
+                <ul className="m-0 grid list-none gap-1 p-0 max-h-[calc(100vh-210px)] overflow-y-auto overscroll-contain">
                   {filteredHosts.map((host) => (
                     <li key={host.id}>
                       <Button
                         variant="ghost"
-                        className="h-auto md:h-auto min-h-20 w-full items-start justify-start gap-3 whitespace-normal rounded-md p-4 text-left hover:bg-accent aria-current:bg-secondary [&>svg]:mt-1"
+                        className="h-auto w-full items-start justify-start gap-2 whitespace-normal rounded px-2 py-1.5 text-left hover:bg-accent aria-current:bg-secondary aria-current:border-border border border-transparent [&>svg]:mt-0.5"
                         aria-current={
                           selectedHost?.id === host.id ? "true" : undefined
                         }
@@ -1345,15 +1369,15 @@ export default function App({
                         {host.profiles.some(
                           (profile) => profile.protocol === "rdp",
                         ) ? (
-                          <Monitor />
+                          <Monitor className="size-3.5 shrink-0" />
                         ) : (
-                          <Terminal />
+                          <Terminal className="size-3.5 shrink-0" />
                         )}
                         <span className="grid min-w-0 flex-1 gap-0.5">
-                          <strong className="font-medium wrap-anywhere">
+                          <strong className="text-xs font-medium wrap-anywhere leading-snug">
                             {host.displayName}
                           </strong>
-                          <span className="text-sm font-normal text-muted-foreground wrap-anywhere">
+                          <span className="text-[11px] font-normal text-muted-foreground wrap-anywhere leading-tight">
                             {host.address} ·{" "}
                             {[
                               ...new Set(
@@ -1361,10 +1385,10 @@ export default function App({
                                   profile.protocol.toUpperCase(),
                                 ),
                               ),
-                            ].join(" / ") || "No profile"}
+                            ].join(" / ") || t("No profile")}
                           </span>
-                          <Badge className="mt-2 w-fit">
-                            {host.environment}
+                          <Badge className="mt-1 w-fit">
+                            {t(host.environment)}
                           </Badge>
                         </span>
                       </Button>
@@ -1374,17 +1398,17 @@ export default function App({
               )}
             </aside>
             <main
-              className="flex min-w-0 flex-col gap-4"
-              aria-label="Session Workspace"
+              className="flex min-w-0 flex-col gap-3"
+              aria-label={t("Session Workspace")}
             >
-              <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 xl:flex-row xl:items-center xl:justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-border bg-card p-2">
                 <div
-                  className="flex min-w-0 flex-wrap gap-2 text-sm text-muted-foreground"
+                  className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
                   role="tablist"
-                  aria-label="Open Sessions"
+                  aria-label={t("Open Sessions")}
                 >
                   {tabs.length === 0 ? (
-                    <span>No open session tabs</span>
+                    <span className="px-1 text-xs">{t("No open session tabs")}</span>
                   ) : (
                     tabs.map((tab) => {
                       const ctx = profileLookup.get(tab.profileId);
@@ -1397,79 +1421,87 @@ export default function App({
                           type="button"
                           role="tab"
                           aria-selected={tab.id === activeTabId}
-                          className="h-auto md:h-auto min-h-10 max-w-full flex-wrap whitespace-normal border border-border bg-background text-foreground hover:bg-accent aria-selected:bg-accent aria-selected:font-medium [&>span:first-child]:wrap-anywhere"
+                          className="h-7 max-w-full gap-1.5 rounded px-2 text-xs border border-border bg-background text-foreground hover:bg-accent aria-selected:bg-accent aria-selected:font-medium [&>span:first-child]:wrap-anywhere"
                           onClick={() => setActiveTabId(tab.id)}
                         >
                           <span>{title}</span>
-                          <Badge>{tab.status}</Badge>
+                          <Badge>{t(tab.status)}</Badge>
                         </Button>
                       );
                     })
                   )}
                 </div>
-                <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <Button
                     type="button"
                     variant="outline"
+                    size="sm"
                     onClick={() => void handleSaveLayoutSnapshot()}
                   >
-                    Save Layout
+                    {t("Save Layout")}
                   </Button>
                 </div>
               </div>
 
               {activeBannerError && panel === null && (
                 <div
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-destructive/10 px-4 py-3 text-destructive wrap-anywhere"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive wrap-anywhere"
                   role="alert"
                 >
                   <span>
                     <strong>[{activeBannerError.code}]</strong>{" "}
-                    {activeBannerError.message}
+                    {t(activeBannerError.message)}
                   </span>
                   <Button
                     type="button"
                     variant="outline"
+                    size="xs"
                     onClick={() => setActiveBannerError(null)}
                   >
-                    Dismiss
+                    {t("Dismiss")}
                   </Button>
                 </div>
               )}
 
               {activeTabContext?.host.environment === "production" && (
                 <div
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-production px-4 py-3 text-production-foreground wrap-anywhere"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-production px-3 py-2 text-xs text-production-foreground wrap-anywhere"
                   role="status"
                 >
                   <span>
-                    PRODUCTION ENVIRONMENT WARNING — Connected target{" "}
+                    {t("PRODUCTION ENVIRONMENT WARNING — Connected target")}{" "}
                     {activeTabContext.host.displayName} (
-                    {activeTabContext.host.address}) is marked PRODUCTION.
-                    Verify all commands and file mutations.
+                    {activeTabContext.host.address}
+                    {t(
+                      ") is marked PRODUCTION. Verify all commands and file mutations.",
+                    )}
                   </span>
-                  <Badge variant="destructive">PRODUCTION</Badge>
+                  <Badge variant="destructive">{t("PRODUCTION")}</Badge>
                 </div>
               )}
 
               <div className="min-w-0" id="session-stage">
                 {!activeTab ? (
-                  <div className="min-h-80 rounded-lg border border-border bg-terminal p-5 text-terminal-foreground [&_h2]:text-lg [&_p]:mt-2 [&_p]:max-w-[65ch] [&_div]:mt-4">
+                  <div className="min-h-64 rounded-lg border border-border bg-terminal p-4 text-xs text-terminal-foreground [&_h2]:text-sm [&_p]:mt-1.5 [&_p]:max-w-[65ch] [&_div]:mt-3">
                     <p>
-                      Select an SSH profile to open a terminal or browse files.
+                      {t(
+                        "Select an SSH profile to open a terminal or browse files.",
+                      )}
                     </p>
                   </div>
                 ) : activeTab.status === "restored_disconnected" ? (
-                  <div className="min-h-80 rounded-lg border border-border bg-terminal p-5 text-terminal-foreground [&_h2]:text-lg [&_p]:mt-2 [&_p]:max-w-[65ch] [&_div]:mt-4">
-                    <h2>Restored tab placeholder — not connected</h2>
+                  <div className="min-h-64 rounded-lg border border-border bg-terminal p-4 text-xs text-terminal-foreground [&_h2]:text-sm [&_p]:mt-1.5 [&_p]:max-w-[65ch] [&_div]:mt-3">
+                    <h2>{t("Restored tab placeholder — not connected")}</h2>
                     <p>
-                      Saved workspace tabs never auto-connect on startup (FR-012
-                      / TC-011). Click below to initiate a verified connection.
+                      {t(
+                        "Saved workspace tabs never auto-connect on startup (FR-012 / TC-011). Click below to initiate a verified connection.",
+                      )}
                     </p>
-                    <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         type="button"
                         variant="default"
+                        size="sm"
                         onClick={() =>
                           void handleOpenSessionTab(
                             activeTab.profileId,
@@ -1478,31 +1510,34 @@ export default function App({
                           )
                         }
                       >
-                        Connect Now
+                        {t("Connect Now")}
                       </Button>
                     </div>
                   </div>
                 ) : activeTab.kind === "terminal" ? (
                   <div className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card">
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border p-4">
-                      <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-xs">
+                      <div className="flex items-center gap-1.5">
                         <strong>
-                          {activeTabContext?.host.displayName ?? "SSH Session"}
+                          {activeTabContext?.host.displayName ??
+                            t("SSH Session")}
                         </strong>{" "}
-                        • Status: <Badge>{activeTab.status}</Badge> • PTY:{" "}
-                        {activeTab.columns}x{activeTab.rows}
+                        {t("• Status:")} <Badge>{t(activeTab.status)}</Badge> •
+                        PTY: {activeTab.columns}x{activeTab.rows}
                       </div>
-                      <div className="grid grid-cols-1 gap-3 sm:flex sm:flex-wrap sm:items-center">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <Button
                           type="button"
                           variant="outline"
+                          size="xs"
                           onClick={() => void handleResizePty(120, 36)}
                         >
-                          Resize 120x36
+                          {t("Resize 120x36")}
                         </Button>
                         <Button
                           type="button"
                           variant="outline"
+                          size="xs"
                           onClick={() =>
                             void handleOpenSessionTab(
                               activeTab.profileId,
@@ -1511,38 +1546,37 @@ export default function App({
                             )
                           }
                         >
-                          Reconnect
+                          {t("Reconnect")}
                         </Button>
                         {activeTab.sessionId && (
                           <Button
                             type="button"
                             variant="ghost"
+                            size="xs"
                             className="bg-destructive/10 text-destructive hover:bg-destructive/15"
                             onClick={() =>
                               void handleDisconnectSession(activeTab.sessionId!)
                             }
                           >
-                            Disconnect
+                            {t("Disconnect")}
                           </Button>
                         )}
                       </div>
                     </div>
 
-                    <pre
-                      className="m-0 max-h-[480px] min-h-80 overflow-auto bg-terminal p-5 font-mono text-sm leading-relaxed whitespace-pre-wrap text-terminal-foreground wrap-anywhere outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-                      tabIndex={0}
-                      aria-label="SSH Terminal Output"
-                    >
-                      {(activeTab.sessionId &&
-                        terminalBuffers[activeTab.sessionId]) ||
-                        "Waiting for PTY stream output..."}
-                    </pre>
+                    <TerminalOutput
+                      key={activeTab.sessionId}
+                      label={t("SSH Terminal Output")}
+                      columns={activeTab.columns}
+                      rows={activeTab.rows}
+                      output={(activeTab.sessionId && terminalBuffers[activeTab.sessionId]) || ""}
+                    />
 
-                    <div className="flex flex-wrap items-center gap-3 border-t border-border p-4 [&_input]:min-w-36 [&_input]:flex-1">
+                    <div className="flex flex-wrap items-center gap-2 border-t border-border p-2 [&_input]:h-7.5 [&_input]:text-xs [&_input]:min-w-36 [&_input]:flex-1">
                       <Input
                         type="text"
-                        aria-label="SSH Terminal Command Input"
-                        placeholder="Shell input…"
+                        aria-label={t("SSH Terminal Command Input")}
+                        placeholder={t("Shell input…")}
                         value={terminalCommandInput}
                         onChange={(e) =>
                           setTerminalCommandInput(e.target.value)
@@ -1552,26 +1586,28 @@ export default function App({
                       <Button
                         type="button"
                         variant="default"
+                        size="sm"
                         onClick={() => void handleSendTerminalCommand()}
                       >
-                        Send
+                        {t("Send")}
                       </Button>
                       <Button
                         type="button"
                         variant="outline"
+                        size="sm"
                         onClick={() => void handleSendTerminalCommand([3])}
                       >
-                        Send Ctrl+C
+                        {t("Send Ctrl+C")}
                       </Button>
                     </div>
                   </div>
                 ) : (
-                  <div className="flex min-w-0 flex-col gap-4 rounded-lg border border-border bg-card p-4 sm:p-5">
-                    <div className="grid min-w-0 gap-3 [&>div]:min-w-0">
+                  <div className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-card p-2.5 sm:p-3">
+                    <div className="grid min-w-0 gap-2 [&>div]:min-w-0">
                       <Input
                         type="text"
-                        className="min-w-0"
-                        aria-label="Remote SFTP Directory Path"
+                        className="min-w-0 h-7.5 text-xs"
+                        aria-label={t("Remote SFTP Directory Path")}
                         value={activeTab.remotePath}
                         onChange={(e) =>
                           setTabs((prev) =>
@@ -1584,11 +1620,12 @@ export default function App({
                         }
                         onKeyDown={handleSftpPathKeyDown}
                       />
-                      <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-2">
                         {activeTab.sessionId && (
                           <Button
                             type="button"
                             variant="outline"
+                            size="sm"
                             onClick={() =>
                               void handleRefreshSftp(
                                 activeTab.sessionId!,
@@ -1596,25 +1633,27 @@ export default function App({
                               )
                             }
                           >
-                            List Directory
+                            {t("List Directory")}
                           </Button>
                         )}
                         <Input
                           type="text"
-                          aria-label="New Remote Folder Name"
-                          placeholder="New folder..."
+                          aria-label={t("New Remote Folder Name")}
+                          placeholder={t("New folder...")}
                           value={newFolderName}
+                          className="h-7.5 text-xs max-w-44"
                           onChange={(e) => setNewFolderName(e.target.value)}
                         />
                         <Button
                           type="button"
                           variant="outline"
+                          size="sm"
                           onClick={() => void handleCreateRemoteDirectory()}
                         >
-                          New Folder
+                          {t("New Folder")}
                         </Button>
                         <SelectField
-                          aria-label="Transfer Conflict Policy"
+                          aria-label={t("Transfer Conflict Policy")}
                           value={sftpConflictPolicy}
                           onValueChange={(value) =>
                             setSftpConflictPolicy(
@@ -1622,34 +1661,39 @@ export default function App({
                             )
                           }
                         >
-                          <option value="rename">Conflict: Auto-Rename</option>
-                          <option value="skip">Conflict: Skip Existing</option>
+                          <option value="rename">
+                            {t("Conflict: Auto-Rename")}
+                          </option>
+                          <option value="skip">
+                            {t("Conflict: Skip Existing")}
+                          </option>
                           <option value="overwrite">
-                            Conflict: Overwrite (Confirm)
+                            {t("Conflict: Overwrite (Confirm)")}
                           </option>
                         </SelectField>
                         <Button
                           type="button"
                           variant="default"
+                          size="sm"
                           onClick={() => void handleUploadFile()}
                         >
-                          Upload File
+                          {t("Upload File")}
                         </Button>
                       </div>
                     </div>
 
                     <Table
                       className="min-w-[640px]"
-                      aria-label="Remote SFTP Files"
+                      aria-label={t("Remote SFTP Files")}
                     >
                       <TableHeader>
                         <TableRow>
-                          <TableHead>Name</TableHead>
-                          <TableHead>Kind</TableHead>
-                          <TableHead>Size</TableHead>
-                          <TableHead>Permissions</TableHead>
-                          <TableHead>Modified</TableHead>
-                          <TableHead>Actions</TableHead>
+                          <TableHead>{t("Name")}</TableHead>
+                          <TableHead>{t("Kind")}</TableHead>
+                          <TableHead>{t("Size")}</TableHead>
+                          <TableHead>{t("Permissions")}</TableHead>
+                          <TableHead>{t("Modified")}</TableHead>
+                          <TableHead>{t("Actions")}</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -1661,7 +1705,9 @@ export default function App({
                               colSpan={6}
                               className="py-6 text-muted-foreground"
                             >
-                              No files listed. Use List Directory to refresh.
+                              {t(
+                                "No files listed. Use List Directory to refresh.",
+                              )}
                             </TableCell>
                           </TableRow>
                         )}
@@ -1675,10 +1721,10 @@ export default function App({
                             <TableCell>
                               {entry.kind === "symlink" ? (
                                 <Badge variant="warning">
-                                  SYMLINK (NO RECURSE)
+                                  {t("SYMLINK (NO RECURSE)")}
                                 </Badge>
                               ) : (
-                                entry.kind
+                                t(entry.kind)
                               )}
                             </TableCell>
                             <TableCell>
@@ -1687,22 +1733,24 @@ export default function App({
                             <TableCell>{entry.permissions ?? "—"}</TableCell>
                             <TableCell>{entry.modifiedAt ?? "—"}</TableCell>
                             <TableCell>
-                              <div className="flex flex-wrap items-center gap-3">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 {entry.kind === "file" && (
                                   <Button
                                     type="button"
                                     variant="outline"
+                                    size="xs"
                                     onClick={() =>
                                       void handleDownloadFile(entry.path)
                                     }
                                   >
-                                    Download
+                                    {t("Download")}
                                   </Button>
                                 )}
                                 {activeTab.sessionId && (
                                   <Button
                                     type="button"
                                     variant="ghost"
+                                    size="xs"
                                     className="bg-destructive/10 text-destructive hover:bg-destructive/15"
                                     onClick={() =>
                                       void requestDestructiveConfirmation(
@@ -1711,7 +1759,7 @@ export default function App({
                                           sessionId: activeTab.sessionId!,
                                           path: entry.path,
                                         },
-                                        `Delete remote entry ${entry.path}`,
+                                        `${t("Delete remote entry")} ${entry.path}`,
                                         async (confirmationToken) => {
                                           await invokeIpc("sftp.mutate", {
                                             sessionId: activeTab.sessionId!,
@@ -1729,7 +1777,7 @@ export default function App({
                                       )
                                     }
                                   >
-                                    Delete
+                                    {t("Delete")}
                                   </Button>
                                 )}
                               </div>
@@ -1742,41 +1790,43 @@ export default function App({
                 )}
               </div>
               <section
-                className="rounded-lg border border-border bg-card p-4 sm:p-5"
-                aria-label="Transfers"
+                className="rounded-lg border border-border bg-card p-2.5 sm:p-3"
+                aria-label={t("Transfers")}
               >
-                <h2 className="text-lg font-semibold">
-                  Transfers{" "}
-                  <span className="text-sm font-normal text-muted-foreground">
+                <h2 className="text-xs font-semibold mb-1.5">
+                  {t("Transfers")}{" "}
+                  <span className="text-xs font-normal text-muted-foreground">
                     {transfers.length}
                   </span>
                 </h2>
                 {transfers.length > 0 && (
                   <Table
-                    className="min-w-[640px]"
-                    aria-label="SFTP Transfer Queue"
+                    className="min-w-[560px]"
+                    aria-label={t("SFTP Transfer Queue")}
                   >
                     <TableHeader>
                       <TableRow>
-                        <TableHead>Direction</TableHead>
-                        <TableHead>Remote Path</TableHead>
-                        <TableHead>Status</TableHead>
-                        <TableHead>Progress</TableHead>
-                        <TableHead>Action</TableHead>
+                        <TableHead>{t("Direction")}</TableHead>
+                        <TableHead>{t("Remote Path")}</TableHead>
+                        <TableHead>{t("Status")}</TableHead>
+                        <TableHead>{t("Progress")}</TableHead>
+                        <TableHead>{t("Action")}</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {transfers.map((job) => (
                         <TableRow key={job.id}>
-                          <TableCell>{job.direction.toUpperCase()}</TableCell>
+                          <TableCell>
+                            {t(job.direction.toUpperCase())}
+                          </TableCell>
                           <TableCell>{job.remotePath}</TableCell>
                           <TableCell>
-                            <Badge>{job.status}</Badge>
+                            <Badge>{t(job.status)}</Badge>
                             {job.errorCode ? ` (${job.errorCode})` : ""}
                           </TableCell>
                           <TableCell>
                             {job.bytesTransferred} /{" "}
-                            {job.bytesTotal ?? "unknown"} B
+                            {job.bytesTotal ?? t("unknown")} B
                           </TableCell>
                           <TableCell>
                             {(job.status === "running" ||
@@ -1785,6 +1835,7 @@ export default function App({
                               <Button
                                 type="button"
                                 variant="ghost"
+                                size="xs"
                                 className="bg-destructive/10 text-destructive hover:bg-destructive/15"
                                 onClick={() =>
                                   void invokeIpc("sftp.cancel_transfer", {
@@ -1796,7 +1847,7 @@ export default function App({
                                   )
                                 }
                               >
-                                Cancel
+                                {t("Cancel")}
                               </Button>
                             )}
                           </TableCell>
@@ -1806,27 +1857,28 @@ export default function App({
                   </Table>
                 )}
                 {transfers.length === 0 && (
-                  <p className="py-6 text-sm text-muted-foreground">
-                    No active transfers.
+                  <p className="py-3 text-xs text-muted-foreground">
+                    {t("No active transfers.")}
                   </p>
                 )}
               </section>
               {selectedHost && (
                 <section
-                  className="min-w-0 rounded-lg border border-border bg-card p-4 sm:p-5 [&>[data-slot=select-trigger]]:mt-4"
-                  aria-label="Selected host profile"
+                  className="min-w-0 rounded-lg border border-border bg-card p-2.5 sm:p-3 [&>[data-slot=select-trigger]]:mt-2"
+                  aria-label={t("Selected host profile")}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-3 [&_h2]:wrap-anywhere">
+                  <div className="flex flex-wrap items-center justify-between gap-2 [&_h2]:wrap-anywhere">
                     <div>
-                      <h2>{selectedHost.displayName}</h2>
+                      <h2 className="text-xs font-semibold">{selectedHost.displayName}</h2>
                     </div>
                     {selectedHost.environment === "production" && (
-                      <Badge variant="destructive">PRODUCTION</Badge>
+                      <Badge variant="destructive">{t("PRODUCTION")}</Badge>
                     )}
                   </div>
                   {selectedHost.profiles.length > 1 && (
                     <SelectField
-                      aria-label="Connection profile"
+                      hideLabel
+                      aria-label={t("Connection profile")}
                       value={selectedProfile?.id ?? ""}
                       onValueChange={setSelectedProfileId}
                     >
@@ -1838,24 +1890,24 @@ export default function App({
                       ))}
                     </SelectField>
                   )}
-                  <dl className="my-6 grid grid-cols-2 gap-4 [&_dt]:text-muted-foreground [&_dd]:mt-1 [&_dd]:min-w-0 [&_dd]:select-text [&_dd]:wrap-anywhere">
+                  <dl className="my-2.5 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3 [&_dt]:text-[11px] [&_dt]:text-muted-foreground [&_dd]:mt-0.5 [&_dd]:text-xs [&_dd]:font-medium [&_dd]:min-w-0 [&_dd]:select-text [&_dd]:wrap-anywhere">
                     {selectedProfile && (
                       <>
                         <div>
-                          <dt>Profile</dt>
+                          <dt>{t("Profile")}</dt>
                           <dd>
                             {selectedProfile.protocol.toUpperCase()} ·{" "}
                             {selectedProfile.port}
                           </dd>
                         </div>
                         <div>
-                          <dt>Username</dt>
+                          <dt>{t("Username")}</dt>
                           <dd>{selectedProfile.username}</dd>
                         </div>
                         <div>
-                          <dt>Authentication</dt>
+                          <dt>{t("Authentication")}</dt>
                           <dd>
-                            {selectedProfile.authMethod.replace(/_/g, " ")}
+                            {t(selectedProfile.authMethod.replace(/_/g, " "))}
                           </dd>
                         </div>
                       </>
@@ -1863,54 +1915,64 @@ export default function App({
                   </dl>
                   {selectedProfile?.protocol === "rdp" ? (
                     <>
-                      <p className="mb-4 rounded-md bg-warning px-3 py-3 text-xs text-warning-foreground">
-                        Sign in inside Windows App. This app cannot track the
-                        external connection.
+                      <p className="mb-2.5 rounded-md bg-warning px-2.5 py-1.5 text-xs text-warning-foreground">
+                        {t(
+                          "Sign in inside Windows App. This app cannot track the external connection.",
+                        )}
                       </p>
                       <Button
                         className="w-full"
+                        size="sm"
                         disabled={
                           rdpLaunch[selectedProfile.id] === "launching" ||
                           !ipcReady
                         }
                         onClick={() => void handleLaunchRdp(selectedProfile.id)}
                       >
-                        <ExternalLink />
+                        <ExternalLink className="size-3.5" />
                         {rdpLaunch[selectedProfile.id] === "launching"
-                          ? "Opening Windows App…"
-                          : "Open in Windows App"}
+                          ? t("Opening Windows App…")
+                          : t("Open in Windows App")}
                       </Button>
                       <p
-                        className="mt-2 mb-3 text-xs text-muted-foreground"
+                        className="mt-1.5 mb-2 text-xs text-muted-foreground"
                         role="status"
                       >
                         {rdpLaunch[selectedProfile.id] === "launched"
-                          ? "Windows App launched · connection status unavailable"
+                          ? t(
+                              "Windows App launched · connection status unavailable",
+                            )
                           : rdpLaunch[selectedProfile.id] === "failed"
-                            ? "Launch failed. Copy the endpoint or check Settings."
+                            ? t(
+                                "Launch failed. Copy the endpoint or check Settings.",
+                              )
                             : rdpClient === false
-                              ? "Windows App not found. Install it in Applications, or copy the endpoint."
-                              : "External RDP client"}
+                              ? t(
+                                  "Windows App not found. Install it in Applications, or copy the endpoint.",
+                                )
+                              : t("External RDP client")}
                       </p>
                       <Button
                         variant="outline"
+                        size="sm"
                         onClick={() =>
                           void handleCopyEndpoint(
                             `${selectedHost.address.includes(":") ? `[${selectedHost.address}]` : selectedHost.address}:${selectedProfile.port}`,
                           )
                         }
                       >
-                        <Copy />
+                        <Copy className="size-3.5" />
                         {copiedEndpoint ===
                         `${selectedHost.address.includes(":") ? `[${selectedHost.address}]` : selectedHost.address}:${selectedProfile.port}`
-                          ? "Copied"
-                          : "Copy endpoint"}
+                          ? t("Copied")
+                          : t("Copy endpoint")}
                       </Button>
                     </>
                   ) : selectedProfile ? (
-                    <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         disabled={!ipcReady}
+                        size="sm"
                         onClick={() =>
                           void handleOpenSessionTab(
                             selectedProfile.id,
@@ -1918,40 +1980,44 @@ export default function App({
                           )
                         }
                       >
-                        <Terminal />
-                        Connect SSH
+                        <Terminal className="size-3.5" />
+                        {t("Connect SSH")}
                       </Button>
                       <Button
                         variant="outline"
+                        size="sm"
                         disabled={!ipcReady}
                         onClick={() =>
                           void handleOpenSessionTab(selectedProfile.id, "sftp")
                         }
                       >
-                        <Folder />
-                        Open SFTP
+                        <Folder className="size-3.5" />
+                        {t("Open SFTP")}
                       </Button>
                     </div>
                   ) : (
-                    <p className="text-muted-foreground">
-                      No connection profile. Edit this host to attach SSH or
-                      Windows RDP.
+                    <p className="text-xs text-muted-foreground">
+                      {t(
+                        "No connection profile. Edit this host to attach SSH or Windows RDP.",
+                      )}
                     </p>
                   )}
-                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/50 pt-2.5">
                     <Button
                       variant="outline"
+                      size="sm"
                       onClick={() => handleEditHost(selectedHost)}
                     >
-                      Edit host / profiles
+                      {t("Edit host / profiles")}
                     </Button>
                     <Button
                       variant="ghost"
+                      size="sm"
                       className="bg-destructive/10 text-destructive hover:bg-destructive/15"
                       onClick={() =>
                         void requestDestructiveConfirmation(
                           { action: "host.delete", hostId: selectedHost.id },
-                          `Delete host ${selectedHost.displayName} (${selectedHost.address})`,
+                          `${t("Delete host")} ${selectedHost.displayName} (${selectedHost.address})`,
                           async (confirmationToken) => {
                             await invokeIpc("host.delete", {
                               hostId: selectedHost.id,
@@ -1962,7 +2028,7 @@ export default function App({
                         )
                       }
                     >
-                      Delete host
+                      {t("Delete host")}
                     </Button>
                   </div>
                 </section>
@@ -1981,45 +2047,56 @@ export default function App({
       >
         <DialogContent aria-describedby="trust-description">
           {trustChallenge && (
-            <div className="grid min-w-0 gap-4">
+            <div className="grid min-w-0 gap-2.5">
               <DialogTitle id="trust-dialog-title">
-                Verify Unknown SSH Host Key Fingerprint
+                {t("Verify Unknown SSH Host Key Fingerprint")}
               </DialogTitle>
-              <p id="trust-description">
-                Authentication is blocked until you verify the SSH host key for{" "}
-                <strong>
+              <p id="trust-description" className="text-xs text-muted-foreground">
+                {t(
+                  "Authentication is blocked until you verify the SSH host key for",
+                )}{" "}
+                <strong className="text-foreground">
                   {trustChallenge.endpoint}:{trustChallenge.port}
                 </strong>
                 .
               </p>
-              <div className="rounded-md bg-secondary p-3 font-mono text-xs leading-relaxed wrap-anywhere">
-                <div>Algorithm: {trustChallenge.keyAlgorithm}</div>
-                <div>Fingerprint: {trustChallenge.fingerprintSha256}</div>
-                <div>Expires: {trustChallenge.expiresAt}</div>
+              <div className="rounded-md bg-secondary p-2.5 font-mono text-xs leading-relaxed wrap-anywhere">
+                <div>
+                  {t("Algorithm:")} {trustChallenge.keyAlgorithm}
+                </div>
+                <div>
+                  {t("Fingerprint:")} {trustChallenge.fingerprintSha256}
+                </div>
+                <div>
+                  {t("Expires:")} {trustChallenge.expiresAt}
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
                   variant="ghost"
+                  size="sm"
                   className="bg-destructive/10 text-destructive hover:bg-destructive/15"
                   autoFocus
                   onClick={() => void handleTrustDecision("reject")}
                 >
-                  Reject Connection
+                  {t("Reject Connection")}
                 </Button>
                 <Button
                   type="button"
                   variant="outline"
+                  size="sm"
                   onClick={() => void handleTrustDecision("trust_once")}
                 >
-                  Trust Once (Session Only)
+                  {t("Trust Once (Session Only)")}
                 </Button>
                 <Button
                   type="button"
                   variant="default"
+                  size="sm"
                   onClick={() => void handleTrustDecision("trust_and_save")}
                 >
-                  Trust & Pin Host Key
+                  {t("Trust & Pin Host Key")}
                 </Button>
               </div>
             </div>
@@ -2036,27 +2113,33 @@ export default function App({
       >
         <DialogContent aria-describedby="confirm-description">
           {pendingConfirmation && (
-            <div className="grid min-w-0 gap-4">
+            <div className="grid min-w-0 gap-2.5">
               <DialogTitle id="confirm-dialog-title">
-                Confirm Destructive Operation
+                {t("Confirm Destructive Operation")}
               </DialogTitle>
-              <p id="confirm-description">{pendingConfirmation.description}</p>
-              <div className="rounded-md bg-secondary p-3 font-mono text-xs leading-relaxed wrap-anywhere">
-                <div>Action: {pendingConfirmation.challenge.action}</div>
-                <div>Summary: {pendingConfirmation.challenge.summary}</div>
+              <p id="confirm-description" className="text-xs text-muted-foreground">{pendingConfirmation.description}</p>
+              <div className="rounded-md bg-secondary p-2.5 font-mono text-xs leading-relaxed wrap-anywhere">
+                <div>
+                  {t("Action:")} {pendingConfirmation.challenge.action}
+                </div>
+                <div>
+                  {t("Summary:")} {pendingConfirmation.challenge.summary}
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
                   variant="outline"
+                  size="sm"
                   autoFocus
                   onClick={() => setPendingConfirmation(null)}
                 >
-                  Cancel
+                  {t("Cancel")}
                 </Button>
                 <Button
                   type="button"
                   variant="ghost"
+                  size="sm"
                   className="bg-destructive/10 text-destructive hover:bg-destructive/15"
                   onClick={() => {
                     const current = pendingConfirmation;
@@ -2070,7 +2153,7 @@ export default function App({
                     }
                   }}
                 >
-                  Confirm Action
+                  {t("Confirm Action")}
                 </Button>
               </div>
             </div>
@@ -2086,34 +2169,37 @@ export default function App({
           }
         }}
       >
-        <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-lg">
+        <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
               {panel === "host"
-                ? "Host & connection profiles"
+                ? t("Host & connection profiles")
                 : panel === "vault"
-                  ? "Credentials"
-                  : "Settings"}
+                  ? t("Credentials")
+                  : t("Settings")}
             </DialogTitle>
             <DialogDescription>
               {panel === "host"
-                ? "Save a host, then attach its connection profile."
+                ? t("Save a host, then attach its connection profile.")
                 : panel === "vault"
-                  ? "Secrets stay in macOS Keychain. Profiles store only references."
-                  : "Local workspaces and external RDP client."}
+                  ? t(
+                      "Secrets stay in macOS Keychain. Profiles store only references.",
+                    )
+                  : t("Local workspaces and external RDP client.")}
             </DialogDescription>
           </DialogHeader>
           {activeBannerError && (
             <div
-              className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-destructive/10 px-4 py-3 text-destructive wrap-anywhere"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive wrap-anywhere"
               role="alert"
             >
-              <span>{activeBannerError.message}</span>
+              <span>{t(activeBannerError.message)}</span>
               <Button
                 variant="outline"
+                size="xs"
                 onClick={() => setActiveBannerError(null)}
               >
-                Dismiss
+                {t("Dismiss")}
               </Button>
             </div>
           )}
@@ -2121,18 +2207,18 @@ export default function App({
             <>
               {" "}
               <section className="min-w-0" aria-labelledby="host-form-heading">
-                <div className="mb-4">
-                  <h3 id="host-form-heading">
-                    {hostForm.id ? "Edit host" : "Create host"}
+                <div className="mb-2">
+                  <h3 id="host-form-heading" className="text-xs font-semibold">
+                    {hostForm.id ? t("Edit host") : t("Create host")}
                   </h3>
                 </div>
-                <div className="grid gap-4">
-                  <label className="grid gap-2 [&>span]:text-sm [&>span]:font-medium">
-                    <span>Host Display Name</span>
+                <div className="grid gap-2.5">
+                  <label className="grid gap-1 [&>span]:text-xs [&>span]:font-medium">
+                    <span>{t("Host Display Name")}</span>
                     <Input
                       type="text"
-                      aria-label="Host Display Name"
-                      placeholder="Display name (e.g. Prod Bastion)"
+                      aria-label={t("Host Display Name")}
+                      placeholder={t("Display name (e.g. Prod Bastion)")}
                       value={hostForm.displayName}
                       onChange={(e) =>
                         setHostForm((prev) => ({
@@ -2142,12 +2228,12 @@ export default function App({
                       }
                     />
                   </label>
-                  <label className="grid gap-2 [&>span]:text-sm [&>span]:font-medium">
-                    <span>Host Address</span>
+                  <label className="grid gap-1 [&>span]:text-xs [&>span]:font-medium">
+                    <span>{t("Host Address")}</span>
                     <Input
                       type="text"
-                      aria-label="Host Address"
-                      placeholder="Hostname or IP (e.g. 10.0.1.15)"
+                      aria-label={t("Host Address")}
+                      placeholder={t("Hostname or IP (e.g. 10.0.1.15)")}
                       value={hostForm.address}
                       onChange={(e) =>
                         setHostForm((prev) => ({
@@ -2158,13 +2244,13 @@ export default function App({
                     />
                   </label>
                   <SelectField
-                    aria-label="Host group"
+                    aria-label={t("Host group")}
                     value={hostForm.groupId}
                     onValueChange={(value) =>
                       setHostForm((prev) => ({ ...prev, groupId: value }))
                     }
                   >
-                    <option value="">No group</option>
+                    <option value="">{t("No group")}</option>
                     {groups.map((group) => (
                       <option key={group.id} value={group.id}>
                         {group.name}
@@ -2172,7 +2258,7 @@ export default function App({
                     ))}
                   </SelectField>
                   <SelectField
-                    aria-label="Host Environment"
+                    aria-label={t("Host Environment")}
                     value={hostForm.environment}
                     onValueChange={(value) =>
                       setHostForm((prev) => ({
@@ -2181,16 +2267,18 @@ export default function App({
                       }))
                     }
                   >
-                    <option value="development">Development</option>
-                    <option value="staging">Staging</option>
-                    <option value="production">Production (High Risk)</option>
+                    <option value="development">{t("Development")}</option>
+                    <option value="staging">{t("Staging")}</option>
+                    <option value="production">
+                      {t("Production (High Risk)")}
+                    </option>
                   </SelectField>
-                  <label className="grid gap-2 [&>span]:text-sm [&>span]:font-medium">
-                    <span>Host Tag</span>
+                  <label className="grid gap-1 [&>span]:text-xs [&>span]:font-medium">
+                    <span>{t("Host Tag")}</span>
                     <Input
                       type="text"
-                      aria-label="Host Tag"
-                      placeholder="Optional tag (e.g. bastion)"
+                      aria-label={t("Host Tag")}
+                      placeholder={t("Optional tag (e.g. bastion)")}
                       value={hostForm.tagName}
                       onChange={(e) =>
                         setHostForm((prev) => ({
@@ -2203,6 +2291,7 @@ export default function App({
                   <Button
                     type="button"
                     variant={profileForm.hostId ? "outline" : "default"}
+                    size="sm"
                     disabled={
                       !ipcReady ||
                       !hostForm.displayName.trim() ||
@@ -2210,21 +2299,21 @@ export default function App({
                     }
                     onClick={() => void handleSaveHost()}
                   >
-                    {hostForm.id ? "Save Host Update" : "Save Host"}
+                    {hostForm.id ? t("Save Host Update") : t("Save Host")}
                   </Button>
                 </div>
 
-                <hr className="my-3 border-border" />
+                <hr className="my-2.5 border-border" />
 
-                <div className="grid gap-4">
+                <div className="grid gap-2.5">
                   <SelectField
-                    aria-label="Profile Target Host"
+                    aria-label={t("Profile Target Host")}
                     value={profileForm.hostId}
                     onValueChange={(value) =>
                       setProfileForm((prev) => ({ ...prev, hostId: value }))
                     }
                   >
-                    <option value="">Select target host...</option>
+                    <option value="">{t("Select target host...")}</option>
                     {hosts.map((h) => (
                       <option key={h.id} value={h.id}>
                         {h.displayName} ({h.address})
@@ -2232,7 +2321,7 @@ export default function App({
                     ))}
                   </SelectField>
                   <SelectField
-                    aria-label="Profile protocol"
+                    aria-label={t("Profile protocol")}
                     value={profileForm.protocol}
                     onValueChange={(value) =>
                       setProfileForm((prev) => ({
@@ -2249,12 +2338,12 @@ export default function App({
                     <option value="ssh">SSH / SFTP</option>
                     <option value="rdp">Windows RDP</option>
                   </SelectField>
-                  <label className="grid gap-2 [&>span]:text-sm [&>span]:font-medium">
-                    <span>Profile Username</span>
+                  <label className="grid gap-1 [&>span]:text-xs [&>span]:font-medium">
+                    <span>{t("Profile Username")}</span>
                     <Input
                       type="text"
-                      aria-label="Profile Username"
-                      placeholder="Username"
+                      aria-label={t("Profile Username")}
+                      placeholder={t("Username")}
                       value={profileForm.username}
                       onChange={(e) =>
                         setProfileForm((prev) => ({
@@ -2264,12 +2353,12 @@ export default function App({
                       }
                     />
                   </label>
-                  <label className="grid gap-2 [&>span]:text-sm [&>span]:font-medium">
-                    <span>Profile Port</span>
+                  <label className="grid gap-1 [&>span]:text-xs [&>span]:font-medium">
+                    <span>{t("Profile Port")}</span>
                     <Input
                       type="number"
-                      aria-label="Profile Port"
-                      placeholder="Port (1-65535)"
+                      aria-label={t("Profile Port")}
+                      placeholder={t("Port (1-65535)")}
                       min={1}
                       max={65535}
                       value={profileForm.port}
@@ -2284,25 +2373,28 @@ export default function App({
                   {profileForm.protocol === "ssh" && (
                     <>
                       <SelectField
-                        aria-label="SSH Auth Method"
+                        aria-label={t("SSH Auth Method")}
                         value={profileForm.authMethod}
                         onValueChange={(value) =>
                           setProfileForm((prev) => ({
                             ...prev,
                             authMethod: value as AuthMethod,
+                            credentialRefId: "",
                           }))
                         }
                       >
                         <option value="password">
-                          Password (Keychain Ref)
+                          {t("Password (Keychain Ref)")}
                         </option>
-                        <option value="private_key">Private Key File</option>
+                        <option value="private_key">
+                          {t("Private Key File")}
+                        </option>
                         <option value="ssh_agent">macOS SSH Agent</option>
                       </SelectField>
 
                       {profileForm.authMethod !== "ssh_agent" && (
                         <SelectField
-                          aria-label="Keychain Credential Reference"
+                          aria-label={t("Keychain Credential Reference")}
                           value={profileForm.credentialRefId}
                           onValueChange={(value) =>
                             setProfileForm((prev) => ({
@@ -2312,43 +2404,79 @@ export default function App({
                           }
                         >
                           <option value="">
-                            No Keychain reference selected
+                            {t("No Keychain reference selected")}
                           </option>
-                          {credentials.map((cred) => (
-                            <option key={cred.id} value={cred.id}>
-                              {cred.label} ({cred.kind})
-                            </option>
-                          ))}
+                          {credentials
+                            .filter((cred) => cred.kind === (
+                              profileForm.authMethod === "password"
+                                ? "password" : "key_passphrase"
+                            ))
+                            .map((cred) => (
+                              <option key={cred.id} value={cred.id}>
+                                {cred.label} ({t(cred.kind)})
+                              </option>
+                            ))}
                         </SelectField>
                       )}
 
+                      {profileForm.authMethod !== "ssh_agent" && (
+                        <InlineCredential
+                          key={`${profileForm.hostId}:${profileForm.authMethod}:${profileForm.username}`}
+                          kind={profileForm.authMethod === "password"
+                            ? "password" : "key_passphrase"}
+                          label={`${profileForm.username.trim()}@${hosts.find((host) => host.id === profileForm.hostId)?.address ?? "SSH"}`}
+                          disabled={
+                            !ipcReady || !profileForm.hostId || !profileForm.username.trim()
+                          }
+                          onStored={(credential) => {
+                            setCredentials((prev) => {
+                              if (prev.some((c) => c.id === credential.id)) {
+                                return prev.map((c) => (c.id === credential.id ? credential : c));
+                              }
+                              return [...prev, credential];
+                            });
+                            setProfileForm((prev) =>
+                              prev.hostId === profileForm.hostId &&
+                              prev.authMethod === profileForm.authMethod &&
+                              prev.username === profileForm.username
+                                ? { ...prev, credentialRefId: credential.id }
+                                : prev,
+                            );
+                          }}
+                          onError={setActiveBannerError}
+                        />
+                      )}
+
                       {profileForm.authMethod === "private_key" && (
-                        <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
                           <Button
                             type="button"
                             variant="outline"
+                            size="sm"
                             onClick={() => void handlePickPrivateKey()}
                           >
-                            Pick Key File
+                            {t("Pick Key File")}
                           </Button>
-                          <span>
+                          <span className="text-muted-foreground">
                             {profileForm.privateKeyGrant
                               ? profileForm.privateKeyGrant.displayName
-                              : "No key file selected"}
+                              : t("No key file selected")}
                           </span>
                         </div>
                       )}
                     </>
                   )}
                   {profileForm.protocol === "rdp" && (
-                    <p className="text-muted-foreground">
-                      Windows App handles sign-in. Passwords and keys are never
-                      handed to the RDP client.
+                    <p className="text-xs text-muted-foreground">
+                      {t(
+                        "Windows App handles sign-in. Passwords and keys are never handed to the RDP client.",
+                      )}
                     </p>
                   )}
                   <Button
                     type="button"
                     variant="default"
+                    size="sm"
                     disabled={
                       !ipcReady ||
                       !profileForm.hostId ||
@@ -2357,16 +2485,16 @@ export default function App({
                     onClick={() => void handleSaveProfile()}
                   >
                     {profileForm.protocol === "rdp"
-                      ? "Attach RDP profile"
-                      : "Attach SSH profile"}
+                      ? t("Attach RDP profile")
+                      : t("Attach SSH profile")}
                   </Button>
                 </div>
-                <div className="space-y-3">
+                <div className="mt-2.5 space-y-1.5">
                   {hosts
                     .find((host) => host.id === profileForm.hostId)
                     ?.profiles.map((profile) => (
                       <div
-                        className="flex flex-wrap items-center justify-between gap-3 border-b border-border py-3 wrap-anywhere [&>span]:min-w-0"
+                        className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-1.5 text-xs wrap-anywhere [&>span]:min-w-0"
                         key={profile.id}
                       >
                         <span>
@@ -2375,6 +2503,7 @@ export default function App({
                         </span>
                         <Button
                           variant="ghost"
+                          size="xs"
                           className="bg-destructive/10 text-destructive hover:bg-destructive/15"
                           onClick={() =>
                             void requestDestructiveConfirmation(
@@ -2382,7 +2511,7 @@ export default function App({
                                 action: "profile.delete",
                                 profileId: profile.id,
                               },
-                              `Delete ${profile.protocol.toUpperCase()} profile ${profile.username}:${profile.port}`,
+                              `${t("Delete")} ${profile.protocol.toUpperCase()} ${t("profile")} ${profile.username}:${profile.port}`,
                               async (confirmationToken) => {
                                 await invokeIpc("profile.delete", {
                                   profileId: profile.id,
@@ -2393,7 +2522,7 @@ export default function App({
                             )
                           }
                         >
-                          Remove
+                          {t("Remove")}
                         </Button>
                       </div>
                     ))}
@@ -2405,23 +2534,26 @@ export default function App({
             <>
               {" "}
               <section className="min-w-0" aria-labelledby="vault-heading">
-                <div className="mb-4">
-                  <h3 id="vault-heading">
-                    macOS Keychain Vault ({credentials.length})
+                <div className="mb-2">
+                  <h3 id="vault-heading" className="text-xs font-semibold">
+                    {t("macOS Keychain Vault (")}
+                    {credentials.length})
                   </h3>
                 </div>
-                <ul className="mb-4 list-none p-0">
+                <ul className="mb-3 list-none p-0">
                   {credentials.map((cred) => (
                     <li
                       key={cred.id}
-                      className="flex flex-wrap items-center justify-between gap-3 border-b border-border py-3 wrap-anywhere [&>span]:min-w-0"
+                      className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-1.5 text-xs wrap-anywhere [&>span]:min-w-0"
                     >
                       <span>
-                        <strong>{cred.label}</strong> ({cred.kind} • opaque ref)
+                        <strong>{cred.label}</strong> ({t(cred.kind)}{" "}
+                        {t("• opaque ref)")}
                       </span>
                       <Button
                         type="button"
                         variant="ghost"
+                        size="xs"
                         className="bg-destructive/10 text-destructive hover:bg-destructive/15"
                         onClick={() =>
                           void requestDestructiveConfirmation(
@@ -2429,7 +2561,7 @@ export default function App({
                               action: "credentials.remove",
                               credentialRefId: cred.id,
                             },
-                            `Delete Keychain secret "${cred.label}"`,
+                            `${t("Delete Keychain secret")} "${cred.label}"`,
                             async (confirmationToken) => {
                               await invokeIpc("credentials.remove", {
                                 credentialRefId: cred.id,
@@ -2440,14 +2572,14 @@ export default function App({
                           )
                         }
                       >
-                        Remove
+                        {t("Remove")}
                       </Button>
                     </li>
                   ))}
                 </ul>
-                <div className="mt-2 grid gap-4">
+                <div className="mt-2 grid gap-2.5">
                   <SelectField
-                    aria-label="Credential Secret Kind"
+                    aria-label={t("Credential Secret Kind")}
                     value={vaultForm.kind}
                     onValueChange={(value) =>
                       setVaultForm((prev) => ({
@@ -2456,17 +2588,17 @@ export default function App({
                       }))
                     }
                   >
-                    <option value="password">SSH Password</option>
+                    <option value="password">{t("SSH Password")}</option>
                     <option value="key_passphrase">
-                      Private Key Passphrase
+                      {t("Private Key Passphrase")}
                     </option>
                   </SelectField>
-                  <label className="grid gap-2 [&>span]:text-sm [&>span]:font-medium">
-                    <span>Credential Label</span>
+                  <label className="grid gap-1 [&>span]:text-xs [&>span]:font-medium">
+                    <span>{t("Credential Label")}</span>
                     <Input
                       type="text"
-                      aria-label="Credential Label"
-                      placeholder="Keychain label (e.g. Ops Bastion Pass)"
+                      aria-label={t("Credential Label")}
+                      placeholder={t("Keychain label (e.g. Ops Bastion Pass)")}
                       value={vaultForm.label}
                       onChange={(e) =>
                         setVaultForm((prev) => ({
@@ -2476,13 +2608,15 @@ export default function App({
                       }
                     />
                   </label>
-                  <label className="grid gap-2 [&>span]:text-sm [&>span]:font-medium">
-                    <span>Secret value</span>
+                  <label className="grid gap-1 [&>span]:text-xs [&>span]:font-medium">
+                    <span>{t("Secret value")}</span>
                     <Input
                       type="password"
                       autoComplete="new-password"
-                      aria-label="Secret Value"
-                      placeholder="Secret value (stored only in macOS Keychain)"
+                      aria-label={t("Secret Value")}
+                      placeholder={t(
+                        "Secret value (stored only in macOS Keychain)",
+                      )}
                       value={vaultForm.value}
                       onChange={(e) =>
                         setVaultForm((prev) => ({
@@ -2495,9 +2629,10 @@ export default function App({
                   <Button
                     type="button"
                     variant="outline"
+                    size="sm"
                     onClick={() => void handleStoreCredential()}
                   >
-                    Store in Keychain
+                    {t("Store in Keychain")}
                   </Button>
                 </div>
               </section>
@@ -2505,51 +2640,65 @@ export default function App({
           )}
           {panel === "settings" && (
             <>
-              <div className="grid gap-3 py-4 [&_label]:font-medium">
-                <h3>Windows RDP</h3>
+              <SelectField
+                aria-label={t("Language")}
+                value={language}
+                onValueChange={(value) =>
+                  setLanguage(value === "vi" ? "vi" : "en")
+                }
+              >
+                <option value="en">English</option>
+                <option value="vi">Tiếng Việt</option>
+              </SelectField>
+              <div className="grid gap-2 py-2.5 text-xs [&_label]:font-medium">
+                <h3 className="text-xs font-semibold">Windows RDP</h3>
                 <p>
                   {rdpClient === null
-                    ? "Client detection runs in the desktop app."
+                    ? t("Client detection runs in the desktop app.")
                     : rdpClient
-                      ? "Windows App is available."
-                      : "Windows App not found. Install it in /Applications or ~/Applications."}
+                      ? t("Windows App is available.")
+                      : t(
+                          "Windows App not found. Install it in /Applications or ~/Applications.",
+                        )}
                 </p>
                 <p className="text-muted-foreground">
-                  Open Windows App to sign in. An external session is reported
-                  as launched, never connected. If launch fails, copy the
-                  endpoint from the selected profile.
+                  {t(
+                    "Open Windows App to sign in. An external session is reported as launched, never connected. If launch fails, copy the endpoint from the selected profile.",
+                  )}
                 </p>
               </div>
-              <div className="grid gap-3 py-4 [&_label]:font-medium">
-                <h3>Workspaces</h3>
-                <label htmlFor="new-workspace">New workspace</label>
+              <div className="grid gap-2 py-2.5 text-xs [&_label]:font-medium">
+                <h3 className="text-xs font-semibold">{t("Workspaces")}</h3>
+                <label htmlFor="new-workspace">{t("New workspace")}</label>
                 <Input
                   id="new-workspace"
-                  aria-label="New Workspace Name"
+                  aria-label={t("New Workspace Name")}
                   value={newWorkspaceName}
                   onChange={(e) => setNewWorkspaceName(e.target.value)}
                 />
                 <Button
                   variant="outline"
+                  size="sm"
                   onClick={() => void handleCreateWorkspace()}
                 >
-                  Add workspace
+                  {t("Add workspace")}
                 </Button>
               </div>
-              <div className="grid gap-3 py-4 [&_label]:font-medium">
-                <h3>Host groups</h3>
-                <label htmlFor="new-group">New group</label>
+              <div className="grid gap-2 py-2.5 text-xs [&_label]:font-medium">
+                <h3 className="text-xs font-semibold">{t("Host groups")}</h3>
+                <label htmlFor="new-group">{t("New group")}</label>
                 <Input
                   id="new-group"
-                  aria-label="New Host Group Name"
+                  aria-label={t("New Host Group Name")}
                   value={newGroupName}
                   onChange={(e) => setNewGroupName(e.target.value)}
                 />
                 <Button
                   variant="outline"
+                  size="sm"
                   onClick={() => void handleCreateGroup()}
                 >
-                  Add group
+                  {t("Add group")}
                 </Button>
               </div>
             </>
@@ -2557,5 +2706,13 @@ export default function App({
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+export default function App(props: Parameters<typeof WorkspaceApp>[0]) {
+  return (
+    <LanguageProvider>
+      <WorkspaceApp {...props} />
+    </LanguageProvider>
   );
 }

@@ -556,6 +556,26 @@ fn tc004_to_tc010_and_tc016_real_loopback_ssh_and_sftp_end_to_end() {
         })
         .unwrap();
 
+    // Disconnect must interrupt the pending host-key decision instead of blocking the UI.
+    let pending = service.ssh_connect(profile.id.clone()).unwrap();
+    let cancelled_challenge = wait_for(|| sink.trust_challenges.lock().unwrap().first().cloned());
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let disconnect_service = Arc::clone(&service);
+    thread::spawn(move || {
+        let _ = done_tx.send(disconnect_service.ssh_disconnect(pending.session_id));
+    });
+    assert!(done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("disconnect blocked during host trust")
+        .is_ok());
+    assert!(service
+        .ssh_trust_decision(TrustDecisionRequest {
+            request_id: cancelled_challenge.request_id,
+            decision: TrustDecisionChoice::TrustAndSave,
+        })
+        .is_err());
+    sink.trust_challenges.lock().unwrap().clear();
+
     // 1. Connect to unknown host -> must emit ssh.hostTrustRequired and pause at VerifyingHost (TC-004).
     let connect_res = service.ssh_connect(profile.id.clone()).unwrap();
     let challenge = wait_for(|| sink.trust_challenges.lock().unwrap().first().cloned());

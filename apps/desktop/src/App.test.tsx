@@ -351,7 +351,7 @@ describe("Mac Remote Workspace UI surfaces (TC-001..TC-018)", () => {
     );
 
     expect(html).toContain("PRODUCTION ENVIRONMENT WARNING");
-    expect(html).toContain("sre-admin@bastion:~$ uptime");
+    expect(html).toContain("SSH Terminal Output");
     expect(html).toContain("PTY: 120x36");
   });
 

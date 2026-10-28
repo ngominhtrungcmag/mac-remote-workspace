@@ -227,8 +227,9 @@ const tauriNativeTransport: IpcTransport = {
     const callbackId = internals.transformCallback((tauriEvent) => {
       handler(tauriEvent.payload as IpcEventMap[E]);
     });
+    const nativeEvent = event.replace(/\./g, ":");
     const eventId = (await internals.invoke("plugin:event|listen", {
-      event,
+      event: nativeEvent,
       target: { kind: "Any" },
       handler: callbackId,
     })) as number;
@@ -236,7 +237,7 @@ const tauriNativeTransport: IpcTransport = {
     return () => {
       set?.delete(wrappedLocal);
       void internals.invoke("plugin:event|unlisten", {
-        event,
+        event: nativeEvent,
         eventId,
       });
     };

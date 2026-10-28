@@ -137,8 +137,9 @@
     min-width: 320px;
     color: var(--text-primary);
     background: var(--surface-panel);
-    font-size: 14px;
-    line-height: 1.5;
+    font-size: 13px;
+    line-height: 1.4;
+    overscroll-behavior: none;
   }
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]) {
@@ -149,16 +150,19 @@
     font: inherit;
   }
   h1 {
-    font-size: 20px;
+    font-size: 15px;
     font-weight: 600;
+    line-height: 1.25;
   }
   h2 {
-    font-size: 18px;
+    font-size: 13px;
     font-weight: 600;
+    line-height: 1.25;
   }
   h3 {
-    font-size: 16px;
+    font-size: 12px;
     font-weight: 600;
+    line-height: 1.25;
   }
 }
 * {
