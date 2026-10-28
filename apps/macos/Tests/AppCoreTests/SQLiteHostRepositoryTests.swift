@@ -228,6 +228,160 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     )
   }
 
+  func testWorkspaceAndGroupCRUDValidatesNamesAndRejectsStaleVersions() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let repository = try SQLiteHostRepository(databaseURL: directory.appendingPathComponent("metadata.sqlite"))
+    defer { try? repository.close() }
+
+    XCTAssertThrowsError(try repository.createWorkspace(name: " \n ")) { error in
+      XCTAssertEqual(error as? OrganizationNameValidationError, .emptyName)
+    }
+    let workspace = try repository.createWorkspace(name: "  Build  ")
+    XCTAssertEqual(workspace.name, "Build")
+    let renamed = try repository.updateWorkspace(id: workspace.id, expectedVersion: workspace.version, name: "Build 2")
+    XCTAssertEqual(renamed.name, "Build 2")
+    XCTAssertEqual(renamed.version, workspace.version + 1)
+    XCTAssertThrowsError(try repository.updateWorkspace(id: workspace.id, expectedVersion: workspace.version, name: "Stale")) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .workspaceChanged)
+    }
+    XCTAssertThrowsError(try repository.deleteWorkspace(id: workspace.id, expectedVersion: workspace.version)) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .workspaceChanged)
+    }
+
+    let group = try repository.createGroup(workspaceID: workspace.id, name: "Tools")
+    XCTAssertEqual(group.workspaceID, workspace.id)
+    XCTAssertThrowsError(try repository.createGroup(workspaceID: workspace.id, name: "tools")) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .groupNameAlreadyExists)
+    }
+    let renamedGroup = try repository.updateGroup(id: group.id, expectedVersion: group.version, name: "Runtime")
+    XCTAssertEqual(renamedGroup.name, "Runtime")
+    XCTAssertEqual(renamedGroup.version, group.version + 1)
+    XCTAssertThrowsError(try repository.updateGroup(id: group.id, expectedVersion: group.version, name: "Stale")) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .groupChanged)
+    }
+    let otherGroup = try repository.createGroup(workspaceID: workspace.id, name: "Other")
+    XCTAssertThrowsError(try repository.updateGroup(id: otherGroup.id, expectedVersion: otherGroup.version, name: "runtime")) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .groupNameAlreadyExists)
+    }
+    XCTAssertEqual(try repository.listGroups(workspaceID: workspace.id).map(\.name), ["Runtime", "Other"])
+  }
+
+  func testGroupedHostCreateAndMoveRejectsMismatchedWorkspaceAndStaleVersion() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+    try execute(
+      "INSERT INTO workspaces (id, name) VALUES ('workspace-a', 'Alpha'), ('workspace-b', 'Beta'); "
+        + "INSERT INTO host_groups (id, workspace_id, name) VALUES ('group-a', 'workspace-a', 'Build'), "
+        + "('group-b', 'workspace-b', 'Ops');",
+      at: databaseURL
+    )
+
+    XCTAssertThrowsError(try repository.createHost(HostDraft(
+      displayName: "Host", address: "host.example", environment: .development,
+      workspaceID: "workspace-a", groupID: "group-b"
+    ))) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .groupWorkspaceMismatch)
+    }
+
+    let host = try repository.createHost(HostDraft(
+      displayName: "Host", address: "host.example", environment: .development,
+      workspaceID: "workspace-a", groupID: "group-a"
+    ))
+    XCTAssertEqual(host.groupID, "group-a")
+    let moved = try repository.moveHost(
+      id: host.id, expectedVersion: host.version, toWorkspaceID: "workspace-b", groupID: "group-b")
+    XCTAssertEqual(moved.workspaceID, "workspace-b")
+    XCTAssertEqual(moved.groupID, "group-b")
+    XCTAssertEqual(moved.version, host.version + 1)
+    XCTAssertThrowsError(try repository.moveHost(
+      id: host.id, expectedVersion: host.version, toWorkspaceID: "workspace-a", groupID: nil)) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .hostChanged)
+    }
+    XCTAssertThrowsError(try repository.moveHost(
+      id: host.id, expectedVersion: moved.version, toWorkspaceID: "workspace-a", groupID: "group-b")) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .groupWorkspaceMismatch)
+    }
+  }
+
+  func testDeletingGroupKeepsHostAndDetachesIt() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let repository = try SQLiteHostRepository(databaseURL: directory.appendingPathComponent("metadata.sqlite"))
+    defer { try? repository.close() }
+    let workspace = try repository.createWorkspace(name: "Build")
+    let group = try repository.createGroup(workspaceID: workspace.id, name: "CI")
+    let host = try repository.createHost(HostDraft(
+      displayName: "Runner", address: "runner.example", environment: .staging,
+      workspaceID: workspace.id, groupID: group.id
+    ))
+
+    try repository.deleteGroup(id: group.id, expectedVersion: group.version)
+    XCTAssertEqual(try repository.listGroups(workspaceID: workspace.id), [])
+    XCTAssertEqual(try repository.listHosts(), [HostRecord(
+      id: host.id, workspaceID: workspace.id, displayName: host.displayName,
+      address: host.address, environment: host.environment, version: host.version
+    )])
+  }
+
+  func testWorkspaceDeleteCascadesMetadataPreservesCredentialReferenceAndBlocksLiveActivity() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    let workspace = try repository.createWorkspace(name: "Disposable")
+    let group = try repository.createGroup(workspaceID: workspace.id, name: "Ops")
+    let host = try repository.createHost(HostDraft(
+      displayName: "Node", address: "node.example", environment: .development,
+      workspaceID: workspace.id, groupID: group.id
+    ))
+    try repository.close()
+    try execute(
+      "INSERT INTO credential_refs (id, label, kind, keychain_item_id) "
+        + "VALUES ('credential-ref', 'Saved', 'password', 'mrw.cred.saved'); "
+        + "INSERT INTO connection_profiles (id, host_id, protocol, port, username, auth_method, credential_ref_id, options_json) "
+        + "VALUES ('profile', '\(host.id)', 'ssh', 22, 'tester', 'password', 'credential-ref', '{}'); "
+        + "INSERT INTO recent_sessions (id, connection_profile_id, status) VALUES ('session', 'profile', 'connected');",
+      at: databaseURL
+    )
+    let active = try SQLiteHostRepository(databaseURL: databaseURL)
+    XCTAssertThrowsError(try active.deleteWorkspace(id: workspace.id, expectedVersion: workspace.version)) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .workspaceInUse)
+    }
+    XCTAssertEqual(try active.listHosts().map(\.id), [host.id])
+    try execute(
+      "UPDATE recent_sessions SET status = 'closed' WHERE id = 'session'; "
+        + "INSERT INTO transfer_jobs (id, connection_profile_id, direction, local_path, remote_path, conflict_policy, status) "
+        + "VALUES ('active-transfer', 'profile', 'upload', '/tmp/local-fixture', '/tmp/remote-fixture', 'skip', 'running');",
+      at: databaseURL
+    )
+    XCTAssertThrowsError(try active.deleteWorkspace(id: workspace.id, expectedVersion: workspace.version)) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .workspaceInUse)
+    }
+    XCTAssertEqual(try active.listHosts().map(\.id), [host.id])
+    try execute("UPDATE transfer_jobs SET status = 'completed' WHERE id = 'active-transfer'", at: databaseURL)
+    try active.deleteWorkspace(id: workspace.id, expectedVersion: workspace.version)
+    XCTAssertTrue(try active.listHosts().isEmpty)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 0)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM recent_sessions", at: databaseURL), 0)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM credential_refs", at: databaseURL), 1)
+    try active.close()
+  }
+
+  func testVersionOneMigrationPreservesWorkspaceGroupHostLink() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    try createFixture(at: databaseURL, version: 1, includeGroup: true)
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+    XCTAssertEqual(try repository.listHosts().first?.groupID, "legacy-group")
+    XCTAssertEqual(try repository.listGroups(workspaceID: "legacy-workspace").first?.name, "Legacy group")
+  }
+
   func testDatabaseFilePermissionsAreRestricted() throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -261,16 +415,21 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     return directory
   }
 
-  private func createFixture(at url: URL, version: Int) throws {
+  private func createFixture(at url: URL, version: Int, includeGroup: Bool = false) throws {
     let migrationDirectory = try SQLiteHostRepository.migrationDirectory
     let initial = try String(
       contentsOf: migrationDirectory.appendingPathComponent("0001_initial.sql"), encoding: .utf8)
     let rdpProfiles = try String(
       contentsOf: migrationDirectory.appendingPathComponent("0002_rdp_profiles.sql"), encoding: .utf8)
+    let groupSeed = includeGroup
+      ? "INSERT INTO host_groups (id, workspace_id, name) VALUES ('legacy-group', 'legacy-workspace', 'Legacy group');\n"
+      : ""
+    let hostGroupColumns = includeGroup ? "group_id, " : ""
+    let hostGroupValues = includeGroup ? "'legacy-group', " : ""
     let seed = """
       INSERT INTO workspaces (id, name) VALUES ('legacy-workspace', 'Legacy');
-      INSERT INTO hosts (id, workspace_id, display_name, address, environment)
-        VALUES ('legacy-host', 'legacy-workspace', 'Existing host', 'legacy.example', 'staging');
+      \(groupSeed)INSERT INTO hosts (id, workspace_id, \(hostGroupColumns)display_name, address, environment)
+        VALUES ('legacy-host', 'legacy-workspace', \(hostGroupValues)'Existing host', 'legacy.example', 'staging');
       INSERT INTO credential_refs (id, label, kind, keychain_item_id)
         VALUES ('credential-ref', 'Existing reference', 'password', 'mrw.cred.existing');
       INSERT INTO connection_profiles (id, host_id, protocol, port, username, auth_method,

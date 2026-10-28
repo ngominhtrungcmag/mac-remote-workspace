@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "NativeStorage",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v14)],
   products: [.library(name: "NativeStorage", targets: ["NativeStorage"])],
   targets: [
     .target(name: "NativeStorage"),

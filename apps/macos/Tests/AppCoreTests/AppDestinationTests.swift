@@ -7,7 +7,7 @@ final class AppDestinationTests: XCTestCase {
 
         XCTAssertEqual(Set(destinations.map(\.title)).count, destinations.count)
         XCTAssertEqual(Set(destinations.map(\.keyboardShortcut)).count, destinations.count)
-        XCTAssertEqual(destinations.map(\.keyboardShortcut), ["1", "2", "3", "4", "5"])
+        XCTAssertEqual(destinations.map(\.keyboardShortcut), ["1", "2", "3", "4"])
     }
 
     func testEmptyStatesAreExplicitAboutUnavailableFeatures() {
@@ -18,10 +18,5 @@ final class AppDestinationTests: XCTestCase {
 
         XCTAssertTrue(AppDestination.hosts.emptyState.message.contains("Add a host"))
         XCTAssertTrue(AppDestination.credentials.emptyState.message.contains("does not read or store credentials"))
-    }
-
-    func testSettingsExplainsTheSystemAppearanceBehavior() {
-        XCTAssertEqual(AppDestination.settings.emptyState.title, "Using macOS appearance")
-        XCTAssertTrue(AppDestination.settings.emptyState.message.contains("System Settings"))
     }
 }

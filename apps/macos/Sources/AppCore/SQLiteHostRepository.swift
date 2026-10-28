@@ -20,6 +20,43 @@ public enum HostEnvironment: String, CaseIterable, Identifiable, Sendable {
 public struct WorkspaceRecord: Equatable, Identifiable, Sendable {
   public let id: String
   public let name: String
+  public let version: Int64
+
+  public init(id: String, name: String, version: Int64 = 1) {
+    self.id = id
+    self.name = name
+    self.version = version
+  }
+}
+
+public struct HostGroupRecord: Equatable, Identifiable, Sendable {
+  public let id: String
+  public let workspaceID: String
+  public let name: String
+  public let sortOrder: Int
+  public let version: Int64
+
+  public init(id: String, workspaceID: String, name: String, sortOrder: Int = 0, version: Int64 = 1) {
+    self.id = id
+    self.workspaceID = workspaceID
+    self.name = name
+    self.sortOrder = sortOrder
+    self.version = version
+  }
+}
+
+public enum OrganizationNameValidationError: Error, Equatable, LocalizedError {
+  case emptyName
+  case nameTooLong
+  case invalidName
+
+  public var errorDescription: String? {
+    switch self {
+    case .emptyName: "Enter a name."
+    case .nameTooLong: "Names must be 80 characters or fewer."
+    case .invalidName: "Names cannot contain control characters."
+    }
+  }
 }
 
 public struct HostDraft: Equatable, Sendable {
@@ -27,28 +64,67 @@ public struct HostDraft: Equatable, Sendable {
   public let address: String
   public let environment: HostEnvironment
   public let workspaceID: String?
+  public let groupID: String?
 
   public init(
     displayName: String,
     address: String,
     environment: HostEnvironment,
-    workspaceID: String? = nil
+    workspaceID: String? = nil,
+    groupID: String? = nil
   ) {
     self.displayName = displayName
     self.address = address
     self.environment = environment
     self.workspaceID = workspaceID
+    self.groupID = groupID
   }
 }
 
 public struct HostRecord: Equatable, Identifiable, Sendable {
   public let id: String
   public let workspaceID: String
+  public let groupID: String?
   public let displayName: String
   public let address: String
   public let environment: HostEnvironment
   public let version: Int64
+
+  public init(
+    id: String,
+    workspaceID: String,
+    groupID: String? = nil,
+    displayName: String,
+    address: String,
+    environment: HostEnvironment,
+    version: Int64
+  ) {
+    self.id = id
+    self.workspaceID = workspaceID
+    self.groupID = groupID
+    self.displayName = displayName
+    self.address = address
+    self.environment = environment
+    self.version = version
+  }
 }
+
+public protocol HostRepository: AnyObject {
+  func listWorkspaces() throws -> [WorkspaceRecord]
+  func listGroups(workspaceID: String) throws -> [HostGroupRecord]
+  func listHosts() throws -> [HostRecord]
+  func createWorkspace(name: String) throws -> WorkspaceRecord
+  func updateWorkspace(id: String, expectedVersion: Int64, name: String) throws -> WorkspaceRecord
+  func deleteWorkspace(id: String, expectedVersion: Int64) throws
+  func createGroup(workspaceID: String, name: String) throws -> HostGroupRecord
+  func updateGroup(id: String, expectedVersion: Int64, name: String) throws -> HostGroupRecord
+  func deleteGroup(id: String, expectedVersion: Int64) throws
+  func createHost(_ draft: HostDraft) throws -> HostRecord
+  func updateHost(id: String, expectedVersion: Int64, draft: HostDraft) throws -> HostRecord
+  func moveHost(id: String, expectedVersion: Int64, toWorkspaceID: String, groupID: String?) throws -> HostRecord
+  func deleteHost(id: String) throws
+}
+
 
 public enum HostValidationError: Error, Equatable, LocalizedError {
   case emptyDisplayName
@@ -75,6 +151,12 @@ public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
   case invalidStoredEnvironment
   case workspaceNotFound
   case workspaceRequired
+  case workspaceChanged
+  case workspaceInUse
+  case groupNotFound
+  case groupChanged
+  case groupNameAlreadyExists
+  case groupWorkspaceMismatch
   case hostNotFound
   case hostChanged
   case hostInUse
@@ -98,6 +180,18 @@ public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
       "The selected workspace no longer exists."
     case .workspaceRequired:
       "Select a workspace before adding a host."
+    case .workspaceChanged:
+      "This workspace changed in another window. Reopen it before saving."
+    case .workspaceInUse:
+      "Close active sessions or transfers in this workspace before deleting it."
+    case .groupNotFound:
+      "The selected group no longer exists."
+    case .groupChanged:
+      "This group changed in another window. Reopen it before saving."
+    case .groupNameAlreadyExists:
+      "A group with this name already exists in the workspace."
+    case .groupWorkspaceMismatch:
+      "Choose a group that belongs to the selected workspace."
     case .hostNotFound:
       "The host no longer exists."
     case .hostChanged:
@@ -113,7 +207,7 @@ public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Uses the app's existing SQLite schema and migration history without replacing the database.
-public final class SQLiteHostRepository {
+public final class SQLiteHostRepository: HostRepository {
   private var connection: OpaquePointer?
   private let databaseURL: URL
   private let databaseExistedWithData: Bool
@@ -174,7 +268,7 @@ public final class SQLiteHostRepository {
 
   public func listWorkspaces() throws -> [WorkspaceRecord] {
     let statement = try prepare(
-      "SELECT id, name FROM workspaces ORDER BY name COLLATE NOCASE ASC, created_at ASC")
+      "SELECT id, name, version FROM workspaces ORDER BY name COLLATE NOCASE ASC, created_at ASC")
     defer { sqlite3_finalize(statement) }
 
     var workspaces: [WorkspaceRecord] = []
@@ -182,13 +276,141 @@ public final class SQLiteHostRepository {
       let status = sqlite3_step(statement)
       if status == SQLITE_DONE { return workspaces }
       guard status == SQLITE_ROW else { throw lastError() }
-      workspaces.append(WorkspaceRecord(id: columnText(statement, 0), name: columnText(statement, 1)))
+      workspaces.append(WorkspaceRecord(
+        id: columnText(statement, 0), name: columnText(statement, 1),
+        version: sqlite3_column_int64(statement, 2)
+      ))
+    }
+  }
+
+  public func listGroups(workspaceID: String) throws -> [HostGroupRecord] {
+    let statement = try prepare(
+      "SELECT id, workspace_id, name, sort_order, version FROM host_groups "
+        + "WHERE workspace_id = ? ORDER BY sort_order ASC, name COLLATE NOCASE ASC")
+    defer { sqlite3_finalize(statement) }
+    try bind([workspaceID], to: statement)
+
+    var groups: [HostGroupRecord] = []
+    while true {
+      let status = sqlite3_step(statement)
+      if status == SQLITE_DONE { return groups }
+      guard status == SQLITE_ROW else { throw lastError() }
+      groups.append(HostGroupRecord(
+        id: columnText(statement, 0), workspaceID: columnText(statement, 1),
+        name: columnText(statement, 2), sortOrder: Int(sqlite3_column_int(statement, 3)),
+        version: sqlite3_column_int64(statement, 4)
+      ))
+    }
+  }
+
+  @discardableResult
+  public func createWorkspace(name: String) throws -> WorkspaceRecord {
+    let name = try validatedOrganizationName(name)
+    let id = UUID().uuidString.lowercased()
+    try execute("INSERT INTO workspaces (id, name) VALUES (?, ?)", [id, name])
+    guard let workspace = try workspace(id: id) else { throw SQLiteRepositoryError.workspaceNotFound }
+    return workspace
+  }
+
+  @discardableResult
+  public func updateWorkspace(id: String, expectedVersion: Int64, name: String) throws -> WorkspaceRecord {
+    let name = try validatedOrganizationName(name)
+    let changes = try execute(
+      "UPDATE workspaces SET name = ?, updated_at = CURRENT_TIMESTAMP, version = version + 1 "
+        + "WHERE id = ? AND version = ?",
+      [name, id, String(expectedVersion)]
+    )
+    guard changes > 0 else {
+      guard try workspace(id: id) != nil else { throw SQLiteRepositoryError.workspaceNotFound }
+      throw SQLiteRepositoryError.workspaceChanged
+    }
+    guard let workspace = try workspace(id: id) else { throw SQLiteRepositoryError.workspaceNotFound }
+    return workspace
+  }
+
+  public func deleteWorkspace(id: String, expectedVersion: Int64) throws {
+    do {
+      try inImmediateTransaction {
+        guard let workspace = try workspace(id: id) else { throw SQLiteRepositoryError.workspaceNotFound }
+        guard workspace.version == expectedVersion else { throw SQLiteRepositoryError.workspaceChanged }
+        if try workspaceHasActiveActivity(id: id) { throw SQLiteRepositoryError.workspaceInUse }
+        guard try execute("DELETE FROM workspaces WHERE id = ?", [id]) > 0 else {
+          throw SQLiteRepositoryError.workspaceChanged
+        }
+      }
+    } catch let error as SQLiteRepositoryError {
+      if case .sqlite(let code, _) = error, code & 0xff == SQLITE_CONSTRAINT {
+        throw SQLiteRepositoryError.workspaceInUse
+      }
+      throw error
+    }
+  }
+
+  @discardableResult
+  public func createGroup(workspaceID: String, name: String) throws -> HostGroupRecord {
+    let name = try validatedOrganizationName(name)
+    do {
+      return try inImmediateTransaction {
+        guard try workspace(id: workspaceID) != nil else { throw SQLiteRepositoryError.workspaceNotFound }
+        if try groupNameExists(workspaceID: workspaceID, name: name) {
+          throw SQLiteRepositoryError.groupNameAlreadyExists
+        }
+        let id = UUID().uuidString.lowercased()
+        let order = try nextGroupSortOrder(workspaceID: workspaceID)
+        try execute(
+          "INSERT INTO host_groups (id, workspace_id, name, sort_order) VALUES (?, ?, ?, ?)",
+          [id, workspaceID, name, String(order)]
+        )
+        guard let group = try group(id: id) else { throw SQLiteRepositoryError.groupNotFound }
+        return group
+      }
+    } catch let error as SQLiteRepositoryError {
+      if case .sqlite(let code, _) = error, code & 0xff == SQLITE_CONSTRAINT {
+        throw SQLiteRepositoryError.groupNameAlreadyExists
+      }
+      throw error
+    }
+  }
+
+  @discardableResult
+  public func updateGroup(id: String, expectedVersion: Int64, name: String) throws -> HostGroupRecord {
+    let name = try validatedOrganizationName(name)
+    do {
+      return try inImmediateTransaction {
+        guard let current = try group(id: id) else { throw SQLiteRepositoryError.groupNotFound }
+        guard current.version == expectedVersion else { throw SQLiteRepositoryError.groupChanged }
+        if try groupNameExists(workspaceID: current.workspaceID, name: name, excludingID: id) {
+          throw SQLiteRepositoryError.groupNameAlreadyExists
+        }
+        let changes = try execute(
+          "UPDATE host_groups SET name = ?, updated_at = CURRENT_TIMESTAMP, version = version + 1 "
+            + "WHERE id = ? AND version = ?",
+          [name, id, String(expectedVersion)]
+        )
+        guard changes > 0 else { throw SQLiteRepositoryError.groupChanged }
+        guard let group = try group(id: id) else { throw SQLiteRepositoryError.groupNotFound }
+        return group
+      }
+    } catch let error as SQLiteRepositoryError {
+      if case .sqlite(let code, _) = error, code & 0xff == SQLITE_CONSTRAINT {
+        throw SQLiteRepositoryError.groupNameAlreadyExists
+      }
+      throw error
+    }
+  }
+
+  public func deleteGroup(id: String, expectedVersion: Int64) throws {
+    try inImmediateTransaction {
+      guard let current = try group(id: id) else { throw SQLiteRepositoryError.groupNotFound }
+      guard current.version == expectedVersion else { throw SQLiteRepositoryError.groupChanged }
+      guard try execute("DELETE FROM host_groups WHERE id = ? AND version = ?", [id, String(expectedVersion)]) > 0
+      else { throw SQLiteRepositoryError.groupChanged }
     }
   }
 
   public func listHosts() throws -> [HostRecord] {
     let statement = try prepare(
-      "SELECT id, workspace_id, display_name, address, environment, version FROM hosts "
+      "SELECT id, workspace_id, group_id, display_name, address, environment, version FROM hosts "
         + "ORDER BY display_name COLLATE NOCASE ASC, created_at ASC")
     defer { sqlite3_finalize(statement) }
 
@@ -204,13 +426,28 @@ public final class SQLiteHostRepository {
   @discardableResult
   public func createHost(_ draft: HostDraft) throws -> HostRecord {
     let normalized = try validated(draft)
+    if normalized.groupID != nil,
+      normalized.workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+    {
+      throw SQLiteRepositoryError.workspaceRequired
+    }
     let workspaceID = try resolveWorkspaceID(draft.workspaceID)
     let id = UUID().uuidString.lowercased()
-    try execute(
-      "INSERT INTO hosts (id, workspace_id, display_name, address, environment) "
-        + "VALUES (?, ?, ?, ?, ?)",
-      [id, workspaceID, normalized.displayName, normalized.address, normalized.environment.rawValue]
-    )
+    if let groupID = normalized.groupID {
+      guard let group = try group(id: groupID) else { throw SQLiteRepositoryError.groupNotFound }
+      guard group.workspaceID == workspaceID else { throw SQLiteRepositoryError.groupWorkspaceMismatch }
+      try execute(
+        "INSERT INTO hosts (id, workspace_id, group_id, display_name, address, environment) "
+          + "VALUES (?, ?, ?, ?, ?, ?)",
+        [id, workspaceID, groupID, normalized.displayName, normalized.address, normalized.environment.rawValue]
+      )
+    } else {
+      try execute(
+        "INSERT INTO hosts (id, workspace_id, display_name, address, environment) "
+          + "VALUES (?, ?, ?, ?, ?)",
+        [id, workspaceID, normalized.displayName, normalized.address, normalized.environment.rawValue]
+      )
+    }
     guard let host = try host(id: id) else { throw SQLiteRepositoryError.hostNotFound }
     return host
   }
@@ -229,6 +466,42 @@ public final class SQLiteHostRepository {
     }
     guard let host = try host(id: id) else { throw SQLiteRepositoryError.hostNotFound }
     return host
+  }
+
+  @discardableResult
+  public func moveHost(
+    id: String,
+    expectedVersion: Int64,
+    toWorkspaceID workspaceID: String,
+    groupID: String?
+  ) throws -> HostRecord {
+    try inImmediateTransaction {
+      guard try workspace(id: workspaceID) != nil else { throw SQLiteRepositoryError.workspaceNotFound }
+      if let groupID {
+        guard let group = try group(id: groupID) else { throw SQLiteRepositoryError.groupNotFound }
+        guard group.workspaceID == workspaceID else { throw SQLiteRepositoryError.groupWorkspaceMismatch }
+      }
+      let changes: Int32
+      if let groupID {
+        changes = try execute(
+          "UPDATE hosts SET workspace_id = ?, group_id = ?, updated_at = CURRENT_TIMESTAMP, "
+            + "version = version + 1 WHERE id = ? AND version = ?",
+          [workspaceID, groupID, id, String(expectedVersion)]
+        )
+      } else {
+        changes = try execute(
+          "UPDATE hosts SET workspace_id = ?, group_id = NULL, updated_at = CURRENT_TIMESTAMP, "
+            + "version = version + 1 WHERE id = ? AND version = ?",
+          [workspaceID, id, String(expectedVersion)]
+        )
+      }
+      guard changes > 0 else {
+        guard try host(id: id) != nil else { throw SQLiteRepositoryError.hostNotFound }
+        throw SQLiteRepositoryError.hostChanged
+      }
+      guard let host = try host(id: id) else { throw SQLiteRepositoryError.hostNotFound }
+      return host
+    }
   }
 
   public func deleteHost(id: String) throws {
@@ -292,7 +565,7 @@ public final class SQLiteHostRepository {
 
   private func host(id: String) throws -> HostRecord? {
     let statement = try prepare(
-      "SELECT id, workspace_id, display_name, address, environment, version FROM hosts WHERE id = ?")
+      "SELECT id, workspace_id, group_id, display_name, address, environment, version FROM hosts WHERE id = ?")
     defer { sqlite3_finalize(statement) }
     try bind([id], to: statement)
     let status = sqlite3_step(statement)
@@ -301,17 +574,66 @@ public final class SQLiteHostRepository {
     return try host(from: statement)
   }
 
+  private func workspace(id: String) throws -> WorkspaceRecord? {
+    let statement = try prepare("SELECT id, name, version FROM workspaces WHERE id = ?")
+    defer { sqlite3_finalize(statement) }
+    try bind([id], to: statement)
+    let status = sqlite3_step(statement)
+    if status == SQLITE_DONE { return nil }
+    guard status == SQLITE_ROW else { throw lastError() }
+    return WorkspaceRecord(
+      id: columnText(statement, 0), name: columnText(statement, 1),
+      version: sqlite3_column_int64(statement, 2)
+    )
+  }
+
+  private func group(id: String) throws -> HostGroupRecord? {
+    let statement = try prepare(
+      "SELECT id, workspace_id, name, sort_order, version FROM host_groups WHERE id = ?")
+    defer { sqlite3_finalize(statement) }
+    try bind([id], to: statement)
+    let status = sqlite3_step(statement)
+    if status == SQLITE_DONE { return nil }
+    guard status == SQLITE_ROW else { throw lastError() }
+    return HostGroupRecord(
+      id: columnText(statement, 0), workspaceID: columnText(statement, 1),
+      name: columnText(statement, 2), sortOrder: Int(sqlite3_column_int(statement, 3)),
+      version: sqlite3_column_int64(statement, 4)
+    )
+  }
+
+  private func groupNameExists(workspaceID: String, name: String, excludingID: String? = nil) throws -> Bool {
+    let exclusion = excludingID == nil ? "" : " AND id <> ?"
+    let statement = try prepare(
+      "SELECT EXISTS (SELECT 1 FROM host_groups WHERE workspace_id = ? AND name = ? COLLATE NOCASE\(exclusion))")
+    defer { sqlite3_finalize(statement) }
+    var values = [workspaceID, name]
+    if let excludingID { values.append(excludingID) }
+    try bind(values, to: statement)
+    guard sqlite3_step(statement) == SQLITE_ROW else { throw lastError() }
+    return sqlite3_column_int(statement, 0) != 0
+  }
+
+  private func nextGroupSortOrder(workspaceID: String) throws -> Int {
+    let statement = try prepare("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM host_groups WHERE workspace_id = ?")
+    defer { sqlite3_finalize(statement) }
+    try bind([workspaceID], to: statement)
+    guard sqlite3_step(statement) == SQLITE_ROW else { throw lastError() }
+    return Int(sqlite3_column_int(statement, 0))
+  }
+
   private func host(from statement: OpaquePointer) throws -> HostRecord {
-    guard let environment = HostEnvironment(rawValue: columnText(statement, 4)) else {
+    guard let environment = HostEnvironment(rawValue: columnText(statement, 5)) else {
       throw SQLiteRepositoryError.invalidStoredEnvironment
     }
     return HostRecord(
       id: columnText(statement, 0),
       workspaceID: columnText(statement, 1),
-      displayName: columnText(statement, 2),
-      address: columnText(statement, 3),
+      groupID: optionalColumnText(statement, 2),
+      displayName: columnText(statement, 3),
+      address: columnText(statement, 4),
       environment: environment,
-      version: sqlite3_column_int64(statement, 5)
+      version: sqlite3_column_int64(statement, 6)
     )
   }
 
@@ -327,6 +649,42 @@ public final class SQLiteHostRepository {
     try bind([id], to: statement)
     guard sqlite3_step(statement) == SQLITE_ROW else { throw lastError() }
     return sqlite3_column_int(statement, 0) != 0
+  }
+
+  private func workspaceHasActiveActivity(id: String) throws -> Bool {
+    let statement = try prepare(
+      "SELECT EXISTS (SELECT 1 FROM hosts h JOIN connection_profiles p ON p.host_id = h.id "
+        + "WHERE h.workspace_id = ? AND ("
+        + "EXISTS (SELECT 1 FROM recent_sessions s WHERE s.connection_profile_id = p.id "
+        + "AND s.status IN ('resolving','connecting','verifying_host','authenticating','connected','interrupted','closing')) "
+        + "OR EXISTS (SELECT 1 FROM transfer_jobs t WHERE t.connection_profile_id = p.id "
+        + "AND t.status IN ('created','validating','running','verifying'))))")
+    defer { sqlite3_finalize(statement) }
+    try bind([id], to: statement)
+    guard sqlite3_step(statement) == SQLITE_ROW else { throw lastError() }
+    return sqlite3_column_int(statement, 0) != 0
+  }
+
+  private func validatedOrganizationName(_ name: String) throws -> String {
+    let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty else { throw OrganizationNameValidationError.emptyName }
+    guard name.unicodeScalars.count <= 80 else { throw OrganizationNameValidationError.nameTooLong }
+    guard !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+      throw OrganizationNameValidationError.invalidName
+    }
+    return name
+  }
+
+  private func inImmediateTransaction<T>(_ body: () throws -> T) throws -> T {
+    try executeBatch("BEGIN IMMEDIATE;")
+    do {
+      let result = try body()
+      try executeBatch("COMMIT;")
+      return result
+    } catch {
+      try? executeBatch("ROLLBACK;")
+      throw error
+    }
   }
 
   private func validated(_ draft: HostDraft) throws -> HostDraft {
@@ -348,11 +706,13 @@ public final class SQLiteHostRepository {
     else {
       throw HostValidationError.invalidAddress
     }
+    let groupID = draft.groupID?.trimmingCharacters(in: .whitespacesAndNewlines)
     return HostDraft(
       displayName: displayName,
       address: address,
       environment: draft.environment,
-      workspaceID: draft.workspaceID
+      workspaceID: draft.workspaceID,
+      groupID: groupID?.isEmpty == false ? groupID : nil
     )
   }
 
@@ -453,6 +813,10 @@ public final class SQLiteHostRepository {
   private func columnText(_ statement: OpaquePointer, _ index: Int32) -> String {
     guard let value = sqlite3_column_text(statement, index) else { return "" }
     return String(cString: value)
+  }
+
+  private func optionalColumnText(_ statement: OpaquePointer, _ index: Int32) -> String? {
+    sqlite3_column_type(statement, index) == SQLITE_NULL ? nil : columnText(statement, index)
   }
 
   private func lastError(code: Int32? = nil) -> SQLiteRepositoryError {

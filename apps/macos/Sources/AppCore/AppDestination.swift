@@ -8,7 +8,6 @@ public enum AppDestination: String, CaseIterable, Hashable, Identifiable, Sendab
     case transfers
     case credentials
     case knownHosts
-    case settings
 
     public var id: Self { self }
 
@@ -18,7 +17,6 @@ public enum AppDestination: String, CaseIterable, Hashable, Identifiable, Sendab
         case .transfers: "Transfers"
         case .credentials: "Credentials"
         case .knownHosts: "Known Hosts"
-        case .settings: "Settings"
         }
     }
 
@@ -28,7 +26,6 @@ public enum AppDestination: String, CaseIterable, Hashable, Identifiable, Sendab
         case .transfers: "arrow.left.arrow.right"
         case .credentials: "key"
         case .knownHosts: "checkmark.shield"
-        case .settings: "gearshape"
         }
     }
 
@@ -38,7 +35,6 @@ public enum AppDestination: String, CaseIterable, Hashable, Identifiable, Sendab
         case .transfers: "2"
         case .credentials: "3"
         case .knownHosts: "4"
-        case .settings: "5"
         }
     }
 
@@ -63,11 +59,6 @@ public enum AppDestination: String, CaseIterable, Hashable, Identifiable, Sendab
             EmptyState(
                 title: "Host key review is not available yet",
                 message: "SSH host identity verification has not been implemented."
-            )
-        case .settings:
-            EmptyState(
-                title: "Using macOS appearance",
-                message: "Mac Remote Workspace follows the appearance selected in System Settings."
             )
         }
     }

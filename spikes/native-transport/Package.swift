@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "NativeTransportProbe",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS(.v14)],
     dependencies: [
         .package(url: "https://github.com/RuiNelson/SwiftSFTP.git", from: "3.0.0"),
     ],

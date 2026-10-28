@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "MacRemoteWorkspace",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS(.v14)],
     products: [
         .executable(name: "MacRemoteWorkspace", targets: ["MacRemoteWorkspace"]),
         .library(name: "AppCore", targets: ["AppCore"]),
