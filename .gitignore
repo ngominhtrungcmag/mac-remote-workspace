@@ -16,3 +16,4 @@ apps/desktop/vite.config.d.ts
 __pycache__/
 *.pyc
 .squad/
+locks/
