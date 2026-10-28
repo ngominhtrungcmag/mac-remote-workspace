@@ -1291,3 +1291,343 @@ fn sftp_unrecovered_disconnect_exits_within_deadline_and_reconciles_stale_temp()
     sftp.unlink(&destination).unwrap();
     sftp.rmdir(&remote_dir).unwrap();
 }
+
+mod publickey_malformed_packet_tests {
+    use std::{
+        ffi::{CStr, CString, c_void},
+        os::unix::ffi::OsStrExt,
+        os::{
+            fd::AsRawFd,
+            raw::{c_int, c_uint, c_ulong},
+        },
+        ptr,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+
+    use super::Fixture;
+
+    #[link(name = "ssh2")]
+    unsafe extern "C" {
+        fn libssh2_publickey_init(session: *mut libssh2_sys::LIBSSH2_SESSION) -> *mut c_void;
+        fn libssh2_publickey_list_fetch(
+            pkey: *mut c_void,
+            num_keys: *mut c_ulong,
+            pkey_list: *mut *mut c_void,
+        ) -> c_int;
+        fn libssh2_publickey_shutdown(pkey: *mut c_void) -> c_int;
+    }
+
+    static ALLOCATIONS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+    static INVALID_FREES: AtomicUsize = AtomicUsize::new(0);
+    static NEXT_ALLOCATION_ID: AtomicUsize = AtomicUsize::new(1);
+
+    fn take_allocation(allocation: *mut c_void) -> Option<(usize, usize)> {
+        let mut allocations = ALLOCATIONS.lock().unwrap();
+        let index = allocations
+            .iter()
+            .position(|(pointer, _, _)| *pointer == allocation as usize)?;
+        let (_, size, allocation_id) = allocations.swap_remove(index);
+        Some((size, allocation_id))
+    }
+
+    fn remember(allocation: *mut c_void, size: usize, allocation_id: usize) {
+        let mut allocations = ALLOCATIONS.lock().unwrap();
+        // A raw OpenSSL free can leave a stale record; malloc reuses the address only after it is freed.
+        allocations.retain(|(pointer, _, _)| *pointer != allocation as usize);
+        allocations.push((allocation as usize, size, allocation_id));
+    }
+
+    extern "C" fn tracked_alloc(size: usize, _: *mut *mut c_void) -> *mut c_void {
+        let size = size.max(1);
+        let allocation = unsafe { libc::malloc(size).cast::<u8>() };
+        if allocation.is_null() {
+            return ptr::null_mut();
+        }
+        unsafe { ptr::write_bytes(allocation, 0xA5, size) };
+        remember(
+            allocation.cast(),
+            size,
+            NEXT_ALLOCATION_ID.fetch_add(1, Ordering::Relaxed),
+        );
+        allocation.cast()
+    }
+
+    extern "C" fn tracked_realloc(
+        allocation: *mut c_void,
+        size: usize,
+        abstract_: *mut *mut c_void,
+    ) -> *mut c_void {
+        if allocation.is_null() {
+            return tracked_alloc(size, abstract_);
+        }
+        if size == 0 {
+            tracked_free(allocation, abstract_);
+            return ptr::null_mut();
+        }
+
+        let Some((old_size, old_allocation_id)) = take_allocation(allocation) else {
+            INVALID_FREES.fetch_add(1, Ordering::Relaxed);
+            return ptr::null_mut();
+        };
+        let resized = unsafe { libc::realloc(allocation, size).cast::<u8>() };
+        if resized.is_null() {
+            remember(allocation, old_size, old_allocation_id);
+            return ptr::null_mut();
+        }
+        if size > old_size {
+            unsafe { ptr::write_bytes(resized.add(old_size), 0xA5, size - old_size) };
+        }
+        remember(
+            resized.cast(),
+            size,
+            NEXT_ALLOCATION_ID.fetch_add(1, Ordering::Relaxed),
+        );
+        resized.cast()
+    }
+
+    extern "C" fn tracked_free(allocation: *mut c_void, _: *mut *mut c_void) {
+        if allocation.is_null() {
+            return;
+        }
+        if take_allocation(allocation).is_some() {
+            unsafe { libc::free(allocation) };
+        } else {
+            INVALID_FREES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn list_fetch_until_complete(
+        session: *mut libssh2_sys::LIBSSH2_SESSION,
+        pkey: *mut c_void,
+    ) -> c_int {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut num_keys = 0;
+        let mut key_list = ptr::null_mut();
+        loop {
+            let result =
+                unsafe { libssh2_publickey_list_fetch(pkey, &mut num_keys, &mut key_list) };
+            if result != libssh2_sys::LIBSSH2_ERROR_EAGAIN {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "publickey list fetch timed out");
+            unsafe { libssh2_sys::libssh2_session_block_directions(session) };
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn set_publickey_mode(fixture: &Fixture, mode: &str) {
+        std::fs::write(fixture.root.join("publickey-mode"), mode)
+            .expect("could not set publickey fixture mode");
+    }
+
+    fn assert_publickey_mode_seen(fixture: &Fixture, expected: &str) {
+        let modes = std::fs::read_to_string(fixture.root.join("publickey-mode.seen"))
+            .expect("publickey fixture did not record its mode");
+        assert_eq!(modes.lines().last(), Some(expected));
+    }
+
+    fn assert_no_publickey_allocations_remain(allocation_floor: usize) {
+        let retained = ALLOCATIONS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, allocation_id)| *allocation_id >= allocation_floor)
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(
+            retained.is_empty(),
+            "publickey-stage allocations remained after teardown: {retained:?}"
+        );
+    }
+
+    fn session_last_error(session: *mut libssh2_sys::LIBSSH2_SESSION) -> String {
+        let mut message = ptr::null_mut();
+        unsafe {
+            libssh2_sys::libssh2_session_last_error(session, &mut message, ptr::null_mut(), 0);
+            if message.is_null() {
+                String::from("no libssh2 error message")
+            } else {
+                CStr::from_ptr(message).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_publickey_packets_reject_and_release_stage_allocations() {
+        let fixture = Fixture::from_environment();
+        let expected_fingerprint = std::env::var("MRW_FIXTURE_HOST_FINGERPRINT")
+            .expect("fixture host fingerprint missing");
+        let address = fixture.address;
+        assert!(address.ip().is_loopback(), "fixture must use loopback");
+        assert!(ALLOCATIONS.lock().unwrap().is_empty(), "allocator reused");
+
+        let stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5))
+            .expect("could not connect to loopback SSH fixture");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("could not set fixture socket read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("could not set fixture socket write timeout");
+
+        assert_eq!(unsafe { libssh2_sys::libssh2_init(0) }, 0);
+        INVALID_FREES.store(0, Ordering::Relaxed);
+        let session = unsafe {
+            libssh2_sys::libssh2_session_init_ex(
+                Some(tracked_alloc),
+                Some(tracked_free),
+                Some(tracked_realloc),
+                ptr::null_mut(),
+            )
+        };
+        assert!(!session.is_null(), "could not initialize libssh2 session");
+        unsafe {
+            libssh2_sys::libssh2_session_set_blocking(session, 1);
+            libssh2_sys::libssh2_session_set_timeout(session, 5_000);
+        }
+
+        assert_eq!(
+            unsafe { libssh2_sys::libssh2_session_handshake(session, stream.as_raw_fd()) },
+            0,
+            "SSH handshake with the loopback fixture failed"
+        );
+        let hostkey_hash = unsafe {
+            libssh2_sys::libssh2_hostkey_hash(session, libssh2_sys::LIBSSH2_HOSTKEY_HASH_SHA256)
+        };
+        assert!(
+            !hostkey_hash.is_null(),
+            "fixture did not provide a host key hash"
+        );
+        let actual_fingerprint = format!(
+            "SHA256:{}",
+            STANDARD_NO_PAD.encode(unsafe { std::slice::from_raw_parts(hostkey_hash.cast(), 32) })
+        );
+        assert_eq!(
+            actual_fingerprint, expected_fingerprint,
+            "fixture host key mismatch"
+        );
+
+        let username = CString::new(fixture.user.as_str()).expect("fixture username contains NUL");
+        let private_key = CString::new(fixture.allowed_key.as_os_str().as_bytes())
+            .expect("fixture key path contains NUL");
+        assert_eq!(
+            unsafe {
+                libssh2_sys::libssh2_userauth_publickey_fromfile_ex(
+                    session,
+                    username.as_ptr(),
+                    c_uint::try_from(username.as_bytes().len()).expect("username is too long"),
+                    ptr::null(),
+                    private_key.as_ptr(),
+                    ptr::null(),
+                )
+            },
+            0,
+            "fixture public-key authentication failed after host-key verification"
+        );
+
+        // shortcut: leak-check post-auth allocations because OpenSSL frees auth buffers directly; expand if auth-stage leak attribution is needed.
+        let publickey_allocation_floor = NEXT_ALLOCATION_ID.load(Ordering::Relaxed);
+
+        set_publickey_mode(&fixture, "v1");
+        let pkey = unsafe { libssh2_publickey_init(session) };
+        assert!(
+            !pkey.is_null(),
+            "fixture publickey subsystem did not initialize"
+        );
+        assert_publickey_mode_seen(&fixture, "v1");
+
+        for (expected_error, malformed_case) in [
+            (
+                libssh2_sys::LIBSSH2_ERROR_OUT_OF_BOUNDARY,
+                "oversized comment length",
+            ),
+            (
+                libssh2_sys::LIBSSH2_ERROR_BUFFER_TOO_SMALL,
+                "truncated comment bytes",
+            ),
+        ] {
+            assert_eq!(
+                list_fetch_until_complete(session, pkey),
+                -1,
+                "{malformed_case} was not rejected"
+            );
+            let actual_error = unsafe { libssh2_sys::libssh2_session_last_errno(session) };
+            assert_eq!(
+                actual_error,
+                expected_error,
+                "{malformed_case}: {}",
+                session_last_error(session)
+            );
+            assert_eq!(
+                INVALID_FREES.load(Ordering::Relaxed),
+                0,
+                "{malformed_case} reached cleanup with an invalid allocation"
+            );
+        }
+
+        assert_eq!(
+            unsafe { libssh2_publickey_shutdown(pkey) },
+            0,
+            "could not cleanly close the fixture publickey subsystem"
+        );
+
+        set_publickey_mode(&fixture, "v2");
+        let pkey = unsafe { libssh2_publickey_init(session) };
+        assert!(
+            !pkey.is_null(),
+            "fixture publickey v2 subsystem did not initialize"
+        );
+        assert_publickey_mode_seen(&fixture, "v2");
+        for (expected_error, malformed_case) in [
+            (
+                libssh2_sys::LIBSSH2_ERROR_OUT_OF_BOUNDARY,
+                "too many v2 attributes",
+            ),
+            (
+                libssh2_sys::LIBSSH2_ERROR_BUFFER_TOO_SMALL,
+                "truncated v2 attribute value",
+            ),
+            (
+                libssh2_sys::LIBSSH2_ERROR_OUT_OF_BOUNDARY,
+                "oversized publickey frame",
+            ),
+        ] {
+            assert_eq!(
+                list_fetch_until_complete(session, pkey),
+                -1,
+                "{malformed_case} was not rejected"
+            );
+            let actual_error = unsafe { libssh2_sys::libssh2_session_last_errno(session) };
+            assert_eq!(
+                actual_error,
+                expected_error,
+                "{malformed_case}: {}",
+                session_last_error(session)
+            );
+            assert_eq!(
+                INVALID_FREES.load(Ordering::Relaxed),
+                0,
+                "{malformed_case} reached cleanup with an invalid allocation"
+            );
+        }
+
+        assert_eq!(
+            unsafe { libssh2_publickey_shutdown(pkey) },
+            0,
+            "could not cleanly close the v2 fixture publickey subsystem"
+        );
+        assert_eq!(unsafe { libssh2_sys::libssh2_session_free(session) }, 0);
+        assert_eq!(
+            INVALID_FREES.load(Ordering::Relaxed),
+            0,
+            "libssh2 attempted an invalid free during session cleanup"
+        );
+        assert_no_publickey_allocations_remain(publickey_allocation_floor);
+    }
+}

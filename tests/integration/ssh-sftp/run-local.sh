@@ -21,6 +21,8 @@ done
     printf '%s\n' 'OpenSSH sshd is unavailable.' >&2
     exit 2
 }
+repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
+python3_bin="$(command -v python3)"
 
 fixture_dir="$(mktemp -d "$task_tmp_root/mrw-ssh-fixture.XXXXXX")"
 sshd_pid=''
@@ -45,6 +47,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 chmod 700 "$fixture_dir"
+publickey_mode_file="$fixture_dir/publickey-mode"
+printf '%s\n' 'v1' >"$publickey_mode_file"
+chmod 600 "$publickey_mode_file"
 
 fixture_passphrase="mrw-ephemeral-pass-$(python3 -c 'import uuid; print(uuid.uuid4())')"
 fixture_passphrase_file="$fixture_dir/key_passphrase"
@@ -79,6 +84,9 @@ SSH_AUTH_SOCK="$agent_sock" ssh-add "$fixture_dir/agent_key" >/dev/null 2>&1
 
 fixture_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 fixture_user="$(/usr/bin/id -un)"
+fixture_host_fingerprint="$(ssh-keygen -lf "$fixture_dir/host_key.pub" -E sha256)"
+fixture_host_fingerprint="${fixture_host_fingerprint#* }"
+fixture_host_fingerprint="${fixture_host_fingerprint%% *}"
 cat >"$fixture_dir/sshd_config" <<EOF
 Port $fixture_port
 ListenAddress 127.0.0.1
@@ -102,6 +110,8 @@ UseDNS no
 PerSourcePenaltyExemptList 127.0.0.1
 LogLevel ERROR
 Subsystem sftp internal-sftp
+SetEnv MRW_PUBLICKEY_MODE_FILE="$publickey_mode_file"
+Subsystem publickey $python3_bin $repo_root/tests/integration/ssh-sftp/publickey-subsystem.py
 EOF
 chmod 600 "$fixture_dir/sshd_config"
 /usr/sbin/sshd -t -f "$fixture_dir/sshd_config"
@@ -138,11 +148,11 @@ if ! ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes \
     exit 1
 fi
 
-repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
 MRW_FIXTURE_ADDR="127.0.0.1:$fixture_port" \
 MRW_FIXTURE_USER="$fixture_user" \
 MRW_FIXTURE_ALLOWED_KEY="$fixture_dir/allowed_key" \
 MRW_FIXTURE_REJECTED_KEY="$fixture_dir/rejected_key" \
+MRW_FIXTURE_HOST_FINGERPRINT="$fixture_host_fingerprint" \
 MRW_FIXTURE_ENCRYPTED_KEY="$fixture_dir/encrypted_key" \
 MRW_FIXTURE_KEY_PASSPHRASE="$fixture_passphrase" \
 MRW_FIXTURE_AGENT_SOCK="$agent_sock" \
@@ -153,6 +163,7 @@ MRW_FIXTURE_ADDR="127.0.0.1:$fixture_port" \
 MRW_FIXTURE_USER="$fixture_user" \
 MRW_FIXTURE_ALLOWED_KEY="$fixture_dir/allowed_key" \
 MRW_FIXTURE_REJECTED_KEY="$fixture_dir/rejected_key" \
+MRW_FIXTURE_HOST_FINGERPRINT="$fixture_host_fingerprint" \
 MRW_FIXTURE_ENCRYPTED_KEY="$fixture_dir/encrypted_key" \
 MRW_FIXTURE_KEY_PASSPHRASE="$fixture_passphrase" \
 MRW_FIXTURE_AGENT_SOCK="$agent_sock" \
