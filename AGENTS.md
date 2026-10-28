@@ -57,3 +57,7 @@ The design references `specs/schema.sql`, `specs/ipc.types.ts`, `checklists/rele
 - Deliver ONE vertical slice/PR at a time. Run needed feasibility spikes BEFORE depending on a library.
 - For architectural conflicts, stop the affected change only and propose an ADR; do not arbitrarily ignore requirements.
 - For each task, return: `Summary`, `Requirement IDs`, `Files`, `Validation`, `Evidence`, `Risks`, `Next task`.
+
+## Squad Collaboration
+
+This project uses squad for multi-agent collaboration. Run `squad help` for all commands and usage guide.
