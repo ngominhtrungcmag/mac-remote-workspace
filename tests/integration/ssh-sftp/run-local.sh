@@ -157,7 +157,8 @@ MRW_FIXTURE_ENCRYPTED_KEY="$fixture_dir/encrypted_key" \
 MRW_FIXTURE_KEY_PASSPHRASE="$fixture_passphrase" \
 MRW_FIXTURE_AGENT_SOCK="$agent_sock" \
 MRW_FIXTURE_ROOT="$fixture_dir" \
-    cargo test --manifest-path "$repo_root/tests/feasibility/Cargo.toml" --locked -- --test-threads=1 --nocapture
+    "$repo_root/scripts/with-fixed-openssl.sh" cargo test \
+        --manifest-path "$repo_root/tests/feasibility/Cargo.toml" --locked -- --test-threads=1 --nocapture
 
 MRW_FIXTURE_ADDR="127.0.0.1:$fixture_port" \
 MRW_FIXTURE_USER="$fixture_user" \
@@ -168,4 +169,5 @@ MRW_FIXTURE_ENCRYPTED_KEY="$fixture_dir/encrypted_key" \
 MRW_FIXTURE_KEY_PASSPHRASE="$fixture_passphrase" \
 MRW_FIXTURE_AGENT_SOCK="$agent_sock" \
 MRW_FIXTURE_ROOT="$fixture_dir" \
-    cargo test --manifest-path "$repo_root/apps/desktop/src-tauri/Cargo.toml" --locked -- --test-threads=1 --nocapture
+    "$repo_root/scripts/with-fixed-openssl.sh" cargo test \
+        --manifest-path "$repo_root/apps/desktop/src-tauri/Cargo.toml" --locked -- --test-threads=1 --nocapture

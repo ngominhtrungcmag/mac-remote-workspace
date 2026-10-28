@@ -30,13 +30,13 @@ pnpm install --frozen-lockfile
 pnpm lint
 pnpm typecheck
 pnpm test
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-pnpm tauri build
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+scripts/with-fixed-openssl.sh cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+scripts/with-fixed-openssl.sh cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
+pnpm build:desktop
 ```
 
-The scripts `lint`, `typecheck`, `test` need to be defined in `package.json`, and Rust workspace/Cargo invocation may require running in `src-tauri`. Do not run commands on production hosts; here they build the local app.
+`pnpm dev` and root `pnpm tauri ...` bootstrap the pinned OpenSSL prefix automatically. Route macOS Cargo commands that compile crates through `scripts/with-fixed-openssl.sh`; it builds or reuses the target prefix and exports the matching static-link environment. `pnpm build:desktop` rebuilds the pinned source and creates an unsigned `.app`. Do not run commands on production hosts; here they build the local app.
 
 ## 3. Signing and notarization
 

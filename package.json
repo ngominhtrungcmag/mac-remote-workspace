@@ -8,12 +8,12 @@
   },
   "scripts": {
     "dev": "pnpm tauri dev",
-    "tauri": "pnpm --filter @mac-remote-workspace/desktop tauri",
+    "tauri": "scripts/with-fixed-openssl.sh pnpm --filter @mac-remote-workspace/desktop tauri",
     "typecheck": "pnpm typecheck:baseline && pnpm --filter @mac-remote-workspace/desktop typecheck",
     "lint": "pnpm --filter @mac-remote-workspace/desktop lint",
     "test": "pnpm test:baseline && pnpm --filter @mac-remote-workspace/desktop test",
     "build": "pnpm --filter @mac-remote-workspace/desktop build",
-    "build:desktop": "pnpm tauri build --bundles app",
+    "build:desktop": "scripts/build-fixed-openssl.sh",
     "typecheck:baseline": "pnpm --filter @mac-remote-workspace/desktop exec tsc -p ../../tests/baseline/tsconfig.json",
     "test:baseline": "python3 -m unittest discover -s tests/baseline -v"
   }

@@ -8,7 +8,8 @@ publish = false
 resolver = "3"
 
 [features]
-vendored-openssl = ["ssh2/vendored-openssl"]
+default = ["fixed-openssl-source"]
+fixed-openssl-source = []
 
 [dependencies]
 base64 = "=0.23.1"
@@ -21,6 +22,7 @@ security-framework = "=3.7.0"
 tempfile = "=3.27.0"
 
 [dev-dependencies]
+openssl-sys = "=0.9.117"
 libc = "=0.2.191"
 libssh2-sys = "=0.3.3"
 

@@ -55,7 +55,7 @@ mac-remote-workspace/
 
 ## CI/verification baseline
 - `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build` (scripts created by bootstrap task)
-- `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+- `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check`; run macOS Cargo builds/checks/tests through `scripts/with-fixed-openssl.sh`
 - React/UI: Vitest and Playwright with IPC mocks.
 - Tauri desktop: WebdriverIO `@wdio/tauri-service` smoke and Rust integration against a disposable OpenSSH/SFTP fixture. Never treat browser-only Playwright tests as end-to-end verification of Keychain/SSH.
 - macOS release: signed + notarized app when credentials available, verify on clean machine. Inability to notarize is a release blocker, not reason to disable Gatekeeper.

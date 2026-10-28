@@ -24,8 +24,8 @@ jobs:
           toolchain: 1.99.0
           components: clippy, rustfmt
       - run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
-      - run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
-      - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
+      - run: scripts/with-fixed-openssl.sh cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+      - run: scripts/with-fixed-openssl.sh cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
       - run: cargo fmt --manifest-path tests/feasibility/Cargo.toml --all -- --check
-      - run: cargo clippy --manifest-path tests/feasibility/Cargo.toml --locked --all-targets -- -D warnings
+      - run: scripts/with-fixed-openssl.sh cargo clippy --manifest-path tests/feasibility/Cargo.toml --locked --all-targets -- -D warnings
       - run: tests/integration/ssh-sftp/run-local.sh

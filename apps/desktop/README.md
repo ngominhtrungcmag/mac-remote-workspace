@@ -10,25 +10,25 @@ pnpm typecheck
 pnpm lint
 pnpm test
 pnpm build
-pnpm tauri dev
+pnpm dev
 ```
 
 `pnpm typecheck` includes the reconstructed IPC contract; `pnpm test` includes the SQL/traceability checks and renderer smoke test. Dependency lifecycle scripts are disabled; the lockfile must satisfy the strict 24-hour release-age policy.
 
 ```sh
 cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
-cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
+scripts/with-fixed-openssl.sh cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+scripts/with-fixed-openssl.sh cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
 pnpm build:desktop
 ```
 
-`build:desktop` creates a local `.app` under `apps/desktop/src-tauri/target/release/bundle/macos/`. It does not sign with Developer ID or notarize. `pnpm tauri build` also attempts the platform's default bundle formats.
+`pnpm dev` and root `pnpm tauri ...` use the pinned OpenSSL setup automatically. Rust commands that compile crates use `scripts/with-fixed-openssl.sh`; `cargo fmt` does not build crates. `build:desktop` creates a local `.app` at `target/openssl-cargo-<rust-target>/<rust-target>/release/bundle/macos/Mac Remote Workspace.app`. It does not sign with Developer ID or notarize.
 
 The separate feasibility harness is exercised with:
 
 ```sh
 tests/integration/ssh-sftp/run-local.sh
-cargo run --manifest-path tests/feasibility/Cargo.toml --locked --bin keychain_probe
+scripts/with-fixed-openssl.sh cargo run --manifest-path tests/feasibility/Cargo.toml --locked --bin keychain_probe
 ```
 
 The fixture starts an unprivileged loopback OpenSSH service using temporary keys/data, then cleans up. It runs as the current account without chroot and must only run trusted fixture code. It requires a user-owned macOS `TMPDIR` and never uses production credentials. The Keychain probe accesses only its unique canary item, deletes it, and prints no canary value. OS permission prompts must remain under user control.

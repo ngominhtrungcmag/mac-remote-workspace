@@ -22,12 +22,14 @@ tauri = { version = "=2.12.5", features = [] }
 uuid = { version = "=1.29.0", features = ["v4"] }
 
 [features]
-vendored-openssl = ["ssh2/vendored-openssl"]
+default = ["fixed-openssl-source"]
+fixed-openssl-source = []
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "=3.7.0"
 
 [dev-dependencies]
+openssl-sys = "=0.9.117"
 tempfile = "=3.27.0"
 
 [patch.crates-io]
