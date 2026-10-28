@@ -18,6 +18,7 @@ Derived from D10–D12, `AGENTS.md`, and `docs/adr/g1-gate-split-and-dependency-
 ## Gate G1-Release & Iteration 07 Distributable Beta Gates (Pending External Credentials / Hardware)
 
 - [ ] Pass manual human keyboard-only and VoiceOver assistive-technology audit across all primary journeys (`FR-015`, `NFR-007`, `US-015`, `TC-013`).
+- [ ] Build `.app` and `.dmg` artifacts for each release architecture; verify executable architecture, bundle ID/version, and minimum macOS version, then record SHA-256 checksums for the final notarized artifacts in the release manifest (`US-016`, `NFR-008`, `NFR-011`, `TC-020`).
 - [ ] Execute physical Intel (`x86_64`) runtime verification and minimum supported macOS version matrix (`NFR-008`, `TC-020`), plus full cold-start/p95/soak/10k-host benchmarks (`NFR-001`–`NFR-003`, `NFR-013`).
 - [ ] Sign with Apple Developer ID Application certificate, enable Hardened Runtime, notarize with `xcrun notarytool`, staple with `xcrun stapler`, and verify `spctl --assess` Gatekeeper acceptance on a clean Mac (`US-016`, `NFR-011`, `TC-020`, `SEC-T08`).
 - [ ] Complete final release SBOM, third-party license bundle, and upstream `libssh2-sys` / `openssl-src` advisory clearance before public binary distribution (`NFR-004`, `SEC-T08`).
