@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import SwiftSFTP
 import XCTest
@@ -101,6 +102,68 @@ final class NativeTransportProbeTests: XCTestCase {
         let mismatch = try fixture.runSSH(knownHosts: wrongKnownHosts, remoteCommand: "true")
         XCTAssertEqual(mismatch.status, 255)
         try await fixture.assertNoAuthenticationSince(mismatchOffset)
+    }
+
+    func testSystemOpenSSHInteractiveLocalPTYBridgeAndResizeWithStrictTrust() async throws {
+        let fixture = try fixture
+        let emptyKnownHosts = fixture.root.appendingPathComponent("empty_known_hosts")
+        let wrongKnownHosts = fixture.root.appendingPathComponent("wrong_known_hosts")
+
+        for rejectedKnownHosts in [emptyKnownHosts, wrongKnownHosts] {
+            let offset = try fixture.serverLogOffset
+            let rejected = try fixture.startPTYSSH(
+                knownHostsFile: rejectedKnownHosts,
+                remoteCommand: "true",
+                rows: 24,
+                columns: 80
+            )
+            try rejected.waitUntilExit(timeout: 5)
+            XCTAssertEqual(rejected.process.terminationStatus, 255)
+            rejected.close()
+            try await fixture.assertNoAuthenticationSince(offset)
+        }
+
+        let remoteProgram = #"""
+            import fcntl, signal, struct, sys, termios
+
+            def dimensions():
+                rows, columns, _, _ = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))
+                return f"{rows}x{columns}"
+
+            def resized(_signum, _frame):
+                print("PTY_RESIZE:" + dimensions(), flush=True)
+
+            signal.signal(signal.SIGWINCH, resized)
+            print("PTY_READY", flush=True)
+            print("PTY_SIZE:" + dimensions(), flush=True)
+            for _ in range(2):
+                line = sys.stdin.readline()
+                if not line:
+                    sys.exit(2)
+                print("PTY_INPUT:" + line.rstrip("\r\n"), flush=True)
+            """#
+        let program = fixture.localDirectory.appendingPathComponent("pty_bridge_probe.py")
+        try remoteProgram.write(to: program, atomically: true, encoding: .utf8)
+        let shellQuotedPath = "'" + program.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let bridge = try fixture.startPTYSSH(
+            knownHostsFile: fixture.root.appendingPathComponent("known_hosts"),
+            remoteCommand: "/usr/bin/python3 \(shellQuotedPath)",
+            rows: 24,
+            columns: 80
+        )
+        defer { bridge.close() }
+
+        _ = try bridge.read(until: "PTY_READY", timeout: 5)
+        _ = try bridge.read(until: "PTY_SIZE:24x80", timeout: 5)
+        try bridge.write("before-resize\n")
+        _ = try bridge.read(until: "PTY_INPUT:before-resize", timeout: 5)
+
+        try bridge.resize(rows: 40, columns: 132)
+        _ = try bridge.read(until: "PTY_RESIZE:40x132", timeout: 5)
+        try bridge.write("after-resize\n")
+        _ = try bridge.read(until: "PTY_INPUT:after-resize", timeout: 5)
+        try bridge.waitUntilExit(timeout: 5)
+        XCTAssertEqual(bridge.process.terminationStatus, 0)
     }
 
     func testSystemOpenSSHSFTPBatchTransferAndCancellationLeavesOnlyStagedPartial() throws {
@@ -224,6 +287,20 @@ private struct Fixture {
         )
     }
 
+    func startPTYSSH(knownHostsFile: URL, remoteCommand: String, rows: UInt16, columns: UInt16) throws -> LocalPTYBridge {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = ["-tt", "-F", "/dev/null", "-p", String(port)] + strictOptions(knownHosts: knownHostsFile) + ["\(username)@\(host)", remoteCommand]
+        process.environment = [
+            "PATH": "/usr/bin:/bin",
+            "HOME": NSHomeDirectory(),
+            "LC_ALL": "C",
+            "SSH_AUTH_SOCK": ProcessInfo.processInfo.environment["MRW_NATIVE_AGENT_SOCK"] ?? "",
+            "TERM": "xterm-256color",
+        ]
+        return try LocalPTYBridge(process: process, rows: rows, columns: columns)
+    }
+
     func runSFTP(batch: String) throws -> ProcessOutput {
         let running = try startSFTP(batch: batch)
         running.process.waitUntilExit()
@@ -298,6 +375,130 @@ private struct Fixture {
     }
 }
 
+private final class LocalPTYBridge {
+    let process: Process
+    private let masterFD: Int32
+    private var received = Data()
+    private var closed = false
+
+    init(process: Process, rows: UInt16, columns: UInt16) throws {
+        self.process = process
+        var masterFD: Int32 = -1
+        var slaveFD: Int32 = -1
+        var size = winsize(ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
+        guard openpty(&masterFD, &slaveFD, nil, nil, &size) == 0 else {
+            throw ProbeError.systemCall("openpty", errno)
+        }
+        let flags = fcntl(masterFD, F_GETFL)
+        guard flags >= 0, fcntl(masterFD, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            let code = errno
+            Darwin.close(masterFD)
+            Darwin.close(slaveFD)
+            throw ProbeError.systemCall("fcntl", code)
+        }
+        let slave = FileHandle(fileDescriptor: slaveFD, closeOnDealloc: false)
+        process.standardInput = slave
+        process.standardOutput = slave
+        process.standardError = slave
+        do {
+            try process.run()
+        } catch {
+            Darwin.close(masterFD)
+            Darwin.close(slaveFD)
+            throw error
+        }
+        Darwin.close(slaveFD)
+        self.masterFD = masterFD
+    }
+
+    deinit {
+        close()
+    }
+
+    func read(until marker: String, timeout: TimeInterval) throws -> String {
+        let expected = Data(marker.utf8)
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let range = received.range(of: expected) {
+                let end = range.upperBound
+                let result = Data(received[..<end])
+                received.removeSubrange(..<end)
+                return String(decoding: result, as: UTF8.self)
+            }
+
+            var descriptor = pollfd(fd: masterFD, events: Int16(POLLIN | POLLHUP), revents: 0)
+            let remainingMilliseconds = Int32(max(1, min((deadline.timeIntervalSinceNow * 1000).rounded(.up), 1000)))
+            let pollResult = poll(&descriptor, 1, remainingMilliseconds)
+            if pollResult < 0 {
+                if errno == EINTR { continue }
+                throw ProbeError.systemCall("poll", errno)
+            }
+            guard pollResult > 0 else { continue }
+
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            let count = chunk.withUnsafeMutableBytes { Darwin.read(masterFD, $0.baseAddress, $0.count) }
+            if count > 0 {
+                received.append(contentsOf: chunk.prefix(count))
+            } else if count == 0 || errno == EIO {
+                throw ProbeError.ptyClosed
+            } else if errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK {
+                throw ProbeError.systemCall("read", errno)
+            }
+        }
+        throw ProbeError.ptyTimedOut(marker)
+    }
+
+    func write(_ text: String) throws {
+        let data = Data(text.utf8)
+        try data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count {
+                let count = Darwin.write(masterFD, base.advanced(by: offset), bytes.count - offset)
+                if count > 0 {
+                    offset += count
+                } else if errno != EINTR {
+                    throw ProbeError.systemCall("write", errno)
+                }
+            }
+        }
+    }
+
+    func resize(rows: UInt16, columns: UInt16) throws {
+        var size = winsize(ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
+        guard ioctl(masterFD, TIOCSWINSZ, &size) == 0 else {
+            throw ProbeError.systemCall("ioctl(TIOCSWINSZ)", errno)
+        }
+        guard kill(process.processIdentifier, SIGWINCH) == 0 else {
+            throw ProbeError.systemCall("kill(SIGWINCH)", errno)
+        }
+    }
+
+    func waitUntilExit(timeout: TimeInterval) throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        guard !process.isRunning else { throw ProbeError.processTimedOut }
+        process.waitUntilExit()
+    }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        if process.isRunning {
+            process.terminate()
+            let deadline = Date().addingTimeInterval(1)
+            while process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
+        }
+        Darwin.close(masterFD)
+    }
+}
+
 private struct ProcessOutput {
     let status: Int
     let stdout: String
@@ -320,4 +521,8 @@ private struct RunningProcess {
 
 private enum ProbeError: Error {
     case invalidHostKey
+    case processTimedOut
+    case ptyClosed
+    case ptyTimedOut(String)
+    case systemCall(String, Int32)
 }
