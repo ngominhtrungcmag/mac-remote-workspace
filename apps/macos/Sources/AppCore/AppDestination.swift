@@ -46,8 +46,8 @@ public enum AppDestination: String, CaseIterable, Hashable, Identifiable, Sendab
         switch self {
         case .hosts:
             EmptyState(
-                title: "Host inventory is not available yet",
-                message: "This M0 shell does not store hosts or connect to servers."
+                title: "No saved hosts",
+                message: "Add a host to keep its address and environment on this Mac."
             )
         case .transfers:
             EmptyState(

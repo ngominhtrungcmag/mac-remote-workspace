@@ -1,0 +1,327 @@
+import Foundation
+import SQLite3
+import XCTest
+
+@testable import AppCore
+
+final class SQLiteHostRepositoryTests: XCTestCase {
+  func testHostCreateUpdateDeletePersistsAndUsesSelectedWorkspace() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+
+    try execute(
+      "INSERT INTO workspaces (id, name) VALUES ('workspace-a', 'Alpha'), ('workspace-b', 'Beta')",
+      at: databaseURL
+    )
+    XCTAssertThrowsError(
+      try repository.createHost(
+        HostDraft(displayName: "Unscoped", address: "host.example", environment: .development))
+    ) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .workspaceRequired)
+    }
+    let created = try repository.createHost(
+      HostDraft(
+        displayName: "  Build host  ", address: " 127.0.0.1 ", environment: .development,
+        workspaceID: "workspace-b"
+      ))
+    XCTAssertEqual(created.displayName, "Build host")
+    XCTAssertEqual(created.address, "127.0.0.1")
+    XCTAssertEqual(created.workspaceID, "workspace-b")
+    XCTAssertEqual(try repository.listHosts(), [created])
+
+    let updated = try repository.updateHost(
+      id: created.id,
+      expectedVersion: created.version,
+      draft: HostDraft(displayName: "Production API", address: "api.example.net", environment: .production)
+    )
+    XCTAssertEqual(updated.displayName, "Production API")
+    XCTAssertEqual(updated.address, "api.example.net")
+    XCTAssertEqual(updated.environment, .production)
+    XCTAssertEqual(updated.workspaceID, "workspace-b")
+    XCTAssertEqual(updated.version, created.version + 1)
+    XCTAssertThrowsError(
+      try repository.updateHost(
+        id: created.id,
+        expectedVersion: created.version,
+        draft: HostDraft(displayName: "Stale update", address: "api.example.net", environment: .production)
+      )
+    ) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .hostChanged)
+    }
+    XCTAssertEqual(try repository.listHosts(), [updated])
+
+    try repository.close()
+    let reopened = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? reopened.close() }
+    XCTAssertEqual(try reopened.listHosts(), [updated])
+
+    try reopened.deleteHost(id: updated.id)
+    XCTAssertTrue(try reopened.listHosts().isEmpty)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM workspaces", at: databaseURL), 2)
+  }
+
+  func testInvalidHostInputDoesNotCreateRowsOrDefaultWorkspace() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+    let invalidDrafts = [
+      HostDraft(displayName: "  ", address: "valid.example", environment: .development),
+      HostDraft(displayName: String(repeating: "x", count: 121), address: "valid.example", environment: .development),
+      HostDraft(displayName: "Bad\u{0001}Name", address: "valid.example", environment: .development),
+      HostDraft(displayName: "Host", address: "bad host", environment: .development),
+      HostDraft(displayName: "Host", address: String(repeating: "a", count: 254), environment: .development),
+    ]
+
+    for draft in invalidDrafts {
+      XCTAssertThrowsError(try repository.createHost(draft)) { error in
+        XCTAssertTrue(error is HostValidationError)
+      }
+    }
+    XCTAssertTrue(try repository.listHosts().isEmpty)
+    XCTAssertTrue(try repository.listWorkspaces().isEmpty)
+  }
+
+  func testFirstHostCreatesOnlyTheLocalWorkspace() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let repository = try SQLiteHostRepository(databaseURL: directory.appendingPathComponent("metadata.sqlite"))
+    defer { try? repository.close() }
+
+    let host = try repository.createHost(
+      HostDraft(displayName: "Local host", address: "localhost", environment: .development))
+    let workspace = try XCTUnwrap(repository.listWorkspaces().first)
+    XCTAssertEqual(workspace.name, "Local")
+    XCTAssertEqual(host.workspaceID, workspace.id)
+    XCTAssertEqual(try repository.listWorkspaces().count, 1)
+    XCTAssertFalse(
+      try FileManager.default.contentsOfDirectory(atPath: directory.path).contains {
+        $0.hasPrefix("metadata.sqlite.bak-v0-")
+      })
+  }
+
+  func testVersionOneUpgradePreservesRelatedRowsAndCreatesBackup() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    try createFixture(at: databaseURL, version: 1)
+
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+    XCTAssertEqual(try repository.schemaVersion, 2)
+    XCTAssertEqual(try repository.listHosts().first?.displayName, "Existing host")
+    XCTAssertEqual(try repository.listWorkspaces().first?.id, "legacy-workspace")
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM credential_refs", at: databaseURL), 1)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM recent_sessions", at: databaseURL), 1)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM transfer_jobs", at: databaseURL), 1)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM pragma_foreign_key_check", at: databaseURL), 0)
+    XCTAssertTrue(
+      try FileManager.default.contentsOfDirectory(atPath: directory.path).contains {
+        $0.hasPrefix("metadata.sqlite.bak-v1-")
+      })
+  }
+
+  func testVersionTwoDatabaseOpensWithoutRebuildingExistingData() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    try createFixture(at: databaseURL, version: 2)
+
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+    XCTAssertEqual(try repository.schemaVersion, 2)
+    XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM recent_sessions", at: databaseURL), 1)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM transfer_jobs", at: databaseURL), 1)
+    XCTAssertFalse(
+      try FileManager.default.contentsOfDirectory(atPath: directory.path).contains {
+        $0.hasPrefix("metadata.sqlite.bak-")
+      })
+    try repository.deleteHost(id: "legacy-host")
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 0)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM recent_sessions", at: databaseURL), 0)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM transfer_jobs", at: databaseURL), 0)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM credential_refs", at: databaseURL), 1)
+  }
+
+  func testDeleteWithActiveSessionPreservesHostAndSession() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    let initial = try SQLiteHostRepository(databaseURL: databaseURL)
+    let host = try initial.createHost(
+      HostDraft(displayName: "Active host", address: "localhost", environment: .development))
+    try initial.close()
+
+    try execute(
+      "INSERT INTO connection_profiles (id, host_id, protocol, port, username, auth_method, options_json) "
+        + "VALUES ('active-profile', '\(host.id)', 'ssh', 22, 'tester', 'ssh_agent', '{}'); "
+        + "INSERT INTO recent_sessions (id, connection_profile_id, status) "
+        + "VALUES ('active-session', 'active-profile', 'connected');",
+      at: databaseURL
+    )
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+
+    XCTAssertThrowsError(try repository.deleteHost(id: host.id)) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .hostInUse)
+    }
+    XCTAssertEqual(try repository.listHosts(), [host])
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM recent_sessions WHERE id = 'active-session'", at: databaseURL), 1)
+  }
+
+  func testDeleteWithActiveTransferPreservesHostAndTransfer() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    let initial = try SQLiteHostRepository(databaseURL: databaseURL)
+    let host = try initial.createHost(
+      HostDraft(displayName: "Transferring host", address: "localhost", environment: .development))
+    try initial.close()
+
+    try execute(
+      "INSERT INTO connection_profiles (id, host_id, protocol, port, username, auth_method, options_json) "
+        + "VALUES ('transfer-profile', '\(host.id)', 'ssh', 22, 'tester', 'ssh_agent', '{}'); "
+        + "INSERT INTO transfer_jobs (id, connection_profile_id, direction, local_path, remote_path, "
+        + "conflict_policy, status) VALUES ('active-transfer', 'transfer-profile', 'upload', "
+        + "'/tmp/local-fixture', '/tmp/remote-fixture', 'skip', 'running');",
+      at: databaseURL
+    )
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+
+    XCTAssertThrowsError(try repository.deleteHost(id: host.id)) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .hostInUse)
+    }
+    XCTAssertEqual(try repository.listHosts(), [host])
+    XCTAssertEqual(
+      try scalar("SELECT COUNT(*) FROM transfer_jobs WHERE id = 'active-transfer'", at: databaseURL), 1)
+  }
+
+  func testFutureSchemaVersionIsRejectedWithoutChangingIt() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    try execute(
+      "CREATE TABLE keep_me (value TEXT); INSERT INTO keep_me VALUES ('preserved'); PRAGMA user_version = 3;",
+      at: databaseURL
+    )
+
+    XCTAssertThrowsError(try SQLiteHostRepository(databaseURL: databaseURL)) { error in
+      XCTAssertEqual(error as? SQLiteRepositoryError, .unsupportedSchemaVersion(3))
+    }
+    XCTAssertEqual(try scalar("PRAGMA user_version", at: databaseURL), 3)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM keep_me", at: databaseURL), 1)
+  }
+
+  func testAppDatabaseURLMatchesExistingAppDataDirectory() throws {
+    let supportDirectory = URL(fileURLWithPath: "/temporary/support", isDirectory: true)
+    XCTAssertEqual(
+      SQLiteHostRepository.applicationDatabaseURL(applicationSupportDirectory: supportDirectory).path,
+      "/temporary/support/org.macremoteworkspace.desktop/metadata.sqlite"
+    )
+  }
+
+  func testDatabaseFilePermissionsAreRestricted() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+    let attributes = try FileManager.default.attributesOfItem(atPath: databaseURL.path)
+    XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+  }
+
+  func testBundledMigrationsMatchExistingTauriSchema() throws {
+    var repositoryRoot = URL(fileURLWithPath: #filePath)
+    for _ in 0..<5 { repositoryRoot.deleteLastPathComponent() }
+    let existingMigrations = repositoryRoot
+      .appendingPathComponent("apps/desktop/src-tauri/migrations", isDirectory: true)
+    let bundledMigrations = try SQLiteHostRepository.migrationDirectory
+
+    for filename in ["0001_initial.sql", "0002_rdp_profiles.sql"] {
+      let existing = try String(
+        contentsOf: existingMigrations.appendingPathComponent(filename), encoding: .utf8)
+      let bundled = try String(
+        contentsOf: bundledMigrations.appendingPathComponent(filename), encoding: .utf8)
+      XCTAssertEqual(bundled, existing, "Native migration diverged: \(filename)")
+    }
+  }
+
+  private func temporaryDirectory() throws -> URL {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("mrw-native-hosts-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory
+  }
+
+  private func createFixture(at url: URL, version: Int) throws {
+    let migrationDirectory = try SQLiteHostRepository.migrationDirectory
+    let initial = try String(
+      contentsOf: migrationDirectory.appendingPathComponent("0001_initial.sql"), encoding: .utf8)
+    let rdpProfiles = try String(
+      contentsOf: migrationDirectory.appendingPathComponent("0002_rdp_profiles.sql"), encoding: .utf8)
+    let seed = """
+      INSERT INTO workspaces (id, name) VALUES ('legacy-workspace', 'Legacy');
+      INSERT INTO hosts (id, workspace_id, display_name, address, environment)
+        VALUES ('legacy-host', 'legacy-workspace', 'Existing host', 'legacy.example', 'staging');
+      INSERT INTO credential_refs (id, label, kind, keychain_item_id)
+        VALUES ('credential-ref', 'Existing reference', 'password', 'mrw.cred.existing');
+      INSERT INTO connection_profiles (id, host_id, protocol, port, username, auth_method,
+        private_key_path, credential_ref_id, options_json)
+        VALUES ('profile', 'legacy-host', 'ssh', 22, 'tester', 'password', NULL, 'credential-ref', '{}');
+      INSERT INTO recent_sessions (id, connection_profile_id, status)
+        VALUES ('session', 'profile', 'closed');
+      INSERT INTO transfer_jobs (id, connection_profile_id, direction, local_path, remote_path,
+        conflict_policy, status)
+        VALUES ('transfer', 'profile', 'upload', '/tmp/local-fixture', '/tmp/remote-fixture', 'skip', 'completed');
+      PRAGMA user_version = \(version);
+      """
+    let sql = version == 1 ? "\(initial)\n\(seed)" : "\(initial)\n\(rdpProfiles)\n\(seed)"
+    try execute(sql, at: url)
+  }
+
+  private func execute(_ sql: String, at url: URL) throws {
+    var database: OpaquePointer?
+    guard sqlite3_open_v2(url.path, &database, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+      let database
+    else {
+      throw NSError(domain: "SQLiteHostRepositoryTests", code: 1)
+    }
+    defer { sqlite3_close_v2(database) }
+    var message: UnsafeMutablePointer<CChar>?
+    let status = sql.withCString { sqlite3_exec(database, $0, nil, nil, &message) }
+    guard status == SQLITE_OK else {
+      let description = message.map { String(cString: $0) } ?? "SQLite fixture failed"
+      sqlite3_free(message)
+      throw NSError(
+        domain: "SQLiteHostRepositoryTests", code: Int(status),
+        userInfo: [NSLocalizedDescriptionKey: description])
+    }
+  }
+
+  private func scalar(_ sql: String, at url: URL) throws -> Int {
+    var database: OpaquePointer?
+    guard sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+      let database
+    else {
+      throw NSError(domain: "SQLiteHostRepositoryTests", code: 2)
+    }
+    defer { sqlite3_close_v2(database) }
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+      throw NSError(domain: "SQLiteHostRepositoryTests", code: 3)
+    }
+    defer { sqlite3_finalize(statement) }
+    guard sqlite3_step(statement) == SQLITE_ROW else {
+      throw NSError(domain: "SQLiteHostRepositoryTests", code: 4)
+    }
+    return Int(sqlite3_column_int(statement, 0))
+  }
+}

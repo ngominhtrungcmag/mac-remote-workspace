@@ -16,7 +16,7 @@ final class AppDestinationTests: XCTestCase {
             XCTAssertFalse(destination.emptyState.message.isEmpty)
         }
 
-        XCTAssertTrue(AppDestination.hosts.emptyState.message.contains("does not store hosts or connect"))
+        XCTAssertTrue(AppDestination.hosts.emptyState.message.contains("Add a host"))
         XCTAssertTrue(AppDestination.credentials.emptyState.message.contains("does not read or store credentials"))
     }
 

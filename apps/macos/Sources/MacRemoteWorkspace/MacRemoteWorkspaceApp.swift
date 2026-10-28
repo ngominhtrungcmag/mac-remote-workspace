@@ -59,24 +59,30 @@ private struct WorkspaceShellView: View {
 private struct DestinationView: View {
     let destination: AppDestination
 
+    @ViewBuilder
     var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: destination.symbolName)
-                .font(.system(size: 40))
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
+        switch destination {
+        case .hosts:
+            HostInventoryView()
+        default:
+            VStack(spacing: 12) {
+                Image(systemName: destination.symbolName)
+                    .font(.system(size: 40))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
 
-            Text(destination.emptyState.title)
-                .font(.title2.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
+                Text(destination.emptyState.title)
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
 
-            Text(destination.emptyState.message)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
+                Text(destination.emptyState.message)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle(destination.title)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle(destination.title)
     }
 }
 

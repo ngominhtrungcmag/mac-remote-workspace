@@ -9,7 +9,7 @@ let package = Package(
         .library(name: "AppCore", targets: ["AppCore"]),
     ],
     targets: [
-        .target(name: "AppCore"),
+        .target(name: "AppCore", resources: [.copy("Migrations")]),
         .executableTarget(name: "MacRemoteWorkspace", dependencies: ["AppCore"]),
         .testTarget(name: "AppCoreTests", dependencies: ["AppCore"]),
     ]
