@@ -8,7 +8,7 @@ Its Native Inventory view provides a searchable, selectable host table with nati
 
 `AppCore` owns host and workspace validation, SQLite persistence, and destination metadata. The SwiftUI target owns the window, navigation, menu, and inventory forms. Host deletion is confirmed and preserves saved credentials. Schema protection applies to persisted session/transfer rows; new native sessions are not registered in SQLite.
 
-Requirements: **US-024**, **US-001**, **US-002**, **FR-001**, **FR-002**, and **FR-015**. Scope: `apps/macos/**`.
+Requirements: **US-024**, **US-001**, **US-002**, **US-006**, **FR-001**, **FR-002**, **FR-006**, and **FR-015**. Scope: `apps/macos/**`.
 
 ## Build and run
 
@@ -22,17 +22,23 @@ swift test
 
 The package targets macOS 14 or later and has no third-party dependencies.
 
-## Native SSH and external RDP (partial)
+## Native SSH, Safe Host Trust, and External RDP
 
-Partial coverage: **US-008**, **US-009**, **US-010**, **US-017**, **FR-005**, **FR-006**, **FR-007**, **FR-008**, **FR-016**, **FR-026**, and **FR-028**.
+Coverage: **US-006**, **US-008**, **US-009**, **US-010**, **US-017**, **FR-005**, **FR-006**, **FR-007**, **FR-008**, **FR-016**, **FR-026**, **FR-028**, **SEC-T03**, **TC-004**, and **TC-005**.
 
-The SSH action opens an idle sheet. Username defaults to the macOS user and port to 22; both are editable before explicit connection. Authentication requires `SSH_AUTH_SOCK` with a loaded key and a preverified entry in `~/.ssh/known_hosts`. Strict checking blocks unknown or mismatched host keys before authentication. A running process does not prove an authenticated session.
+The SSH action opens an interactive sheet. Username defaults to the macOS user and port to 22; both are editable before explicit connection. Authentication requires `SSH_AUTH_SOCK` with a loaded key and an approved known_hosts entry.
 
-The terminal supports plain-text PTY input/output, bounded Unicode output, manual reconnect, and cleanup on close or quit. ANSI/full-screen applications such as `vim` and `top`, tabs, password UI, host-trust review UI, and SFTP are not implemented.
+Host-trust workflow:
+- **Strict Checking**: Host key verification is strictly enforced. Unknown or mismatched host keys reject SSH connection before any authentication request or secret transmission.
+- **Out-of-band Inspection (TC-004)**: Unknown endpoints display the algorithm, bit length, SHA256 fingerprint, and visual randomart for manual out-of-band verification.
+- **Explicit Trust Decision**: Clicking "Trust & Connect" safely persists the exact endpoint/key into `known_hosts` (ensuring 0600 file permissions and 0700 parent directory) and proceeds with connection. Rejection or cancellation aborts without authenticating.
+- **Hard Block on Mismatch (TC-005)**: If an endpoint presents a key differing from existing `known_hosts` entries, connection is strictly blocked. No automatic override or replacement is permitted.
+
+The terminal supports plain-text PTY input/output, bounded Unicode output, manual reconnect, and cleanup on close or quit. ANSI/full-screen applications such as `vim` and `top`, tabs, password UI, and SFTP are not implemented.
 
 External RDP hands off to Windows App without credentials and offers a copy-endpoint fallback. Launch does not mean connected; actual Windows App launch and connection remain unverified.
 
-Run the disposable loopback SSH fixture without `sudo`:
+Run the disposable loopback SSH and host-trust fixture without `sudo`:
 
 ```sh
 ./run-ssh-fixture.sh

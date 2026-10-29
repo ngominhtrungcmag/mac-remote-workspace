@@ -1,7 +1,7 @@
 import AppCore
 import SwiftUI
 
-/// Sheet providing interactive terminal view, honest connection state, and lifecycle controls.
+/// Sheet providing interactive terminal view, honest connection state, host trust verification dialogs, and lifecycle controls.
 struct SSHSessionSheet: View {
   @Environment(\.dismiss) private var dismiss
   @StateObject private var viewModel: SSHSessionViewModel
@@ -47,14 +47,14 @@ struct SSHSessionSheet: View {
         headerView
         Divider()
 
-        // Terminal text area or status view
-        terminalArea
+        // Main content area: host trust challenge, host key mismatch, or terminal
+        mainContentView
         Divider()
 
         // Terminal input line (when active)
         inputBar
       }
-      .frame(minWidth: 680, minHeight: 520)
+      .frame(minWidth: 700, minHeight: 540)
       .navigationTitle("SSH: \(viewModel.host.displayName)")
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
@@ -105,7 +105,7 @@ struct SSHSessionSheet: View {
         TextField("username", text: $username)
           .textFieldStyle(.roundedBorder)
           .frame(width: 140)
-          .disabled(isRunning || isConnecting)
+          .disabled(isRunning || isConnecting || isVerifying)
           .accessibilityLabel("User")
       }
 
@@ -116,7 +116,7 @@ struct SSHSessionSheet: View {
         TextField("22", text: $portString)
           .textFieldStyle(.roundedBorder)
           .frame(width: 70)
-          .disabled(isRunning || isConnecting)
+          .disabled(isRunning || isConnecting || isVerifying)
           .accessibilityLabel("Port")
       }
 
@@ -143,6 +143,11 @@ struct SSHSessionSheet: View {
           performConnect()
         }
         .buttonStyle(.borderedProminent)
+      } else if case .verifyingHost = viewModel.status {
+        Button("Cancel") {
+          viewModel.disconnect()
+        }
+        .buttonStyle(.bordered)
       } else if case .connecting = viewModel.status {
         Button("Cancel") {
           viewModel.disconnect()
@@ -191,6 +196,12 @@ struct SSHSessionSheet: View {
     switch viewModel.status {
     case .idle:
       Circle().fill(Color.gray).frame(width: 10, height: 10)
+    case .verifyingHost:
+      ProgressView().controlSize(.small)
+    case .hostTrustRequired:
+      Circle().fill(Color.orange).frame(width: 10, height: 10)
+    case .hostKeyMismatch:
+      Circle().fill(Color.red).frame(width: 10, height: 10)
     case .connecting:
       ProgressView().controlSize(.small)
     case .running:
@@ -209,8 +220,20 @@ struct SSHSessionSheet: View {
       Text("Session idle — configure credentials and click Connect")
         .font(.caption)
         .foregroundStyle(.secondary)
+    case .verifyingHost(let host, let port):
+      Text("Verifying host key out-of-band for \(host):\(port)…")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    case .hostTrustRequired:
+      Text("Unknown host key — verification required before authentication")
+        .font(.caption)
+        .foregroundStyle(.orange)
+    case .hostKeyMismatch:
+      Text("Host key mismatch — strictly blocked to prevent man-in-the-middle attacks")
+        .font(.caption)
+        .foregroundStyle(.red)
     case .connecting:
-      Text("Verifying host key and launching SSH process…")
+      Text("Launching strict OpenSSH process…")
         .font(.caption)
         .foregroundStyle(.secondary)
     case .running:
@@ -227,6 +250,178 @@ struct SSHSessionSheet: View {
         .foregroundStyle(.red)
     }
   }
+
+  // MARK: - Main Content Area
+
+  @ViewBuilder
+  private var mainContentView: some View {
+    switch viewModel.status {
+    case .hostTrustRequired(let challenge):
+      hostTrustReviewView(challenge: challenge)
+    case .hostKeyMismatch(let recordedKeys, let presentedKey):
+      hostKeyMismatchView(recordedKeys: recordedKeys, presentedKey: presentedKey)
+    default:
+      terminalArea
+    }
+  }
+
+  // MARK: - Host Trust Review (US-006 / FR-006 / TC-004)
+
+  @ViewBuilder
+  private func hostTrustReviewView(challenge: SSHHostTrustChallenge) -> some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 16) {
+        HStack(spacing: 12) {
+          Image(systemName: "questionmark.key.filled")
+            .font(.system(size: 32))
+            .foregroundStyle(.orange)
+          VStack(alignment: .leading, spacing: 4) {
+            Text("Unknown Host Key")
+              .font(.headline)
+            Text("The authenticity of endpoint '\(challenge.host):\(challenge.port)' cannot be established.")
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+          }
+        }
+
+        Divider()
+
+        Text("To prevent man-in-the-middle attacks, verify this SHA256 fingerprint out-of-band with your system administrator or infrastructure records before trusting this host.")
+          .font(.callout)
+
+        VStack(alignment: .leading, spacing: 10) {
+          LabeledContent("Endpoint") {
+            Text("\(challenge.host):\(challenge.port)")
+              .font(.system(.body, design: .monospaced))
+          }
+          LabeledContent("Algorithm") {
+            Text("\(challenge.presentedKey.algorithm) (\(challenge.presentedKey.keyType))\(challenge.presentedKey.bitLength.map { " \($0) bits" } ?? "")")
+              .font(.system(.body, design: .monospaced))
+          }
+          LabeledContent("SHA256 Fingerprint") {
+            Text(challenge.presentedKey.fingerprintSHA256)
+              .font(.system(.body, design: .monospaced).bold())
+              .textSelection(.enabled)
+              .accessibilityLabel("SHA256 Fingerprint \(challenge.presentedKey.fingerprintSHA256)")
+          }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .cornerRadius(8)
+
+        if let art = challenge.presentedKey.visualArt {
+          DisclosureGroup("View Key Randomart") {
+            Text(art)
+              .font(.system(.caption, design: .monospaced))
+              .textSelection(.enabled)
+              .padding(8)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .background(Color(nsColor: .textBackgroundColor))
+              .cornerRadius(6)
+          }
+        }
+
+        HStack(spacing: 12) {
+          Button("Trust & Connect") {
+            viewModel.approveTrustChallenge()
+          }
+          .buttonStyle(.borderedProminent)
+          .accessibilityLabel("Trust host key and connect")
+
+          Button("Reject & Cancel") {
+            viewModel.rejectTrustChallenge()
+          }
+          .buttonStyle(.bordered)
+          .accessibilityLabel("Reject host key and cancel connection")
+
+          Spacer()
+        }
+        .padding(.top, 8)
+      }
+      .padding(20)
+    }
+    .background(Color(nsColor: .windowBackgroundColor))
+  }
+
+  // MARK: - Host Key Mismatch View (US-006 / FR-006 / TC-005)
+
+  @ViewBuilder
+  private func hostKeyMismatchView(recordedKeys: [SSHHostKeyRecord], presentedKey: SSHHostKeyRecord) -> some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 16) {
+        HStack(spacing: 12) {
+          Image(systemName: "exclamationmark.shield.fill")
+            .font(.system(size: 32))
+            .foregroundStyle(.red)
+          VStack(alignment: .leading, spacing: 4) {
+            Text("WARNING: Remote Host Identification Has Changed!")
+              .font(.headline)
+              .foregroundStyle(.red)
+            Text("Connection strictly blocked. No credentials were sent.")
+              .font(.subheadline)
+              .bold()
+          }
+        }
+
+        Divider()
+
+        Text("Someone could be eavesdropping on you right now (man-in-the-middle attack), or the server host key has been rotated. In accordance with strict security requirements, Mac Remote Workspace cannot automatically trust or override mismatched host keys.")
+          .font(.callout)
+
+        VStack(alignment: .leading, spacing: 10) {
+          Text("Presented by remote server:")
+            .font(.caption).bold().foregroundStyle(.secondary)
+          VStack(alignment: .leading, spacing: 4) {
+            Text("Algorithm: \(presentedKey.algorithm) (\(presentedKey.keyType))")
+              .font(.system(.caption, design: .monospaced))
+            Text("Fingerprint: \(presentedKey.fingerprintSHA256)")
+              .font(.system(.caption, design: .monospaced).bold())
+              .textSelection(.enabled)
+          }
+          .padding(8)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(Color.red.opacity(0.1))
+          .cornerRadius(6)
+
+          if let existing = recordedKeys.first {
+            Text("Previously recorded in known_hosts:")
+              .font(.caption).bold().foregroundStyle(.secondary)
+              .padding(.top, 4)
+            VStack(alignment: .leading, spacing: 4) {
+              Text("Algorithm: \(existing.algorithm) (\(existing.keyType))")
+                .font(.system(.caption, design: .monospaced))
+              Text("Fingerprint: \(existing.fingerprintSHA256)")
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .cornerRadius(6)
+          }
+        }
+
+        Text("Resolution: If this key rotation is authorized, manually remove the obsolete key from your known_hosts file using 'ssh-keygen -R \(viewModel.host.address)' in Terminal, then retry.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+
+        HStack {
+          Button("Acknowledge & Close") {
+            viewModel.disconnect()
+          }
+          .buttonStyle(.borderedProminent)
+          .accessibilityLabel("Acknowledge host key mismatch and close")
+
+          Spacer()
+        }
+        .padding(.top, 8)
+      }
+      .padding(20)
+    }
+    .background(Color(nsColor: .windowBackgroundColor))
+  }
+
+  // MARK: - Terminal Area
 
   private var terminalArea: some View {
     ScrollViewReader { proxy in
@@ -257,13 +452,20 @@ struct SSHSessionSheet: View {
   }
 
   private var placeholderText: String {
-    if isConnecting {
+    if isVerifying {
+      return "Verifying host key out-of-band before authentication..."
+    } else if isConnecting {
       return "Connecting to host..."
     } else if viewModel.status == .idle {
       return "Ready to connect."
     } else {
       return "No output received."
     }
+  }
+
+  private var isVerifying: Bool {
+    if case .verifyingHost = viewModel.status { return true }
+    return false
   }
 
   private var isConnecting: Bool {
