@@ -53,6 +53,11 @@ The design references `specs/schema.sql`, `specs/ipc.types.ts`, `checklists/rele
 6. PR summary includes paths changed, commands, results, risks, and known limitations.
 7. No new credentials in repos or logs. Host-key failure rejects authentication.
 
+## Local macOS install after the final task
+- At the end of the final task in a work session, build the native app with `apps/macos/build-native.sh -c release`, assemble a runnable `.app` bundle from the release executable and required resources, and install it to `/Applications/Mac Remote Workspace.app` (use the current user's Applications folder only if `/Applications` is not writable).
+- Launch the installed app and confirm it opens; report the build/install path and any validation limitation. Do not claim signing or notarization unless verified.
+- Keep this local workflow local: do not commit or push personal install artifacts or agent workflow changes unless explicitly requested.
+
 ## Work method
 - Deliver ONE vertical slice/PR at a time. Run needed feasibility spikes BEFORE depending on a library.
 - For architectural conflicts, stop the affected change only and propose an ADR; do not arbitrarily ignore requirements.
