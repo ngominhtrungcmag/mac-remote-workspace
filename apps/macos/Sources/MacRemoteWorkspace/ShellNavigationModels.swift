@@ -1,0 +1,116 @@
+import AppCore
+import SwiftUI
+
+/// Sidebar destination identifying either an inventory scope (under Workspace / Workspaces)
+/// or a security destination.
+enum ShellDestination: Hashable, Identifiable {
+  case inventory(InventoryScope)
+  case security(AppDestination)
+
+  var id: String {
+    switch self {
+    case .inventory(let scope):
+      return "inventory-\(scope.id)"
+    case .security(let destination):
+      return "security-\(destination.id)"
+    }
+  }
+
+  /// Map to existing AppDestination for ⌘1-4 shortcut compatibility
+  var appDestination: AppDestination {
+    switch self {
+    case .inventory:
+      return .hosts
+    case .security(let dest):
+      return dest
+    }
+  }
+}
+
+/// Scope within inventory: All Hosts, a specific Workspace, or a specific Group.
+enum InventoryScope: Hashable, Identifiable {
+  case all
+  case workspace(String)
+  case group(String)
+
+  var id: String {
+    switch self {
+    case .all:
+      return "all"
+    case .workspace(let id):
+      return "workspace-\(id)"
+    case .group(let id):
+      return "group-\(id)"
+    }
+  }
+}
+
+/// Active modal sheet in the shell/inventory
+enum InventorySheet: Identifiable {
+  case connectSsh(HostRecord)
+  case launchRdp(HostRecord)
+  case addHost(workspaceID: String?, groupID: String?)
+  case editHost(HostRecord)
+  case organization(OrganizationSheetKind)
+
+  var id: String {
+    switch self {
+    case .connectSsh(let host): "connect-ssh-\(host.id)"
+    case .launchRdp(let host): "launch-rdp-\(host.id)"
+    case .addHost: "add-host"
+    case .editHost(let host): "edit-host-\(host.id)"
+    case .organization(let kind): kind.id
+    }
+  }
+}
+
+/// Organization CRUD sheet kind
+enum OrganizationSheetKind: Identifiable {
+  case createWorkspace
+  case renameWorkspace(WorkspaceRecord)
+  case createGroup(WorkspaceRecord)
+  case renameGroup(HostGroupRecord)
+
+  var id: String {
+    switch self {
+    case .createWorkspace: "create-workspace"
+    case .renameWorkspace(let workspace): "rename-workspace-\(workspace.id)"
+    case .createGroup(let workspace): "create-group-\(workspace.id)"
+    case .renameGroup(let group): "rename-group-\(group.id)"
+    }
+  }
+}
+
+/// Delete target for confirmation dialog
+enum DeleteTarget {
+  case workspace(WorkspaceRecord, hostCount: Int)
+  case group(HostGroupRecord, hostCount: Int)
+  case host(HostRecord)
+
+  var title: String {
+    switch self {
+    case .workspace(let workspace, _): "Delete \(workspace.name)?"
+    case .group(let group, _): "Delete \(group.name)?"
+    case .host(let host): "Delete \(host.displayName)?"
+    }
+  }
+
+  var buttonTitle: String {
+    switch self {
+    case .workspace: "Delete Workspace"
+    case .group: "Delete Group"
+    case .host: "Delete Host"
+    }
+  }
+
+  var message: String {
+    switch self {
+    case .workspace(_, let count):
+      "This removes \(count) host(s), groups, profiles, and history from this Mac. Saved credentials are kept. Active sessions or transfers block deletion."
+    case .group(_, let count):
+      "\(count) host(s) stay in this workspace and become ungrouped."
+    case .host:
+      "Its connection profiles and history will be removed. Saved credentials are kept."
+    }
+  }
+}
