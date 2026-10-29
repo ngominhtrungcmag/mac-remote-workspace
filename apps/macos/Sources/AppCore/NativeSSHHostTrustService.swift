@@ -78,6 +78,7 @@ public enum SSHHostTrustError: Error, Equatable, LocalizedError {
   case probeFailed(String)
   case hostKeyNotFound(host: String, port: Int)
   case parsingFailed(String)
+  case knownHostsUnparseable(String)
   case knownHostsFileUnwritable(String)
   case staleChallenge
   case challengeMismatch(details: String)
@@ -95,6 +96,8 @@ public enum SSHHostTrustError: Error, Equatable, LocalizedError {
       return "No host key offered by \(host):\(port)."
     case .parsingFailed(let details):
       return "Failed to parse host key: \(details)"
+    case .knownHostsUnparseable(let details):
+      return "known_hosts file contains unreadable or malformed entries: \(details)"
     case .knownHostsFileUnwritable(let path):
       return "Known hosts file is not writable: \(path)"
     case .staleChallenge:
@@ -123,6 +126,83 @@ public final class NativeSSHHostTrustService: Sendable {
       .appendingPathComponent("known_hosts")
   }
 
+  // MARK: - Safe Subprocess Execution Helper (Anti-Deadlock)
+
+  private final class PipeCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _data = Data()
+
+    var data: Data {
+      lock.lock()
+      defer { lock.unlock() }
+      return _data
+    }
+
+    func collect(from handle: FileHandle) {
+      let read = handle.readDataToEndOfFile()
+      lock.lock()
+      _data = read
+      lock.unlock()
+    }
+  }
+
+  /// Executes a subprocess while asynchronously draining stdout and stderr to prevent pipe buffer deadlock.
+  public static func runSubprocess(
+    executableURL: URL,
+    arguments: [String],
+    standardInput: Data? = nil
+  ) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
+    let process = Process()
+    process.executableURL = executableURL
+    process.arguments = arguments
+
+    let stdoutPipe = Pipe()
+    let stderrPipe = Pipe()
+    process.standardOutput = stdoutPipe
+    process.standardError = stderrPipe
+
+    let stdinPipe: Pipe?
+    if standardInput != nil {
+      let pipe = Pipe()
+      process.standardInput = pipe
+      stdinPipe = pipe
+    } else {
+      stdinPipe = nil
+    }
+
+    try process.run()
+
+    let ioGroup = DispatchGroup()
+    let stdoutCollector = PipeCollector()
+    let stderrCollector = PipeCollector()
+
+    ioGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      stdoutCollector.collect(from: stdoutPipe.fileHandleForReading)
+      ioGroup.leave()
+    }
+
+    ioGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      stderrCollector.collect(from: stderrPipe.fileHandleForReading)
+      ioGroup.leave()
+    }
+
+    if let stdinPipe = stdinPipe, let input = standardInput {
+      ioGroup.enter()
+      DispatchQueue.global(qos: .userInitiated).async {
+        stdinPipe.fileHandleForWriting.write(input)
+        stdinPipe.fileHandleForWriting.closeFile()
+        ioGroup.leave()
+      }
+    }
+
+    process.waitUntilExit()
+    ioGroup.wait()
+
+    return (process.terminationStatus, stdoutCollector.data, stderrCollector.data)
+  }
+
   // MARK: - Endpoint Formatting
 
   /// Formats the host and port pattern according to OpenSSH known_hosts rules:
@@ -145,18 +225,59 @@ public final class NativeSSHHostTrustService: Sendable {
 
   // MARK: - Validation
 
+  private static func isValidIPv4(_ str: String) -> Bool {
+    var sin = sockaddr_in()
+    return str.withCString { inet_pton(AF_INET, $0, &sin.sin_addr) } == 1
+  }
+
+  private static func isValidIPv6(_ str: String) -> Bool {
+    var sin6 = sockaddr_in6()
+    return str.withCString { inet_pton(AF_INET6, $0, &sin6.sin6_addr) } == 1
+  }
+
+  private static func isValidHostname(_ str: String) -> Bool {
+    guard !str.isEmpty, str.count <= 253 else { return false }
+    let labels = str.split(separator: ".", omittingEmptySubsequences: false)
+    guard !labels.isEmpty else { return false }
+    for label in labels {
+      guard !label.isEmpty, label.count <= 63 else { return false }
+      guard !label.hasPrefix("-"), !label.hasSuffix("-") else { return false }
+      let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+      if label.unicodeScalars.contains(where: { !allowed.contains($0) }) {
+        return false
+      }
+    }
+    return true
+  }
+
   public static func validateEndpoint(host: String, port: Int) throws {
     guard !host.isEmpty,
           host == host.trimmingCharacters(in: .whitespacesAndNewlines),
           !host.hasPrefix("-") else {
       throw SSHHostTrustError.invalidHost(host)
     }
-    let disallowed = CharacterSet.whitespacesAndNewlines
-      .union(.controlCharacters)
-      .union(CharacterSet(charactersIn: "\0@\";'`$|&<>{}()"))
-    guard host.rangeOfCharacter(from: disallowed) == nil else {
+
+    // Explicitly reject wildcards, pattern metacharacters, and command injection characters
+    let disallowedCharacters = CharacterSet(charactersIn: ",*?!~`'\"$|&;(){}[]\0@")
+    // IPv6 enclosed in brackets is permitted only if brackets are at the edges and content is valid IPv6
+    var hostToValidate = host
+    if host.hasPrefix("[") && host.hasSuffix("]") && host.count > 2 {
+      let inner = String(host.dropFirst().dropLast())
+      guard isValidIPv6(inner) else {
+        throw SSHHostTrustError.invalidHost(host)
+      }
+      hostToValidate = inner
+    } else {
+      guard host.rangeOfCharacter(from: disallowedCharacters) == nil else {
+        throw SSHHostTrustError.invalidHost(host)
+      }
+    }
+
+    let isValid = isValidIPv4(hostToValidate) || isValidIPv6(hostToValidate) || isValidHostname(hostToValidate)
+    guard isValid else {
       throw SSHHostTrustError.invalidHost(host)
     }
+
     guard (1...65535).contains(port) else {
       throw SSHHostTrustError.invalidPort(port)
     }
@@ -203,28 +324,72 @@ public final class NativeSSHHostTrustService: Sendable {
 
   // MARK: - Query Recorded Keys
 
+  /// Validates the format of known_hosts file contents to fail closed on malformed entries.
+  private func validateKnownHostsFileFormat() throws {
+    guard FileManager.default.fileExists(atPath: knownHostsFileURL.path) else { return }
+    guard let contents = try? String(contentsOf: knownHostsFileURL, encoding: .utf8) else {
+      throw SSHHostTrustError.knownHostsUnparseable("Unable to read \(knownHostsFileURL.path) as UTF-8")
+    }
+
+    let lines = contents.components(separatedBy: .newlines)
+    for (lineIndex, rawLine) in lines.enumerated() {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+      guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+
+      var line = trimmed
+      if line.hasPrefix("@") {
+        let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+        let marker = parts[0]
+        guard marker == "@revoked" || marker == "@cert-authority" else {
+          throw SSHHostTrustError.knownHostsUnparseable("Unsupported marker '\(marker)' at line \(lineIndex + 1)")
+        }
+        guard parts.count > 1 else {
+          throw SSHHostTrustError.knownHostsUnparseable("Marker without host/key entry at line \(lineIndex + 1)")
+        }
+        line = String(parts[1])
+      }
+
+      let tokens = line.split(whereSeparator: { $0.isWhitespace })
+      guard tokens.count >= 3 else {
+        throw SSHHostTrustError.knownHostsUnparseable("Malformed known_hosts entry at line \(lineIndex + 1): '\(trimmed)'")
+      }
+
+      let keyBase64 = String(tokens[2])
+      guard Data(base64Encoded: keyBase64) != nil else {
+        throw SSHHostTrustError.knownHostsUnparseable("Invalid base64 host key at line \(lineIndex + 1): '\(trimmed)'")
+      }
+    }
+  }
+
   /// Query known_hosts using `/usr/bin/ssh-keygen -F <pattern> -f <file>`.
+  /// Preserves OpenSSH semantics:
+  /// - Fails closed on ssh-keygen error (exit code != 0 or 1).
+  /// - Fails closed on any unparseable line or markers like `@revoked` / `@cert-authority`.
   public func queryRecordedKeys(host: String, port: Int) throws -> [SSHHostKeyRecord] {
+    try Self.validateEndpoint(host: host, port: port)
     let pattern = Self.formatHostPattern(host: host, port: port)
     guard FileManager.default.fileExists(atPath: knownHostsFileURL.path) else {
       return []
     }
 
-    // ssh-keygen -F takes the pattern
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-    process.arguments = ["-F", pattern, "-f", knownHostsFileURL.path]
+    // Validate the known_hosts file format; never treat unreadable/malformed known_hosts as unknown.
+    try validateKnownHostsFileFormat()
 
-    let stdoutPipe = Pipe()
-    let stderrPipe = Pipe()
-    process.standardOutput = stdoutPipe
-    process.standardError = stderrPipe
+    let result = try Self.runSubprocess(
+      executableURL: URL(fileURLWithPath: "/usr/bin/ssh-keygen"),
+      arguments: ["-F", pattern, "-f", knownHostsFileURL.path]
+    )
 
-    try process.run()
-    process.waitUntilExit()
+    // ssh-keygen -F returns:
+    // 0 = host found
+    // 1 = host not found
+    // >1 = error / failure
+    if result.exitCode > 1 {
+      let errStr = String(data: result.stderr, encoding: .utf8) ?? "Unknown ssh-keygen error"
+      throw SSHHostTrustError.knownHostsUnparseable(errStr)
+    }
 
-    let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-    guard let output = String(data: data, encoding: .utf8), !output.isEmpty else {
+    guard let output = String(data: result.stdout, encoding: .utf8), !output.isEmpty else {
       return []
     }
 
@@ -233,8 +398,25 @@ public final class NativeSSHHostTrustService: Sendable {
     for rawLine in lines {
       let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
       guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
-      if let record = try? parseHostKeyLine(trimmed) {
+
+      // Check for OpenSSH markers like @revoked or @cert-authority
+      if trimmed.hasPrefix("@") {
+        let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
+        let marker = parts.first ?? ""
+        if marker == "@revoked" {
+          throw SSHHostTrustError.knownHostsUnparseable("Host key is marked @revoked in known_hosts for \(pattern)")
+        } else if marker == "@cert-authority" {
+          throw SSHHostTrustError.knownHostsUnparseable("Host key is marked @cert-authority in known_hosts for \(pattern)")
+        } else {
+          throw SSHHostTrustError.knownHostsUnparseable("Unsupported marker '\(marker)' in known_hosts for \(pattern)")
+        }
+      }
+
+      do {
+        let record = try parseHostKeyLine(trimmed)
         records.append(record)
+      } catch {
+        throw SSHHostTrustError.knownHostsUnparseable("Malformed known_hosts entry for \(pattern): \(error.localizedDescription)")
       }
     }
     return records
@@ -251,33 +433,23 @@ public final class NativeSSHHostTrustService: Sendable {
   ) throws -> SSHHostKeyRecord {
     try Self.validateEndpoint(host: host, port: port)
 
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keyscan")
-    // Use timeout -T and probe preferred host key algorithms
-    process.arguments = [
-      "-t", "ed25519,ecdsa,rsa",
-      "-T", String(max(1, timeoutSeconds)),
-      "-p", String(port),
-      host
-    ]
-
-    let stdoutPipe = Pipe()
-    let stderrPipe = Pipe()
-    process.standardOutput = stdoutPipe
-    process.standardError = stderrPipe
-
+    let result: (exitCode: Int32, stdout: Data, stderr: Data)
     do {
-      try process.run()
+      result = try Self.runSubprocess(
+        executableURL: URL(fileURLWithPath: "/usr/bin/ssh-keyscan"),
+        arguments: [
+          "-t", "ed25519,ecdsa,rsa",
+          "-T", String(max(1, timeoutSeconds)),
+          "-p", String(port),
+          host
+        ]
+      )
     } catch {
       throw SSHHostTrustError.probeFailed(error.localizedDescription)
     }
 
-    process.waitUntilExit()
-
-    let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-    let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-    let output = String(data: stdoutData, encoding: .utf8) ?? ""
-    let errOutput = String(data: stderrData, encoding: .utf8) ?? ""
+    let output = String(data: result.stdout, encoding: .utf8) ?? ""
+    let errOutput = String(data: result.stderr, encoding: .utf8) ?? ""
 
     let lines = output.components(separatedBy: .newlines)
     var candidateLines: [String] = []
@@ -321,34 +493,25 @@ public final class NativeSSHHostTrustService: Sendable {
 
     // Format normalized single key entry for ssh-keygen inspection
     let normalized = "\(parts[0]) \(keyType) \(keyBase64)\n"
+    guard let inputData = normalized.data(using: .utf8) else {
+      throw SSHHostTrustError.parsingFailed("Failed to encode line for inspection.")
+    }
 
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-    process.arguments = ["-l", "-v", "-E", "sha256", "-f", "-"]
-
-    let stdinPipe = Pipe()
-    let stdoutPipe = Pipe()
-    let stderrPipe = Pipe()
-    process.standardInput = stdinPipe
-    process.standardOutput = stdoutPipe
-    process.standardError = stderrPipe
-
+    let result: (exitCode: Int32, stdout: Data, stderr: Data)
     do {
-      try process.run()
-      if let data = normalized.data(using: .utf8) {
-        stdinPipe.fileHandleForWriting.write(data)
-      }
-      stdinPipe.fileHandleForWriting.closeFile()
+      result = try Self.runSubprocess(
+        executableURL: URL(fileURLWithPath: "/usr/bin/ssh-keygen"),
+        arguments: ["-l", "-v", "-E", "sha256", "-f", "-"],
+        standardInput: inputData
+      )
     } catch {
       throw SSHHostTrustError.parsingFailed("Failed to spawn ssh-keygen: \(error.localizedDescription)")
     }
 
-    process.waitUntilExit()
-
-    let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-    guard let keygenOutput = String(data: stdoutData, encoding: .utf8), !keygenOutput.isEmpty else {
-      let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-      let errStr = String(data: stderrData, encoding: .utf8) ?? "unknown"
+    guard result.exitCode == 0,
+          let keygenOutput = String(data: result.stdout, encoding: .utf8),
+          !keygenOutput.isEmpty else {
+      let errStr = String(data: result.stderr, encoding: .utf8) ?? "unknown"
       throw SSHHostTrustError.parsingFailed("ssh-keygen failed to inspect key: \(errStr)")
     }
 
@@ -388,11 +551,13 @@ public final class NativeSSHHostTrustService: Sendable {
 
   // MARK: - Trust Persistence
 
-  /// Persists the approved challenge into the known_hosts file.
+  /// Persists the approved challenge into the known_hosts file safely using coordinated file locking.
   /// Validates:
   /// 1. The challenge matches the current endpoint.
-  /// 2. Re-checks that NO mismatch has appeared in known_hosts (prevents race overwrite).
-  /// 3. Appends the exact pattern and key cleanly.
+  /// 2. Under exclusive file lock, re-checks that NO existing key entry for this host conflicts
+  ///    (regardless of key type / algorithm). Fails closed on any conflicting entry.
+  /// 3. Ensures trailing newline before appending, preventing corruption of existing file contents.
+  /// 4. Synchronizes writes to disk.
   public func approveChallenge(
     _ challenge: SSHHostTrustChallenge,
     expectedHost: String,
@@ -404,15 +569,7 @@ public final class NativeSSHHostTrustService: Sendable {
       )
     }
 
-    // Safety check: ensure no conflicting key has been recorded in the meantime
-    let currentRecorded = try queryRecordedKeys(host: expectedHost, port: expectedPort)
-    for recorded in currentRecorded {
-      if recorded.keyType == challenge.presentedKey.keyType && recorded.keyBase64 != challenge.presentedKey.keyBase64 {
-        throw SSHHostTrustError.mismatchBlocked(
-          details: "Refusing to overwrite existing recorded key for \(expectedHost):\(expectedPort)"
-        )
-      }
-    }
+    try Self.validateEndpoint(host: expectedHost, port: expectedPort)
 
     // Ensure directory exists with 0700 permissions
     let parentDir = knownHostsFileURL.deletingLastPathComponent()
@@ -422,29 +579,67 @@ public final class NativeSSHHostTrustService: Sendable {
       ])
     }
 
-    // Ensure file exists with 0600 permissions
-    if !FileManager.default.fileExists(atPath: knownHostsFileURL.path) {
-      FileManager.default.createFile(atPath: knownHostsFileURL.path, contents: Data(), attributes: [
-        .posixPermissions: 0o600
-      ])
+    // Open or create file for coordinated read/write with exclusive lock
+    let filePath = knownHostsFileURL.path
+    let fd = open(filePath, O_RDWR | O_CREAT, 0o600)
+    guard fd >= 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(filePath)
+    }
+
+    defer {
+      flock(fd, LOCK_UN)
+      close(fd)
+    }
+
+    // Acquire exclusive advisory lock
+    guard flock(fd, LOCK_EX) == 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to acquire exclusive lock on \(filePath)")
+    }
+
+    // Safety check under lock: ensure no conflicting entry exists in known_hosts
+    let currentRecorded = try queryRecordedKeys(host: expectedHost, port: expectedPort)
+    for recorded in currentRecorded {
+      // If any existing key doesn't match the approved challenge key, fail closed
+      if recorded.keyType != challenge.presentedKey.keyType || recorded.keyBase64 != challenge.presentedKey.keyBase64 {
+        throw SSHHostTrustError.mismatchBlocked(
+          details: "Refusing to overwrite existing recorded key (\(recorded.keyType)) for \(expectedHost):\(expectedPort)"
+        )
+      }
+    }
+
+    // If identical key is already present, nothing to append
+    if currentRecorded.contains(where: { $0.keyType == challenge.presentedKey.keyType && $0.keyBase64 == challenge.presentedKey.keyBase64 }) {
+      return
+    }
+
+    // Check existing content size and ensure trailing newline
+    let currentLength = lseek(fd, 0, SEEK_END)
+    var prefixNewline = ""
+    if currentLength > 0 {
+      var lastByte: UInt8 = 0
+      lseek(fd, currentLength - 1, SEEK_SET)
+      let bytesRead = read(fd, &lastByte, 1)
+      if bytesRead == 1 && lastByte != 0x0A { // not '\n'
+        prefixNewline = "\n"
+      }
+      lseek(fd, 0, SEEK_END)
     }
 
     let pattern = Self.formatHostPattern(host: expectedHost, port: expectedPort)
-    let newEntry = "\(pattern) \(challenge.presentedKey.keyType) \(challenge.presentedKey.keyBase64)\n"
+    let newEntry = "\(prefixNewline)\(pattern) \(challenge.presentedKey.keyType) \(challenge.presentedKey.keyBase64)\n"
 
     guard let entryData = newEntry.data(using: .utf8) else {
       throw SSHHostTrustError.parsingFailed("Failed to encode known_hosts entry as UTF-8.")
     }
 
-    guard let fileHandle = try? FileHandle(forWritingTo: knownHostsFileURL) else {
-      throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
+    let written = entryData.withUnsafeBytes { ptr in
+      write(fd, ptr.baseAddress, entryData.count)
     }
 
-    defer {
-      try? fileHandle.close()
+    guard written == entryData.count else {
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to write entry to \(filePath)")
     }
 
-    fileHandle.seekToEndOfFile()
-    fileHandle.write(entryData)
+    fsync(fd)
   }
 }

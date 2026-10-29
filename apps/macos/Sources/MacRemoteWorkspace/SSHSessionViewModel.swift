@@ -23,7 +23,32 @@ public final class SSHSessionViewModel: ObservableObject {
 
   public let host: HostRecord
   private var session: NativeSSHSession?
-  private var sessionID = UUID()
+
+  private final class SessionCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentSessionID: UUID = UUID()
+
+    func reset() -> UUID {
+      lock.lock()
+      defer { lock.unlock() }
+      currentSessionID = UUID()
+      return currentSessionID
+    }
+
+    func invalidate() {
+      lock.lock()
+      defer { lock.unlock() }
+      currentSessionID = UUID()
+    }
+
+    func isValid(_ id: UUID) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return currentSessionID == id
+    }
+  }
+
+  private let sessionCoordinator = SessionCoordinator()
 
   // Track active pending trust challenge and target connection parameters
   private var activeChallenge: SSHHostTrustChallenge?
@@ -91,8 +116,7 @@ public final class SSHSessionViewModel: ObservableObject {
     guard status == .idle || isTerminalState else { return }
 
     // Invalidate sessionID at START of connect before closing old session or any prerequisite validation.
-    let thisSessionID = UUID()
-    self.sessionID = thisSessionID
+    let thisSessionID = sessionCoordinator.reset()
     self.activeChallenge = nil
     self.pendingConnectionTarget = nil
 
@@ -128,12 +152,15 @@ public final class SSHSessionViewModel: ObservableObject {
     let trustService = NativeSSHHostTrustService(knownHostsFileURL: hostsURL)
     let targetHost = host.address
 
+    let coordinator = self.sessionCoordinator
     // Run out-of-band host trust evaluation in background
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard coordinator.isValid(thisSessionID) else { return }
+
       do {
         let trustStatus = try trustService.evaluateEndpoint(host: targetHost, port: port)
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.sessionID == thisSessionID else { return }
+          guard let self = self, coordinator.isValid(thisSessionID) else { return }
           switch trustStatus {
           case .trusted:
             // Host is strictly known and verified. Proceed directly with OpenSSH connection.
@@ -158,7 +185,7 @@ public final class SSHSessionViewModel: ObservableObject {
         }
       } catch {
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.sessionID == thisSessionID else { return }
+          guard let self = self, coordinator.isValid(thisSessionID) else { return }
           self.status = .failed("Host key verification failed: \(error.localizedDescription)")
         }
       }
@@ -177,17 +204,25 @@ public final class SSHSessionViewModel: ObservableObject {
       return
     }
 
-    let thisSessionID = self.sessionID
+    let thisSessionID = sessionCoordinator.reset()
     let trustService = NativeSSHHostTrustService(knownHostsFileURL: target.knownHostsURL)
+    let coordinator = self.sessionCoordinator
+    let targetHost = challenge.host
 
     self.status = .connecting
     self.activeChallenge = nil
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard coordinator.isValid(thisSessionID) else { return }
+
       do {
-        try trustService.approveChallenge(challenge, expectedHost: target.username == "" ? "" : challenge.host, expectedPort: target.port)
+        try trustService.approveChallenge(challenge, expectedHost: targetHost, expectedPort: target.port)
+        
+        guard coordinator.isValid(thisSessionID) else { return }
+
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.sessionID == thisSessionID else { return }
+          guard let self = self, coordinator.isValid(thisSessionID) else { return }
+
           self.launchSSHSession(
             username: target.username,
             port: target.port,
@@ -198,7 +233,7 @@ public final class SSHSessionViewModel: ObservableObject {
         }
       } catch {
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.sessionID == thisSessionID else { return }
+          guard let self = self, coordinator.isValid(thisSessionID) else { return }
           self.status = .failed("Failed to persist host trust: \(error.localizedDescription)")
         }
       }
@@ -207,7 +242,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
   /// User rejects the trust challenge or cancels. No authentication attempt is made.
   public func rejectTrustChallenge() {
-    self.sessionID = UUID() // Invalidate pending challenge
+    sessionCoordinator.invalidate()
     self.activeChallenge = nil
     self.pendingConnectionTarget = nil
     self.status = .disconnected(exitCode: nil)
@@ -258,7 +293,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
     newSession.onStateChange = { [weak self, weak newSession] state in
       DispatchQueue.main.async { [weak self] in
-        guard let self = self, self.sessionID == sessionID else { return }
+        guard let self = self, self.sessionCoordinator.isValid(sessionID) else { return }
         let currentState = newSession?.state ?? state
         switch currentState {
         case .idle:
@@ -277,12 +312,13 @@ public final class SSHSessionViewModel: ObservableObject {
       }
     }
 
+    let coordinator = self.sessionCoordinator
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       do {
         try newSession.start()
       } catch {
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.sessionID == sessionID else { return }
+          guard let self = self, coordinator.isValid(sessionID) else { return }
           self.status = .failed(error.localizedDescription)
         }
       }
@@ -291,7 +327,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
   /// Disconnect and terminate the underlying session process safely off main thread.
   public func disconnect() {
-    self.sessionID = UUID()
+    sessionCoordinator.invalidate()
     self.activeChallenge = nil
     self.pendingConnectionTarget = nil
     let currentSession = session
@@ -307,7 +343,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
   /// Synchronous bounded close for application termination ONLY (caller is NSApplication.willTerminateNotification).
   public func terminateSync() {
-    self.sessionID = UUID()
+    sessionCoordinator.invalidate()
     self.activeChallenge = nil
     self.pendingConnectionTarget = nil
     drainTimerHolder.invalidate()
@@ -329,14 +365,13 @@ public final class SSHSessionViewModel: ObservableObject {
   /// Send raw string to the PTY serially with error handling.
   public func send(_ text: String) {
     guard let session = session else { return }
-    let currentID = self.sessionID
     ioQueue.async { [weak self, weak session] in
       guard let session = session else { return }
       do {
         try session.write(string: text)
       } catch {
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.sessionID == currentID else { return }
+          guard let self = self, self.session === session else { return }
           self.appendOutput("\n[I/O error: \(error.localizedDescription)]\n")
         }
       }
@@ -349,14 +384,13 @@ public final class SSHSessionViewModel: ObservableObject {
     let ctrlCode = ascii & 0x1F
     let data = Data([ctrlCode])
     guard let session = session else { return }
-    let currentID = self.sessionID
     ioQueue.async { [weak self, weak session] in
       guard let session = session else { return }
       do {
         try session.write(data: data)
       } catch {
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.sessionID == currentID else { return }
+          guard let self = self, self.session === session else { return }
           self.appendOutput("\n[I/O error: \(error.localizedDescription)]\n")
         }
       }
@@ -366,14 +400,13 @@ public final class SSHSessionViewModel: ObservableObject {
   /// Resize remote terminal dimensions.
   public func resize(rows: UInt16, columns: UInt16) {
     guard let session = session else { return }
-    let currentID = self.sessionID
     ioQueue.async { [weak self, weak session] in
       guard let session = session else { return }
       do {
         try session.resize(rows: rows, columns: columns)
       } catch {
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.sessionID == currentID else { return }
+          guard let self = self, self.session === session else { return }
           self.appendOutput("\n[Resize error: \(error.localizedDescription)]\n")
         }
       }

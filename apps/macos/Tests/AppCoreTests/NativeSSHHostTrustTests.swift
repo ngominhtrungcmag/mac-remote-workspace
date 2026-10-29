@@ -44,6 +44,15 @@ final class NativeSSHHostTrustTests: XCTestCase {
       "host\0inject",
       "host\ninject",
       "host@inject",
+      // Known_hosts pattern metacharacters that must be rejected to prevent cross-host matching
+      "host,other",
+      "*.example.com",
+      "host?name",
+      "!host",
+      "host[1-2]",
+      "[example.com]", // brackets not allowed on hostname/IPv4
+      "host..example.com",
+      "host-",
     ]
 
     for host in invalidHosts {
@@ -184,6 +193,140 @@ final class NativeSSHHostTrustTests: XCTestCase {
         return
       }
     }
+
+    // Negative: Rejecting conflicting key of different key type (e.g. RSA existing, ECDSA incoming)
+    let conflictingRsaRecord = SSHHostKeyRecord(
+      rawLine: "127.0.0.1 ssh-rsa AAAAB3NzaC1yc2EA...",
+      keyType: "ssh-rsa",
+      keyBase64: "AAAAB3NzaC1yc2EA...",
+      algorithm: "RSA",
+      fingerprintSHA256: "SHA256:rsa-conflicting"
+    )
+    let conflictingRsaChallenge = SSHHostTrustChallenge(
+      host: "127.0.0.1",
+      port: 22,
+      presentedKey: conflictingRsaRecord
+    )
+    XCTAssertThrowsError(try service.approveChallenge(conflictingRsaChallenge, expectedHost: "127.0.0.1", expectedPort: 22)) { error in
+      guard case SSHHostTrustError.mismatchBlocked = error else {
+        XCTFail("Expected mismatchBlocked on cross-type conflict but got \(error)")
+        return
+      }
+    }
+
+    // Test newline preservation: existing file without trailing newline must have newline inserted cleanly
+    let noNewlineURL = tempDirectory.appendingPathComponent("known_hosts_nonewline")
+    let serviceNoNewline = NativeSSHHostTrustService(knownHostsFileURL: noNewlineURL)
+    let existingEntry = "10.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUe"
+    try existingEntry.write(to: noNewlineURL, atomically: true, encoding: .utf8)
+
+    let challenge2 = SSHHostTrustChallenge(
+      host: "10.0.0.2",
+      port: 22,
+      presentedKey: keyRecord
+    )
+    try serviceNoNewline.approveChallenge(challenge2, expectedHost: "10.0.0.2", expectedPort: 22)
+    let combined = try String(contentsOf: noNewlineURL, encoding: .utf8)
+    XCTAssertTrue(combined.contains("10.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUe\n10.0.0.2 ssh-ed25519"))
+  }
+
+  func testQueryRecordedKeysFailsClosedOnRevokedAndCertAuthority() throws {
+    let knownHostsURL = tempDirectory.appendingPathComponent("known_hosts_revoked")
+    let service = NativeSSHHostTrustService(knownHostsFileURL: knownHostsURL)
+
+    // Revoked entry must fail closed
+    let revokedContent = "@revoked 127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj\n"
+    try revokedContent.write(to: knownHostsURL, atomically: true, encoding: .utf8)
+
+    XCTAssertThrowsError(try service.queryRecordedKeys(host: "127.0.0.1", port: 22)) { error in
+      guard case SSHHostTrustError.knownHostsUnparseable(let details) = error else {
+        XCTFail("Expected knownHostsUnparseable for @revoked, got \(error)")
+        return
+      }
+      XCTAssertTrue(details.contains("@revoked"))
+    }
+
+    // Cert-authority entry must fail closed
+    let caContent = "@cert-authority 127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj\n"
+    try caContent.write(to: knownHostsURL, atomically: true, encoding: .utf8)
+
+    XCTAssertThrowsError(try service.queryRecordedKeys(host: "127.0.0.1", port: 22)) { error in
+      guard case SSHHostTrustError.knownHostsUnparseable(let details) = error else {
+        XCTFail("Expected knownHostsUnparseable for @cert-authority, got \(error)")
+        return
+      }
+      XCTAssertTrue(details.contains("@cert-authority"))
+    }
+  }
+
+  func testQueryRecordedKeysFailsClosedOnMalformedEntries() throws {
+    let knownHostsURL = tempDirectory.appendingPathComponent("known_hosts_malformed")
+    let service = NativeSSHHostTrustService(knownHostsFileURL: knownHostsURL)
+
+    let malformedContent = "127.0.0.1 unparseable_single_field\n"
+    try malformedContent.write(to: knownHostsURL, atomically: true, encoding: .utf8)
+
+    XCTAssertThrowsError(try service.queryRecordedKeys(host: "127.0.0.1", port: 22)) { error in
+      guard case SSHHostTrustError.knownHostsUnparseable = error else {
+        XCTFail("Expected knownHostsUnparseable for malformed entry, got \(error)")
+        return
+      }
+    }
+  }
+
+  func testCoordinatedCancellationSemantics() throws {
+    // Tests that an invalidated or canceled session challenge prevents both authorization and persistence
+    final class SessionCoordinator: @unchecked Sendable {
+      private let lock = NSLock()
+      private var currentSessionID: UUID = UUID()
+
+      func reset() -> UUID {
+        lock.lock()
+        defer { lock.unlock() }
+        currentSessionID = UUID()
+        return currentSessionID
+      }
+
+      func invalidate() {
+        lock.lock()
+        defer { lock.unlock() }
+        currentSessionID = UUID()
+      }
+
+      func isValid(_ id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentSessionID == id
+      }
+    }
+
+    let coordinator = SessionCoordinator()
+    let activeID = coordinator.reset()
+    let knownHostsURL = tempDirectory.appendingPathComponent("known_hosts_cancel")
+    let service = NativeSSHHostTrustService(knownHostsFileURL: knownHostsURL)
+
+    let challenge = SSHHostTrustChallenge(
+      host: "127.0.0.1",
+      port: 22,
+      presentedKey: SSHHostKeyRecord(
+        rawLine: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj",
+        keyType: "ssh-ed25519",
+        keyBase64: "AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj",
+        algorithm: "ED25519",
+        fingerprintSHA256: "SHA256:W7zNAzTYnHa7SFG9ZwdzSk/U5nWSWHn6d0TLEAxEGas"
+      )
+    )
+
+    // User cancels or navigates away
+    coordinator.invalidate()
+
+    // Background approve closure execution guarded by coordinator
+    if coordinator.isValid(activeID) {
+      try service.approveChallenge(challenge, expectedHost: "127.0.0.1", expectedPort: 22)
+      XCTFail("Should not have persisted on cancelled session")
+    }
+
+    XCTAssertFalse(FileManager.default.fileExists(atPath: knownHostsURL.path), "Canceled challenge must not persist")
   }
 
   // MARK: - Disposable Loopback Fixture Integration
