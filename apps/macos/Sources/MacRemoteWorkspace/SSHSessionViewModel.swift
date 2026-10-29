@@ -3,11 +3,14 @@ import Combine
 import Foundation
 import SwiftUI
 
-/// View model managing an interactive native SSH session lifecycle and terminal I/O.
+/// View model managing an interactive native SSH session lifecycle, host trust review, and terminal I/O.
 @MainActor
 public final class SSHSessionViewModel: ObservableObject {
   public enum SessionStatus: Equatable {
     case idle
+    case verifyingHost(host: String, port: Int)
+    case hostTrustRequired(challenge: SSHHostTrustChallenge)
+    case hostKeyMismatch(recordedKeys: [SSHHostKeyRecord], presentedKey: SSHHostKeyRecord)
     case connecting
     case running
     case disconnected(exitCode: Int32?)
@@ -21,6 +24,10 @@ public final class SSHSessionViewModel: ObservableObject {
   public let host: HostRecord
   private var session: NativeSSHSession?
   private var sessionID = UUID()
+
+  // Track active pending trust challenge and target connection parameters
+  private var activeChallenge: SSHHostTrustChallenge?
+  private var pendingConnectionTarget: (username: String, port: Int, knownHostsURL: URL, agentSocketURL: URL?)?
 
   private var outputBuffer = SSHOutputBuffer(capacity: 102400) // 100 KB bounded buffer
   private final class DrainTimerHolder: @unchecked Sendable {
@@ -72,7 +79,9 @@ public final class SSHSessionViewModel: ObservableObject {
     appendOutput(drained)
   }
 
-  /// Connect to the host using NativeSSHTransport with ssh-agent authentication.
+  // MARK: - Safe Connection Workflow (Host Trust First)
+
+  /// Initiates connection by verifying host trust out-of-band before SSH authentication starts.
   public func connect(
     username: String = NSUserName(),
     port: Int = 22,
@@ -82,12 +91,11 @@ public final class SSHSessionViewModel: ObservableObject {
     guard status == .idle || isTerminalState else { return }
 
     // Invalidate sessionID at START of connect before closing old session or any prerequisite validation.
-    // Stale state/error callbacks from previous session cannot overwrite failed/disconnected.
     let thisSessionID = UUID()
     self.sessionID = thisSessionID
+    self.activeChallenge = nil
+    self.pendingConnectionTarget = nil
 
-    // Replace with fresh isolated SSHOutputBuffer before new connection;
-    // closures from any old session retain their old isolated buffer.
     self.outputBuffer = SSHOutputBuffer(capacity: 102400)
     terminalOutput = ""
     inputBuffer = ""
@@ -100,16 +108,7 @@ public final class SSHSessionViewModel: ObservableObject {
       }
     }
 
-    let defaultKnownHosts = FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".ssh")
-      .appendingPathComponent("known_hosts")
-    let hostsURL = knownHostsURL ?? defaultKnownHosts
-
-    guard FileManager.default.fileExists(atPath: hostsURL.path) else {
-      status = .failed("Known hosts file not found at \(hostsURL.path). Strict host key verification requires an explicit known_hosts file.")
-      return
-    }
-
+    let hostsURL = knownHostsURL ?? NativeSSHHostTrustService.defaultKnownHostsURL
     let sockPath = agentSocketURL?.path ?? ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] ?? ""
     guard !sockPath.isEmpty, FileManager.default.fileExists(atPath: sockPath) else {
       status = .failed("No active SSH agent found (SSH_AUTH_SOCK is missing or invalid). Please start an agent or add your keys.")
@@ -117,12 +116,126 @@ public final class SSHSessionViewModel: ObservableObject {
     }
     let agentURL = URL(fileURLWithPath: sockPath)
 
+    self.pendingConnectionTarget = (
+      username: username,
+      port: port,
+      knownHostsURL: hostsURL,
+      agentSocketURL: agentURL
+    )
+
+    self.status = .verifyingHost(host: host.address, port: port)
+
+    let trustService = NativeSSHHostTrustService(knownHostsFileURL: hostsURL)
+    let targetHost = host.address
+
+    // Run out-of-band host trust evaluation in background
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      do {
+        let trustStatus = try trustService.evaluateEndpoint(host: targetHost, port: port)
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.sessionID == thisSessionID else { return }
+          switch trustStatus {
+          case .trusted:
+            // Host is strictly known and verified. Proceed directly with OpenSSH connection.
+            self.launchSSHSession(
+              username: username,
+              port: port,
+              knownHostsURL: hostsURL,
+              agentURL: agentURL,
+              sessionID: thisSessionID
+            )
+
+          case .unknown(let challenge):
+            // Unknown host key: require explicit out-of-band user approval.
+            self.activeChallenge = challenge
+            self.status = .hostTrustRequired(challenge: challenge)
+
+          case .mismatch(let recorded, let presented):
+            // Mismatch: hard block, no authentication attempt.
+            self.activeChallenge = nil
+            self.status = .hostKeyMismatch(recordedKeys: recorded, presentedKey: presented)
+          }
+        }
+      } catch {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.sessionID == thisSessionID else { return }
+          self.status = .failed("Host key verification failed: \(error.localizedDescription)")
+        }
+      }
+    }
+  }
+
+  // MARK: - Trust Decision Handling
+
+  /// User accepts and trusts the presented host key.
+  /// Persists into known_hosts and proceeds with connection under strict checking.
+  public func approveTrustChallenge() {
+    guard case .hostTrustRequired(let challenge) = status,
+          let active = self.activeChallenge,
+          active.id == challenge.id,
+          let target = self.pendingConnectionTarget else {
+      return
+    }
+
+    let thisSessionID = self.sessionID
+    let trustService = NativeSSHHostTrustService(knownHostsFileURL: target.knownHostsURL)
+
+    self.status = .connecting
+    self.activeChallenge = nil
+
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      do {
+        try trustService.approveChallenge(challenge, expectedHost: target.username == "" ? "" : challenge.host, expectedPort: target.port)
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.sessionID == thisSessionID else { return }
+          self.launchSSHSession(
+            username: target.username,
+            port: target.port,
+            knownHostsURL: target.knownHostsURL,
+            agentURL: target.agentSocketURL,
+            sessionID: thisSessionID
+          )
+        }
+      } catch {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.sessionID == thisSessionID else { return }
+          self.status = .failed("Failed to persist host trust: \(error.localizedDescription)")
+        }
+      }
+    }
+  }
+
+  /// User rejects the trust challenge or cancels. No authentication attempt is made.
+  public func rejectTrustChallenge() {
+    self.sessionID = UUID() // Invalidate pending challenge
+    self.activeChallenge = nil
+    self.pendingConnectionTarget = nil
+    self.status = .disconnected(exitCode: nil)
+  }
+
+  // MARK: - Internal Session Launch
+
+  private func launchSSHSession(
+    username: String,
+    port: Int,
+    knownHostsURL: URL,
+    agentURL: URL?,
+    sessionID: UUID
+  ) {
+    let authMethod: NativeSSHAuthentication
+    if let agentURL = agentURL {
+      authMethod = .agent(socketURL: agentURL)
+    } else {
+      status = .failed("SSH agent socket unavailable.")
+      return
+    }
+
     let config = NativeSSHConfiguration(
       host: host.address,
       port: port,
       username: username,
-      knownHostsFileURL: hostsURL,
-      authentication: .agent(socketURL: agentURL),
+      knownHostsFileURL: knownHostsURL,
+      authentication: authMethod,
       initialTerminalSize: NativeSSHTerminalSize(rows: 24, columns: 80),
       termEnvironment: "xterm-256color"
     )
@@ -145,8 +258,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
     newSession.onStateChange = { [weak self, weak newSession] state in
       DispatchQueue.main.async { [weak self] in
-        guard let self = self, self.sessionID == thisSessionID else { return }
-        // Verify current live state of the session object
+        guard let self = self, self.sessionID == sessionID else { return }
         let currentState = newSession?.state ?? state
         switch currentState {
         case .idle:
@@ -170,7 +282,7 @@ public final class SSHSessionViewModel: ObservableObject {
         try newSession.start()
       } catch {
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.sessionID == thisSessionID else { return }
+          guard let self = self, self.sessionID == sessionID else { return }
           self.status = .failed(error.localizedDescription)
         }
       }
@@ -180,6 +292,8 @@ public final class SSHSessionViewModel: ObservableObject {
   /// Disconnect and terminate the underlying session process safely off main thread.
   public func disconnect() {
     self.sessionID = UUID()
+    self.activeChallenge = nil
+    self.pendingConnectionTarget = nil
     let currentSession = session
     session = nil
     if let currentSession {
@@ -192,9 +306,10 @@ public final class SSHSessionViewModel: ObservableObject {
   }
 
   /// Synchronous bounded close for application termination ONLY (caller is NSApplication.willTerminateNotification).
-  /// Normal disconnect/deinit may remain asynchronous.
   public func terminateSync() {
     self.sessionID = UUID()
+    self.activeChallenge = nil
+    self.pendingConnectionTarget = nil
     drainTimerHolder.invalidate()
     let currentSession = session
     session = nil
