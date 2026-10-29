@@ -180,6 +180,24 @@ struct NativeInventoryView: View {
           TableColumn("Actions") { host in
             HStack(spacing: 8) {
               Button {
+                activeSheet = .connectSsh(host)
+              } label: {
+                Label("Connect SSH for \(host.displayName)", systemImage: "terminal")
+              }
+              .buttonStyle(.plain)
+              .labelStyle(.iconOnly)
+              .accessibilityLabel("Connect SSH for \(host.displayName)")
+
+              Button {
+                activeSheet = .launchRdp(host)
+              } label: {
+                Label("Launch RDP for \(host.displayName)", systemImage: "arrow.up.forward.app")
+              }
+              .buttonStyle(.plain)
+              .labelStyle(.iconOnly)
+              .accessibilityLabel("Launch RDP for \(host.displayName)")
+
+              Button {
                 activeSheet = .editHost(host)
               } label: {
                 Label("Edit \(host.displayName)", systemImage: "pencil")
@@ -335,6 +353,10 @@ struct NativeInventoryView: View {
   @ViewBuilder
   private func sheetContent(for sheet: InventorySheet) -> some View {
     switch sheet {
+    case .connectSsh(let host):
+      SSHSessionSheet(host: host)
+    case .launchRdp(let host):
+      RdpLaunchSheet(host: host)
     case .addHost(let workspaceID, let groupID):
       HostEditorSheet(
         host: nil,
@@ -454,12 +476,16 @@ private enum OrganizationSheetKind: Identifiable {
 }
 
 private enum InventorySheet: Identifiable {
+  case connectSsh(HostRecord)
+  case launchRdp(HostRecord)
   case addHost(workspaceID: String?, groupID: String?)
   case editHost(HostRecord)
   case organization(OrganizationSheetKind)
 
   var id: String {
     switch self {
+    case .connectSsh(let host): "connect-ssh-\(host.id)"
+    case .launchRdp(let host): "launch-rdp-\(host.id)"
     case .addHost: "add-host"
     case .editHost(let host): "edit-host-\(host.id)"
     case .organization(let kind): kind.id
