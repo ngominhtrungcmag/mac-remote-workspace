@@ -1,4 +1,7 @@
+import Darwin
 import Foundation
+
+public typealias SSHHostTrustPersistenceAuthorization = (() throws -> Void) throws -> Bool
 
 /// Represents a parsed SSH host key retrieved from an endpoint or known_hosts file.
 public struct SSHHostKeyRecord: Sendable, Equatable, Identifiable {
@@ -80,6 +83,7 @@ public enum SSHHostTrustError: Error, Equatable, LocalizedError {
   case parsingFailed(String)
   case knownHostsUnparseable(String)
   case knownHostsFileUnwritable(String)
+  case subprocessTimedOut(String)
   case staleChallenge
   case challengeMismatch(details: String)
   case mismatchBlocked(details: String)
@@ -100,6 +104,8 @@ public enum SSHHostTrustError: Error, Equatable, LocalizedError {
       return "known_hosts file contains unreadable or malformed entries: \(details)"
     case .knownHostsFileUnwritable(let path):
       return "Known hosts file is not writable: \(path)"
+    case .subprocessTimedOut(let executable):
+      return "Host-trust helper timed out: \(executable)"
     case .staleChallenge:
       return "Trust challenge has expired or does not match the active session."
     case .challengeMismatch(let details):
@@ -146,12 +152,32 @@ public final class NativeSSHHostTrustService: Sendable {
     }
   }
 
+  private final class TimeoutFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _didTimeout = false
+
+    var didTimeout: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return _didTimeout
+    }
+
+    func markTimedOut() {
+      lock.lock()
+      _didTimeout = true
+      lock.unlock()
+    }
+  }
+
   /// Executes a subprocess while asynchronously draining stdout and stderr to prevent pipe buffer deadlock.
   public static func runSubprocess(
     executableURL: URL,
     arguments: [String],
-    standardInput: Data? = nil
+    standardInput: Data? = nil,
+    timeoutSeconds: TimeInterval = 10,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
   ) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
+    guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
     let process = Process()
     process.executableURL = executableURL
     process.arguments = arguments
@@ -171,6 +197,24 @@ public final class NativeSSHHostTrustService: Sendable {
     }
 
     try process.run()
+
+    let timeout = TimeoutFlag()
+    let boundedTimeout = timeoutSeconds.isFinite ? min(60, max(0.1, timeoutSeconds)) : 10
+    let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(boundedTimeout * 1_000_000_000)
+    let monitor = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    monitor.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20))
+    monitor.setEventHandler {
+      guard process.isRunning else { return }
+      if isCancelled() {
+        process.terminate()
+        if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+      } else if DispatchTime.now().uptimeNanoseconds >= deadline {
+        timeout.markTimedOut()
+        process.terminate()
+        if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+      }
+    }
+    monitor.resume()
 
     let ioGroup = DispatchGroup()
     let stdoutCollector = PipeCollector()
@@ -198,7 +242,11 @@ public final class NativeSSHHostTrustService: Sendable {
     }
 
     process.waitUntilExit()
+    monitor.cancel()
     ioGroup.wait()
+
+    if isCancelled() { throw SSHHostTrustError.staleChallenge }
+    if timeout.didTimeout { throw SSHHostTrustError.subprocessTimedOut(executableURL.lastPathComponent) }
 
     return (process.terminationStatus, stdoutCollector.data, stderrCollector.data)
   }
@@ -295,12 +343,18 @@ public final class NativeSSHHostTrustService: Sendable {
   public func evaluateEndpoint(
     host: String,
     port: Int,
-    probeTimeoutSeconds: Int = 5
+    probeTimeoutSeconds: Int = 5,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
   ) throws -> SSHHostTrustStatus {
     try Self.validateEndpoint(host: host, port: port)
 
-    let recordedKeys = try queryRecordedKeys(host: host, port: port)
-    let presentedKey = try probePresentedKey(host: host, port: port, timeoutSeconds: probeTimeoutSeconds)
+    let recordedKeys = try queryRecordedKeys(host: host, port: port, isCancelled: isCancelled)
+    let presentedKey = try probePresentedKey(
+      host: host,
+      port: port,
+      timeoutSeconds: probeTimeoutSeconds,
+      isCancelled: isCancelled
+    )
 
     if recordedKeys.isEmpty {
       let challenge = SSHHostTrustChallenge(
@@ -326,7 +380,6 @@ public final class NativeSSHHostTrustService: Sendable {
 
   /// Validates the format of known_hosts file contents to fail closed on malformed entries.
   private func validateKnownHostsFileFormat() throws {
-    guard FileManager.default.fileExists(atPath: knownHostsFileURL.path) else { return }
     guard let contents = try? String(contentsOf: knownHostsFileURL, encoding: .utf8) else {
       throw SSHHostTrustError.knownHostsUnparseable("Unable to read \(knownHostsFileURL.path) as UTF-8")
     }
@@ -361,23 +414,124 @@ public final class NativeSSHHostTrustService: Sendable {
     }
   }
 
+  /// Opens the trust store through its verified parent directory, refusing path redirection.
+  private func openSecureKnownHostsFile(createIfMissing: Bool, writable: Bool = false) throws -> Int32? {
+    let parentDirectory = knownHostsFileURL.deletingLastPathComponent()
+    if createIfMissing {
+      do {
+        try FileManager.default.createDirectory(
+          at: parentDirectory,
+          withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700]
+        )
+      } catch {
+        throw SSHHostTrustError.knownHostsFileUnwritable(parentDirectory.path)
+      }
+    }
+
+    let directoryFD = open(parentDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    guard directoryFD >= 0 else {
+      if !createIfMissing && errno == ENOENT { return nil }
+      throw SSHHostTrustError.knownHostsFileUnwritable(parentDirectory.path)
+    }
+    defer { close(directoryFD) }
+
+    var directoryInfo = stat()
+    guard fstat(directoryFD, &directoryInfo) == 0,
+          (directoryInfo.st_mode & S_IFMT) == S_IFDIR,
+          directoryInfo.st_uid == geteuid() else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(parentDirectory.path)
+    }
+    let directoryPermissions = directoryInfo.st_mode & 0o7777
+    guard directoryPermissions & 0o022 == 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(parentDirectory.path)
+    }
+
+    let filename = knownHostsFileURL.lastPathComponent
+    guard !filename.isEmpty, filename != ".", filename != ".." else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
+    }
+
+    if createIfMissing, directoryPermissions != 0o700, fchmod(directoryFD, 0o700) != 0 {
+      throw SSHHostTrustError.knownHostsFileUnwritable(parentDirectory.path)
+    }
+
+    let fileFlags = O_RDONLY | O_NOFOLLOW | (createIfMissing ? O_CREAT : 0)
+    var fileFD = openat(directoryFD, filename, fileFlags, 0o600)
+    guard fileFD >= 0 else {
+      if !createIfMissing && errno == ENOENT { return nil }
+      throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
+    }
+    var closeFileFD = true
+    defer {
+      if closeFileFD { close(fileFD) }
+    }
+
+    var fileInfo = stat()
+    guard fstat(fileFD, &fileInfo) == 0,
+          (fileInfo.st_mode & S_IFMT) == S_IFREG,
+          fileInfo.st_uid == geteuid() else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
+    }
+    let filePermissions = fileInfo.st_mode & 0o7777
+    guard filePermissions & 0o022 == 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
+    }
+
+    if !createIfMissing, directoryPermissions != 0o700, fchmod(directoryFD, 0o700) != 0 {
+      throw SSHHostTrustError.knownHostsFileUnwritable(parentDirectory.path)
+    }
+    if filePermissions != 0o600, fchmod(fileFD, 0o600) != 0 {
+      throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
+    }
+
+    if writable {
+      let writeFD = openat(directoryFD, filename, O_RDWR | O_APPEND | O_NOFOLLOW)
+      guard writeFD >= 0 else {
+        throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
+      }
+      var writeInfo = stat()
+      guard fstat(writeFD, &writeInfo) == 0,
+            writeInfo.st_dev == fileInfo.st_dev,
+            writeInfo.st_ino == fileInfo.st_ino else {
+        close(writeFD)
+        throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
+      }
+      close(fileFD)
+      fileFD = writeFD
+    }
+
+    closeFileFD = false
+    return fileFD
+  }
+
   /// Query known_hosts using `/usr/bin/ssh-keygen -F <pattern> -f <file>`.
   /// Preserves OpenSSH semantics:
   /// - Fails closed on ssh-keygen error (exit code != 0 or 1).
   /// - Fails closed on any unparseable line or markers like `@revoked` / `@cert-authority`.
-  public func queryRecordedKeys(host: String, port: Int) throws -> [SSHHostKeyRecord] {
+  public func queryRecordedKeys(
+    host: String,
+    port: Int,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws -> [SSHHostKeyRecord] {
     try Self.validateEndpoint(host: host, port: port)
     let pattern = Self.formatHostPattern(host: host, port: port)
-    guard FileManager.default.fileExists(atPath: knownHostsFileURL.path) else {
-      return []
+    let knownHostsFD: Int32
+    do {
+      guard let descriptor = try openSecureKnownHostsFile(createIfMissing: false) else { return [] }
+      knownHostsFD = descriptor
+    } catch {
+      throw SSHHostTrustError.knownHostsUnparseable(error.localizedDescription)
     }
+    defer { close(knownHostsFD) }
 
     // Validate the known_hosts file format; never treat unreadable/malformed known_hosts as unknown.
     try validateKnownHostsFileFormat()
 
     let result = try Self.runSubprocess(
       executableURL: URL(fileURLWithPath: "/usr/bin/ssh-keygen"),
-      arguments: ["-F", pattern, "-f", knownHostsFileURL.path]
+      arguments: ["-F", pattern, "-f", knownHostsFileURL.path],
+      isCancelled: isCancelled
     )
 
     // ssh-keygen -F returns:
@@ -413,7 +567,7 @@ public final class NativeSSHHostTrustService: Sendable {
       }
 
       do {
-        let record = try parseHostKeyLine(trimmed)
+        let record = try parseHostKeyLine(trimmed, isCancelled: isCancelled)
         records.append(record)
       } catch {
         throw SSHHostTrustError.knownHostsUnparseable("Malformed known_hosts entry for \(pattern): \(error.localizedDescription)")
@@ -429,9 +583,11 @@ public final class NativeSSHHostTrustService: Sendable {
   public func probePresentedKey(
     host: String,
     port: Int,
-    timeoutSeconds: Int = 5
+    timeoutSeconds: Int = 5,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
   ) throws -> SSHHostKeyRecord {
     try Self.validateEndpoint(host: host, port: port)
+    let boundedTimeout = min(30, max(1, timeoutSeconds))
 
     let result: (exitCode: Int32, stdout: Data, stderr: Data)
     do {
@@ -439,12 +595,15 @@ public final class NativeSSHHostTrustService: Sendable {
         executableURL: URL(fileURLWithPath: "/usr/bin/ssh-keyscan"),
         arguments: [
           "-t", "ed25519,ecdsa,rsa",
-          "-T", String(max(1, timeoutSeconds)),
+          "-T", String(boundedTimeout),
           "-p", String(port),
           host
-        ]
+        ],
+        timeoutSeconds: TimeInterval(boundedTimeout + 5),
+        isCancelled: isCancelled
       )
     } catch {
+      if case SSHHostTrustError.staleChallenge = error { throw error }
       throw SSHHostTrustError.probeFailed(error.localizedDescription)
     }
 
@@ -474,14 +633,17 @@ public final class NativeSSHHostTrustService: Sendable {
       ?? candidateLines.first { $0.contains("ecdsa-") }
       ?? candidateLines[0]
 
-    return try parseHostKeyLine(preferredLine)
+    return try parseHostKeyLine(preferredLine, isCancelled: isCancelled)
   }
 
   // MARK: - Key Inspection & Fingerprinting
 
   /// Parses a known_hosts line or ssh-keyscan line and extracts its fingerprint and visual art
   /// using `/usr/bin/ssh-keygen -l -v -f -`.
-  public func parseHostKeyLine(_ line: String) throws -> SSHHostKeyRecord {
+  public func parseHostKeyLine(
+    _ line: String,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws -> SSHHostKeyRecord {
     let parts = line.split(whereSeparator: { $0.isWhitespace })
     guard parts.count >= 3 else {
       throw SSHHostTrustError.parsingFailed("Malformed host key line: expected at least 3 fields.")
@@ -502,9 +664,12 @@ public final class NativeSSHHostTrustService: Sendable {
       result = try Self.runSubprocess(
         executableURL: URL(fileURLWithPath: "/usr/bin/ssh-keygen"),
         arguments: ["-l", "-v", "-E", "sha256", "-f", "-"],
-        standardInput: inputData
+        standardInput: inputData,
+        isCancelled: isCancelled
       )
     } catch {
+      if case SSHHostTrustError.staleChallenge = error { throw error }
+      if case SSHHostTrustError.subprocessTimedOut = error { throw error }
       throw SSHHostTrustError.parsingFailed("Failed to spawn ssh-keygen: \(error.localizedDescription)")
     }
 
@@ -561,7 +726,9 @@ public final class NativeSSHHostTrustService: Sendable {
   public func approveChallenge(
     _ challenge: SSHHostTrustChallenge,
     expectedHost: String,
-    expectedPort: Int
+    expectedPort: Int,
+    isCancelled: @escaping @Sendable () -> Bool = { false },
+    authorizePersistence: SSHHostTrustPersistenceAuthorization? = nil
   ) throws {
     guard challenge.host == expectedHost, challenge.port == expectedPort else {
       throw SSHHostTrustError.challengeMismatch(
@@ -570,19 +737,11 @@ public final class NativeSSHHostTrustService: Sendable {
     }
 
     try Self.validateEndpoint(host: expectedHost, port: expectedPort)
+    guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
 
-    // Ensure directory exists with 0700 permissions
-    let parentDir = knownHostsFileURL.deletingLastPathComponent()
-    if !FileManager.default.fileExists(atPath: parentDir.path) {
-      try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: [
-        .posixPermissions: 0o700
-      ])
-    }
-
-    // Open or create file for coordinated read/write with exclusive lock
+    // Open or create the owned, private trust file without following a final symlink.
     let filePath = knownHostsFileURL.path
-    let fd = open(filePath, O_RDWR | O_CREAT, 0o600)
-    guard fd >= 0 else {
+    guard let fd = try openSecureKnownHostsFile(createIfMissing: true, writable: true) else {
       throw SSHHostTrustError.knownHostsFileUnwritable(filePath)
     }
 
@@ -597,7 +756,7 @@ public final class NativeSSHHostTrustService: Sendable {
     }
 
     // Safety check under lock: ensure no conflicting entry exists in known_hosts
-    let currentRecorded = try queryRecordedKeys(host: expectedHost, port: expectedPort)
+    let currentRecorded = try queryRecordedKeys(host: expectedHost, port: expectedPort, isCancelled: isCancelled)
     for recorded in currentRecorded {
       // If any existing key doesn't match the approved challenge key, fail closed
       if recorded.keyType != challenge.presentedKey.keyType || recorded.keyBase64 != challenge.presentedKey.keyBase64 {
@@ -614,15 +773,22 @@ public final class NativeSSHHostTrustService: Sendable {
 
     // Check existing content size and ensure trailing newline
     let currentLength = lseek(fd, 0, SEEK_END)
+    guard currentLength >= 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to inspect \(filePath)")
+    }
     var prefixNewline = ""
     if currentLength > 0 {
       var lastByte: UInt8 = 0
-      lseek(fd, currentLength - 1, SEEK_SET)
+      guard lseek(fd, currentLength - 1, SEEK_SET) >= 0 else {
+        throw SSHHostTrustError.knownHostsFileUnwritable("Failed to inspect \(filePath)")
+      }
       let bytesRead = read(fd, &lastByte, 1)
-      if bytesRead == 1 && lastByte != 0x0A { // not '\n'
+      guard bytesRead == 1 else {
+        throw SSHHostTrustError.knownHostsFileUnwritable("Failed to inspect \(filePath)")
+      }
+      if lastByte != 0x0A { // not '\n'
         prefixNewline = "\n"
       }
-      lseek(fd, 0, SEEK_END)
     }
 
     let pattern = Self.formatHostPattern(host: expectedHost, port: expectedPort)
@@ -632,14 +798,45 @@ public final class NativeSSHHostTrustService: Sendable {
       throw SSHHostTrustError.parsingFailed("Failed to encode known_hosts entry as UTF-8.")
     }
 
-    let written = entryData.withUnsafeBytes { ptr in
-      write(fd, ptr.baseAddress, entryData.count)
+    let persist = {
+      var offset = 0
+      do {
+        try entryData.withUnsafeBytes { ptr in
+          guard let baseAddress = ptr.baseAddress else {
+            throw SSHHostTrustError.parsingFailed("Known_hosts entry is empty.")
+          }
+          while offset < ptr.count {
+            let written = write(fd, baseAddress.advanced(by: offset), ptr.count - offset)
+            if written > 0 {
+              offset += written
+            } else if written < 0 && errno == EINTR {
+              continue
+            } else {
+              throw SSHHostTrustError.knownHostsFileUnwritable("Failed to write entry to \(filePath)")
+            }
+          }
+        }
+        guard fsync(fd) == 0 else {
+          throw SSHHostTrustError.knownHostsFileUnwritable("Failed to sync entry to \(filePath)")
+        }
+      } catch {
+        if offset > 0 {
+          guard ftruncate(fd, currentLength) == 0 else {
+            throw SSHHostTrustError.knownHostsFileUnwritable("Failed to restore \(filePath) after a partial write")
+          }
+          _ = fsync(fd)
+        }
+        throw error
+      }
     }
 
-    guard written == entryData.count else {
-      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to write entry to \(filePath)")
+    if let authorizePersistence {
+      guard try authorizePersistence(persist) else {
+        throw SSHHostTrustError.staleChallenge
+      }
+    } else {
+      guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
+      try persist()
     }
-
-    fsync(fd)
   }
 }

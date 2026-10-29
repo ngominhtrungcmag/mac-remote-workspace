@@ -24,31 +24,7 @@ public final class SSHSessionViewModel: ObservableObject {
   public let host: HostRecord
   private var session: NativeSSHSession?
 
-  private final class SessionCoordinator: @unchecked Sendable {
-    private let lock = NSLock()
-    private var currentSessionID: UUID = UUID()
-
-    func reset() -> UUID {
-      lock.lock()
-      defer { lock.unlock() }
-      currentSessionID = UUID()
-      return currentSessionID
-    }
-
-    func invalidate() {
-      lock.lock()
-      defer { lock.unlock() }
-      currentSessionID = UUID()
-    }
-
-    func isValid(_ id: UUID) -> Bool {
-      lock.lock()
-      defer { lock.unlock() }
-      return currentSessionID == id
-    }
-  }
-
-  private let sessionCoordinator = SessionCoordinator()
+  private let sessionCoordinator = NativeSSHSessionCoordinator()
 
   // Track active pending trust challenge and target connection parameters
   private var activeChallenge: SSHHostTrustChallenge?
@@ -153,12 +129,13 @@ public final class SSHSessionViewModel: ObservableObject {
     let targetHost = host.address
 
     let coordinator = self.sessionCoordinator
+    let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(thisSessionID) }
     // Run out-of-band host trust evaluation in background
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard coordinator.isValid(thisSessionID) else { return }
 
       do {
-        let trustStatus = try trustService.evaluateEndpoint(host: targetHost, port: port)
+        let trustStatus = try trustService.evaluateEndpoint(host: targetHost, port: port, isCancelled: isCancelled)
         DispatchQueue.main.async { [weak self] in
           guard let self = self, coordinator.isValid(thisSessionID) else { return }
           switch trustStatus {
@@ -204,10 +181,18 @@ public final class SSHSessionViewModel: ObservableObject {
       return
     }
 
+    guard challenge.host == host.address, challenge.port == target.port else {
+      self.activeChallenge = nil
+      self.pendingConnectionTarget = nil
+      self.status = .failed("Host trust challenge no longer matches the active connection.")
+      return
+    }
+
     let thisSessionID = sessionCoordinator.reset()
     let trustService = NativeSSHHostTrustService(knownHostsFileURL: target.knownHostsURL)
     let coordinator = self.sessionCoordinator
-    let targetHost = challenge.host
+    let targetHost = host.address
+    let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(thisSessionID) }
 
     self.status = .connecting
     self.activeChallenge = nil
@@ -216,8 +201,16 @@ public final class SSHSessionViewModel: ObservableObject {
       guard coordinator.isValid(thisSessionID) else { return }
 
       do {
-        try trustService.approveChallenge(challenge, expectedHost: targetHost, expectedPort: target.port)
-        
+        try trustService.approveChallenge(
+          challenge,
+          expectedHost: targetHost,
+          expectedPort: target.port,
+          isCancelled: isCancelled,
+          authorizePersistence: { persist in
+            try coordinator.performIfValid(thisSessionID, operation: persist)
+          }
+        )
+
         guard coordinator.isValid(thisSessionID) else { return }
 
         DispatchQueue.main.async { [weak self] in

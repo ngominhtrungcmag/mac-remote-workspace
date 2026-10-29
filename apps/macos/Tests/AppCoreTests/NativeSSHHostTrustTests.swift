@@ -169,6 +169,8 @@ final class NativeSSHHostTrustTests: XCTestCase {
     // Verify written file
     let saved = try String(contentsOf: knownHostsURL, encoding: .utf8)
     XCTAssertTrue(saved.contains("127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj"))
+    XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: knownHostsURL.path)[.posixPermissions] as? Int, 0o600)
+    XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: tempDirectory.path)[.posixPermissions] as? Int, 0o700)
 
     // Negative: Mismatched target parameters must be rejected
     XCTAssertThrowsError(try service.approveChallenge(challenge, expectedHost: "10.0.0.1", expectedPort: 22))
@@ -274,34 +276,149 @@ final class NativeSSHHostTrustTests: XCTestCase {
     }
   }
 
-  func testCoordinatedCancellationSemantics() throws {
-    // Tests that an invalidated or canceled session challenge prevents both authorization and persistence
-    final class SessionCoordinator: @unchecked Sendable {
-      private let lock = NSLock()
-      private var currentSessionID: UUID = UUID()
+  func testQuerySecuresOwnedKnownHostsPermissions() throws {
+    let directory = tempDirectory.appendingPathComponent("shared_permissions", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+    let knownHostsURL = directory.appendingPathComponent("known_hosts")
+    try "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj\n"
+      .write(to: knownHostsURL, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: knownHostsURL.path)
 
-      func reset() -> UUID {
-        lock.lock()
-        defer { lock.unlock() }
-        currentSessionID = UUID()
-        return currentSessionID
-      }
+    let keys = try NativeSSHHostTrustService(knownHostsFileURL: knownHostsURL).queryRecordedKeys(host: "127.0.0.1", port: 22)
 
-      func invalidate() {
-        lock.lock()
-        defer { lock.unlock() }
-        currentSessionID = UUID()
-      }
+    XCTAssertEqual(keys.count, 1)
+    XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int, 0o700)
+    XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: knownHostsURL.path)[.posixPermissions] as? Int, 0o600)
+  }
 
-      func isValid(_ id: UUID) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return currentSessionID == id
+  func testQueryFailsClosedOnWritableDirectoryAndSymlinkedKnownHosts() throws {
+    let writableDirectory = tempDirectory.appendingPathComponent("writable", isDirectory: true)
+    try FileManager.default.createDirectory(at: writableDirectory, withIntermediateDirectories: true)
+    let writableKnownHosts = writableDirectory.appendingPathComponent("known_hosts")
+    try "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj\n"
+      .write(to: writableKnownHosts, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: writableDirectory.path)
+
+    XCTAssertThrowsError(try NativeSSHHostTrustService(knownHostsFileURL: writableKnownHosts).queryRecordedKeys(host: "127.0.0.1", port: 22)) { error in
+      guard case SSHHostTrustError.knownHostsUnparseable = error else {
+        XCTFail("Expected writable trust directory to fail closed, got \(error)")
+        return
       }
     }
 
-    let coordinator = SessionCoordinator()
+    let writableFileDirectory = tempDirectory.appendingPathComponent("writable_file", isDirectory: true)
+    try FileManager.default.createDirectory(at: writableFileDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let writableFile = writableFileDirectory.appendingPathComponent("known_hosts")
+    try "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj\n"
+      .write(to: writableFile, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: writableFile.path)
+    XCTAssertThrowsError(try NativeSSHHostTrustService(knownHostsFileURL: writableFile).queryRecordedKeys(host: "127.0.0.1", port: 22)) { error in
+      guard case SSHHostTrustError.knownHostsUnparseable = error else {
+        XCTFail("Expected group/world-writable trust file to fail closed, got \(error)")
+        return
+      }
+    }
+
+    let target = tempDirectory.appendingPathComponent("trusted_target")
+    let symlink = tempDirectory.appendingPathComponent("known_hosts_symlink")
+    try "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj\n"
+      .write(to: target, atomically: true, encoding: .utf8)
+    try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: target)
+
+    XCTAssertThrowsError(try NativeSSHHostTrustService(knownHostsFileURL: symlink).queryRecordedKeys(host: "127.0.0.1", port: 22)) { error in
+      guard case SSHHostTrustError.knownHostsUnparseable = error else {
+        XCTFail("Expected symlinked trust file to fail closed, got \(error)")
+        return
+      }
+    }
+
+    let parentTarget = tempDirectory.appendingPathComponent("actual_parent", isDirectory: true)
+    let parentSymlink = tempDirectory.appendingPathComponent("parent_symlink", isDirectory: true)
+    try FileManager.default.createDirectory(at: parentTarget, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBw4ONu6jpEcSxnYb0tUI3tpRYIW8gGvrYcg1Ps1dyUj\n"
+      .write(to: parentTarget.appendingPathComponent("known_hosts"), atomically: true, encoding: .utf8)
+    try FileManager.default.createSymbolicLink(at: parentSymlink, withDestinationURL: parentTarget)
+
+    XCTAssertThrowsError(
+      try NativeSSHHostTrustService(knownHostsFileURL: parentSymlink.appendingPathComponent("known_hosts"))
+        .queryRecordedKeys(host: "127.0.0.1", port: 22)
+    ) { error in
+      guard case SSHHostTrustError.knownHostsUnparseable = error else {
+        XCTFail("Expected symlinked trust directory to fail closed, got \(error)")
+        return
+      }
+    }
+  }
+
+  func testSessionCoordinatorRejectsInvalidatedPersistence() {
+    let coordinator = NativeSSHSessionCoordinator()
     let activeID = coordinator.reset()
+    coordinator.invalidate()
+
+    var persisted = false
+    let authorized = coordinator.performIfValid(activeID) {
+      persisted = true
+    }
+
+    XCTAssertFalse(authorized)
+    XCTAssertFalse(persisted, "An invalidated session must not persist trust")
+  }
+
+  func testHostTrustSubprocessesHonorCancellationAndDeadline() throws {
+    final class CancellationFlag: @unchecked Sendable {
+      private let lock = NSLock()
+      private var value = false
+
+      func cancel() {
+        lock.lock()
+        value = true
+        lock.unlock()
+      }
+
+      var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+      }
+    }
+
+    let executable = URL(fileURLWithPath: "/bin/sleep")
+    let timeoutStart = Date()
+    XCTAssertThrowsError(
+      try NativeSSHHostTrustService.runSubprocess(
+        executableURL: executable,
+        arguments: ["5"],
+        timeoutSeconds: 0.1
+      )
+    ) { error in
+      guard case SSHHostTrustError.subprocessTimedOut = error else {
+        XCTFail("Expected helper timeout, got \(error)")
+        return
+      }
+    }
+    XCTAssertLessThan(Date().timeIntervalSince(timeoutStart), 2)
+
+    let cancellation = CancellationFlag()
+    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) {
+      cancellation.cancel()
+    }
+    let cancelStart = Date()
+    XCTAssertThrowsError(
+      try NativeSSHHostTrustService.runSubprocess(
+        executableURL: executable,
+        arguments: ["5"],
+        timeoutSeconds: 5,
+        isCancelled: { cancellation.isCancelled }
+      )
+    ) { error in
+      XCTAssertEqual(error as? SSHHostTrustError, .staleChallenge)
+    }
+    XCTAssertLessThan(Date().timeIntervalSince(cancelStart), 2)
+  }
+
+  func testApproveChallengeDoesNotPersistAfterAuthorizationIsCancelled() throws {
+    let coordinator = NativeSSHSessionCoordinator()
+    let sessionID = coordinator.reset()
     let knownHostsURL = tempDirectory.appendingPathComponent("known_hosts_cancel")
     let service = NativeSSHHostTrustService(knownHostsFileURL: knownHostsURL)
 
@@ -317,16 +434,29 @@ final class NativeSSHHostTrustTests: XCTestCase {
       )
     )
 
-    // User cancels or navigates away
-    coordinator.invalidate()
-
-    // Background approve closure execution guarded by coordinator
-    if coordinator.isValid(activeID) {
-      try service.approveChallenge(challenge, expectedHost: "127.0.0.1", expectedPort: 22)
-      XCTFail("Should not have persisted on cancelled session")
+    XCTAssertThrowsError(
+      try service.approveChallenge(
+        challenge,
+        expectedHost: "127.0.0.1",
+        expectedPort: 22,
+        authorizePersistence: { persist in
+          coordinator.invalidate()
+          return try coordinator.performIfValid(sessionID, operation: persist)
+        }
+      )
+    ) { error in
+      XCTAssertEqual(error as? SSHHostTrustError, .staleChallenge)
     }
-
-    XCTAssertFalse(FileManager.default.fileExists(atPath: knownHostsURL.path), "Canceled challenge must not persist")
+    XCTAssertEqual(try String(contentsOf: knownHostsURL, encoding: .utf8), "", "Canceled challenge must not persist a key")
+    let activeID = coordinator.reset()
+    try service.approveChallenge(
+      challenge, expectedHost: "127.0.0.1", expectedPort: 22,
+      isCancelled: { !coordinator.isValid(activeID) },
+      authorizePersistence: { persist in
+        try coordinator.performIfValid(activeID, operation: persist)
+      }
+    )
+    XCTAssertTrue(try String(contentsOf: knownHostsURL, encoding: .utf8).contains(challenge.presentedKey.keyBase64))
   }
 
   // MARK: - Disposable Loopback Fixture Integration
