@@ -10,7 +10,7 @@
 |---|---|
 | macOS arm64 current supported | Main dev + signed DMG smoke |
 | macOS x86_64 supported | Intel compatibility, package smoke |
-| macOS oldest supported version | Keychain, Tauri WebView, binary compatibility |
+| macOS oldest supported version (macOS 14+) | SwiftUI, Keychain, system OpenSSH, binary compatibility |
 | Ubuntu OpenSSH test container | SSH auth/key/PTY & SFTP lifecycle |
 | Host with modified SSH host key | MITM/mismatch rejection |
 | Network proxy simulator | DNS fail, TCP drop, RTT/jitter/loss |
@@ -27,7 +27,7 @@ Version targets are candidates, not verified compatibility claims. Maintain pinn
 - `Transfer`: cancel at each state, rename fallback, collision and unexpected file size.
 - `CredentialRefs`: deleting shared creds, orphan detection, DB-rebind logic.
 - `ExportSanitizer`: ensures metadata-only whitelist; fuzz secret-like fields; roundtrip version.
-- `EventBridge`: sequencing, listener unregister, bounded buffering, oversize output.
+- `NativeSSHSessionCoordinator` and `SSHOutputBuffer`: stale session cancellation, bounded output, and observer cleanup.
 
 ## 4. Integration tests — acceptance table
 
@@ -82,19 +82,19 @@ No claim of meeting a budget before results are recorded. Reference hardware and
 
 ## 7. Security/fuzz testing
 
-- Fuzz hostname, config JSON, IPC payload, terminal escape sequences, remote filename, import manifest.
+- Fuzz hostname, typed Swift inputs, terminal escape sequences, remote filename, import manifest.
 - Simulated compromised host with key rotation; verify block and audit.
-- OS Keychain denied/locked, corrupted DB, missing native OpenSSL dependency.
+- OS Keychain denied/locked, corrupted DB, missing or incompatible system OpenSSH executable.
 - Secret search in DB/log/export/argv/crash; use sentinel canary credentials, never real passwords.
 - Verify update package signature and negative tampered package test.
 
 ## 8. CI pipeline test gates
 
-PR: format, TS lint/typecheck, Rust fmt/clippy, unit, integration where available, license scan, lockfile verification, build artifact.
+PR: Swift package build and tests, macOS app build, migration and local OpenSSH integration where available, dependency/license scan, resolved-package verification, build artifact.
 
-Nightly: macOS app E2E, SSH/SFTP matrix, soak lite, dependency advisory scan.
+Nightly: macOS app UI smoke, SSH/SFTP matrix, soak lite, dependency advisory scan.
 
-Release candidate: full e2e, notarization, clean-machine smoke, performance report, threat model review, release notes and SBOM.
+Release candidate: full native UI/protocol coverage, notarization, clean-machine smoke, performance report, threat model review, release notes and SBOM.
 
 ## 9. Definition of Done / pass criteria
 

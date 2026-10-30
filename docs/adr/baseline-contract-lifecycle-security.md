@@ -1,5 +1,7 @@
 # ADR: Reconstructed contract, lifecycle, and safety rules
 
+> **Historical prototype contract.** The Rust/Tauri IPC and command details below are not active interfaces. Preserve product security intent where compatible; current implementation uses the Native Swift in-process contracts in D08 and ADR-010.
+
 Status: Accepted for this reconstructed baseline  
 Date: 2026-10-27
 

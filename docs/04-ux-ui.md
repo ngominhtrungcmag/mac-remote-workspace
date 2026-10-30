@@ -1,5 +1,7 @@
 # D04 — UX/UI Design System & Wireframes
 
+> **Active implementation target:** Native SwiftUI/AppKit in `apps/macos/` (ADR-010); no WebView. The shell and wireframes below are design guidance reconciled to the native app: a system sidebar with Workspace (All Hosts, Transfers), Workspaces with nested Groups, and Security destinations, a host detail inspector, and the standard macOS Settings scene (`⌘,`). Tabs, command palette, SFTP dual-pane, and terminal UIs are planned requirements, not implemented native behavior; see `apps/macos/README.md` for the shipped baseline.
+
 ## 1. UX principles
 
 1. **Context always visible:** breadcrumb nhóm/host/environment, PROD caution trên mọi terminal/SFTP tab.
@@ -100,7 +102,7 @@ Typography: system sans (SF Pro hệ thống, fallback), terminal monospace hệ
 
 - Minimum usable window target `1100×700` for dual-pane; below that SFTP panes switch to stacked view; sidebar collapsible.
 - Narrow sizes require no horizontal clipping on dialogs, keyboard shortcuts accessible.
-- Tauri multi-window: MVP one main window, dialogs as controlled UI overlays. Embedded RDP (P2) requires separate native surface/window lifecycle.
+- Native macOS windows: MVP uses one main window and native sheets/dialogs. Embedded RDP (P2) requires a separate AppKit surface/window lifecycle.
 
 ## 8. Accessibility checklist
 

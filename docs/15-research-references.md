@@ -1,5 +1,7 @@
 # D15 — Research and Technical References
 
+> This catalog preserves sources researched for the earlier Tauri/Rust prototype. Tauri, Rust, `ssh2`, and xterm.js links are historical implementation research, not active dependency guidance. Use ADR-010 and the Native Swift documents for current implementation. The Apple Keychain/notarization and FreeRDP references remain background sources only; no current app behavior is implied.
+
 > Sources consulted as of 26/10/2026. Official documentation links should be rechecked before implementation because software versions and API signatures change.
 
 ## Official project/documentation sources
@@ -21,7 +23,7 @@
 
 **Verified from official references:** Tauri capability model exists; Apple Keychain/Notarization are supported services; `ssh2` crate uses libssh2; FreeRDP is a RDP engine released under Apache; Termix already provides broad remote access features.
 
-**Not validated by executable spike:** choice of Rust SSH crate under signing/hardened runtime; safe external RDP launcher compatibility with specific macOS RDP applications; FreeRDP embedding in Tauri; measured macOS memory/performance; macOS minimum supported version; cross-platform roadmap feasibility. These must remain feasibility gates (D13).
+**Not validated by native executable spike:** SFTP transport selection and behavior; Keychain credential UX and denial behavior in the Swift app; safe external RDP launcher compatibility with supported macOS clients; FreeRDP embedding in AppKit; measured macOS memory/performance; supported-OS/hardware matrix. These remain feasibility/release gates (D13).
 
 ## Product research disclaimer
 

@@ -1,5 +1,7 @@
 # ADR-SP-01: SSH/SFTP transport feasibility
 
+> **Historical Rust transport spike.** The Rust `ssh2`/libssh2 decision and evidence apply only to the prototype harness. ADR-010 selects a Native Swift app target; validate native SSH/SFTP behavior independently before implementation or release claims.
+
 **Status:** Proposed for the first adapter, conditional on packaging review  
 **Date:** 2026-10-27  
 **Requirements:** SP-01, FR-005–010, SEC-T03/T05, TC-004–010, NFR-004/005/011  

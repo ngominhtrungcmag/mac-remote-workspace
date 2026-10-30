@@ -11,8 +11,8 @@
 
 ```mermaid
 flowchart LR
- A[Pull Request] --> B[TS typecheck/lint/tests]
- A --> C[Rust fmt/clippy/unit tests]
+ A[Pull Request] --> B[Swift package build and tests]
+ A --> C[Native macOS app build]
  B --> D[Integration SSH/SFTP]
  C --> D
  D --> E[Build unsigned preview]
@@ -23,20 +23,17 @@ flowchart LR
  I --> J[SBOM + SHA256 + Release]
 ```
 
-### Example local commands — illustrative, validate against scaffold
+### Local native commands
 
 ```bash
-pnpm install --frozen-lockfile
-pnpm lint
-pnpm typecheck
-pnpm test
-cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
-scripts/with-fixed-openssl.sh cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
-scripts/with-fixed-openssl.sh cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
-pnpm build:desktop
+cd apps/macos
+swift build
+swift test
+./run-ssh-fixture.sh
+./build-native.sh
 ```
 
-`pnpm dev` and root `pnpm tauri ...` bootstrap the pinned OpenSSL prefix automatically. Route macOS Cargo commands that compile crates through `scripts/with-fixed-openssl.sh`; it builds or reuses the target prefix and exports the matching static-link environment. `pnpm build:desktop` rebuilds the pinned source and creates an unsigned `.app`. Do not run commands on production hosts; here they build the local app.
+The repository's active app is a Swift Package in `apps/macos`. The React/Tauri/Rust build scripts under the old prototype are not release commands. `run-ssh-fixture.sh` starts only disposable loopback OpenSSH services; never point development tests at production hosts.
 
 ## 3. Signing and notarization
 
@@ -49,7 +46,7 @@ pnpm build:desktop
 
 ## 4. Dependency compliance
 
-Track Rust crates, JS packages, native libssh2/OpenSSL, xterm.js, RDP external integrations. Produce SPDX/CycloneDX SBOM; keep license attributions. FreeRDP Apache-2.0 is candidate for P2 only; audit transitive native codecs and optional components before embedding. Run cargo audit/npm advisory scan and establish remediation SLA by severity.
+Track Swift Package dependencies, native system integrations, and approved RDP clients. Produce an SPDX or CycloneDX SBOM when preparing a release and keep license attributions. FreeRDP is a P2 feasibility candidate only; audit transitive native codecs and optional components before embedding. Run dependency advisory scans and establish a remediation SLA by severity.
 
 ## 5. Privacy default and support diagnostics
 

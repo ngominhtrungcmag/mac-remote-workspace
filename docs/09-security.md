@@ -11,15 +11,15 @@
 
 | Boundary / asset | Threat | Mitigation | Test |
 |---|---|---|---|
-| WebView → Rust IPC | Tampered input, privilege escalation | Capabilities theo window, typed validation, command policy, confirm tokens | SEC-T01 |
-| Rust → Keychain | Secret leakage/replay | OS keychain, scoped item attributes, minimal access, zero secret logging | SEC-T02 |
+| SwiftUI → AppCore | Invalid or stale input, unauthorized operation | Typed service boundaries, repository lookups, state checks, confirmation challenges | SEC-T01 |
+| Swift AppCore → Keychain | Secret leakage/replay | Apple Keychain Services, opaque references, minimal access, zero secret logging | SEC-T02 |
 | SSH → remote host | MITM host key substitution | strict known host verification trước auth, mismatch hard block | SEC-T03 |
 | Remote SFTP file names | Path traversal/control chars | canonicalization where reliable, safe display, explicit target path, no shell interp | SEC-T04 |
 | File transfer | Partial overwrite/corruption | temp file, verify supported attributes, safe rename/fallback warning | SEC-T05 |
 | External RDP | Credentials exposed via argv/temp files | no password args; sanitized config and cleanup; clipboard beyond app control | SEC-T06 |
 | Local database | Host inventory / operational metadata disclosure | OS file permissions, lock, optional encrypted DB future; no plaintext secrets | SEC-T07 |
 | App updates | Supply-chain compromise | signed releases, notarization, SBOM, pinned dependencies, controlled update channel | SEC-T08 |
-| Terminal output | Escape-sequence/XSS/clipboard attack | xterm parsing; OSC/links allowlist and opt-in clipboard | SEC-T09 |
+| Terminal output | Escape-sequence or clipboard abuse | Native text rendering; OSC/links allowlist and opt-in clipboard | SEC-T09 |
 | SSH tunnels | Unintended listening on public interface | bind loopback default, port validation, explicit user visibility | SEC-T10 |
 
 ## 3. Keychain and credential management
@@ -27,7 +27,7 @@
 - Use Apple Security Keychain Services to store small secrets. `credential_refs.keychain_item_id` is only locator/identifier; **not password**.
 - Credential types: password, key passphrase, maybe RDP password stored for later integration but **do not hand off into external app by argv**.
 - Private SSH key: keep file in user-controlled protected path / ssh-agent; do not copy private key bytes into SQLite. The app must honor filesystem permission and never autoscan whole disk for keys.
-- Avoid storing secrets in frontend persistent state; React forms hold short-lived values, clear on completion/unmount best-effort.
+- Avoid storing secrets in persistent SwiftUI state; input models hold values only for the form's short lifetime and clear them on completion/close best-effort.
 - Add credential usage summary and unlink/revoke. Orphan secret cleanup requires confirmation and shared reference count.
 - Failed unlock must not fall back to plaintext store.
 
@@ -45,11 +45,9 @@
 - Prevent copy-to-clipboard of secrets by default and display warning if user requests.
 - Open external links only for allowlisted schemes (`https`, `mailto` if approved). SSH terminal clickable URLs require explicit confirmation for non-HTTPS schemes.
 
-## 6. IPC and local attack surface
+## 6. SwiftUI and local process attack surface
 
-Tauri capabilities bound to main window; no `remote` origin command access. IPC handlers must validate entities against local DB instead of trusting arbitrary URLs/paths. Disallow shell execution with interpolated strings. If spawning external tools, use typed argv arrays with fixed executable path and fields; keep secrets off argv/environment and temporary files when possible.
-
-**Caution:** Tauri command registration/permissions can vary; need audit registered commands and capability config under each release. Capability config is not a substitute for policy checks in Rust.
+SwiftUI invokes typed `AppCore` services, which validate entity ownership and state against the local repository instead of trusting view state. When starting system tools, use a fixed executable path and typed argument arrays. Never build shell command strings, and keep secrets out of arguments, environment variables, and temporary files. SSH terminal input is sent only to a user-connected session; there is no generic command-execution service.
 
 ## 7. SFTP safety
 
@@ -68,7 +66,7 @@ Tauri capabilities bound to main window; no `remote` origin command access. IPC 
 ## 9. Distribution hardening
 
 - Build hardened runtime; sign Developer ID; notarize and staple direct-download `.dmg`/`.app` where supported.
-- Audit bundled library licenses and native dependencies; scan CVEs; pin lockfiles and verify checksums.
+- Audit bundled Swift packages and native dependencies; scan advisories; pin `Package.resolved` and verify checksums.
 - Security update channel must verify signature, support rollback to trusted build where feasible, and never silently install unverified executable.
 - Mac App Store version (sandbox rules) is **not** an initial commitment.
 
@@ -85,7 +83,7 @@ Tauri capabilities bound to main window; no `remote` origin command access. IPC 
 ## 11. Residual risks
 
 - If host OS compromised, Keychain/session data can be exposed to sufficiently privileged attacker; local-first is not a guarantee against endpoint compromise.
-- Keychain data can be queried under macOS access-control prompts/policies; do not promise perfect in-memory zeroization across FFI.
+- Keychain data can be queried under macOS access-control prompts/policies; do not promise perfect in-memory zeroization across Swift or system processes.
 - RDP external client has its own certificate/security policy beyond MRW control.
 - Native dependency CVEs/security patch turnaround require maintained release process.
 

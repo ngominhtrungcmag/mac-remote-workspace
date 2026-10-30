@@ -2,7 +2,7 @@
 
 ## 1. SSH design
 
-**Selection candidate:** Rust `ssh2` crate (bindings tới libssh2). Lợi thế: SSH client + SFTP + ssh-agent support, mature protocol stack. Hạn chế: API blocking và phụ thuộc native/OpenSSL; cần dedicated workers, supply-chain scan, platform compilation matrix. Quyết định cuối cùng sau Spike SP-01; nghiên cứu `russh` như alternative nếu case khác biệt chứng minh.
+**Selected native transport:** the macOS OpenSSH client launched by `NativeSSHTransport` with a fixed executable path and typed arguments. `NativeSSHHostTrustService` performs a separate `ssh-keyscan` probe and applies the app's explicit trust decision before starting the authenticated PTY process. Do not add a Rust SSH implementation to the native target.
 
 ### Handshake và trust
 
@@ -18,7 +18,7 @@
 
 ### Terminal
 
-UI sử dụng xterm.js để render byte stream thành terminal emulator; Rust giữ session/channel và chuyển bytes qua bounded event bridge. Input Unicode/IME, paste lớn, OSC sequences, terminal hyperlink và clipboard cần kiểm tra XSS/escape injection, bao gồm OSC 52 clipboard, click URL, shell escape. Không tự render terminal output thành HTML bằng `innerHTML`. On resize gửi SSH window change, không chỉ CSS.
+The native UI owns terminal presentation while `NativeSSHTransport` owns the OpenSSH process and PTY. Input Unicode/IME, large paste, OSC sequences, terminal hyperlinks and clipboard behavior need tests, including OSC 52, URL opening and escape injection. Render remote output as text, never as executable markup. Resize the local PTY so the OpenSSH client sends the size change to the remote terminal.
 
 ### Authentication priority
 
@@ -47,7 +47,7 @@ Chỉ **local port forward** lúc đầu: bind `127.0.0.1`, forward TCP tới re
 
 ## 4. RDP external launcher (P1)
 
-**Goal:** cho phép người dùng từ host profile mở Windows desktop trong client RDP đã cài, không phải embed RDP trong Tauri. RDP protocol được delegated cho external client nên app không đảm bảo kết nối thành công, clipboard, audio, multi-monitor hay session persistence.
+**Goal:** cho phép người dùng từ host profile mở Windows desktop trong client RDP đã cài, không embed RDP vào native app. RDP protocol được delegated cho external client nên app không đảm bảo kết nối thành công, clipboard, audio, multi-monitor hay session persistence.
 
 - Capability detection: tìm approved RDP clients/URL schemes đã xác minh trên macOS matrix.
 - User chọn client ở Settings; app hướng dẫn mở nếu chưa cài.
@@ -57,13 +57,13 @@ Chỉ **local port forward** lúc đầu: bind `127.0.0.1`, forward TCP tới re
 
 ### RDP embedded (P2 feasibility gate)
 
-Lựa chọn FreeRDP Apache-2.0 cho native engine. Cần spike giải quyết: macOS native window/surface embedding, Tauri/WebView interoperability, NLA/CredSSP, TLS/certificate pinning, HiDPI, keyboard maps, clipboard, audio/USB policies, reconnect, multi-monitor, performance, sandbox/signing/notarization. Không đặt FreeRDP framebuffer raw làm DOM video path nếu chưa chứng minh latency, security và accessibility. Nếu spike không đạt, duy trì external launcher thay vì đánh đổi an toàn.
+FreeRDP remains a feasibility candidate only. A spike must validate AppKit window/surface embedding, NLA/CredSSP, TLS/certificate policy, HiDPI, keyboard mapping, clipboard, audio/USB policy, reconnect, multi-monitor, performance, sandboxing, signing and notarization. Do not place raw framebuffers in a WebView. If the spike fails, keep the external launcher.
 
 ## 5. Session registry
 
-Session ID là UUID, không persist channel handle. Registry giữ map `sessionId -> {profileId, protocol, state, workerHandle, openedAt, lastHeartbeat}`. Một host được mở nhiều session; ngắt kết nối một session không tự đóng các session khác trừ khi có dependency tunnel explicit.
+Session ID là UUID, không persist process or file-descriptor handles. A Swift session registry owns `{profileID, state, process/PTY owner, openedAt, lastHeartbeat}`. Một host được mở nhiều session; ngắt kết nối một session không tự đóng các session khác trừ khi có dependency tunnel explicit.
 
-`connect()` trả `operationId`/`sessionId` và state ban đầu. Event `session.statusChanged` phản ánh handshake/auth. `disconnect()` idempotent; `unknown session id` trả 404-style semantic code mà không làm crash app. UI phải unsubscribe listeners khi unmount; Rust phải giải phóng channel khi frontend tab bị đóng.
+`connect()` returns the session identifier and observable initial state. Typed Swift state updates reflect handshake/auth. `disconnect()` is idempotent; missing sessions return a typed error. SwiftUI observation must be released when a sheet closes, and the session owner must terminate/reap its process and close PTY descriptors.
 
 ## 6. Security-relevant failure scenarios
 

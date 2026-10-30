@@ -17,6 +17,6 @@ final class AppDestinationTests: XCTestCase {
         }
 
         XCTAssertTrue(AppDestination.hosts.emptyState.message.contains("Add a host"))
-        XCTAssertTrue(AppDestination.credentials.emptyState.message.contains("does not read or store credentials"))
+        XCTAssertTrue(AppDestination.credentials.emptyState.message.contains("macOS Keychain"))
     }
 }

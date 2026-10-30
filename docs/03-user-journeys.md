@@ -69,7 +69,7 @@ User đóng tab SFTP khi 2 transfer đang chạy. Dialog hiển thị `Keep tran
 
 ## 8. Keyboard shortcuts (đề xuất)
 
-`Cmd+K`: command palette; `Cmd+N`: new host; `Cmd+T`: new terminal tab; `Cmd+W`: close active tab (cảnh báo transfer); `Cmd+Shift+F`: file search; `Cmd+1/2/3`: switch panels (kiểm tra va chạm với terminal). Toàn bộ shortcut có thể override nếu xung đột với xterm/OS, và được test với layout bàn phím khác nhau.
+`Cmd+K`: command palette; `Cmd+N`: new host; `Cmd+T`: new terminal tab; `Cmd+W`: close active tab (cảnh báo transfer); `Cmd+Shift+F`: file search; `Cmd+1/2/3`: switch panels (kiểm tra va chạm với terminal). Toàn bộ shortcut có thể override nếu xung đột với native text input/OS, và được test với layout bàn phím khác nhau.
 
 ## 9. Error taxonomy
 

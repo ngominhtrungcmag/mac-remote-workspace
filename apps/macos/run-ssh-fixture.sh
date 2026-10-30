@@ -25,8 +25,18 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 fixture_dir="$(mktemp -d "$task_tmp_root/mrw-native-ssh-fixture.XXXXXX")"
 sshd_pid=''
 agent_pid=''
+echo_server_pid=''
+askpass_service=''
+askpass_account=''
 
 cleanup() {
+    if [[ -n "$askpass_service" ]]; then
+        cleanup_askpass_canary || true
+    fi
+    if [[ -n "$echo_server_pid" ]]; then
+        kill "$echo_server_pid" >/dev/null 2>&1 || true
+        wait "$echo_server_pid" >/dev/null 2>&1 || true
+    fi
     if [[ -n "$agent_pid" ]]; then
         kill "$agent_pid" >/dev/null 2>&1 || true
         wait "$agent_pid" >/dev/null 2>&1 || true
@@ -55,6 +65,21 @@ ssh-keygen -q -t ed25519 -N '' -C mrw-fixture-agent -f "$fixture_dir/agent_key" 
 cp "$fixture_dir/agent_key.pub" "$fixture_dir/authorized_keys"
 chmod 600 "$fixture_dir/authorized_keys"
 
+# TC-006: passphrase-protected client key + Keychain canary for askpass auth.
+# This passphrase and Keychain item are disposable fixture artifacts owned by
+# this run only; they are removed by the cleanup trap. They are not user secrets.
+enc_key_passphrase="mrw-fixture-$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+ssh-keygen -q -t ed25519 -N "$enc_key_passphrase" -C mrw-fixture-enc-agent -f "$fixture_dir/enc_agent_key" >/dev/null 2>&1
+cat "$fixture_dir/enc_agent_key.pub" >>"$fixture_dir/authorized_keys"
+
+askpass_service="com.macremoteworkspace.tests.credentials"
+askpass_account="$(python3 -c 'import uuid; print(str(uuid.uuid4()).lower())')"
+/usr/bin/security add-generic-password -s "$askpass_service" -a "$askpass_account" -w "$enc_key_passphrase" -U >/dev/null 2>&1
+
+cleanup_askpass_canary() {
+    /usr/bin/security delete-generic-password -s "$askpass_service" -a "$askpass_account" >/dev/null 2>&1 || true
+}
+
 # Set up ephemeral ssh-agent
 agent_sock="$fixture_dir/agent.sock"
 ssh-agent -D -a "$agent_sock" >/dev/null 2>&1 &
@@ -68,7 +93,27 @@ SSH_AUTH_SOCK="$agent_sock" ssh-add "$fixture_dir/agent_key" >/dev/null 2>&1
 
 # Pick random available loopback port
 fixture_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+target_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 fixture_user="$(/usr/bin/id -un)"
+
+python3 -c '
+import socketserver, sys
+
+class EchoHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        while True:
+            data = self.request.recv(4096)
+            if not data:
+                return
+            self.request.sendall(data)
+
+class EchoServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+EchoServer(("127.0.0.1", int(sys.argv[1])), EchoHandler).serve_forever()
+' "$target_port" >/dev/null 2>&1 &
+echo_server_pid=$!
 
 cat >"$fixture_dir/sshd_config" <<EOF
 Port $fixture_port
@@ -85,7 +130,7 @@ KbdInteractiveAuthentication no
 UsePAM no
 PermitRootLogin no
 PermitTTY yes
-AllowTcpForwarding no
+AllowTcpForwarding local
 X11Forwarding no
 PrintMotd no
 UseDNS no
@@ -116,6 +161,24 @@ if [[ "$ready" != "1" ]]; then
     exit 1
 fi
 
+echo_ready=0
+for _ in {1..50}; do
+    if nc -z 127.0.0.1 "$target_port" >/dev/null 2>&1; then
+        echo_ready=1
+        break
+    fi
+    if ! kill -0 "$echo_server_pid" >/dev/null 2>&1; then
+        printf '%s\n' 'Loopback echo server exited before becoming ready; fixture stopped.' >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+
+if [[ "$echo_ready" != "1" ]]; then
+    printf '%s\n' 'Loopback echo server did not become ready.' >&2
+    exit 1
+fi
+
 # Prepare known_hosts files
 # 1. Trusted known_hosts: correct host key from server
 ssh-keyscan -p "$fixture_port" 127.0.0.1 >"$fixture_dir/known_hosts" 2>/dev/null
@@ -127,11 +190,13 @@ echo "[127.0.0.1]:$fixture_port $wrong_key_type $wrong_key_b64" >"$fixture_dir/w
 # 3. Empty known_hosts
 touch "$fixture_dir/empty_known_hosts"
 
-# Run swift test targeting NativeSSHTransportTests and NativeSSHHostTrustTests
-echo "Running NativeSSHTransport and NativeSSHHostTrust test suites against disposable loopback fixture..."
+echo "Running native SSH transport, host trust, connection diagnostics, and Keychain askpass suites against disposable loopback fixture..."
 MRW_NATIVE_SSH_HOST="127.0.0.1" \
 MRW_NATIVE_SSH_PORT="$fixture_port" \
 MRW_NATIVE_SSH_USER="$fixture_user" \
+MRW_NATIVE_TUNNEL_TARGET_PORT="$target_port" \
 MRW_NATIVE_AGENT_SOCK="$agent_sock" \
 MRW_NATIVE_FIXTURE_ROOT="$fixture_dir" \
-swift test --package-path "$script_dir" --filter 'NativeSSH(Transport|HostTrust)Tests'
+MRW_NATIVE_ENC_KEY="$fixture_dir/enc_agent_key" \
+MRW_NATIVE_ASKPASS_ACCOUNT="$askpass_account" \
+swift test --package-path "$script_dir" --filter '(NativeSSH(Transport|HostTrust|KeychainAskpass)Tests|ConnectionDiagnosticsTests)'

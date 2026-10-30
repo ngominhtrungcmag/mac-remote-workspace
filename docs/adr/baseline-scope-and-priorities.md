@@ -1,5 +1,7 @@
 # ADR: Reconstructed baseline scope and priorities
 
+> **Reconstructed baseline record.** This preserves original requirement priority reconciliation. Its implementation scope and any prototype-specific evidence are subordinate to current requirements and ADR-010; it does not define an implementation framework.
+
 Status: Accepted for this reconstructed baseline  
 Date: 2026-10-27
 

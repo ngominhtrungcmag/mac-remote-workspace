@@ -51,10 +51,10 @@ public enum AppDestination: String, CaseIterable, Hashable, Identifiable, Sendab
                 message: "SFTP browsing and transfer management have not been implemented."
             )
         case .credentials:
-            EmptyState(
-                title: "Credential management is not available yet",
-                message: "This shell does not read or store credentials."
-            )
+          EmptyState(
+            title: "No Keychain credentials yet",
+            message: "Add a credential to save its secret in the macOS Keychain. Connections store only an opaque reference — never the secret value."
+          )
         case .knownHosts:
             EmptyState(
                 title: "Host key review is not available yet",

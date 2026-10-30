@@ -1,5 +1,7 @@
 # ADR-BS-001: Minimal desktop bootstrap
 
+> **Historical prototype decision.** This ADR describes the React/Tauri/Rust bootstrap and its evidence. ADR-010 supersedes its implementation target; none of its paths, commands, dependencies, or test results are current Native Swift acceptance evidence.
+
 Status: Accepted for the scaffold; transport and signing choices remain gated by feasibility spikes.  
 Date: 2026-10-27  
 Requirement IDs: Task 00, SP-01, SP-02, R-01, R-03  

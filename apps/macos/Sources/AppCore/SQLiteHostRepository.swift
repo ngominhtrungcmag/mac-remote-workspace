@@ -125,6 +125,61 @@ public protocol HostRepository: AnyObject {
   func deleteHost(id: String) throws
 }
 
+/// Kind of secret a credential reference protects.
+public enum CredentialKind: String, CaseIterable, Sendable, Equatable {
+  case password
+  case keyPassphrase = "key_passphrase"
+
+  public var title: String {
+    switch self {
+    case .password: "SSH password"
+    case .keyPassphrase: "Key passphrase"
+    }
+  }
+}
+
+/// Opaque reference metadata for a Keychain-backed credential. Secret values
+/// never pass through this record (FR-004).
+public struct CredentialRefRecord: Equatable, Identifiable, Sendable {
+  public let id: String
+  public let label: String
+  public let kind: CredentialKind
+  /// Opaque Keychain reference (service/account) with no secret material.
+  public let keychainItemID: String
+
+  public init(id: String, label: String, kind: CredentialKind, keychainItemID: String) {
+    self.id = id
+    self.label = label
+    self.kind = kind
+    self.keychainItemID = keychainItemID
+  }
+}
+
+public enum CredentialRefValidationError: Error, Equatable, LocalizedError {
+  case emptyLabel
+  case labelTooLong
+  case invalidLabel
+
+  public var errorDescription: String? {
+    switch self {
+    case .emptyLabel: "Enter a credential label."
+    case .labelTooLong: "Credential labels must be 120 characters or fewer."
+    case .invalidLabel: "Credential labels cannot contain control characters."
+    }
+  }
+}
+
+/// Metadata repository for Keychain credential references.
+public protocol CredentialRefRepository: AnyObject {
+  func listCredentialRefs() throws -> [CredentialRefRecord]
+  /// Persists one reference after the secret already exists in the Keychain.
+  func createCredentialRef(label: String, kind: CredentialKind, keychainItemID: String) throws -> CredentialRefRecord
+  func updateCredentialRef(id: String, expectedLabel: String, label: String) throws -> CredentialRefRecord
+  func deleteCredentialRef(id: String) throws
+  /// Number of stored connection profiles that still reference this credential.
+  func credentialRefUsageCount(id: String) throws -> Int
+}
+
 
 public enum HostValidationError: Error, Equatable, LocalizedError {
   case emptyDisplayName
@@ -160,6 +215,14 @@ public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
   case hostNotFound
   case hostChanged
   case hostInUse
+  case commandSnippetNotFound
+  case commandSnippetChanged
+  case commandSnippetOwnerNotFound
+  case invalidStoredCommandSnippet
+  case credentialRefNotFound
+  case credentialRefChanged
+  case credentialRefInUse
+  case invalidStoredCredentialRef
   case closed
 
   public var errorDescription: String? {
@@ -198,6 +261,22 @@ public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
       "This host changed in another window. Reopen it before saving."
     case .hostInUse:
       "Close the host's active session or transfer before deleting it."
+    case .commandSnippetNotFound:
+      "The command snippet no longer exists."
+    case .commandSnippetChanged:
+      "This command snippet changed in another window. Reopen it before saving."
+    case .commandSnippetOwnerNotFound:
+      "The host or group for this command snippet no longer exists."
+    case .invalidStoredCommandSnippet:
+      "The local database contains an invalid command snippet."
+    case .credentialRefNotFound:
+      "The credential reference no longer exists."
+    case .credentialRefChanged:
+      "This credential changed in another window. Reload it before saving."
+    case .credentialRefInUse:
+      "This credential is still referenced by a saved connection profile. Unlink it first."
+    case .invalidStoredCredentialRef:
+      "The local database contains an invalid credential reference."
     case .closed:
       "The local host database is closed."
     }
@@ -207,7 +286,7 @@ public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Uses the app's existing SQLite schema and migration history without replacing the database.
-public final class SQLiteHostRepository: HostRepository {
+public final class SQLiteHostRepository: HostRepository, CommandSnippetRepository {
   private var connection: OpaquePointer?
   private let databaseURL: URL
   private let databaseExistedWithData: Bool
@@ -225,6 +304,16 @@ public final class SQLiteHostRepository: HostRepository {
     applicationSupportDirectory
       .appendingPathComponent("org.macremoteworkspace.desktop", isDirectory: true)
       .appendingPathComponent("metadata.sqlite")
+  }
+
+  public static func openApplicationRepository() throws -> SQLiteHostRepository {
+    guard let supportDirectory = FileManager.default.urls(
+      for: .applicationSupportDirectory, in: .userDomainMask
+    ).first else {
+      throw CocoaError(.fileNoSuchFile)
+    }
+    return try SQLiteHostRepository(
+      databaseURL: applicationDatabaseURL(applicationSupportDirectory: supportDirectory))
   }
 
   public init(databaseURL: URL) throws {
@@ -423,6 +512,97 @@ public final class SQLiteHostRepository: HostRepository {
     }
   }
 
+  public func listCommandSnippets(hostID: String, groupID: String?) throws -> [CommandSnippetRecord] {
+    let statement = try prepare(
+      "SELECT id, title, command_text, host_id, group_id, version FROM command_snippets "
+        + "WHERE host_id = ? OR group_id = ? ORDER BY title COLLATE NOCASE ASC, created_at ASC")
+    defer { sqlite3_finalize(statement) }
+    try bind([hostID, groupID ?? ""], to: statement)
+
+    var snippets: [CommandSnippetRecord] = []
+    while true {
+      let status = sqlite3_step(statement)
+      if status == SQLITE_DONE { return snippets }
+      guard status == SQLITE_ROW else { throw lastError() }
+      snippets.append(try commandSnippet(from: statement))
+    }
+  }
+
+  @discardableResult
+  public func createCommandSnippet(_ draft: CommandSnippetDraft) throws -> CommandSnippetRecord {
+    let draft = try draft.validated()
+    return try inImmediateTransaction {
+      try validateSnippetOwner(draft.scope)
+      let id = UUID().uuidString.lowercased()
+      switch draft.scope {
+      case .host(let hostID):
+        try execute(
+          "INSERT INTO command_snippets (id, title, command_text, host_id) VALUES (?, ?, ?, ?)",
+          [id, draft.title, draft.commandText, hostID]
+        )
+      case .group(let groupID):
+        try execute(
+          "INSERT INTO command_snippets (id, title, command_text, group_id) VALUES (?, ?, ?, ?)",
+          [id, draft.title, draft.commandText, groupID]
+        )
+      }
+      guard let snippet = try commandSnippet(id: id) else {
+        throw SQLiteRepositoryError.commandSnippetNotFound
+      }
+      return snippet
+    }
+  }
+
+  @discardableResult
+  public func updateCommandSnippet(
+    id: String, expectedVersion: Int64, draft: CommandSnippetDraft
+  ) throws -> CommandSnippetRecord {
+    let draft = try draft.validated()
+    return try inImmediateTransaction {
+      guard let current = try commandSnippet(id: id) else {
+        throw SQLiteRepositoryError.commandSnippetNotFound
+      }
+      guard current.version == expectedVersion else {
+        throw SQLiteRepositoryError.commandSnippetChanged
+      }
+      try validateSnippetOwner(draft.scope)
+      switch draft.scope {
+      case .host(let hostID):
+        try execute(
+          "UPDATE command_snippets SET title = ?, command_text = ?, host_id = ?, group_id = NULL, "
+            + "updated_at = CURRENT_TIMESTAMP, version = version + 1 WHERE id = ? AND version = ?",
+          [draft.title, draft.commandText, hostID, id, String(expectedVersion)]
+        )
+      case .group(let groupID):
+        try execute(
+          "UPDATE command_snippets SET title = ?, command_text = ?, host_id = NULL, group_id = ?, "
+            + "updated_at = CURRENT_TIMESTAMP, version = version + 1 WHERE id = ? AND version = ?",
+          [draft.title, draft.commandText, groupID, id, String(expectedVersion)]
+        )
+      }
+      guard let updated = try commandSnippet(id: id) else {
+        throw SQLiteRepositoryError.commandSnippetNotFound
+      }
+      return updated
+    }
+  }
+
+  public func deleteCommandSnippet(id: String, expectedVersion: Int64) throws {
+    try inImmediateTransaction {
+      guard let current = try commandSnippet(id: id) else {
+        throw SQLiteRepositoryError.commandSnippetNotFound
+      }
+      guard current.version == expectedVersion else {
+        throw SQLiteRepositoryError.commandSnippetChanged
+      }
+      guard try execute(
+        "DELETE FROM command_snippets WHERE id = ? AND version = ?", [id, String(expectedVersion)]
+      ) > 0 else {
+        throw SQLiteRepositoryError.commandSnippetChanged
+      }
+    }
+  }
+
   @discardableResult
   public func createHost(_ draft: HostDraft) throws -> HostRecord {
     let normalized = try validated(draft)
@@ -526,6 +706,124 @@ public final class SQLiteHostRepository: HostRepository {
     self.connection = nil
   }
 
+  // MARK: - Credential References (metadata only; secrets live in the Keychain)
+
+  public func listCredentialRefs() throws -> [CredentialRefRecord] {
+    let statement = try prepare(
+      "SELECT id, label, kind, keychain_item_id FROM credential_refs ORDER BY label COLLATE NOCASE ASC, id ASC")
+    defer { sqlite3_finalize(statement) }
+
+    var records: [CredentialRefRecord] = []
+    while true {
+      let status = sqlite3_step(statement)
+      if status == SQLITE_DONE { return records }
+      guard status == SQLITE_ROW else { throw lastError() }
+      let record = try credentialRef(from: statement)
+      records.append(record)
+    }
+  }
+
+  @discardableResult
+  public func createCredentialRef(label: String, kind: CredentialKind, keychainItemID: String) throws -> CredentialRefRecord {
+    let label = try validatedCredentialLabel(label)
+    guard KeychainCredentialReference.decode(keychainItemID) != nil else {
+      throw CredentialRefValidationError.invalidLabel
+    }
+    let id = UUID().uuidString.lowercased()
+    do {
+      try execute(
+        "INSERT INTO credential_refs (id, label, kind, keychain_item_id) VALUES (?, ?, ?, ?)",
+        [id, label, kind.rawValue, keychainItemID]
+      )
+    } catch let error as SQLiteRepositoryError {
+      if case .sqlite(let code, _) = error, code & 0xff == SQLITE_CONSTRAINT {
+        throw CredentialRefValidationError.invalidLabel
+      }
+      throw error
+    }
+    guard let record = try credentialRef(id: id) else {
+      throw SQLiteRepositoryError.credentialRefNotFound
+    }
+    return record
+  }
+
+  @discardableResult
+  public func updateCredentialRef(id: String, expectedLabel: String, label: String) throws -> CredentialRefRecord {
+    let label = try validatedCredentialLabel(label)
+    let expectedLabel = try validatedCredentialLabel(expectedLabel)
+    let changes = try execute(
+      "UPDATE credential_refs SET label = ? WHERE id = ? AND label = ?",
+      [label, id, expectedLabel]
+    )
+    guard changes > 0 else {
+      guard try credentialRef(id: id) != nil else { throw SQLiteRepositoryError.credentialRefNotFound }
+      throw SQLiteRepositoryError.credentialRefChanged
+    }
+    guard let record = try credentialRef(id: id) else {
+      throw SQLiteRepositoryError.credentialRefNotFound
+    }
+    return record
+  }
+
+  public func deleteCredentialRef(id: String) throws {
+    do {
+      guard try execute("DELETE FROM credential_refs WHERE id = ?", [id]) > 0 else {
+        throw SQLiteRepositoryError.credentialRefNotFound
+      }
+    } catch let error as SQLiteRepositoryError {
+      if case .sqlite(let code, _) = error, code & 0xff == SQLITE_CONSTRAINT {
+        throw SQLiteRepositoryError.credentialRefInUse
+      }
+      throw error
+    }
+  }
+
+  public func credentialRefUsageCount(id: String) throws -> Int {
+    let statement = try prepare(
+      "SELECT COUNT(*) FROM connection_profiles WHERE credential_ref_id = ?")
+    defer { sqlite3_finalize(statement) }
+    try bind([id], to: statement)
+    guard sqlite3_step(statement) == SQLITE_ROW else { throw lastError() }
+    return Int(sqlite3_column_int(statement, 0))
+  }
+
+  private func credentialRef(from statement: OpaquePointer) throws -> CredentialRefRecord {
+    guard let kind = CredentialKind(rawValue: columnText(statement, 2)) else {
+      throw SQLiteRepositoryError.invalidStoredCredentialRef
+    }
+    let record = CredentialRefRecord(
+      id: columnText(statement, 0),
+      label: columnText(statement, 1),
+      kind: kind,
+      keychainItemID: columnText(statement, 3)
+    )
+    guard KeychainCredentialReference.decode(record.keychainItemID) != nil else {
+      throw SQLiteRepositoryError.invalidStoredCredentialRef
+    }
+    return record
+  }
+
+  private func credentialRef(id: String) throws -> CredentialRefRecord? {
+    let statement = try prepare(
+      "SELECT id, label, kind, keychain_item_id FROM credential_refs WHERE id = ?")
+    defer { sqlite3_finalize(statement) }
+    try bind([id], to: statement)
+    let status = sqlite3_step(statement)
+    if status == SQLITE_DONE { return nil }
+    guard status == SQLITE_ROW else { throw lastError() }
+    return try credentialRef(from: statement)
+  }
+
+  private func validatedCredentialLabel(_ label: String) throws -> String {
+    let label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !label.isEmpty else { throw CredentialRefValidationError.emptyLabel }
+    guard label.utf8.count <= 120 else { throw CredentialRefValidationError.labelTooLong }
+    guard label.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+      throw CredentialRefValidationError.invalidLabel
+    }
+    return label
+  }
+
   var schemaVersion: Int32 {
     get throws {
       let statement = try prepare("PRAGMA user_version")
@@ -600,6 +898,48 @@ public final class SQLiteHostRepository: HostRepository {
       name: columnText(statement, 2), sortOrder: Int(sqlite3_column_int(statement, 3)),
       version: sqlite3_column_int64(statement, 4)
     )
+  }
+
+  private func commandSnippet(id: String) throws -> CommandSnippetRecord? {
+    let statement = try prepare(
+      "SELECT id, title, command_text, host_id, group_id, version FROM command_snippets WHERE id = ?")
+    defer { sqlite3_finalize(statement) }
+    try bind([id], to: statement)
+    let status = sqlite3_step(statement)
+    if status == SQLITE_DONE { return nil }
+    guard status == SQLITE_ROW else { throw lastError() }
+    return try commandSnippet(from: statement)
+  }
+
+  private func commandSnippet(from statement: OpaquePointer) throws -> CommandSnippetRecord {
+    let hostID = optionalColumnText(statement, 3)
+    let groupID = optionalColumnText(statement, 4)
+    let scope: CommandSnippetScope
+    switch (hostID, groupID) {
+    case (.some(let id), .none): scope = .host(id)
+    case (.none, .some(let id)): scope = .group(id)
+    default: throw SQLiteRepositoryError.invalidStoredCommandSnippet
+    }
+    let snippet = CommandSnippetRecord(
+      id: columnText(statement, 0), title: columnText(statement, 1),
+      commandText: columnText(statement, 2), scope: scope,
+      version: sqlite3_column_int64(statement, 5)
+    )
+    guard let validated = try? CommandSnippetDraft(
+      title: snippet.title, commandText: snippet.commandText, scope: snippet.scope
+    ).validated(), validated.title == snippet.title, validated.commandText == snippet.commandText else {
+      throw SQLiteRepositoryError.invalidStoredCommandSnippet
+    }
+    return snippet
+  }
+
+  private func validateSnippetOwner(_ scope: CommandSnippetScope) throws {
+    switch scope {
+    case .host(let hostID):
+      guard try host(id: hostID) != nil else { throw SQLiteRepositoryError.commandSnippetOwnerNotFound }
+    case .group(let groupID):
+      guard try group(id: groupID) != nil else { throw SQLiteRepositoryError.commandSnippetOwnerNotFound }
+    }
   }
 
   private func groupNameExists(workspaceID: String, name: String, excludingID: String? = nil) throws -> Bool {
@@ -718,11 +1058,13 @@ public final class SQLiteHostRepository: HostRepository {
 
   private func migrate(from directory: URL, backUpExistingDatabase: Bool) throws {
     let currentVersion = try schemaVersion
-    let migrations: [(Int32, String)] = [(1, "0001_initial.sql"), (2, "0002_rdp_profiles.sql")]
-    guard (0...2).contains(currentVersion) else {
+    let migrations: [(Int32, String)] = [
+      (1, "0001_initial.sql"), (2, "0002_rdp_profiles.sql"), (3, "0003_command_snippets.sql"),
+    ]
+    guard (0...3).contains(currentVersion) else {
       throw SQLiteRepositoryError.unsupportedSchemaVersion(currentVersion)
     }
-    guard currentVersion < 2 else { return }
+    guard currentVersion < 3 else { return }
 
     if backUpExistingDatabase { try makePreMigrationBackup(version: currentVersion) }
     for (version, filename) in migrations where version > currentVersion {

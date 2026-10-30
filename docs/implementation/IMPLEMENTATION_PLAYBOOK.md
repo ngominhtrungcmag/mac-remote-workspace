@@ -1,64 +1,54 @@
 # Mac Remote Workspace — Implementation Playbook
 
-Date: 2026-10-26. Source of truth: the extracted D01–D16 documents in `../` and the original Markdown/Word/PDF source in `../reference/`. The design references SQL, IPC-type, and checklist annexes that were not included in the supplied source; see the repository `README.md`. This file operationalizes the original D12/D16 plan; the Design Kit takes precedence for detailed requirements.
+Date: 2026-10-30. Active product target: the native Swift application in `apps/macos/`, as accepted by [ADR-010](../adr/native-swift-target.md). The original Design Kit and the React/Tauri/Rust implementation are preserved as historical records; they are not implementation guidance. The original design references reconstructed annexes; see the repository [README](../../README.md) for their provenance.
 
-## Core delivery strategy
-Vertical slices + GitHub issues + one PR per slice. The MVP is complete only when an actual signed/macOS beta has passed local SSH/SFTP integration, host trust, Keychain and file transfer safety tests. Screenshots/mocks are not proof of protocol support.
+## Delivery strategy
 
-## Priorities / estimated effort
-| Iteration | US / FR | Deliverable | Gate | Current Status (2026-10-27) |
+Ship one tested native macOS vertical slice at a time. Treat `apps/macos/README.md` and the active task document as the implementation baseline. Do not report a feature complete based on the historical Tauri prototype, a mock, or a plan. Requirements and test IDs remain traceable to D01–D16, while Native Swift services and macOS behavior define the implementation.
+
+## Current baseline
+
+The native SwiftPM package currently contains SwiftUI navigation and host inventory, SQLite metadata persistence, strict OpenSSH host-key preflight/trust handling, a PTY session surface, an external RDP launcher, and the N1 Keychain credential slice (generic-password store, credential-reference metadata CRUD, Security → Credentials UI, Keychain-backed password/key-passphrase authentication through a short-lived askpass helper). The native README lists material limitations: no SFTP, and no full-screen terminal emulation. This is a partial implementation baseline, not P0 completion. See `apps/macos/README.md` and the current source/tests for exact behavior.
+
+## Native delivery sequence
+
+| Slice | Requirement IDs | Deliverable | Acceptance gate | Status |
 |---|---|---|---|---|
-| 00 — Feasibility | SP-01/SP-02/SP-03 | Tauri React app builds on macOS; libssh2/alternative connects to disposable server; Keychain proof; document signing risks | Go/no-go ADR (`G1-Local` / `G1-Release`) | **G1-Local: GO** (`docs/adr/g1-gate-split-and-dependency-mitigation.md`); `G1-Release` deferred to Iteration 07 |
-| 01 — Foundation | US-001/002/003, FR-001/002/003 | UI shell; persistent host/group/workspace CRUD; versioned SQLite migrations; typed IPC | CRUD persisted across restart + tests | **Implemented & Verified Locally** (`apps/desktop/src-tauri/src/repository/`, `tests/app_core_integration.rs`) |
-| 02 — Secrets & identity | US-005/006, FR-004/006/025 | Keychain secret refs, host key challenge, rejection and mismatch blocking | Auth never attempted on unknown/rejected/mismatch until explicitly approved verified fingerprint | **Implemented & Verified Locally** (`apps/desktop/src-tauri/src/adapters/keychain.rs`, `ssh.rs`) |
-| 03 — SSH | US-008/009/010, FR-005/007/008/027/028 | SSH login, PTY terminal, streams, tab lifecycle, resize, interruption and manual reconnect | Real ephemeral SSH integration; no hang or leaked worker on disconnect | **Implemented & Verified Locally** (`apps/desktop/src-tauri/src/adapters/ssh.rs`, `tests/app_core_integration.rs`) |
-| 04 — SFTP | US-011/012/013, FR-009/010/011 | File listing, navigation, safe upload/download queue, cancel, transfer progress and overwrite confirmation | Real SFTP server tests including interrupted upload, symlink and conflict | **Implemented & Verified Locally** (`apps/desktop/src-tauri/src/adapters/sftp.rs`, `tests/app_core_integration.rs`) |
-| 05 — Workspace UX | US-014/015, FR-012/015 | Tabs, session restoration without secret auto-connect, shortcuts, error/empty states, accessibility | Human keyboard UX review + renderer tests | **Implemented & Verified in Vitest** (`apps/desktop/src/App.tsx`, `App.test.tsx`); manual VoiceOver in Iteration 07 |
-| 06 — Hardening | US-007/016, SEC-* | Secrets scanning, capabilities audit, perf, integration, usability, metadata import/export if scope allows | Release checklist + smoke test | **Implemented & Verified Locally** (`apps/desktop/src-tauri/src/security/`, `capabilities/default.json`) |
-| 07 — Release | US-016, NFR-011 | arm64/x86_64 macOS beta, codesign/notarization when Apple credentials available, release notes | Gatekeeper on clean Mac, published checksums + licenses | **Pending External Gate (`G1-Release`)** (Apple Developer ID signing, notarization, physical Intel/clean Mac) |
+| N0 — Native baseline | US-024, US-001/002, FR-001/002/015 | SwiftUI shell, host/workspace metadata, SQLite migrations, macOS build/test path | AppCore repository tests and native app build; no claim beyond observed app behavior | Existing partial baseline; continue from current source |
+| N1 — Credentials and SSH authentication | US-005/008, FR-004/005/025, SEC-T03, TC-003/006/023 | Keychain references, explicit credential form and supported authentication, cleanup/rebind behavior | Secret canary absent from SQLite/logs/argv; auth only after strict host trust; denied/locked Keychain handled | Implemented 2026-10-30: Keychain store, credential-ref CRUD, Security → Credentials UI, askpass password/passphrase auth; fixture evidence in run-ssh-fixture.sh. Access-control UX for denied/locked items covered by typed error surfacing; interactive deny flows remain unverified |
+| N2 — Session and terminal lifecycle | US-009/010/014, FR-007/008/012/027/028, TC-007/011/016/024 | Multiple managed SSH sessions, terminal surface, resize, cancellation, restoration placeholders | Disposable OpenSSH fixture; bounded output; no command replay or orphan subprocess | Partial; verify each acceptance case before marking complete |
+| N3 — SFTP and safe transfers | US-011/012/013, FR-009/010/011, TC-008/009/010 | Native SFTP browse, queue, cancellation, collision and overwrite flow | Disposable SFTP fixture; interrupted transfer never appears successful or silently overwrites | Not implemented in native app |
+| N4 — P0 completion and release hardening | US-003/004/007/015/016, FR-003/013/014/015, TC-001/002/012/013/017/018/020 | Import/export, accessibility, redacted diagnostics, migration recovery, signed beta | Traceability review, security acceptance, clean-Mac signing/notarization evidence | Not complete; no release claim |
+| P1 — Workflow additions | US-017–020, US-026–029, FR-016–020 | External RDP, local tunnel, ProxyJump, diagnostics, confirmed snippets and command palette | Feature-specific security and disposable-server evidence; ProxyJump host trust per hop | Defer until needed P0 dependencies exist |
+| P2 — Feasibility-gated extensions | US-021–023, US-030–032, FR-021–024 | Embedded remote desktop, serial, metrics, optional data sources/plugins | Separate compatibility/security gate and explicit go/no-go | Out of current implementation scope |
 
-Post-MVP: external RDP first (P1), SSH local tunnel, diagnostics; embedded FreeRDP is a separate P2 spike with explicit go/no-go.
+This plan does not claim that every old roadmap item is in the native application. ProxyJump is P1 per the current user instruction; each hop requires independent host-key verification.
 
-## Dependency flow
-00 -> 01 -> 02 -> 03 -> 04 -> 05 -> 06 -> 07. Frontend UI mock/design can work alongside protocol spikes, but do not merge integration claiming real behavior until Rust adapter tests pass. Split SSH channel and SFTP worker responsibilities only after shared session contract is stable.
+## Dependencies and ownership
 
-## Suggested project layout
-```
-mac-remote-workspace/
-  AGENTS.md
-  docs/                       # Copy Design Kit docs unchanged initially
-  specs/                      # Baseline schema/types; integrate through migrations/generated contracts
-  apps/desktop/src/           # React presentation/features
-  apps/desktop/src-tauri/     # Rust runtime/security/commands/adapters
-  packages/ipc-contract/     # Shared TS request/response/event contract
-  packages/design-tokens/    # Optional reusable design tokens
-  tests/integration/ssh-sftp/ # Disposable fixtures only
-  tests/e2e/macos/            # Native macOS tests
-  .github/workflows/
+- The sole active product code path is `apps/macos/**`. Do not extend `apps/desktop/**`, React/TypeScript packages, Tauri configuration, Rust crates, or the old TypeScript IPC contract.
+- Keep SwiftUI presentation separate from typed in-process AppCore service protocols. AppCore owns validation, persistence, trust decisions, and transport policy.
+- Coordinate before changing shared app-shell files, SQLite migrations, the session coordinator, SSH session UI, or service contracts. Use isolated worktrees for parallel tasks; do not overlap a shared-file owner.
+- `docs/implementation/evidence/**`, the design-kit source, and older prototype ADRs are provenance only. They may support historical claims but do not establish native behavior or test status.
+
+## Native validation baseline
+
+From `apps/macos/`:
+
+```sh
+swift build
+swift test
+./build-native.sh
 ```
 
-## Dependency and ownership rules
-- Agent concurrency: 1 coordinator + up to 2 implementation agents + 1 QA/reviewer; never have two agents modify Rust session registry, `Cargo.toml`, lockfiles or contract definitions simultaneously.
-- Branch per task: `feat/host-inventory`, `feat/keychain-host-trust`, `feat/ssh-terminal`, `feat/sftp-transfer`; integrate sequentially by dependency.
-- For shared changes, require coordinator-owned PR; frontend uses interface/mocks until contract lands.
-- Run CI on PR and local macOS native verification for core native features.
+For SSH host-trust/session work, use the disposable loopback fixture:
 
-## Example acceptance scenarios
-1. Adding Ubuntu host persists after quitting/reopening app without network access.
-2. Saving credential writes only opaque reference to SQLite; canary plaintext absent in DB/log/export.
-3. First SSH connection displays server fingerprint and blocks authentication pending explicit decision.
-4. Unexpected host-key change refuses the connection; never silently offers “connect anyway”.
-5. SSH terminal handles Unicode input/output, resizing, 10-session bounded-load prototype, disconnect/reconnect failures.
-6. SFTP uploads to temporary target and renames where server semantics permit; overwrite requires explicit confirmation; failed/cancelled job is never marked successful.
-7. Restored tabs are disconnected placeholders until user reconnects.
-8. Packaging and installation on a clean Mac pass available Gatekeeper/signing checks.
+```sh
+./run-ssh-fixture.sh
+```
 
-## CI/verification baseline
-- `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build` (scripts created by bootstrap task)
-- `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check`; run macOS Cargo builds/checks/tests through `scripts/with-fixed-openssl.sh`
-- React/UI: Vitest and Playwright with IPC mocks.
-- Tauri desktop: WebdriverIO `@wdio/tauri-service` smoke and Rust integration against a disposable OpenSSH/SFTP fixture. Never treat browser-only Playwright tests as end-to-end verification of Keychain/SSH.
-- macOS release: signed + notarized app when credentials available, verify on clean machine. Inability to notarize is a release blocker, not reason to disable Gatekeeper.
+Run the applicable commands for each slice and report unavailable checks. Do not run against production hosts. Protocol changes need real disposable-server evidence; UX changes need native screenshots and accessibility review. Do not invent test results or signing evidence.
 
 ## Definition of Done
-An issue is done only if tested behavior matches its FR/TC, tests run with evidence, PR diff reviewed, security constraints met, documentation updated, and no unrelated code change. A phase gate must be explicitly recorded with link(s) to accepted PR(s).
+
+Each task must cite US/FR/TC/SEC IDs and exact in-scope/out-of-scope paths; implement real behavior and error/empty/loading states; add relevant Swift tests including negative/security cases; run applicable native build, tests, and fixture; update docs/traceability; review the diff; and report `Summary`, `Requirement IDs`, `Files`, `Validation`, `Evidence`, `Risks`, and `Next task`. Host-key failure must reject authentication.

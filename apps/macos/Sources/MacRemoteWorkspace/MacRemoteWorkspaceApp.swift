@@ -25,6 +25,8 @@ struct MacRemoteWorkspaceApp: App {
 private struct WorkspaceShellView: View {
   @ObservedObject var store: WorkspaceStore
   @State private var selection: ShellDestination = .inventory(.all)
+  @State private var showPalette = false
+  @State private var paletteQuery = ""
 
   // Sheets and alerts managed at shell level
   @State private var activeSheet: InventorySheet?
@@ -67,6 +69,23 @@ private struct WorkspaceShellView: View {
       detailContent
     }
     .focusedSceneValue(\.workspaceDestination, appDestinationBinding)
+    .focusedSceneValue(\.commandPalette, $showPalette)
+    .sheet(isPresented: $showPalette) {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("Switch workspace").font(.headline)
+        TextField("Search workspaces", text: $paletteQuery)
+        List {
+          Button("All Hosts") { selection = .inventory(.all); showPalette = false }
+          ForEach(store.workspaces.filter { paletteQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(paletteQuery) }) { workspace in
+            Button(workspace.name) { selection = .inventory(.workspace(workspace.id)); showPalette = false }
+          }
+        }
+        Button("Close") { showPalette = false }.keyboardShortcut(.cancelAction)
+      }
+      .padding()
+      .frame(width: 420, height: 360)
+      .onDisappear { paletteQuery = "" }
+    }
     .sheet(item: $activeSheet, content: sheetContent)
     .confirmationDialog(
       deleteTarget?.title ?? "Delete item?",
@@ -191,24 +210,29 @@ private struct WorkspaceShellView: View {
         operationError: $operationError
       )
     case .security(let destination):
-      VStack(spacing: 12) {
-        Image(systemName: destination.symbolName)
-          .font(.system(size: 40))
-          .foregroundStyle(.secondary)
-          .accessibilityHidden(true)
+      if destination == .credentials {
+        CredentialVaultView()
+          .navigationTitle(destination.title)
+      } else {
+        VStack(spacing: 12) {
+          Image(systemName: destination.symbolName)
+            .font(.system(size: 40))
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
 
-        Text(destination.emptyState.title)
-          .font(.title2.weight(.semibold))
-          .accessibilityAddTraits(.isHeader)
+          Text(destination.emptyState.title)
+            .font(.title2.weight(.semibold))
+            .accessibilityAddTraits(.isHeader)
 
-        Text(destination.emptyState.message)
-          .foregroundStyle(.secondary)
-          .multilineTextAlignment(.center)
-          .frame(maxWidth: 420)
+          Text(destination.emptyState.message)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 420)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle(destination.title)
+        .navigationSubtitle("")
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .navigationTitle(destination.title)
-      .navigationSubtitle("")
     }
   }
 
@@ -307,7 +331,10 @@ private struct WorkspaceShellView: View {
   private func sheetContent(for sheet: InventorySheet) -> some View {
     switch sheet {
     case .connectSsh(let host):
-      SSHSessionSheet(host: host)
+      SSHSessionSheet(
+        host: host,
+        group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
+      )
     case .launchRdp(let host):
       RdpLaunchSheet(host: host)
     case .addHost(let workspaceID, let groupID):
@@ -365,7 +392,16 @@ private struct WorkspaceDestinationKey: FocusedValueKey {
   typealias Value = Binding<AppDestination>
 }
 
+private struct CommandPaletteKey: FocusedValueKey {
+  typealias Value = Binding<Bool>
+}
+
 private extension FocusedValues {
+  var commandPalette: Binding<Bool>? {
+    get { self[CommandPaletteKey.self] }
+    set { self[CommandPaletteKey.self] = newValue }
+  }
+
   var workspaceDestination: Binding<AppDestination>? {
     get { self[WorkspaceDestinationKey.self] }
     set { self[WorkspaceDestinationKey.self] = newValue }
@@ -374,9 +410,14 @@ private extension FocusedValues {
 
 private struct WorkspaceCommands: Commands {
   @FocusedValue(\.workspaceDestination) private var destination: Binding<AppDestination>?
+  @FocusedValue(\.commandPalette) private var commandPalette: Binding<Bool>?
 
   var body: some Commands {
     CommandMenu("Navigate") {
+      Button("Command Palette…") { commandPalette?.wrappedValue = true }
+        .keyboardShortcut("k", modifiers: .command)
+        .disabled(commandPalette == nil)
+      Divider()
       ForEach(AppDestination.allCases) { item in
         Button(item.title) {
           destination?.wrappedValue = item
