@@ -57,8 +57,8 @@ public enum AppDestination: String, CaseIterable, Hashable, Identifiable, Sendab
           )
         case .knownHosts:
             EmptyState(
-                title: "Host key review is not available yet",
-                message: "SSH host identity verification has not been implemented."
+                title: "No trusted host keys yet",
+                message: "When you verify and connect to an SSH host, its public key will appear here for inspection and rotation."
             )
         }
     }

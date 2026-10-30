@@ -4,7 +4,7 @@ import Foundation
 public typealias SSHHostTrustPersistenceAuthorization = (() throws -> Void) throws -> Bool
 
 /// Represents a parsed SSH host key retrieved from an endpoint or known_hosts file.
-public struct SSHHostKeyRecord: Sendable, Equatable, Identifiable {
+public struct SSHHostKeyRecord: Sendable, Equatable, Identifiable, Hashable {
   public var id: String { rawLine }
   public let rawLine: String
   public let keyType: String
@@ -71,6 +71,33 @@ public struct SSHHostTrustChallenge: Sendable, Equatable, Identifiable {
     self.presentedKey = presentedKey
     self.nonce = nonce
     self.createdAt = createdAt
+  }
+}
+
+/// A parsed entry from a known_hosts file, representing a trusted or recorded host key.
+public struct KnownHostEntry: Sendable, Equatable, Identifiable, Hashable {
+  public var id: String { "\(lineNumber):\(hostPattern):\(keyRecord.fingerprintSHA256)" }
+  public let lineNumber: Int
+  public let rawLine: String
+  public let hostPattern: String
+  public let marker: String?
+  public let isHashed: Bool
+  public let keyRecord: SSHHostKeyRecord
+
+  public init(
+    lineNumber: Int,
+    rawLine: String,
+    hostPattern: String,
+    marker: String? = nil,
+    isHashed: Bool = false,
+    keyRecord: SSHHostKeyRecord
+  ) {
+    self.lineNumber = lineNumber
+    self.rawLine = rawLine
+    self.hostPattern = hostPattern
+    self.marker = marker
+    self.isHashed = isHashed
+    self.keyRecord = keyRecord
   }
 }
 
@@ -539,7 +566,7 @@ public final class NativeSSHHostTrustService: Sendable {
     }
 
     if writable {
-      let writeFD = openat(directoryFD, filename, O_RDWR | O_APPEND | O_NOFOLLOW)
+      let writeFD = openat(directoryFD, filename, O_RDWR | O_NOFOLLOW)
       guard writeFD >= 0 else {
         throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
       }
@@ -890,6 +917,161 @@ public final class NativeSSHHostTrustService: Sendable {
     } else {
       guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
       try persist()
+    }
+  }
+
+  // MARK: - Known Hosts Management
+
+  /// Loads all host key entries recorded in the known_hosts file.
+  public func loadAllKnownHosts(
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws -> [KnownHostEntry] {
+    guard let fd = try openSecureKnownHostsFile(createIfMissing: false) else {
+      return []
+    }
+    close(fd)
+
+    guard let contents = try? String(contentsOf: knownHostsFileURL, encoding: .utf8) else {
+      return []
+    }
+
+    var entries: [KnownHostEntry] = []
+    let lines = contents.components(separatedBy: .newlines)
+
+    for (index, rawLine) in lines.enumerated() {
+      guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
+      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+      guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+
+      let lineNumber = index + 1
+      var parseTarget = trimmed
+      var marker: String? = nil
+
+      if parseTarget.hasPrefix("@") {
+        let parts = parseTarget.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+        guard parts.count == 2 else { continue }
+        marker = String(parts[0])
+        parseTarget = String(parts[1])
+      }
+
+      let tokens = parseTarget.split(whereSeparator: { $0.isWhitespace })
+      guard tokens.count >= 3 else { continue }
+
+      let hostPattern = String(tokens[0])
+      let keyType = String(tokens[1])
+      let keyBase64 = String(tokens[2])
+      let comment = tokens.count > 3 ? tokens[3...].joined(separator: " ") : nil
+      let isHashed = hostPattern.hasPrefix("|1|")
+
+      do {
+        let keyRecord = try parseHostKeyLine(parseTarget, isCancelled: isCancelled)
+        entries.append(
+          KnownHostEntry(
+            lineNumber: lineNumber,
+            rawLine: trimmed,
+            hostPattern: hostPattern,
+            marker: marker,
+            isHashed: isHashed,
+            keyRecord: keyRecord
+          )
+        )
+      } catch {
+        let keyRecord = SSHHostKeyRecord(
+          rawLine: trimmed,
+          keyType: keyType,
+          keyBase64: keyBase64,
+          comment: comment,
+          algorithm: keyType,
+          bitLength: nil,
+          fingerprintSHA256: "Unavailable",
+          visualArt: nil
+        )
+        entries.append(
+          KnownHostEntry(
+            lineNumber: lineNumber,
+            rawLine: trimmed,
+            hostPattern: hostPattern,
+            marker: marker,
+            isHashed: isHashed,
+            keyRecord: keyRecord
+          )
+        )
+      }
+    }
+
+    return entries
+  }
+
+  /// Safely removes a recorded host key entry from the known_hosts file under POSIX file lock.
+  public func removeKnownHostEntry(
+    _ entry: KnownHostEntry,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws {
+    guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
+    let filePath = knownHostsFileURL.path
+    guard let fd = try openSecureKnownHostsFile(createIfMissing: false, writable: true) else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(filePath)
+    }
+
+    defer {
+      flock(fd, LOCK_UN)
+      close(fd)
+    }
+
+    guard flock(fd, LOCK_EX) == 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to acquire lock on \(filePath)")
+    }
+
+    guard let contents = try? String(contentsOf: knownHostsFileURL, encoding: .utf8) else {
+      throw SSHHostTrustError.knownHostsUnparseable("Cannot read \(filePath)")
+    }
+
+    let lines = contents.components(separatedBy: .newlines)
+    var updatedLines: [String] = []
+    var removed = false
+
+    for (index, line) in lines.enumerated() {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if (index + 1 == entry.lineNumber && trimmed == entry.rawLine) || (!removed && trimmed == entry.rawLine) {
+        removed = true
+        continue
+      }
+      updatedLines.append(line)
+    }
+
+    while let last = updatedLines.last, last.isEmpty {
+      updatedLines.removeLast()
+    }
+    let newContent = updatedLines.isEmpty ? "" : updatedLines.joined(separator: "\n") + "\n"
+
+    guard let data = newContent.data(using: .utf8) else {
+      throw SSHHostTrustError.parsingFailed("Failed to encode updated known_hosts.")
+    }
+
+    guard lseek(fd, 0, SEEK_SET) >= 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to rewind \(filePath)")
+    }
+
+    var offset = 0
+    try data.withUnsafeBytes { ptr in
+      guard let baseAddress = ptr.baseAddress else { return }
+      while offset < ptr.count {
+        let written = write(fd, baseAddress.advanced(by: offset), ptr.count - offset)
+        if written > 0 {
+          offset += written
+        } else if written < 0 && errno == EINTR {
+          continue
+        } else {
+          throw SSHHostTrustError.knownHostsFileUnwritable("Failed to write to \(filePath)")
+        }
+      }
+    }
+
+    guard ftruncate(fd, off_t(data.count)) == 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to truncate \(filePath)")
+    }
+    guard fsync(fd) == 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to sync \(filePath)")
     }
   }
 }

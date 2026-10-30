@@ -213,6 +213,9 @@ private struct WorkspaceShellView: View {
       if destination == .credentials {
         CredentialVaultView()
           .navigationTitle(destination.title)
+      } else if destination == .knownHosts {
+        KnownHostsVaultView()
+          .navigationTitle(destination.title)
       } else {
         VStack(spacing: 12) {
           Image(systemName: destination.symbolName)
