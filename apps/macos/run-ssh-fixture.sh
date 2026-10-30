@@ -127,11 +127,11 @@ echo "[127.0.0.1]:$fixture_port $wrong_key_type $wrong_key_b64" >"$fixture_dir/w
 # 3. Empty known_hosts
 touch "$fixture_dir/empty_known_hosts"
 
-# Run swift test targeting NativeSSHTransportTests and NativeSSHHostTrustTests
-echo "Running NativeSSHTransport and NativeSSHHostTrust test suites against disposable loopback fixture..."
+# Run native SSH transport, host trust, and connection diagnostics tests
+echo "Running native SSH transport, host trust, and connection diagnostics suites against disposable loopback fixture..."
 MRW_NATIVE_SSH_HOST="127.0.0.1" \
 MRW_NATIVE_SSH_PORT="$fixture_port" \
 MRW_NATIVE_SSH_USER="$fixture_user" \
 MRW_NATIVE_AGENT_SOCK="$agent_sock" \
 MRW_NATIVE_FIXTURE_ROOT="$fixture_dir" \
-swift test --package-path "$script_dir" --filter 'NativeSSH(Transport|HostTrust)Tests'
+swift test --package-path "$script_dir" --filter '(NativeSSH(Transport|HostTrust)Tests|ConnectionDiagnosticsTests)'

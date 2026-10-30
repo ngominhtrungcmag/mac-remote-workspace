@@ -9,6 +9,8 @@ struct SSHSessionSheet: View {
   @State private var username: String = NSUserName()
   @State private var portString: String = "22"
   @State private var validationError: String?
+  @State private var isDiagnosingConnection = false
+  @State private var diagnosticsReport: SSHConnectionDiagnosticReport?
   @FocusState private var inputFocused: Bool
 
   init(host: HostRecord) {
@@ -41,6 +43,9 @@ struct SSHSessionSheet: View {
 
         // Configuration bar
         configurationBar
+        if isDiagnosingConnection || diagnosticsReport != nil {
+          SSHConnectionDiagnosticsPanel(isRunning: isDiagnosingConnection, report: diagnosticsReport)
+        }
         Divider()
 
         // Status header
@@ -69,6 +74,9 @@ struct SSHSessionSheet: View {
       }
       .onDisappear {
         viewModel.disconnect()
+      }
+      .onChange(of: portString) { _, _ in
+        diagnosticsReport = nil
       }
     }
   }
@@ -105,7 +113,7 @@ struct SSHSessionSheet: View {
         TextField("username", text: $username)
           .textFieldStyle(.roundedBorder)
           .frame(width: 140)
-          .disabled(isRunning || isConnecting || isVerifying)
+          .disabled(isDiagnosingConnection || isRunning || isConnecting || isVerifying)
           .accessibilityLabel("User")
       }
 
@@ -116,7 +124,7 @@ struct SSHSessionSheet: View {
         TextField("22", text: $portString)
           .textFieldStyle(.roundedBorder)
           .frame(width: 70)
-          .disabled(isRunning || isConnecting || isVerifying)
+          .disabled(isDiagnosingConnection || isRunning || isConnecting || isVerifying)
           .accessibilityLabel("Port")
       }
 
@@ -128,21 +136,31 @@ struct SSHSessionSheet: View {
 
       Spacer()
 
+      Button("Diagnose Connection") {
+        performDiagnostics()
+      }
+      .buttonStyle(.bordered)
+      .disabled(isDiagnosingConnection || isRunning || isConnecting || isVerifying)
+      .accessibilityHint("Checks DNS, TCP, and SSH negotiation without signing in.")
+
       if viewModel.status == .idle {
         Button("Connect") {
           performConnect()
         }
         .buttonStyle(.borderedProminent)
+        .disabled(isDiagnosingConnection)
       } else if case .disconnected = viewModel.status {
         Button("Reconnect") {
           performConnect()
         }
         .buttonStyle(.borderedProminent)
+        .disabled(isDiagnosingConnection)
       } else if case .failed = viewModel.status {
         Button("Retry") {
           performConnect()
         }
         .buttonStyle(.borderedProminent)
+        .disabled(isDiagnosingConnection)
       } else if case .verifyingHost = viewModel.status {
         Button("Cancel") {
           viewModel.disconnect()
@@ -179,6 +197,7 @@ struct SSHSessionSheet: View {
   }
 
   private func performConnect() {
+    diagnosticsReport = nil
     guard isUsernameValid else {
       validationError = "Username is required and cannot start with '-'"
       return
@@ -189,6 +208,24 @@ struct SSHSessionSheet: View {
     }
     validationError = nil
     viewModel.connect(username: username.trimmingCharacters(in: .whitespacesAndNewlines), port: port)
+  }
+
+  private func performDiagnostics() {
+    guard let port = parsedPort else {
+      validationError = "Port must be a valid integer between 1 and 65535"
+      return
+    }
+    validationError = nil
+    diagnosticsReport = nil
+    isDiagnosingConnection = true
+    let host = viewModel.host.address
+    Task {
+      let report = await Task.detached(priority: .userInitiated) {
+        SSHConnectionDiagnosticProbe.run(host: host, port: port)
+      }.value
+      diagnosticsReport = report
+      isDiagnosingConnection = false
+    }
   }
 
   @ViewBuilder

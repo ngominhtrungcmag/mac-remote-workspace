@@ -38,6 +38,12 @@ The terminal supports plain-text PTY input/output, bounded Unicode output, manua
 
 External RDP hands off to Windows App without credentials and offers a copy-endpoint fallback. Launch does not mean connected; actual Windows App launch and connection remain unverified.
 
+## SSH connection diagnostics
+
+Coverage: **US-019**, **FR-018**, and **TC-021**. Choose **Diagnose Connection** in the SSH setup sheet to see DNS, TCP, and SSH key-exchange timings and the failure layer. The report stays in the sheet; the probe does not read credentials, authenticate, verify or change host trust, or write endpoint details to disk. **Connect SSH** still runs the normal strict host-key verification flow.
+
+The TCP probe has a five-second total timeout. The SSH key scan has a five-second OpenSSH timeout and opens its own TCP connection, so its timing includes process and connection setup. DNS resolution runs off the UI thread but uses blocking `getaddrinfo`, which macOS does not let this probe cancel.
+
 Run the disposable loopback SSH and host-trust fixture without `sudo`:
 
 ```sh
