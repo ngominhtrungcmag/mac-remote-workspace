@@ -5,13 +5,18 @@ import SwiftUI
 struct SSHSessionSheet: View {
   @Environment(\.dismiss) private var dismiss
   @StateObject private var viewModel: SSHSessionViewModel
+  private let group: HostGroupRecord?
 
   @State private var username: String = NSUserName()
   @State private var portString: String = "22"
   @State private var validationError: String?
+  @State private var snippetRepository: SQLiteHostRepository?
+  @State private var isShowingCommandSnippets = false
+  @State private var snippetStorageError: String?
   @FocusState private var inputFocused: Bool
 
-  init(host: HostRecord) {
+  init(host: HostRecord, group: HostGroupRecord? = nil) {
+    self.group = group?.id == host.groupID ? group : nil
     _viewModel = StateObject(wrappedValue: SSHSessionViewModel(host: host))
   }
 
@@ -63,12 +68,42 @@ struct SSHSessionSheet: View {
             dismiss()
           }
         }
+        ToolbarItem(placement: .primaryAction) {
+          Button("Snippets", systemImage: "text.alignleft", action: openCommandSnippets)
+            .help("Manage host and group command snippets")
+            .accessibilityLabel("Command snippets for \(viewModel.host.displayName)")
+            .disabled(isShowingCommandSnippets)
+        }
       }
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
         viewModel.terminateSync()
       }
       .onDisappear {
         viewModel.disconnect()
+        closeSnippetRepository()
+      }
+      .sheet(isPresented: $isShowingCommandSnippets, onDismiss: closeSnippetRepository) {
+        if let repository = snippetRepository {
+          CommandSnippetsSheet(
+            host: viewModel.host,
+            group: group,
+            repository: repository,
+            isSessionActive: { isSessionRunning },
+            sendToSession: { viewModel.send($0) }
+          )
+        } else {
+          ContentUnavailableView(
+            "Snippets unavailable",
+            systemImage: "exclamationmark.triangle",
+            description: Text("The local snippet database could not be opened.")
+          )
+          .frame(minWidth: 480, minHeight: 240)
+        }
+      }
+      .alert("Command snippets unavailable", isPresented: snippetStorageErrorPresented) {
+        Button("OK", role: .cancel) { snippetStorageError = nil }
+      } message: {
+        Text(snippetStorageError ?? "The snippet store could not be opened.")
       }
     }
   }
@@ -189,6 +224,38 @@ struct SSHSessionSheet: View {
     }
     validationError = nil
     viewModel.connect(username: username.trimmingCharacters(in: .whitespacesAndNewlines), port: port)
+  }
+
+  private var isSessionRunning: Bool {
+    if case .running = viewModel.status { return true }
+    return false
+  }
+
+  private var snippetStorageErrorPresented: Binding<Bool> {
+    Binding(
+      get: { snippetStorageError != nil },
+      set: { if !$0 { snippetStorageError = nil } }
+    )
+  }
+
+  private func openCommandSnippets() {
+    do {
+      snippetRepository = try SQLiteHostRepository.openApplicationRepository()
+      isShowingCommandSnippets = true
+    } catch {
+      snippetRepository = nil
+      snippetStorageError = error.localizedDescription
+    }
+  }
+
+  private func closeSnippetRepository() {
+    guard let repository = snippetRepository else { return }
+    snippetRepository = nil
+    do {
+      try repository.close()
+    } catch {
+      snippetStorageError = error.localizedDescription
+    }
   }
 
   @ViewBuilder

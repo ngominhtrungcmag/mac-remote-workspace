@@ -307,7 +307,10 @@ private struct WorkspaceShellView: View {
   private func sheetContent(for sheet: InventorySheet) -> some View {
     switch sheet {
     case .connectSsh(let host):
-      SSHSessionSheet(host: host)
+      SSHSessionSheet(
+        host: host,
+        group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
+      )
     case .launchRdp(let host):
       RdpLaunchSheet(host: host)
     case .addHost(let workspaceID, let groupID):
