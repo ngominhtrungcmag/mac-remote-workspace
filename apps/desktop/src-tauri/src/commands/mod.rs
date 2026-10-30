@@ -7,7 +7,7 @@ use crate::domain::{
     NotificationEvent, RemoteFile, SessionStatusChangedEvent, SessionSummary, SftpMutationRequest,
     SftpTransferRequest, SshOutputEvent, Success, Tag, TagInput, TransferProgressEvent,
     TransferStatusChangedEvent, TransferSummary, TrustChallengeEvent, TrustDecisionRequest,
-    Workspace, WorkspaceInput,
+    TunnelStartRequest, TunnelStopRequest, TunnelSummary, Workspace, WorkspaceInput,
 };
 use crate::services::AppService;
 use serde::{Deserialize, Serialize};
@@ -456,6 +456,40 @@ pub async fn ssh_disconnect(
             AppError::new(
                 AppErrorCode::UnexpectedInternal,
                 "Disconnect worker failed",
+                false,
+            )
+        })?
+}
+
+#[tauri::command]
+pub async fn ssh_tunnel_start(
+    service: State<'_, Arc<AppService>>,
+    request: TunnelStartRequest,
+) -> Result<TunnelSummary, AppError> {
+    let service = Arc::clone(&service);
+    tauri::async_runtime::spawn_blocking(move || service.ssh_tunnel_start(request))
+        .await
+        .map_err(|_| {
+            AppError::new(
+                AppErrorCode::UnexpectedInternal,
+                "Tunnel start worker failed",
+                false,
+            )
+        })?
+}
+
+#[tauri::command]
+pub async fn ssh_tunnel_stop(
+    service: State<'_, Arc<AppService>>,
+    request: TunnelStopRequest,
+) -> Result<Success, AppError> {
+    let service = Arc::clone(&service);
+    tauri::async_runtime::spawn_blocking(move || service.ssh_tunnel_stop(request))
+        .await
+        .map_err(|_| {
+            AppError::new(
+                AppErrorCode::UnexpectedInternal,
+                "Tunnel stop worker failed",
                 false,
             )
         })?

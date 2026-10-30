@@ -102,7 +102,7 @@ KbdInteractiveAuthentication no
 UsePAM no
 PermitRootLogin no
 PermitTTY yes
-AllowTcpForwarding no
+AllowTcpForwarding local
 X11Forwarding no
 PrintMotd no
 UseDNS no

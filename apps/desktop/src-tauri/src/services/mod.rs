@@ -11,7 +11,8 @@ use crate::domain::{
     Environment, Host, HostGroup, HostGroupInput, HostInput, Id, LayoutSnapshot,
     LayoutSnapshotInput, LocalFileGrant, LocalFilePurpose, OverwriteTransferTarget, RemoteFile,
     SessionSummary, SftpMutationAction, SftpMutationRequest, SftpTransferRequest, Success, Tag,
-    TagInput, TransferSummary, TrustDecisionRequest, Workspace, WorkspaceInput,
+    TagInput, TransferSummary, TrustDecisionRequest, TunnelStartRequest, TunnelStopRequest,
+    TunnelSummary, Workspace, WorkspaceInput,
 };
 use crate::repository::SqliteRepository;
 use crate::security::{ConfirmationTokenStore, LocalFileGrantStore};
@@ -430,6 +431,16 @@ impl AppService {
 
     pub fn ssh_disconnect(&self, session_id: Id) -> Result<Success, AppError> {
         self.sessions.disconnect(&self.repo, &session_id)?;
+        Ok(Success::default())
+    }
+
+    pub fn ssh_tunnel_start(&self, request: TunnelStartRequest) -> Result<TunnelSummary, AppError> {
+        self.sessions
+            .start_tunnel(&self.repo, self.secret_store.as_ref(), request)
+    }
+
+    pub fn ssh_tunnel_stop(&self, request: TunnelStopRequest) -> Result<Success, AppError> {
+        self.sessions.stop_tunnel(request)?;
         Ok(Success::default())
     }
 

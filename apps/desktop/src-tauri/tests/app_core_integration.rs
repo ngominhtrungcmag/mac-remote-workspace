@@ -5,18 +5,22 @@ use mrw_desktop_lib::adapters::keychain::{
 use mrw_desktop_lib::adapters::MemoryEventSink;
 use mrw_desktop_lib::domain::{
     sanitize_display_filename, sanitize_terminal_output, validate_external_url,
-    validate_remote_path, validate_ssh_credentials, AppErrorCode, AuthMethod,
-    ConfirmationPreparationRequest, ConflictPolicy, ConnectionProfileInput, CredentialKind,
-    Environment, HostGroupInput, HostInput, LayoutSnapshotData, LayoutSnapshotInput, LayoutTab,
-    LayoutTabKind, LocalFilePurpose, OverwriteTransferTarget, Protocol, RemoteFileKind,
-    SessionStatus, SftpMutationAction, SftpMutationRequest, SftpTransferRequest, TagInput,
-    TransferDirection, TransferStatus, TrustDecisionChoice, TrustDecisionRequest, WorkspaceInput,
+    validate_remote_path, validate_ssh_credentials, validate_tunnel_start_request, AppErrorCode,
+    AuthMethod, ConfirmationPreparationRequest, ConflictPolicy, ConnectionProfileInput,
+    CredentialKind, Environment, HostGroupInput, HostInput, LayoutSnapshotData,
+    LayoutSnapshotInput, LayoutTab, LayoutTabKind, LocalFilePurpose, OverwriteTransferTarget,
+    Protocol, RemoteFileKind, SessionStatus, SftpMutationAction, SftpMutationRequest,
+    SftpTransferRequest, TagInput, TransferDirection, TransferStatus, TrustDecisionChoice,
+    TrustDecisionRequest, TunnelStartRequest, TunnelStatus, TunnelStopRequest, WorkspaceInput,
 };
 use mrw_desktop_lib::repository::SqliteRepository;
 use mrw_desktop_lib::services::AppService;
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -506,6 +510,42 @@ fn tc024_reconnect_storm_throttling_enforces_backoff() {
 }
 
 #[test]
+fn tc015_sec_t10_tunnel_requires_valid_ports_and_remote_host() {
+    let mut request = TunnelStartRequest {
+        session_id: "session".into(),
+        local_port: 15432,
+        remote_host: "db.internal".into(),
+        remote_port: 5432,
+    };
+    assert!(validate_tunnel_start_request(&request).is_ok());
+
+    request.local_port = 0;
+    assert_eq!(
+        validate_tunnel_start_request(&request).unwrap_err().code,
+        AppErrorCode::InvalidInput
+    );
+    request.local_port = 15432;
+    request.remote_port = 0;
+    assert_eq!(
+        validate_tunnel_start_request(&request).unwrap_err().code,
+        AppErrorCode::InvalidInput
+    );
+    request.remote_port = 5432;
+    request.remote_host = "db.internal\n-forward".into();
+    assert_eq!(
+        validate_tunnel_start_request(&request).unwrap_err().code,
+        AppErrorCode::InvalidInput
+    );
+
+    let (_dir, service, _, _) = setup_test_service();
+    request.remote_host = "db.internal".into();
+    assert_eq!(
+        service.ssh_tunnel_start(request).unwrap_err().code,
+        AppErrorCode::SessionNotFound
+    );
+}
+
+#[test]
 fn tc004_to_tc010_and_tc016_real_loopback_ssh_and_sftp_end_to_end() {
     let Ok(fixture_addr) = env::var("MRW_FIXTURE_ADDR") else {
         // When run outside run-local.sh, skip the live sshd fixture check; run-local.sh executes it.
@@ -610,6 +650,85 @@ fn tc004_to_tc010_and_tc016_real_loopback_ssh_and_sftp_end_to_end() {
             })
             .cloned()
     });
+
+    // TC-015: a real local forward binds loopback, carries bytes, and stops on request.
+    let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    target_listener.set_nonblocking(true).unwrap();
+    let target_stopping = Arc::new(AtomicBool::new(false));
+    let target_stopping_worker = Arc::clone(&target_stopping);
+    let target_worker = thread::spawn(move || {
+        while !target_stopping_worker.load(Ordering::Acquire) {
+            match target_listener.accept() {
+                Ok((mut stream, _)) => {
+                    thread::spawn(move || {
+                        let mut buf = [0; 1024];
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) if stream.write_all(&buf[..n]).is_err() => return,
+                                Ok(_) => {}
+                            }
+                        }
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+
+    let busy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let busy_port = busy_listener.local_addr().unwrap().port();
+    assert_eq!(
+        service
+            .ssh_tunnel_start(TunnelStartRequest {
+                session_id: connect_res.session_id.clone(),
+                local_port: busy_port,
+                remote_host: "127.0.0.1".into(),
+                remote_port: target_port,
+            })
+            .unwrap_err()
+            .code,
+        AppErrorCode::Conflict
+    );
+    drop(busy_listener);
+
+    let local_port = unused_loopback_port();
+    let tunnel = service
+        .ssh_tunnel_start(TunnelStartRequest {
+            session_id: connect_res.session_id.clone(),
+            local_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: target_port,
+        })
+        .expect("local tunnel start failed");
+    assert_eq!(tunnel.local_address, "127.0.0.1");
+    assert_eq!(tunnel.local_port, local_port);
+    assert_eq!(tunnel.status, TunnelStatus::Listening);
+    let mut client = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, local_port)))
+        .expect("loopback tunnel listener was not reachable");
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    client
+        .write_all(b"TC-015-forwarded-bytes")
+        .expect("write through local tunnel failed");
+    let mut echoed = [0; 22];
+    client
+        .read_exact(&mut echoed)
+        .expect("read through local tunnel failed");
+    assert_eq!(&echoed, b"TC-015-forwarded-bytes");
+    drop(client);
+    service
+        .ssh_tunnel_stop(TunnelStopRequest {
+            session_id: connect_res.session_id.clone(),
+            tunnel_id: tunnel.id,
+        })
+        .expect("local tunnel stop failed");
+    assert_loopback_port_closed(local_port);
 
     // 2. PTY resize and UTF-8 command execution (TC-007).
     service
@@ -800,8 +919,23 @@ fn tc004_to_tc010_and_tc016_real_loopback_ssh_and_sftp_end_to_end() {
         })
         .unwrap();
 
-    // Disconnect session
+    // Session disconnect also closes an active tunnel's local listener.
+    let local_port = unused_loopback_port();
+    let tunnel = service
+        .ssh_tunnel_start(TunnelStartRequest {
+            session_id: connect_res.session_id.clone(),
+            local_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: target_port,
+        })
+        .expect("second local tunnel start failed");
     service.ssh_disconnect(connect_res.session_id).unwrap();
+    assert_loopback_port_closed(local_port);
+    target_stopping.store(true, Ordering::Release);
+    target_worker
+        .join()
+        .expect("loopback target worker panicked");
+    assert_eq!(tunnel.local_port, local_port);
 
     // 4. Host-key mismatch test (TC-005, SEC-T03): tamper stored fingerprint in DB and verify hard block!
     {
@@ -832,6 +966,29 @@ fn tc004_to_tc010_and_tc016_real_loopback_ssh_and_sftp_end_to_end() {
     );
 
     service.shutdown();
+}
+
+fn unused_loopback_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn assert_loopback_port_closed(port: u16) {
+    for _ in 0..20 {
+        if TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            Duration::from_millis(50),
+        )
+        .is_err()
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("loopback tunnel port {port} remained open after teardown");
 }
 
 const fn conflict_policy_overwrite() -> ConflictPolicy {

@@ -847,6 +847,40 @@ pub struct ConnectSessionResponse {
     pub status: SessionStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelStartRequest {
+    pub session_id: Id,
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelStopRequest {
+    pub session_id: Id,
+    pub tunnel_id: Id,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelStatus {
+    Listening,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelSummary {
+    pub id: Id,
+    pub session_id: Id,
+    pub local_address: String,
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub status: TunnelStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnqueueTransferResponse {
@@ -904,6 +938,17 @@ pub fn validate_endpoint_address(address: &str) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+pub fn validate_tunnel_start_request(request: &TunnelStartRequest) -> Result<(), AppError> {
+    if request.local_port == 0 || request.remote_port == 0 {
+        return Err(AppError::new(
+            AppErrorCode::InvalidInput,
+            "Tunnel ports must be between 1 and 65535",
+            false,
+        ));
+    }
+    validate_endpoint_address(&request.remote_host)
 }
 
 /// Validates connection profile fields (FR-001, FR-005, libssh2 FFI boundary).

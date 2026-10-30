@@ -83,8 +83,8 @@ const sampleHosts: Host[] = [
 ];
 
 describe("typed IPC facade and UTF-8 helpers", () => {
-  it("maps all 35 IPC commands to deterministic Rust handler names", () => {
-    expect(Object.keys(IPC_COMMAND_TO_TAURI_HANDLER)).toHaveLength(35);
+  it("maps all 37 IPC commands to deterministic Rust handler names", () => {
+    expect(Object.keys(IPC_COMMAND_TO_TAURI_HANDLER)).toHaveLength(37);
     expect(IPC_COMMAND_TO_TAURI_HANDLER["workspace.list"]).toBe(
       "workspace_list",
     );
@@ -94,6 +94,9 @@ describe("typed IPC facade and UTF-8 helpers", () => {
     );
     expect(IPC_COMMAND_TO_TAURI_HANDLER["sftp.enqueue_transfer"]).toBe(
       "sftp_enqueue_transfer",
+    );
+    expect(IPC_COMMAND_TO_TAURI_HANDLER["ssh.tunnel_start"]).toBe(
+      "ssh_tunnel_start",
     );
   });
 

@@ -1,20 +1,21 @@
 use crate::adapters::keychain::SecretStore;
 use crate::adapters::EventSink;
 use crate::domain::{
-    sanitize_terminal_output, validate_ssh_credentials, AppError, AppErrorCode, AuthMethod,
-    ConnectSessionResponse, Id, NotificationEvent, NotificationSeverity, SessionStatus,
-    SessionStatusChangedEvent, SshOutputEvent, TrustChallengeEvent, TrustDecisionChoice,
-    TrustDecisionRequest,
+    sanitize_terminal_output, validate_ssh_credentials, validate_tunnel_start_request, AppError,
+    AppErrorCode, AuthMethod, ConnectSessionResponse, Id, NotificationEvent, NotificationSeverity,
+    SessionStatus, SessionStatusChangedEvent, SshOutputEvent, TrustChallengeEvent,
+    TrustDecisionChoice, TrustDecisionRequest, TunnelStartRequest, TunnelStatus, TunnelStopRequest,
+    TunnelSummary,
 };
 use crate::repository::{ResolvedProfileDetails, SqliteRepository};
 use crate::security::now_epoch_secs;
 use base64::{
     engine::general_purpose::STANDARD, engine::general_purpose::STANDARD_NO_PAD, Engine as _,
 };
-use ssh2::{HashType, HostKeyType, Session};
+use ssh2::{Channel, HashType, HostKeyType, Session};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -26,6 +27,10 @@ pub const MAX_CONCURRENT_SSH_SESSIONS: usize = 10;
 const TRUST_CHALLENGE_TTL_SECS: u64 = 120;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONNECT_BACKOFF_CAP_MS: u64 = 8_000;
+const MAX_TUNNELS_PER_SESSION: usize = 4;
+const MAX_TUNNEL_CONNECTIONS: usize = 8;
+const TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+const TUNNEL_IO_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub enum SessionCommand {
     Write(Vec<u8>),
@@ -45,11 +50,27 @@ struct PendingTrustChallenge {
 struct ActiveSessionHandle {
     pub session_id: Id,
     pub profile_id: Id,
+    pub details: ResolvedProfileDetails,
     pub status: SessionStatus,
     pub verified_fingerprint: Option<(String, String)>, // (algorithm, fingerprint)
     pub command_tx: mpsc::Sender<SessionCommand>,
     pub cancelled: Arc<AtomicBool>,
     pub worker: Option<JoinHandle<()>>,
+    pub tunnels: HashMap<Id, ActiveTunnelHandle>,
+}
+
+struct ActiveTunnelHandle {
+    cancelled: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ActiveTunnelHandle {
+    fn stop(mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -182,6 +203,7 @@ impl SessionRegistry {
         }
 
         let details = repo.get_ssh_profile_details(profile_id)?;
+        let session_details = details.clone();
         let session_id = Uuid::new_v4().to_string();
         let operation_id = Uuid::new_v4().to_string();
 
@@ -214,11 +236,13 @@ impl SessionRegistry {
             ActiveSessionHandle {
                 session_id: session_id.clone(),
                 profile_id: profile_id.to_string(),
+                details: session_details,
                 status: SessionStatus::Resolving,
                 verified_fingerprint: None,
                 command_tx: cmd_tx,
                 cancelled,
                 worker: Some(worker),
+                tunnels: HashMap::new(),
             },
         );
 
@@ -337,6 +361,168 @@ impl SessionRegistry {
             })
     }
 
+    pub fn start_tunnel(
+        &self,
+        repo: &SqliteRepository,
+        secret_store: &dyn SecretStore,
+        request: TunnelStartRequest,
+    ) -> Result<TunnelSummary, AppError> {
+        validate_tunnel_start_request(&request)?;
+        let remote_host = request.remote_host.trim().to_string();
+        let (details, expected_fingerprint) = {
+            let guard = self.sessions.lock().unwrap();
+            let Some(handle) = guard.get(&request.session_id) else {
+                return Err(AppError::new(
+                    AppErrorCode::SessionNotFound,
+                    "SSH session not found",
+                    false,
+                ));
+            };
+            if handle.status != SessionStatus::Connected {
+                return Err(AppError::new(
+                    AppErrorCode::SessionNotFound,
+                    "SSH session is not connected",
+                    false,
+                ));
+            }
+            if handle.tunnels.len() >= MAX_TUNNELS_PER_SESSION {
+                return Err(AppError::new(
+                    AppErrorCode::Conflict,
+                    "Maximum local tunnel limit (4) reached for this SSH session",
+                    false,
+                ));
+            }
+            let Some(expected_fingerprint) = handle.verified_fingerprint.clone() else {
+                return Err(AppError::new(
+                    AppErrorCode::HostKeyUnknown,
+                    "SSH session has no verified host key",
+                    false,
+                ));
+            };
+            (handle.details.clone(), expected_fingerprint)
+        };
+
+        // Bind before re-authenticating so an occupied port never triggers credential access.
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, request.local_port)).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::AddrInUse => AppError::new(
+                        AppErrorCode::Conflict,
+                        "The selected local tunnel port is already in use",
+                        false,
+                    ),
+                    std::io::ErrorKind::PermissionDenied => AppError::new(
+                        AppErrorCode::LocalPermissionDenied,
+                        "The selected local tunnel port could not be bound",
+                        false,
+                    ),
+                    _ => AppError::new(
+                        AppErrorCode::UnexpectedInternal,
+                        "Could not open the local tunnel listener",
+                        false,
+                    ),
+                }
+            })?;
+        listener.set_nonblocking(true).map_err(|_| {
+            AppError::new(
+                AppErrorCode::UnexpectedInternal,
+                "Could not configure the local tunnel listener",
+                false,
+            )
+        })?;
+
+        let session = open_tunnel_session(repo, secret_store, &details, &expected_fingerprint)?;
+        session.set_timeout(TUNNEL_IO_TIMEOUT.as_millis() as u32);
+        let tunnel_id = Uuid::new_v4().to_string();
+        let local_addr = listener.local_addr().map_err(|_| {
+            AppError::new(
+                AppErrorCode::UnexpectedInternal,
+                "Could not inspect the local tunnel listener",
+                false,
+            )
+        })?;
+        let summary = TunnelSummary {
+            id: tunnel_id.clone(),
+            session_id: request.session_id.clone(),
+            local_address: local_addr.ip().to_string(),
+            local_port: local_addr.port(),
+            remote_host,
+            remote_port: request.remote_port,
+            status: TunnelStatus::Listening,
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut guard = self.sessions.lock().unwrap();
+        let Some(handle) = guard.get_mut(&request.session_id) else {
+            return Err(AppError::new(
+                AppErrorCode::SessionNotFound,
+                "SSH session closed while starting the tunnel",
+                false,
+            ));
+        };
+        if handle.status != SessionStatus::Connected {
+            return Err(AppError::new(
+                AppErrorCode::SessionNotFound,
+                "SSH session closed while starting the tunnel",
+                false,
+            ));
+        }
+        if handle.tunnels.len() >= MAX_TUNNELS_PER_SESSION {
+            return Err(AppError::new(
+                AppErrorCode::Conflict,
+                "Maximum local tunnel limit (4) reached for this SSH session",
+                false,
+            ));
+        }
+
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_session = session.clone();
+        let worker_remote_host = summary.remote_host.clone();
+        let worker = thread::Builder::new()
+            .name(format!("ssh-tunnel-{tunnel_id}"))
+            .spawn(move || {
+                run_tunnel_listener(
+                    listener,
+                    worker_session,
+                    worker_remote_host,
+                    request.remote_port,
+                    worker_cancelled,
+                );
+            })
+            .map_err(|_| {
+                AppError::new(
+                    AppErrorCode::UnexpectedInternal,
+                    "Could not start the local tunnel worker",
+                    false,
+                )
+            })?;
+        handle.tunnels.insert(
+            tunnel_id,
+            ActiveTunnelHandle {
+                cancelled,
+                worker: Some(worker),
+            },
+        );
+        Ok(summary)
+    }
+
+    pub fn stop_tunnel(&self, request: TunnelStopRequest) -> Result<(), AppError> {
+        let tunnel = {
+            let mut guard = self.sessions.lock().unwrap();
+            let Some(handle) = guard.get_mut(&request.session_id) else {
+                return Err(AppError::new(
+                    AppErrorCode::SessionNotFound,
+                    "SSH session not found",
+                    false,
+                ));
+            };
+            handle.tunnels.remove(&request.tunnel_id).ok_or_else(|| {
+                AppError::new(AppErrorCode::NotFound, "Local tunnel not found", false)
+            })?
+        };
+        tunnel.stop();
+        Ok(())
+    }
+
     /// Idempotent disconnect (D07, D08).
     pub fn disconnect(&self, repo: &SqliteRepository, session_id: &str) -> Result<(), AppError> {
         let mut handle_opt = {
@@ -345,6 +531,7 @@ impl SessionRegistry {
         };
         if let Some(ref mut handle) = handle_opt {
             handle.cancelled.store(true, Ordering::Release);
+            stop_tunnels(std::mem::take(&mut handle.tunnels).into_values());
             let _ = handle.command_tx.send(SessionCommand::Disconnect);
             if let Some(worker) = handle.worker.take() {
                 let _ = worker.join();
@@ -361,6 +548,7 @@ impl SessionRegistry {
         };
         for mut handle in handles {
             handle.cancelled.store(true, Ordering::Release);
+            stop_tunnels(std::mem::take(&mut handle.tunnels).into_values());
             let _ = handle.command_tx.send(SessionCommand::Disconnect);
             if let Some(worker) = handle.worker.take() {
                 let _ = worker.join();
@@ -375,11 +563,378 @@ impl SessionRegistry {
         status: SessionStatus,
         verified_fingerprint: Option<(String, String)>,
     ) {
-        let mut guard = self.sessions.lock().unwrap();
-        if let Some(handle) = guard.get_mut(session_id) {
-            handle.status = status;
-            if verified_fingerprint.is_some() {
-                handle.verified_fingerprint = verified_fingerprint;
+        let tunnels = {
+            let mut guard = self.sessions.lock().unwrap();
+            guard.get_mut(session_id).map_or_else(Vec::new, |handle| {
+                handle.status = status;
+                if verified_fingerprint.is_some() {
+                    handle.verified_fingerprint = verified_fingerprint;
+                }
+                if status == SessionStatus::Connected {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut handle.tunnels).into_values().collect()
+                }
+            })
+        };
+        stop_tunnels(tunnels);
+    }
+}
+
+fn stop_tunnels(tunnels: impl IntoIterator<Item = ActiveTunnelHandle>) {
+    let mut tunnels: Vec<_> = tunnels.into_iter().collect();
+    for tunnel in &tunnels {
+        tunnel.cancelled.store(true, Ordering::Release);
+    }
+    for tunnel in &mut tunnels {
+        if let Some(worker) = tunnel.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn open_tunnel_session(
+    repo: &SqliteRepository,
+    secret_store: &dyn SecretStore,
+    details: &ResolvedProfileDetails,
+    expected_fingerprint: &(String, String),
+) -> Result<Session, AppError> {
+    let socket_addr = resolve_endpoint(&details.address, details.port)?;
+    let stream = TcpStream::connect_timeout(&socket_addr, CONNECT_TIMEOUT).map_err(|error| {
+        let code = if error.kind() == std::io::ErrorKind::TimedOut {
+            AppErrorCode::TcpTimeout
+        } else {
+            AppErrorCode::TcpRefused
+        };
+        AppError::new(
+            code,
+            format!(
+                "Could not connect to {}:{} for the tunnel",
+                details.address, details.port
+            ),
+            true,
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+
+    let mut session = Session::new().map_err(|_| {
+        AppError::new(
+            AppErrorCode::SshNegotiationFailed,
+            "Could not initialize the SSH tunnel session",
+            false,
+        )
+    })?;
+    session.set_timeout(CONNECT_TIMEOUT.as_millis() as u32);
+    session.set_tcp_stream(stream);
+    if session.handshake().is_err() {
+        return Err(AppError::new(
+            AppErrorCode::SshNegotiationFailed,
+            "SSH tunnel handshake failed",
+            true,
+        ));
+    }
+
+    // Re-authenticate only after the new transport matches the active session's verified key.
+    let actual_fingerprint = extract_host_key(&session).ok_or_else(|| {
+        AppError::new(
+            AppErrorCode::SshNegotiationFailed,
+            "SSH tunnel server did not provide a verifiable host key",
+            false,
+        )
+    })?;
+    if &actual_fingerprint != expected_fingerprint {
+        let _ = repo.record_audit_event(
+            "ssh.host_key_mismatch",
+            "host",
+            Some(&details.host_id),
+            "denied",
+            Some(AppErrorCode::HostKeyMismatch),
+        );
+        return Err(AppError::new(
+            AppErrorCode::HostKeyMismatch,
+            "SSH tunnel host key differs from the verified SSH session; forwarding was blocked",
+            false,
+        ));
+    }
+
+    if let Err(error) = authenticate_session(&session, details, secret_store) {
+        let _ = repo.record_audit_event(
+            "ssh.auth_failed",
+            "connection_profile",
+            Some(&details.profile_id),
+            "failure",
+            Some(error.code),
+        );
+        return Err(error);
+    }
+    Ok(session)
+}
+
+fn run_tunnel_listener(
+    listener: TcpListener,
+    session: Session,
+    remote_host: String,
+    remote_port: u16,
+    cancelled: Arc<AtomicBool>,
+) {
+    let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let io_gate = Arc::new(Mutex::new(()));
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+
+    while !cancelled.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((local, _)) => {
+                if active_connections.fetch_add(1, Ordering::AcqRel) >= MAX_TUNNEL_CONNECTIONS {
+                    active_connections.fetch_sub(1, Ordering::AcqRel);
+                    drop(local);
+                    continue;
+                }
+                let mut index = 0;
+                while index < workers.len() {
+                    if workers[index].is_finished() {
+                        let _ = workers.swap_remove(index).join();
+                    } else {
+                        index += 1;
+                    }
+                }
+
+                let worker_session = session.clone();
+                let worker_host = remote_host.clone();
+                let worker_cancelled = Arc::clone(&cancelled);
+                let worker_gate = Arc::clone(&io_gate);
+                let worker_connections = Arc::clone(&active_connections);
+                match thread::Builder::new()
+                    .name("ssh-tunnel-connection".into())
+                    .spawn(move || {
+                        run_tunnel_connection(
+                            local,
+                            worker_session,
+                            worker_host,
+                            remote_port,
+                            worker_gate,
+                            worker_cancelled,
+                        );
+                        worker_connections.fetch_sub(1, Ordering::AcqRel);
+                    }) {
+                    Ok(worker) => workers.push(worker),
+                    Err(_) => {
+                        active_connections.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
+
+fn run_tunnel_connection(
+    local: TcpStream,
+    session: Session,
+    remote_host: String,
+    remote_port: u16,
+    io_gate: Arc<Mutex<()>>,
+    cancelled: Arc<AtomicBool>,
+) {
+    let _ = local.set_read_timeout(Some(TUNNEL_IO_TIMEOUT));
+    let _ = local.set_write_timeout(Some(Duration::from_secs(1)));
+    let originator = local
+        .peer_addr()
+        .ok()
+        .map(|address| (address.ip().to_string(), address.port()));
+    let channel_result = {
+        let _guard = io_gate.lock().unwrap();
+        session.set_timeout(TUNNEL_OPEN_TIMEOUT.as_millis() as u32);
+        let result = session.channel_direct_tcpip(
+            &remote_host,
+            remote_port,
+            originator
+                .as_ref()
+                .map(|(host, port)| (host.as_str(), *port)),
+        );
+        session.set_timeout(TUNNEL_IO_TIMEOUT.as_millis() as u32);
+        result
+    };
+    let Ok(mut channel) = channel_result else {
+        return;
+    };
+    let Ok(local_reader) = local.try_clone() else {
+        let _ = channel.close();
+        return;
+    };
+    let Ok(local_writer) = local.try_clone() else {
+        let _ = channel.close();
+        return;
+    };
+
+    let aborted = Arc::new(AtomicBool::new(false));
+    let upload_channel = channel.clone();
+    let upload_session = session.clone();
+    let upload_gate = Arc::clone(&io_gate);
+    let upload_cancelled = Arc::clone(&cancelled);
+    let upload_aborted = Arc::clone(&aborted);
+    let upload = match thread::Builder::new()
+        .name("ssh-tunnel-upload".into())
+        .spawn(move || {
+            copy_local_to_ssh(
+                local_reader,
+                upload_channel,
+                upload_session,
+                upload_gate,
+                upload_cancelled,
+                upload_aborted,
+            )
+        }) {
+        Ok(worker) => worker,
+        Err(_) => {
+            let _ = channel.close();
+            return;
+        }
+    };
+
+    let download_session = session.clone();
+    let download_channel = channel.clone();
+    let download_gate = Arc::clone(&io_gate);
+    let download_cancelled = Arc::clone(&cancelled);
+    let download_aborted = Arc::clone(&aborted);
+    let download = match thread::Builder::new()
+        .name("ssh-tunnel-download".into())
+        .spawn(move || {
+            copy_ssh_to_local(
+                download_channel,
+                local_writer,
+                download_session,
+                download_gate,
+                download_cancelled,
+                download_aborted,
+            )
+        }) {
+        Ok(worker) => worker,
+        Err(_) => {
+            aborted.store(true, Ordering::Release);
+            let _ = local.shutdown(Shutdown::Both);
+            let _ = upload.join();
+            let _ = channel.close();
+            return;
+        }
+    };
+    let _ = upload.join();
+    let _ = download.join();
+    let _guard = io_gate.lock().unwrap();
+    session.set_timeout(TUNNEL_IO_TIMEOUT.as_millis() as u32);
+    let _ = channel.close();
+    let _ = channel.wait_close();
+}
+
+fn copy_local_to_ssh(
+    mut local: TcpStream,
+    mut channel: Channel,
+    session: Session,
+    io_gate: Arc<Mutex<()>>,
+    cancelled: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
+) {
+    let mut buffer = [0; 8192];
+    while !cancelled.load(Ordering::Acquire) && !aborted.load(Ordering::Acquire) {
+        match local.read(&mut buffer) {
+            Ok(0) => {
+                let _guard = io_gate.lock().unwrap();
+                session.set_timeout(TUNNEL_IO_TIMEOUT.as_millis() as u32);
+                let _ = channel.send_eof();
+                return;
+            }
+            Ok(n) => {
+                let mut offset = 0;
+                while offset < n
+                    && !cancelled.load(Ordering::Acquire)
+                    && !aborted.load(Ordering::Acquire)
+                {
+                    let result = {
+                        let _guard = io_gate.lock().unwrap();
+                        session.set_timeout(TUNNEL_IO_TIMEOUT.as_millis() as u32);
+                        channel.write(&buffer[offset..n])
+                    };
+                    match result {
+                        Ok(0) => {
+                            aborted.store(true, Ordering::Release);
+                            return;
+                        }
+                        Ok(written) => offset += written,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(_) => {
+                            aborted.store(true, Ordering::Release);
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => {
+                aborted.store(true, Ordering::Release);
+                return;
+            }
+        }
+    }
+}
+
+fn copy_ssh_to_local(
+    mut channel: Channel,
+    mut local: TcpStream,
+    session: Session,
+    io_gate: Arc<Mutex<()>>,
+    cancelled: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
+) {
+    let mut buffer = [0; 8192];
+    while !cancelled.load(Ordering::Acquire) && !aborted.load(Ordering::Acquire) {
+        let result = {
+            let _guard = io_gate.lock().unwrap();
+            session.set_timeout(TUNNEL_IO_TIMEOUT.as_millis() as u32);
+            let read = channel.read(&mut buffer);
+            (read, channel.eof())
+        };
+        match result {
+            (Ok(0), true) => {
+                let _ = local.shutdown(Shutdown::Write);
+                return;
+            }
+            (Ok(0), false) => thread::sleep(Duration::from_millis(5)),
+            (Ok(n), _) => {
+                if local.write_all(&buffer[..n]).is_err() {
+                    aborted.store(true, Ordering::Release);
+                    return;
+                }
+            }
+            (Err(error), _)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            (Err(_), _) => {
+                aborted.store(true, Ordering::Release);
+                return;
             }
         }
     }
