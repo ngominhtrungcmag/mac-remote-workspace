@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -79,6 +79,10 @@ function mount() {
   );
 }
 
+function mountWithHost(host: Host) {
+  return render(<App initialState={{ workspaces: [workspace], hosts: [host] }} />);
+}
+
 describe("SSH session events", () => {
   it("keeps a status received before the connect response", async () => {
     const sshHost: Host = { ...windows, profiles: [{ ...windows.profiles[0], id: "ssh", protocol: "ssh", port: 22, authMethod: "password" }] };
@@ -98,6 +102,104 @@ describe("SSH session events", () => {
     await waitFor(() => expect(statusHandler).toBeDefined());
     await userEvent.click(screen.getByRole("button", { name: "Connect SSH" }));
     await waitFor(() => expect(screen.getAllByText("connecting").length).toBeGreaterThan(0));
+    await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("ssh.disconnect", { sessionId: "session" }),
+    );
+    const calls = invoke.mock.calls.map(([command]) => command);
+    expect(calls.indexOf("ssh.connect")).toBeLessThan(
+      calls.lastIndexOf("ssh.connect"),
+    );
+    expect(calls.lastIndexOf("ssh.disconnect")).toBeGreaterThan(
+      calls.indexOf("ssh.connect"),
+    );
+    expect(calls.lastIndexOf("ssh.disconnect")).toBeLessThan(
+      calls.lastIndexOf("ssh.connect"),
+    );
+  });
+
+  it("starts and stops a local tunnel for the active SSH session", async () => {
+    const sshHost: Host = {
+      ...windows,
+      profiles: [
+        {
+          ...windows.profiles[0],
+          id: "ssh",
+          protocol: "ssh",
+          port: 22,
+          authMethod: "password",
+        },
+      ],
+    };
+    let statusHandler:
+      | ((event: { sessionId: string; status: "connected" }) => void)
+      | undefined;
+    invoke.mockImplementation(async (command) => {
+      if (command === "ssh.connect") {
+        return { sessionId: "session", operationId: "op", status: "resolving" } as never;
+      }
+      if (command === "ssh.tunnel_start") {
+        return {
+          id: "tunnel",
+          sessionId: "session",
+          localAddress: "127.0.0.1",
+          localPort: 15432,
+          remoteHost: "db.internal",
+          remotePort: 5432,
+          status: "listening",
+        } as never;
+      }
+      if (command === "ssh.tunnel_stop") return { ok: true } as never;
+      return (
+        command === "workspace.list"
+          ? [workspace]
+          : command === "host.list"
+            ? [sshHost]
+            : []
+      ) as never;
+    });
+    setIpcTransport({
+      invoke,
+      listen: async (event, handler) => {
+        if (event === "session.statusChanged") {
+          statusHandler = handler as typeof statusHandler;
+        }
+        return () => {};
+      },
+    });
+    mountWithHost(sshHost);
+    const user = userEvent.setup();
+    await waitFor(() => expect(statusHandler).toBeDefined());
+    await user.click(screen.getByRole("button", { name: "Connect SSH" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("ssh.connect", { profileId: "ssh" }),
+    );
+    await act(async () =>
+      statusHandler?.({ sessionId: "session", status: "connected" }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "New tunnel" }));
+    await user.type(screen.getByRole("spinbutton", { name: "Local port" }), "15432");
+    await user.type(screen.getByRole("textbox", { name: "Remote destination host" }), "db.internal");
+    await user.type(screen.getByRole("spinbutton", { name: "Remote port" }), "5432");
+    await user.click(screen.getByRole("button", { name: "Start tunnel" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("ssh.tunnel_start", {
+        sessionId: "session",
+        localPort: 15432,
+        remoteHost: "db.internal",
+        remotePort: 5432,
+      }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Stop tunnel on local port 15432" }),
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("ssh.tunnel_stop", {
+        sessionId: "session",
+        tunnelId: "tunnel",
+      }),
+    );
   });
 });
 

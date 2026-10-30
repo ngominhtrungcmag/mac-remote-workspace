@@ -63,6 +63,8 @@ pub fn run() {
             commands::ssh_write,
             commands::ssh_resize,
             commands::ssh_disconnect,
+            commands::ssh_tunnel_start,
+            commands::ssh_tunnel_stop,
             commands::sftp_list,
             commands::sftp_enqueue_transfer,
             commands::sftp_cancel_transfer,

@@ -63,6 +63,7 @@ import {
   type SessionStatusChangedEvent,
   type SessionSummary,
   type TransferSummary,
+  type TunnelSummary,
   type TrustChallengeEvent,
   type Workspace,
   decodeTerminalOutput,
@@ -196,6 +197,16 @@ function WorkspaceApp({ initialState }: { initialState?: AppInitialState }) {
   const [sessions, setSessions] = useState<SessionSummary[]>(
     initialState?.sessions ?? [],
   );
+  const [tunnelsBySession, setTunnelsBySession] = useState<
+    Record<Id, TunnelSummary[]>
+  >({});
+  const [tunnelFormOpen, setTunnelFormOpen] = useState(false);
+  const [tunnelStarting, setTunnelStarting] = useState(false);
+  const [tunnelForm, setTunnelForm] = useState({
+    localPort: "",
+    remoteHost: "",
+    remotePort: "",
+  });
   const [trustChallenge, setTrustChallenge] =
     useState<TrustChallengeEvent | null>(initialState?.trustChallenge ?? null);
   const [pendingConfirmation, setPendingConfirmation] = useState<{
@@ -390,6 +401,14 @@ function WorkspaceApp({ initialState }: { initialState?: AppInitialState }) {
                 : tab,
             ),
           );
+          if (evt.status !== "connected") {
+            setTunnelsBySession((prev) => {
+              if (!prev[evt.sessionId]) return prev;
+              const next = { ...prev };
+              delete next[evt.sessionId];
+              return next;
+            });
+          }
           if (evt.error) {
             setActiveBannerError(evt.error);
           }
@@ -797,6 +816,17 @@ function WorkspaceApp({ initialState }: { initialState?: AppInitialState }) {
   ) {
     pendingConnections.current++;
     try {
+      const replacedSession = existingTabId
+        ? tabs.find((tab) => tab.id === existingTabId)?.sessionId
+        : null;
+      if (replacedSession) {
+        await invokeIpc("ssh.disconnect", { sessionId: replacedSession });
+        setTunnelsBySession((prev) => {
+          const next = { ...prev };
+          delete next[replacedSession];
+          return next;
+        });
+      }
       console.info("[SSH] connect requested", { profileId, kind });
       const response = await invokeIpc("ssh.connect", { profileId });
       const earlyEvent = earlySessionEvents.current.get(response.sessionId);
@@ -886,6 +916,67 @@ function WorkspaceApp({ initialState }: { initialState?: AppInitialState }) {
   async function handleDisconnectSession(sessionId: Id) {
     try {
       await invokeIpc("ssh.disconnect", { sessionId });
+      setTunnelsBySession((prev) => {
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+    } catch (err) {
+      setActiveBannerError(normalizeAppError(err));
+    }
+  }
+
+  async function handleStartTunnel() {
+    if (!activeTab?.sessionId) return;
+    const localPort = Number(tunnelForm.localPort);
+    const remotePort = Number(tunnelForm.remotePort);
+    if (
+      !tunnelForm.remoteHost.trim() ||
+      !Number.isInteger(localPort) ||
+      localPort < 1 ||
+      localPort > 65535 ||
+      !Number.isInteger(remotePort) ||
+      remotePort < 1 ||
+      remotePort > 65535
+    ) {
+      setActiveBannerError({
+        code: "INVALID_INPUT",
+        message: "Enter a destination host and ports from 1 to 65535.",
+        retryable: false,
+      });
+      return;
+    }
+    const sessionId = activeTab.sessionId;
+    setTunnelStarting(true);
+    try {
+      const tunnel = await invokeIpc("ssh.tunnel_start", {
+        sessionId,
+        localPort,
+        remoteHost: tunnelForm.remoteHost.trim(),
+        remotePort,
+      });
+      setTunnelsBySession((prev) => ({
+        ...prev,
+        [sessionId]: [...(prev[sessionId] ?? []), tunnel],
+      }));
+      setTunnelForm({ localPort: "", remoteHost: "", remotePort: "" });
+      setTunnelFormOpen(false);
+    } catch (err) {
+      setActiveBannerError(normalizeAppError(err));
+    } finally {
+      setTunnelStarting(false);
+    }
+  }
+
+  async function handleStopTunnel(sessionId: Id, tunnelId: Id) {
+    try {
+      await invokeIpc("ssh.tunnel_stop", { sessionId, tunnelId });
+      setTunnelsBySession((prev) => ({
+        ...prev,
+        [sessionId]: (prev[sessionId] ?? []).filter(
+          (tunnel) => tunnel.id !== tunnelId,
+        ),
+      }));
     } catch (err) {
       setActiveBannerError(normalizeAppError(err));
     }
@@ -1479,6 +1570,97 @@ function WorkspaceApp({ initialState }: { initialState?: AppInitialState }) {
                   <Badge variant="destructive">{t("PRODUCTION")}</Badge>
                 </div>
               )}
+
+              {activeTab?.sessionId &&
+                activeTab.status === "connected" &&
+                activeTabContext?.profile.protocol === "ssh" && (
+                  <section className="grid gap-2 rounded-lg border border-border bg-card p-2.5 text-xs sm:p-3" aria-label={t("Local SSH tunnels")}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <strong>{t("Local SSH tunnels")}</strong>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setTunnelFormOpen((open) => !open)}
+                      >
+                        {t(tunnelFormOpen ? "Cancel" : "New tunnel")}
+                      </Button>
+                    </div>
+                    {(tunnelsBySession[activeTab.sessionId] ?? []).length === 0 ? (
+                      <p className="text-muted-foreground">{t("No active tunnels")}</p>
+                    ) : (
+                      <ul className="grid gap-1.5">
+                        {(tunnelsBySession[activeTab.sessionId] ?? []).map((tunnel) => (
+                          <li key={tunnel.id} className="flex flex-wrap items-center gap-2">
+                            <code className="wrap-anywhere">
+                              {tunnel.localAddress}:{tunnel.localPort} → {tunnel.remoteHost}:{tunnel.remotePort}
+                            </code>
+                            <Badge>{t(tunnel.status)}</Badge>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              className="bg-destructive/10 text-destructive hover:bg-destructive/15"
+                              aria-label={`${t("Stop tunnel on local port")} ${tunnel.localPort}`}
+                              onClick={() => void handleStopTunnel(activeTab.sessionId!, tunnel.id)}
+                            >
+                              {t("Stop")}
+                            </Button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {tunnelFormOpen && (
+                      <form
+                        className="grid gap-2 border-t border-border pt-2 sm:grid-cols-[minmax(6rem,0.6fr)_minmax(10rem,1.4fr)_minmax(6rem,0.6fr)_auto]"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void handleStartTunnel();
+                        }}
+                      >
+                        <Input
+                          type="number"
+                          min={1}
+                          max={65535}
+                          step={1}
+                          required
+                          aria-label={t("Local port")}
+                          placeholder={t("Local port")}
+                          value={tunnelForm.localPort}
+                          onChange={(event) =>
+                            setTunnelForm((form) => ({ ...form, localPort: event.target.value }))
+                          }
+                        />
+                        <Input
+                          type="text"
+                          required
+                          aria-label={t("Remote destination host")}
+                          placeholder={t("Remote destination host")}
+                          value={tunnelForm.remoteHost}
+                          onChange={(event) =>
+                            setTunnelForm((form) => ({ ...form, remoteHost: event.target.value }))
+                          }
+                        />
+                        <Input
+                          type="number"
+                          min={1}
+                          max={65535}
+                          step={1}
+                          required
+                          aria-label={t("Remote port")}
+                          placeholder={t("Remote port")}
+                          value={tunnelForm.remotePort}
+                          onChange={(event) =>
+                            setTunnelForm((form) => ({ ...form, remotePort: event.target.value }))
+                          }
+                        />
+                        <Button type="submit" size="sm" disabled={tunnelStarting}>
+                          {t(tunnelStarting ? "Starting…" : "Start tunnel")}
+                        </Button>
+                      </form>
+                    )}
+                  </section>
+                )}
 
               <div className="min-w-0" id="session-stage">
                 {!activeTab ? (

@@ -186,6 +186,26 @@ export interface SessionSummary {
   errorCode?: AppErrorCode;
 }
 
+export type TunnelStatus = 'listening';
+
+export interface TunnelStartRequest {
+  sessionId: Id;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+}
+
+export interface TunnelStopRequest {
+  sessionId: Id;
+  tunnelId: Id;
+}
+
+export interface TunnelSummary extends TunnelStartRequest {
+  id: Id;
+  localAddress: '127.0.0.1';
+  status: TunnelStatus;
+}
+
 export interface TransferSummary {
   id: Id;
   connectionProfileId: Id;
@@ -415,6 +435,8 @@ export interface IpcCommandMap {
   'ssh.write': { request: { sessionId: Id; bytes: number[] }; response: { acceptedBytes: number } };
   'ssh.resize': { request: { sessionId: Id; columns: number; rows: number }; response: Success };
   'ssh.disconnect': { request: { sessionId: Id }; response: Success };
+  'ssh.tunnel_start': { request: TunnelStartRequest; response: TunnelSummary };
+  'ssh.tunnel_stop': { request: TunnelStopRequest; response: Success };
   'sftp.list': { request: { sessionId: Id; path: string }; response: RemoteFile[] };
   'sftp.enqueue_transfer': {
     request: SftpTransferRequest;
