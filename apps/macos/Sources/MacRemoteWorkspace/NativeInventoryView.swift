@@ -102,6 +102,7 @@ struct NativeInventoryView: View {
               groups: store.groups,
               onConnectSSH: { activeSheet = .connectSsh($0) },
               onLaunchRDP: { activeSheet = .launchRdp($0) },
+              onBrowseSFTP: { activeSheet = .browseSftp($0) },
               onEdit: { activeSheet = .editHost($0) },
               onMove: { move($0, to: $1, groupID: $2) },
               onDelete: { deleteTarget = .host($0) }

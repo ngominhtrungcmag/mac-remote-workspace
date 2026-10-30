@@ -24,6 +24,7 @@ struct MacRemoteWorkspaceApp: App {
 
 private struct WorkspaceShellView: View {
   @ObservedObject var store: WorkspaceStore
+  @StateObject private var transferQueue = SFTPTransferQueue()
   @State private var selection: ShellDestination = .inventory(.all)
   @State private var showPalette = false
   @State private var paletteQuery = ""
@@ -216,6 +217,8 @@ private struct WorkspaceShellView: View {
       } else if destination == .knownHosts {
         KnownHostsVaultView()
           .navigationTitle(destination.title)
+      } else if destination == .transfers {
+        TransfersQueueView(queue: transferQueue)
       } else {
         VStack(spacing: 12) {
           Image(systemName: destination.symbolName)
@@ -340,6 +343,8 @@ private struct WorkspaceShellView: View {
       )
     case .launchRdp(let host):
       RdpLaunchSheet(host: host)
+    case .browseSftp(let host):
+      SFTPBrowserSheet(host: host, transferQueue: transferQueue)
     case .addHost(let workspaceID, let groupID):
       HostEditorSheet(
         host: nil,

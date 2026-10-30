@@ -9,6 +9,7 @@ struct HostDetailInspectorView: View {
   let groups: [HostGroupRecord]
   let onConnectSSH: (HostRecord) -> Void
   let onLaunchRDP: (HostRecord) -> Void
+  let onBrowseSFTP: (HostRecord) -> Void
   let onEdit: (HostRecord) -> Void
   let onMove: (HostRecord, WorkspaceRecord, String?) -> Void
   let onDelete: (HostRecord) -> Void
@@ -70,6 +71,16 @@ struct HostDetailInspectorView: View {
           .buttonStyle(.bordered)
           .controlSize(.regular)
           .accessibilityLabel("Open \(host.displayName) in Windows App")
+
+          Button {
+            onBrowseSFTP(host)
+          } label: {
+            Label("Browse Files (SFTP)", systemImage: "folder")
+              .frame(maxWidth: .infinity)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.regular)
+          .accessibilityLabel("Browse SFTP files on \(host.displayName)")
         }
 
         Divider()

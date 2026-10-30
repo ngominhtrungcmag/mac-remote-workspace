@@ -1,0 +1,595 @@
+import Darwin
+import Foundation
+
+// MARK: - Models
+
+/// An entry representing a file or directory in a remote SFTP filesystem.
+public struct SFTPFileEntry: Sendable, Equatable, Identifiable, Hashable {
+  public var id: String { path }
+  public let name: String
+  public let path: String
+  public let isDirectory: Bool
+  public let isSymlink: Bool
+  public let size: Int64
+  public let permissions: String
+  public let modificationDateString: String?
+  public let symlinkTarget: String?
+
+  public init(
+    name: String,
+    path: String,
+    isDirectory: Bool,
+    isSymlink: Bool,
+    size: Int64,
+    permissions: String,
+    modificationDateString: String? = nil,
+    symlinkTarget: String? = nil
+  ) {
+    self.name = name
+    self.path = path
+    self.isDirectory = isDirectory
+    self.isSymlink = isSymlink
+    self.size = size
+    self.permissions = permissions
+    self.modificationDateString = modificationDateString
+    self.symlinkTarget = symlinkTarget
+  }
+}
+
+/// Errors raised during SFTP operations.
+public enum SFTPError: Error, LocalizedError, Sendable, Equatable {
+  case invalidPath(String)
+  case permissionDenied(String)
+  case fileNotFound(String)
+  case collision(String)
+  case remoteError(String)
+  case connectionFailed(String)
+  case cancelled
+  case askpassUnavailable
+
+  public var errorDescription: String? {
+    switch self {
+    case .invalidPath(let path):
+      return "Invalid remote path '\(path)'."
+    case .permissionDenied(let path):
+      return "Permission denied accessing '\(path)'."
+    case .fileNotFound(let path):
+      return "Remote path not found: '\(path)'."
+    case .collision(let path):
+      return "Destination file already exists: '\(path)'."
+    case .remoteError(let details):
+      return "SFTP remote error: \(details)"
+    case .connectionFailed(let details):
+      return "SFTP connection failed: \(details)"
+    case .cancelled:
+      return "Transfer was cancelled."
+    case .askpassUnavailable:
+      return "Keychain credential helper is unavailable."
+    }
+  }
+}
+
+public enum SFTPTransferKind: String, Sendable, Equatable, CaseIterable {
+  case upload = "Upload"
+  case download = "Download"
+}
+
+public enum SFTPTransferStatus: Sendable, Equatable {
+  case queued
+  case running(progress: Double)
+  case completed
+  case failed(String)
+  case cancelled
+
+  public var label: String {
+    switch self {
+    case .queued: "Queued"
+    case .running(let progress): "\(Int(progress * 100))%"
+    case .completed: "Completed"
+    case .failed(let err): "Failed: \(err)"
+    case .cancelled: "Cancelled"
+    }
+  }
+}
+
+public struct SFTPTransferItem: Sendable, Equatable, Identifiable {
+  public let id: UUID
+  public let kind: SFTPTransferKind
+  public let sourceDescription: String
+  public let destinationDescription: String
+  public let totalBytes: Int64
+  public var transferredBytes: Int64
+  public var status: SFTPTransferStatus
+  public let startedAt: Date
+  public var finishedAt: Date?
+
+  public init(
+    id: UUID = UUID(),
+    kind: SFTPTransferKind,
+    sourceDescription: String,
+    destinationDescription: String,
+    totalBytes: Int64,
+    transferredBytes: Int64 = 0,
+    status: SFTPTransferStatus = .queued,
+    startedAt: Date = Date(),
+    finishedAt: Date? = nil
+  ) {
+    self.id = id
+    self.kind = kind
+    self.sourceDescription = sourceDescription
+    self.destinationDescription = destinationDescription
+    self.totalBytes = totalBytes
+    self.transferredBytes = transferredBytes
+    self.status = status
+    self.startedAt = startedAt
+    self.finishedAt = finishedAt
+  }
+}
+
+// MARK: - Native SFTP Client
+
+/// Thread-safe client performing native SFTP operations over OpenSSH's `/usr/bin/sftp` in batch mode.
+public final class NativeSFTPClient: Sendable {
+  public let configuration: NativeSSHConfiguration
+
+  public init(configuration: NativeSSHConfiguration) throws {
+    try NativeSSHSession.validate(configuration: configuration)
+    self.configuration = configuration
+  }
+
+  // MARK: - Path Validation & Sanitization
+
+  /// Validates and sanitizes a remote POSIX path:
+  /// - Disallows NUL bytes, CR, LF
+  /// - Strips redundant trailing slashes unless root
+  public static func sanitizeRemotePath(_ path: String) throws -> String {
+    let trimmed = path.trimmingCharacters(in: .whitespaces)
+    guard !trimmed.isEmpty else { throw SFTPError.invalidPath(path) }
+
+    // Disallow NUL and newlines to prevent command injection in batch mode
+    let disallowed = CharacterSet(charactersIn: "\0\r\n")
+    guard trimmed.rangeOfCharacter(from: disallowed) == nil else {
+      throw SFTPError.invalidPath(path)
+    }
+
+    if trimmed == "/" { return "/" }
+    var cleaned = trimmed
+    while cleaned.hasSuffix("/") && cleaned.count > 1 {
+      cleaned.removeLast()
+    }
+    return cleaned
+  }
+
+  /// Quotes a path for sftp batch mode syntax.
+  private static func quoteForBatch(_ path: String) -> String {
+    let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "\"", with: "\\\"")
+    return "\"\(escaped)\""
+  }
+
+  // MARK: - Execution Engine
+
+  private func executeBatchCommands(
+    _ commands: [String],
+    timeoutSeconds: TimeInterval = 30,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+    guard !isCancelled() else { throw SFTPError.cancelled }
+
+    var args: [String] = [
+      "-o", "StrictHostKeyChecking=yes",
+      "-o", "UserKnownHostsFile=\(configuration.knownHostsFileURL.path)",
+      "-P", String(configuration.port),
+    ]
+
+    var env = ProcessInfo.processInfo.environment
+    var askpassHelper: KeychainAskpassHelper?
+
+    switch configuration.authentication {
+    case .agent(let socketURL):
+      args.append(contentsOf: [
+        "-o", "BatchMode=yes",
+        "-o", "PasswordAuthentication=no",
+        "-o", "PubkeyAuthentication=yes",
+      ])
+      env["SSH_AUTH_SOCK"] = socketURL.path
+
+    case .identityFile(let fileURL):
+      args.append(contentsOf: [
+        "-o", "BatchMode=yes",
+        "-o", "IdentityFile=\(fileURL.path)",
+        "-o", "PasswordAuthentication=no",
+        "-o", "PubkeyAuthentication=yes",
+      ])
+      env["SSH_AUTH_SOCK"] = ""
+
+    case .keychainAskpass(_, _, let identityFile):
+      do {
+        let helper = try KeychainAskpassHelper.install()
+        askpassHelper = helper
+        env.merge(helper.childEnvironment(for: configuration.authentication)) { _, new in new }
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env["DISPLAY"] = ":0"
+      } catch {
+        throw SFTPError.askpassUnavailable
+      }
+
+      args.append(contentsOf: [
+        "-o", "BatchMode=no",
+        "-o", "NumberOfPasswordPrompts=1",
+      ])
+      if let identityFile {
+        args.append(contentsOf: [
+          "-o", "IdentityFile=\(identityFile.path)",
+          "-o", "PubkeyAuthentication=yes",
+        ])
+      }
+    }
+
+    // Pass batch mode reading from stdin
+    args.append(contentsOf: ["-b", "-"])
+    args.append("\(configuration.username)@\(configuration.host)")
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/sftp")
+    process.arguments = args
+    process.environment = env
+
+    let stdinPipe = Pipe()
+    let stdoutPipe = Pipe()
+    let stderrPipe = Pipe()
+    process.standardInput = stdinPipe
+    process.standardOutput = stdoutPipe
+    process.standardError = stderrPipe
+
+    try process.run()
+
+    // Write batch commands into stdin
+    let batchScript = commands.joined(separator: "\n") + "\nquit\n"
+    if let data = batchScript.data(using: .utf8) {
+      stdinPipe.fileHandleForWriting.write(data)
+    }
+    stdinPipe.fileHandleForWriting.closeFile()
+
+    // Asynchronously drain stdout and stderr to prevent deadlocks
+    final class Collector: @unchecked Sendable {
+      var data = Data()
+      let lock = NSLock()
+      func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+      }
+    }
+
+    let outCollector = Collector()
+    let errCollector = Collector()
+    let group = DispatchGroup()
+
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      let d = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+      outCollector.append(d)
+      group.leave()
+    }
+
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      let d = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+      errCollector.append(d)
+      group.leave()
+    }
+
+    // Monitor cancellation or timeout
+    let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutSeconds * 1_000_000_000)
+    while process.isRunning {
+      if isCancelled() {
+        process.terminate()
+        _ = kill(process.processIdentifier, SIGKILL)
+        group.wait()
+        _ = askpassHelper // keep alive until process terminates
+        throw SFTPError.cancelled
+      }
+      if DispatchTime.now().uptimeNanoseconds >= deadline {
+        process.terminate()
+        _ = kill(process.processIdentifier, SIGKILL)
+        group.wait()
+        _ = askpassHelper
+        throw SFTPError.remoteError("SFTP subprocess timed out after \(Int(timeoutSeconds)) seconds.")
+      }
+      usleep(20_000)
+    }
+
+    process.waitUntilExit()
+    group.wait()
+    _ = askpassHelper
+
+    let stdoutStr = String(data: outCollector.data, encoding: .utf8) ?? ""
+    let stderrStr = String(data: errCollector.data, encoding: .utf8) ?? ""
+
+    return (process.terminationStatus, stdoutStr, stderrStr)
+  }
+
+  // MARK: - Directory Listing (FR-009 / US-011)
+
+  /// Lists entries in the specified remote directory.
+  public func listDirectory(
+    at remotePath: String,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws -> [SFTPFileEntry] {
+    let cleanPath = try Self.sanitizeRemotePath(remotePath)
+    let quoted = Self.quoteForBatch(cleanPath)
+
+    // Execute cd and ls -la in batch mode
+    let res = try executeBatchCommands([
+      "cd \(quoted)",
+      "ls -la"
+    ], isCancelled: isCancelled)
+
+    if res.exitCode != 0 {
+      let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+      if err.localizedCaseInsensitiveContains("Permission denied") {
+        throw SFTPError.permissionDenied(cleanPath)
+      } else if err.localizedCaseInsensitiveContains("No such file") || err.localizedCaseInsensitiveContains("not found") {
+        throw SFTPError.fileNotFound(cleanPath)
+      } else {
+        throw SFTPError.remoteError(err.isEmpty ? "Exit code \(res.exitCode)" : err)
+      }
+    }
+
+    return Self.parseListingOutput(res.stdout, inDirectory: cleanPath)
+  }
+
+  /// Parses `ls -la` output lines into structured SFTPFileEntry objects.
+  public static func parseListingOutput(_ output: String, inDirectory: String) -> [SFTPFileEntry] {
+    var entries: [SFTPFileEntry] = []
+    let lines = output.components(separatedBy: .newlines)
+
+    for rawLine in lines {
+      let line = rawLine.trimmingCharacters(in: .whitespaces)
+      guard !line.isEmpty else { continue }
+      // Skip prompts or headers
+      if line.hasPrefix("sftp>") || line.hasPrefix("Changing to:") { continue }
+
+      // Standard Unix ls -l format:
+      // [perms] [links] [owner] [group] [size] [month] [day] [time/year] [name]
+      let tokens = line.split(whereSeparator: { $0.isWhitespace })
+      guard tokens.count >= 9 else { continue }
+
+      let perms = String(tokens[0])
+      // Verify permissions start with d, l, c, b, or -
+      guard let firstChar = perms.first, "dlcb-".contains(firstChar) else { continue }
+
+      guard let size = Int64(tokens[4]) else { continue }
+      let dateString = String(line[tokens[5].startIndex..<tokens[7].endIndex])
+
+      // Name is everything after the 8th token (tokens[7])
+      let rawName = String(line[tokens[7].endIndex...].trimmingCharacters(in: .whitespaces))
+      guard !rawName.isEmpty, rawName != ".", rawName != ".." else { continue }
+
+      let isDirectory = perms.hasPrefix("d")
+      let isSymlink = perms.hasPrefix("l")
+
+      let fileName: String
+      let symlinkTarget: String?
+      if isSymlink && rawName.contains(" -> ") {
+        let parts = rawName.components(separatedBy: " -> ")
+        fileName = parts[0]
+        symlinkTarget = parts.count > 1 ? parts[1] : nil
+      } else {
+        fileName = rawName
+        symlinkTarget = nil
+      }
+
+      let fullPath = inDirectory == "/" ? "/\(fileName)" : "\(inDirectory)/\(fileName)"
+
+      entries.append(
+        SFTPFileEntry(
+          name: fileName,
+          path: fullPath,
+          isDirectory: isDirectory,
+          isSymlink: isSymlink,
+          size: size,
+          permissions: perms,
+          modificationDateString: dateString,
+          symlinkTarget: symlinkTarget
+        )
+      )
+    }
+
+    // Sort: directories first, then alphabetically
+    return entries.sorted { lhs, rhs in
+      if lhs.isDirectory != rhs.isDirectory {
+        return lhs.isDirectory && !rhs.isDirectory
+      }
+      return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+    }
+  }
+
+  // MARK: - Directory Creation & Deletion (FR-011 / US-013)
+
+  public func createDirectory(
+    at remotePath: String,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws {
+    let cleanPath = try Self.sanitizeRemotePath(remotePath)
+    let quoted = Self.quoteForBatch(cleanPath)
+
+    let res = try executeBatchCommands(["mkdir \(quoted)"], isCancelled: isCancelled)
+    if res.exitCode != 0 {
+      let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+      if err.localizedCaseInsensitiveContains("Permission denied") {
+        throw SFTPError.permissionDenied(cleanPath)
+      } else {
+        throw SFTPError.remoteError(err.isEmpty ? "Failed to create directory." : err)
+      }
+    }
+  }
+
+  public func deleteFile(
+    at remotePath: String,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws {
+    let cleanPath = try Self.sanitizeRemotePath(remotePath)
+    let quoted = Self.quoteForBatch(cleanPath)
+
+    let res = try executeBatchCommands(["rm \(quoted)"], isCancelled: isCancelled)
+    if res.exitCode != 0 {
+      let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+      if err.localizedCaseInsensitiveContains("Permission denied") {
+        throw SFTPError.permissionDenied(cleanPath)
+      } else if err.localizedCaseInsensitiveContains("No such file") {
+        throw SFTPError.fileNotFound(cleanPath)
+      } else {
+        throw SFTPError.remoteError(err.isEmpty ? "Failed to delete file." : err)
+      }
+    }
+  }
+
+  public func deleteDirectory(
+    at remotePath: String,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws {
+    let cleanPath = try Self.sanitizeRemotePath(remotePath)
+    let quoted = Self.quoteForBatch(cleanPath)
+
+    let res = try executeBatchCommands(["rmdir \(quoted)"], isCancelled: isCancelled)
+    if res.exitCode != 0 {
+      let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+      if err.localizedCaseInsensitiveContains("Permission denied") {
+        throw SFTPError.permissionDenied(cleanPath)
+      } else {
+        throw SFTPError.remoteError(err.isEmpty ? "Failed to delete directory." : err)
+      }
+    }
+  }
+
+  public func rename(
+    from oldPath: String,
+    to newPath: String,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws {
+    let cleanOld = try Self.sanitizeRemotePath(oldPath)
+    let cleanNew = try Self.sanitizeRemotePath(newPath)
+    let quotedOld = Self.quoteForBatch(cleanOld)
+    let quotedNew = Self.quoteForBatch(cleanNew)
+
+    let res = try executeBatchCommands(["rename \(quotedOld) \(quotedNew)"], isCancelled: isCancelled)
+    if res.exitCode != 0 {
+      let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+      throw SFTPError.remoteError(err.isEmpty ? "Failed to rename path." : err)
+    }
+  }
+
+  // MARK: - Safe Upload & Download (FR-010 / TC-010)
+
+  /// Safe upload strategy:
+  /// 1. Verifies local file exists and is readable.
+  /// 2. If not `overwrite`, checks whether destination exists; if so, throws `SFTPError.collision`.
+  /// 3. Uploads to `.mrw-part-[uuid]` temporary staging path.
+  /// 4. On success, renames staging path to target path.
+  /// 5. On cancellation or failure, removes temporary staging file; target is never corrupted.
+  public func uploadFile(
+    from localURL: URL,
+    to remotePath: String,
+    overwrite: Bool,
+    onProgress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in },
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws {
+    guard FileManager.default.fileExists(atPath: localURL.path) else {
+      throw SFTPError.fileNotFound(localURL.path)
+    }
+    let localSize = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? Int64) ?? 0
+
+    let cleanRemote = try Self.sanitizeRemotePath(remotePath)
+    let parentDir = (cleanRemote as NSString).deletingLastPathComponent
+    let fileName = (cleanRemote as NSString).lastPathComponent
+
+    // Collision check
+    if !overwrite {
+      let existing = try? listDirectory(at: parentDir, isCancelled: isCancelled)
+      if let existing, existing.contains(where: { $0.name == fileName }) {
+        throw SFTPError.collision(cleanRemote)
+      }
+    }
+
+    let stagingPath = "\(cleanRemote).mrw-part-\(UUID().uuidString)"
+    let quotedLocal = Self.quoteForBatch(localURL.path)
+    let quotedStaging = Self.quoteForBatch(stagingPath)
+    let quotedTarget = Self.quoteForBatch(cleanRemote)
+
+    onProgress(0, localSize)
+
+    do {
+      let res = try executeBatchCommands([
+        "put \(quotedLocal) \(quotedStaging)",
+        "rename \(quotedStaging) \(quotedTarget)"
+      ], timeoutSeconds: 300, isCancelled: isCancelled)
+
+      if res.exitCode != 0 {
+        // Attempt cleanup of staging path
+        _ = try? executeBatchCommands(["-rm \(quotedStaging)"])
+        let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        throw SFTPError.remoteError(err.isEmpty ? "Upload failed." : err)
+      }
+
+      onProgress(localSize, localSize)
+    } catch {
+      // Clean up staging file on cancellation or failure
+      _ = try? executeBatchCommands(["-rm \(quotedStaging)"])
+      throw error
+    }
+  }
+
+  /// Safe download strategy:
+  /// 1. Determines local destination.
+  /// 2. If not `overwrite` and local destination exists, throws `SFTPError.collision`.
+  /// 3. Downloads to temporary `.mrw-part-[uuid]` in destination folder.
+  /// 4. On success, moves/replaces temporary file to final target.
+  /// 5. On cancellation or failure, removes temporary file; target is never corrupted.
+  public func downloadFile(
+    from remotePath: String,
+    to localDirectoryURL: URL,
+    filename: String,
+    overwrite: Bool,
+    onProgress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in },
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws -> URL {
+    let cleanRemote = try Self.sanitizeRemotePath(remotePath)
+    let finalLocalURL = localDirectoryURL.appendingPathComponent(filename)
+
+    if !overwrite && FileManager.default.fileExists(atPath: finalLocalURL.path) {
+      throw SFTPError.collision(finalLocalURL.path)
+    }
+
+    let tempLocalURL = localDirectoryURL.appendingPathComponent("\(filename).mrw-part-\(UUID().uuidString)")
+    let quotedRemote = Self.quoteForBatch(cleanRemote)
+    let quotedTempLocal = Self.quoteForBatch(tempLocalURL.path)
+
+    do {
+      let res = try executeBatchCommands([
+        "get \(quotedRemote) \(quotedTempLocal)"
+      ], timeoutSeconds: 300, isCancelled: isCancelled)
+
+      if res.exitCode != 0 {
+        try? FileManager.default.removeItem(at: tempLocalURL)
+        let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        throw SFTPError.remoteError(err.isEmpty ? "Download failed." : err)
+      }
+
+      // Move into place atomically
+      if FileManager.default.fileExists(atPath: finalLocalURL.path) {
+        _ = try FileManager.default.replaceItemAt(finalLocalURL, withItemAt: tempLocalURL)
+      } else {
+        try FileManager.default.moveItem(at: tempLocalURL, to: finalLocalURL)
+      }
+
+      let downloadedSize = (try? FileManager.default.attributesOfItem(atPath: finalLocalURL.path)[.size] as? Int64) ?? 0
+      onProgress(downloadedSize, downloadedSize)
+      return finalLocalURL
+    } catch {
+      try? FileManager.default.removeItem(at: tempLocalURL)
+      throw error
+    }
+  }
+}

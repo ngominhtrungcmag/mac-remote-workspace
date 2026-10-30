@@ -47,8 +47,8 @@ public enum AppDestination: String, CaseIterable, Hashable, Identifiable, Sendab
             )
         case .transfers:
             EmptyState(
-                title: "Transfers are not available yet",
-                message: "SFTP browsing and transfer management have not been implemented."
+                title: "No file transfers yet",
+                message: "File uploads and downloads initiated during SFTP sessions will appear here with live progress and status."
             )
         case .credentials:
           EmptyState(
