@@ -1,6 +1,10 @@
-# Design documents
+# Project documents
 
-D01–D16 below are exact section extracts from the original design kit. The original Markdown, Word, and PDF files are preserved in [`reference/`](reference/). Mermaid diagrams remain embedded in their source sections.
+The native Swift implementation in `apps/macos/` is the only active product target. ADR-010 is accepted and supersedes the implementation technology choices in the original D01–D16 design-kit extracts. The original source is preserved in `reference/`; use it for product intent and historical provenance, not as current framework guidance.
+
+`docs/implementation/IMPLEMENTATION_PLAYBOOK.md` and its active task define the current delivery plan. `docs/08-ipc-contracts.md` is retained as a logical service-contract reference; there is no Tauri IPC layer in the native app.
+
+The D01–D16 working documents below preserve the original requirement IDs and product intent, with implementation choices reconciled to ADR-010. The original Markdown, Word, and PDF files are preserved in [`reference/`](reference/) as historical source. Mermaid diagrams remain embedded in their source sections.
 
 ## Product and requirements
 
@@ -14,7 +18,7 @@ D01–D16 below are exact section extracts from the original design kit. The ori
 - [D05 — Architecture](05-architecture.md)
 - [D06 — Data model](06-data-model.md)
 - [D07 — Protocols and sessions](07-protocols-sessions.md)
-- [D08 — IPC contracts](08-ipc-contracts.md)
+- [D08 — Native AppCore service contracts](08-ipc-contracts.md)
 - [D09 — Security](09-security.md)
 
 ## Delivery and operations
@@ -30,6 +34,7 @@ D01–D16 below are exact section extracts from the original design kit. The ori
 ## Project instructions
 
 - [Implementation playbook](implementation/IMPLEMENTATION_PLAYBOOK.md)
-- [Task 00 kickoff](implementation/TASK-00-KICKOFF.md)
+- [Task 01 — Native Keychain credentials and SSH authentication](implementation/TASK-01-NATIVE-CREDENTIALS.md)
+- [Historical Task 00 — Tauri kickoff](implementation/TASK-00-KICKOFF.md)
 
-The original design refers to `specs/schema.sql`, `specs/ipc.types.ts`, `checklists/release-gates.md`, and `checklists/requirements-traceability.csv`; none of these annex files were included in the supplied source. The SQL and TypeScript annexes are also explicitly described as external to the design document. No separate diagram files were supplied.
+The repository includes reconstructed baseline artifacts `specs/schema.sql`, `specs/ipc.types.ts`, and `checklists/requirements-traceability.csv`; they are not recovered originals. `specs/ipc.types.ts` describes only the superseded Tauri prototype. The referenced release-gates annex was not supplied. No separate diagram files were supplied.

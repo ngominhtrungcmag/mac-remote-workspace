@@ -1,63 +1,58 @@
 # AGENTS.md — Mac Remote Workspace
 
 ## Mission
-Build a macOS-first local-first SSH/SFTP desktop application based on the Design Kit v1.0. Prioritize safe, working vertical slices over simulated UI. React 19 + TypeScript + Tauri 2 + Rust + SQLite + macOS Keychain.
 
-## Required reading (in order)
-1. `README.md`, `docs/README.md`, and `docs/00-document-guide.md`
-2. `docs/01-vision-prd.md`, `docs/02-srs.md`
-3. `docs/05-architecture.md`, `docs/06-data-model.md`
-4. `docs/07-protocols-sessions.md`, `docs/08-ipc-contracts.md`
-5. `docs/09-security.md`, `docs/10-test-plan.md`
-6. `docs/12-roadmap-backlog.md`, `docs/13-adr-risks.md`, `docs/16-implementation-blueprint.md`
-7. Read `docs/implementation/IMPLEMENTATION_PLAYBOOK.md` and the scoped task under `docs/implementation/` before implementation.
+Build a macOS-first, local-first SSH/SFTP workspace as a native Swift application. The sole implementation target is `apps/macos/`: SwiftUI/AppKit UI, Swift `AppCore`, SQLite metadata, Apple Keychain, and macOS system services. Deliver safe, working vertical slices; do not treat the historical Tauri prototype as the product target.
 
-The design references `specs/schema.sql`, `specs/ipc.types.ts`, `checklists/release-gates.md`, and `checklists/requirements-traceability.csv`, but those annex files were not included in the supplied source. See `README.md`; do not assume they exist.
+## Source of truth
 
-## Project boundaries
-- **MVP P0**: host/group/workspace inventory, SQLite, Keychain, strict host-key verification, SSH PTY terminal, SFTP browser/transfers, session lifecycle, tests, macOS beta.
-- **P1**: external RDP launcher, SSH tunnel, import/export metadata, diagnostics. These are not MVP blockers.
-- **P2**: embedded RDP, multi-monitor, metrics, plugin ecosystem. Do not implement until requested.
-- No cloud backend, login, telemetry, server-installed agent, AI auto-execution, or arbitrary remote shell command APIs in MVP.
+1. Read `README.md`, `docs/README.md`, and `docs/00-document-guide.md`.
+2. Read product and behavior requirements in `docs/01-vision-prd.md`, `docs/02-srs.md`, and `docs/03-user-journeys.md`.
+3. Read `docs/05-architecture.md`, `docs/06-data-model.md`, `docs/07-protocols-sessions.md`, and `docs/09-security.md`.
+4. Read `docs/10-test-plan.md`, `docs/11-build-release-runbook.md`, `docs/12-roadmap-backlog.md`, `docs/13-adr-risks.md`, and `docs/16-implementation-blueprint.md`.
+5. Read `docs/implementation/IMPLEMENTATION_PLAYBOOK.md`, the active task under `docs/implementation/`, and `apps/macos/README.md` before implementation. `TASK-00-KICKOFF.md` records a superseded Tauri bootstrap and is historical only.
 
-## Architectural rules
-- UI React components never access SQLite/Keychain/SSH directly. Call a typed Tauri IPC facade.
-- Rust commands validate all inputs and enforce host/operation policy independently of UI checks.
-- Domain services behind traits for SSH transport, SFTP transport, secret store and host repository.
-- All DB schema modifications through versioned migrations; foreign keys enabled on each connection.
-- Use bounded queues, cancellation and explicit session lifecycle. Do not run blocking libssh2 on the UI thread.
-- Any spec artifacts created from the design are baseline, not necessarily drop-in production implementation. Reconcile mismatch through small ADRs and contract tests.
+The original Design Kit and Tauri implementation records remain in `docs/reference/` and `docs/implementation/evidence/` for provenance. Current implementation decisions in ADR-010 and these instructions take precedence.
+
+## Implementation boundary
+
+- Change product code only under `apps/macos/**`, unless the user explicitly requests historical prototype maintenance or a migration of another path.
+- Do not add product features to `apps/desktop/**`, `packages/**`, Rust crates, Tauri configuration, or TypeScript IPC contracts. Those paths are retained as the superseded prototype.
+- Use typed Swift service protocols between SwiftUI and `AppCore`; views do not access SQLite, Keychain, SSH, or SFTP directly.
+- Validate input at service boundaries. Use versioned, transactional SQLite migrations and enable foreign keys on every connection.
+- Run blocking process and network work away from the main actor. Bound buffers, support cancellation, and clean up subprocesses and file descriptors.
+- SSH uses the native transport selected by ADR-010/`docs/07-protocols-sessions.md`. Launch fixed system executables with typed argument arrays; never interpolate user input into a shell command.
+- Preserve strict host-key verification before authentication. Unknown keys require an explicit decision; mismatches block authentication.
+- Never persist secrets, private-key bytes, passphrases, tokens, or terminal transcripts in SQLite, logs, exports, crash reports, or process arguments.
+- Keep local-first behavior. No cloud backend, login, telemetry, server-installed agent, unattended command execution, or arbitrary remote shell API.
+
+## Product boundaries
+
+- **P0:** host/workspace inventory, Keychain-backed credentials, strict SSH host trust, SSH PTY sessions, SFTP browsing/transfers, session lifecycle, safety tests, and macOS beta.
+- **P1:** local loopback SSH tunnels, ProxyJump with independent trust checks for every hop, external RDP launcher, diagnostics, and user-confirmed snippets. Reconcile ProxyJump's priority in D02 FR-022 (COULD/P2) before assigning a milestone.
+- **P2:** embedded remote desktop and other extensions only after their feasibility gates.
 
 ## Never do
-- Never put passwords, private keys, passphrases, auth tokens or terminal transcripts into SQLite, logs, exports, crash reports, git or process argv.
-- Never use `StrictHostKeyChecking=no`, silently trust unknown SSH hosts, or permit auth on host-key mismatch.
-- Never turn SFTP remote paths into shell commands. Never silently overwrite remote/local files.
-- Never add broad shell/FS permissions to bypass Tauri capability checks.
-- Never invent passing tests, signed builds, performance numbers or screenshots.
+
+- Never use `StrictHostKeyChecking=no`, silently trust unknown SSH hosts, or authenticate after a host-key mismatch.
+- Never put secrets in SQLite, logs, exports, process arguments, or temporary configuration files.
+- Never turn remote paths or user text into shell commands.
+- Never silently overwrite a remote or local file.
+- Never add broad filesystem or process privileges to bypass macOS privacy controls.
 - Never run against production servers during development or testing unless expressly authorized and scoped.
-- Never modify another agent's file ownership area or merge a failed PR without review.
+- Never claim tests, signing, notarization, performance, or screenshots that were not produced.
+- Never modify another worker's owned files or merge an unreviewed failed change.
 
-## Ownership during parallel work
-- Coordinator: architecture, ADR, package setup, IPC contract, lockfiles, integration, release branch.
-- Rust engineer: `apps/desktop/src-tauri/src/**`, Rust integration tests, migrations (unless coordinator assigns specific migration).
-- Frontend engineer: `apps/desktop/src/**`, packages UI, renderer tests.
-- QA engineer: `tests/**`, fixture test server, security test cases, CI test pipelines, reports.
-- Shared files (`package.json`, `pnpm-lock.yaml`, Cargo manifests, Tauri configuration, IPC contracts) must have a single assigned owner per PR.
+## Ownership and collaboration
 
-## Definition of Done for every task
-1. Links to US/FR/TC or SEC IDs and declares exact in-scope/out-of-scope paths.
-2. Real behavior and required error/empty/loading states exist; no silent fake data.
-3. Appropriate tests updated, including negative/security cases.
-4. `pnpm typecheck`, lint, tests, production frontend build; Rust `cargo fmt --check`, `cargo clippy`, `cargo test` executed where applicable (document any unavailable command).
-5. Screenshots for UX changes and evidence from a real test SSH/SFTP server for protocol changes.
-6. PR summary includes paths changed, commands, results, risks, and known limitations.
-7. No new credentials in repos or logs. Host-key failure rejects authentication.
+Work on one vertical slice at a time in an isolated worktree when other work is active. Keep `apps/macos/Sources/AppCore/**`, `apps/macos/Sources/MacRemoteWorkspace/**`, migrations, and Swift tests scoped to the assigned task. Coordinate before editing shared SSH session UI, SQLite migrations, or app-shell files. Do not launch workers unless the user explicitly requests delegation.
 
-## Work method
-- Deliver ONE vertical slice/PR at a time. Run needed feasibility spikes BEFORE depending on a library.
-- For architectural conflicts, stop the affected change only and propose an ADR; do not arbitrarily ignore requirements.
-- For each task, return: `Summary`, `Requirement IDs`, `Files`, `Validation`, `Evidence`, `Risks`, `Next task`.
+## Definition of Done
 
-## Squad Collaboration
-
-This project uses squad for multi-agent collaboration. Run `squad help` for all commands and usage guide.
+1. Cite applicable US/FR/TC/SEC IDs and declare the exact in-scope and out-of-scope paths.
+2. Implement real behavior and its error, empty, and loading states; no silent fake data.
+3. Update appropriate Swift tests, including negative/security cases.
+4. Run `swift build --package-path apps/macos`, `swift test --package-path apps/macos`, and `apps/macos/build-native.sh` where applicable; document anything unavailable. Run `apps/macos/run-ssh-fixture.sh` for SSH trust/session changes.
+5. Include screenshots for UX changes and disposable-server evidence for protocol changes.
+6. Report changed paths, commands/results, risks, and known limitations.
+7. Keep credentials out of the repository and logs; host-key failure must reject authentication.

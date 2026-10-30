@@ -59,7 +59,7 @@ MUST = P0, SHOULD = P1, COULD = P2. Tất cả test IDs được đối chiếu 
 | NFR-005 Recoverability | Transfer interruption được đánh dấu FAILED/CANCELLED; retry có explicit action; không ghi đè đích khi chưa complete |
 | NFR-006 Offline | Host inventory/workspace sử dụng được không mạng; connect fail giải thích rõ |
 | NFR-007 Accessibility | WCAG 2.2 AA làm mục tiêu UX; keyboard-only, VoiceOver và reduced motion phải kiểm thử thực tế |
-| NFR-008 Compatibility | Baseline target macOS 13+, arm64/x86_64; Xcode/macOS CI matrix có smoke tests; điều chỉnh sau spike |
+| NFR-008 Compatibility | Baseline target macOS 14+, arm64/x86_64; Xcode/macOS CI matrix có smoke tests; điều chỉnh sau native feasibility review |
 | NFR-009 Observability | Structured redacted local logs, log retention 7d mặc định, max size/cap theo cấu hình |
 | NFR-010 Data integrity | Migrations transactional, rollback khi lỗi; backup metadata trước schema upgrade |
 | NFR-011 Packaging | Developer ID signing, hardened runtime, notarization/stapling; SBOM và dependency review |
@@ -70,8 +70,8 @@ MUST = P0, SHOULD = P1, COULD = P2. Tất cả test IDs được đối chiếu 
 ## 5. Constraints / compatibility
 
 - Apple sandbox/security scoped bookmarks cần kiểm tra nếu chọn phân phối qua Mac App Store; kế hoạch đầu tiên Developer ID notarized direct download.
-- SSH2 crate dùng libssh2/SSL trên macOS: cần kiểm tra signing và binary dependency.
-- FreeRDP native embed chưa được xác thực với Tauri WebView; P2 được coi là **spike-gated**.
+- SSH transport must use the native macOS implementation selected by ADR-010; signing and system OpenSSH compatibility remain release checks.
+- FreeRDP native embedding remains **spike-gated** and must target an AppKit surface; the previous WebView design is superseded.
 - Host trust phải theo hostname+port và key fingerprint, không đơn thuần dựa trên địa chỉ IP.
 
 ## 6. Requirement change control

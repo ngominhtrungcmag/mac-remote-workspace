@@ -1,5 +1,7 @@
 # ADR-G1: Gate G1 Split (G1-Local vs. G1-Release) and Native Dependency Mitigation
 
+> **Historical feasibility evidence.** The local GO result below covers the prior Tauri/Rust/libssh2 prototype only. It does not pass Native Swift transport, Keychain, P0, or release gates. Apply the gate split only as release planning structure; rerun native evidence against ADR-010.
+
 **Status:** Accepted (User-authorized scope decision)  
 **Date:** 2026-10-27  
 **Requirements:** Task 00, SP-01, SP-02, FR-004–011, SEC-T01–T08, NFR-004/005/008/011/014  

@@ -1,20 +1,22 @@
 # D12 — Roadmap, Epics, User Stories & Work Breakdown
 
+> **Active implementation target:** Native Swift in `apps/macos/` (ADR-010). Original estimates and prototype-era decisions are planning inputs only. Use `docs/implementation/IMPLEMENTATION_PLAYBOOK.md` for current delivery order and completion status.
+
 ## 1. Timeline baseline
 
 Bảng dưới là **ước lượng cho 1 developer có kinh nghiệm làm việc tập trung**, chưa tính lịch cá nhân và các vấn đề native/RDP chưa xác minh. Các milestone có thể thực hiện nối tiếp hoặc song song nếu có đội ngũ.
 
 | Phase | Weeks (estimate) | Deliverable | Gate |
 |---|---|---|---|
-| M0 Native feasibility | 1–2 | SwiftUI shell, SSH/SFTP transport, Keychain, signing and storage spikes | Native feasibility ADR accepted |
-| M1 Foundation | 2–3 | Host/groups CRUD, versioned persistence, native navigation | FR-001–004 baseline |
-| M2 SSH terminal | 2–3 | Trust, auth, PTY, native terminal surface, reconnect | TC-004–007 pass |
-| M3 SFTP & transfer | 2–3 | Dual-pane, queue, atomic/fallback policy | TC-008–010 pass |
-| M4 Harden & beta | 1–2 | Import/export, accessibility, signing, E2E | Security and release gates |
-| M5 V1.0 | +3–5 | RDP external, tunnels, diagnostics | P1 tests pass |
-| M6 V2.0 RDP embedded | Research-led | Native RDP prototype and compatibility matrix | Explicit go/no-go |
+| M0 Native baseline | Complete only where verified | SwiftUI shell, inventory, SQLite, strict SSH host trust, PTY, external RDP launcher | Per-feature Swift tests and native evidence; partial baseline documented in native README |
+| M1 P0 credentials and SSH | Estimate to be reset | Keychain references and explicit SSH auth integrated after trust | TC-003–006, SEC-T03 pass |
+| M2 P0 session lifecycle | Estimate to be reset | Managed sessions, terminal behavior, reconnect, cancellation and restoration placeholders | TC-007/011/016/024 pass |
+| M3 P0 SFTP and transfers | Estimate to be reset | SFTP browser, queue, cancellation and overwrite safety | TC-008–010 pass on disposable fixture |
+| M4 P0 completion and beta | Estimate to be reset | Import/export scope, accessibility, migration recovery, security and release gates | FR/TC traceability and clean-Mac release evidence |
+| M5 P1 workflow additions | After P0 dependencies | RDP, local tunnels, ProxyJump, diagnostics and confirmed snippets | Feature-specific security and fixture tests pass |
+| M6 P2 feasibility gates | Research-led | Embedded RDP, serial, metrics and other extensions | Explicit go/no-go for each extension |
 
-Total MVP rough order: 8–12 weeks if spikes pass and scope discipline maintained; risk-adjusted longer for part-time or new Rust proficiency.
+The original week estimates are not a current schedule. Reset estimates after the Native Swift baseline and remaining P0 gaps are sized; do not reuse Rust-specific effort assumptions.
 
 ## 2. Epics with user stories
 
@@ -59,7 +61,7 @@ Total MVP rough order: 8–12 weeks if spikes pass and scope discipline maintain
 ### EPIC-07 V2 research
 
 - **US-021 (P2, spike):** FreeRDP native window embedding, keyboard/clipboard/HiDPI benchmark; FR-021.
-- **US-022 (P2):** SSH jump host support after host trust chain review; FR-022.
+- **US-022 (P2, original D12):** SSH jump host support after host trust chain review; FR-022. A later backlog entry US-027 labels the same feature P1; FR-022 remains COULD/P2 in D02. Resolve this priority mismatch before assigning a release milestone.
 - **US-023 (P2):** Readonly server metrics; FR-023.
 
 **Points là relative estimates** để chia việc, không dùng tự động quy đổi thành số giờ chính xác.
@@ -68,7 +70,7 @@ Total MVP rough order: 8–12 weeks if spikes pass and scope discipline maintain
 
 ```mermaid
 flowchart TD
- A[SP-01 SSH library spike] --> B[EPIC-03 SSH]
+ A[SP-01 Native SSH/SFTP transport feasibility] --> B[EPIC-03 SSH]
  C[SP-02 Keychain/signing] --> D[EPIC-02 Security]
  E[EPIC-01 Inventory] --> B
  E --> F[EPIC-04 SFTP]
@@ -78,15 +80,16 @@ flowchart TD
  J[SP-04 FreeRDP embed] --> K[EPIC-07 Embedded RDP]
 ```
 
-## 4. Suggested first two sprints (2 weeks each)
+## 4. Next implementation slices
 
-**Sprint 1:** native macOS project bootstrap, ADR acceptance, SwiftUI shell, workspace/host tables + CRUD, Keychain proof, signed app prototype. Deliverable: user can add hosts and see inventory in a native app.
+**Next slice:** native Keychain credentials and SSH authentication, preserving the existing strict host-trust gate; see `docs/implementation/TASK-01-NATIVE-CREDENTIALS.md`. Deliverable: supported authentication with canary-redaction and negative trust tests.
 
-**Sprint 2:** known-host verification, SSH password/public key integration with test server, terminal channel + PTY, error taxonomy. Deliverable: user can safely connect to SSH server and disconnect.
+**Following slices:** complete managed session lifecycle, then validate and implement SFTP browse/transfers on a disposable local fixture. Estimates and sequencing are tracked in the implementation playbook.
 
 ## 5. Go/no-go milestones
 
-- **Gate G1:** selected SSH/SFTP transport works in a signed macOS app with host trust and key auth. Evaluate native OpenSSH integration and embeddable libraries in a reproducible spike; do not hard-wire a vendor into views.
+- **Gate G1-Local:** native SSH/SFTP transport behavior, strict host trust, PTY, cancellation, Keychain, and metadata safety are proven locally on disposable fixtures. Any native SFTP transport choice must have a reproducible feasibility result before product integration.
+- **Gate G1-Release:** Developer ID signing, notarization, stapling, Gatekeeper and supported-OS/hardware evidence pass. Local implementation progress never waives this release gate.
 - **Gate G2:** Keychain refs survive app restart, deny permission gracefully, no secrets in DB/logs.
 - **Gate G3:** SFTP cancellation/retry cannot silently corrupt/overwrite pre-existing target.
 - **Gate G4:** P1 RDP launcher safely launches installed client without secrets in argv.
@@ -105,7 +108,7 @@ The projects are product research sources only. Reuse workflows and feature idea
 
 ### Phase assignment
 
-- **P0 native core:** SwiftUI host inventory with nested groups/tags, search and environment badges; Keychain vault references; strict host-key verification; multiple SSH tabs; SFTP dual-pane with queue, progress, cancellation and explicit overwrite handling; native command palette and keyboard access. Preserve no-cloud/local-first behavior.
+- **P0 native core:** SwiftUI host inventory with nested groups/tags, search and environment badges; Keychain vault references; strict host-key verification; multiple SSH tabs; SFTP dual-pane with queue, progress, cancellation and explicit overwrite handling; keyboard and accessibility support. Preserve no-cloud/local-first behavior.
 - **P1 workflow additions:** loopback-only local tunnels, ProxyJump with independent trust checks at every hop, external RDP launcher, redacted connection diagnostics, confirmed snippets, and optional Apple Foundation Models support for selected-error explanations and command drafts. Model access is on-device and capability-checked; unsupported devices retain all non-AI workflows.
 - **P2 after measured demand and feasibility:** embedded RDP/VNC, serial console, readonly server metrics, S3-compatible/R2 browser, folder mirroring, and AI queries over explicitly selected app data. Each requires its own security and compatibility gate.
 - **Excluded:** cloud vault/sync, unattended command execution, arbitrary remote command APIs, team credential sharing, plugin execution, and broad protocol parity for its own sake.

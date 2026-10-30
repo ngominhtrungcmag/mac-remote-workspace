@@ -1,5 +1,7 @@
 # ADR-SP-02: macOS Keychain probe and release target
 
+> **Historical Rust feasibility probe.** This records a standalone Keychain harness, not a Native Swift app credential implementation or acceptance result. Use ADR-010 and TASK-01 for current app work.
+
 **Status:** Proposed  
 **Date:** 2026-10-27  
 **Requirements:** SP-02, FR-004/025, SEC-T02/T07/T08, TC-003/018/020, NFR-004/011  

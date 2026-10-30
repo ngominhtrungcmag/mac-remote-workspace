@@ -1,4 +1,6 @@
-# TASK-00 — Kickoff for AI coding agent
+# HISTORICAL — TASK-00 Tauri Kickoff (Superseded)
+
+> **Do not execute this task.** It documents the original Tauri/React/Rust bootstrap plan and is retained for project history only. ADR-010 and [TASK-01-NATIVE-CREDENTIALS.md](TASK-01-NATIVE-CREDENTIALS.md) define the active Native Swift target and next implementation slice.
 
 You are the lead engineer for **Mac Remote Workspace**, an open-source, macOS-first, local-first desktop SSH/SFTP manager. The design baseline is indexed in `README.md` and `docs/README.md`, with project guidance in root `AGENTS.md`. The supplied source does not include separate `specs/`, `diagrams/`, or `checklists/` annex files; see `README.md`.
 

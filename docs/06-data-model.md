@@ -88,6 +88,6 @@ File `specs/schema.sql` bao gồm các `CREATE TABLE`, FK, CHECK, UNIQUE, INDEX;
 }
 ```
 
-Đây là ví dụ minh họa. **Import/export schema cuối cùng cần đối chiếu với TypeScript type declarations**, validate dữ liệu ngoài và transaction trước khi áp dụng.
+Đây là ví dụ minh họa. Import/export schema cuối cùng cần đối chiếu với các Swift `Codable` contracts và migration rules, validate dữ liệu ngoài và transaction trước khi áp dụng. `specs/ipc.types.ts` chỉ thuộc prototype Tauri cũ.
 
 

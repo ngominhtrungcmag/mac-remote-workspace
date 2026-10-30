@@ -72,7 +72,7 @@ Mặc định phần desktop core miễn phí, không yêu cầu tài khoản. N
 ## 10. Rủi ro định vị
 
 - Quá nhiều tính năng tạo bản clone kém chất lượng; cần ưu tiên workflow có thể đo.
-- “Native” có thể bị hiểu là 100% SwiftUI; định nghĩa chính xác: **native desktop packaging/integration trên macOS**, UI được render bởi system WebView qua Tauri.
+- “Native macOS” means the product UI and app lifecycle use SwiftUI/AppKit, with application services implemented in Swift. The legacy WebView/Tauri prototype is not the target.
 - Apple notarization/code signing và sandbox có thể ảnh hưởng hỗ trợ file access/sidecar; phải kiểm thử sớm.
 
 

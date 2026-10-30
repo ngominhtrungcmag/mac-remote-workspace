@@ -2,7 +2,7 @@
 
 ## 1. Architecture decision summary
 
-**Kiến trúc đề xuất (định hướng mới):** ứng dụng macOS native dạng modular monolith, local-first; SwiftUI/AppKit cho UI và app lifecycle, Swift services cho policy và I/O, SwiftData hoặc SQLite migration-backed repository cho metadata, macOS Keychain cho secrets. Dùng API hệ thống (Foundation Models, Network, Security, FileManager, NSWorkspace) khi phù hợp. Không yêu cầu backend cloud hoặc agent chạy trên server đích. Bản Tauri hiện có là prototype chuyển tiếp, không phải kiến trúc đích.
+**Kiến trúc được chọn (ADR-010):** ứng dụng macOS native dạng modular monolith, local-first; SwiftUI/AppKit cho UI và app lifecycle, Swift services cho policy và I/O, SQLite migrations cho metadata, macOS Keychain cho secrets. Dùng API hệ thống (Foundation Models, Network, Security, FileManager, NSWorkspace) khi phù hợp. Không yêu cầu backend cloud hoặc agent chạy trên server đích. Bản Tauri hiện có là prototype lịch sử, không phải kiến trúc đích hay nơi phát triển tính năng.
 
 ```mermaid
 flowchart LR
@@ -35,7 +35,7 @@ flowchart LR
 | `TerminalView` | Terminal rendering, input/resize mapping | TerminalSurface | macOS UI |
 | `FileBrowser` | Local/remote panes and transfer queue | SFTP service | macOS UI |
 | `AppCore` | Policy, orchestration, session registry | Swift services | Swift |
-| `HostRepository` | Metadata CRUD and versioned migration | SQLite/SwiftData decision spike | Swift |
+| `HostRepository` | Metadata CRUD and versioned migration | SQLite | Swift |
 | `SecretStore` | Keychain refs, access, delete | SecretStore protocol | Swift |
 | `SSHTransport` | handshake, verify, auth, PTY | SSH transport protocol | Swift/native dependency |
 | `SFTPService` | operations and cancellable transfers | SFTP transport protocol | Swift/native dependency |
@@ -54,11 +54,11 @@ Core không phụ thuộc SwiftUI view. View không thao tác file/Keychain/SSH 
 
 ## 5. Concurrency & threading
 
-- Main thread luôn đáp ứng UI; network I/O và transfer chạy trong Swift concurrency tasks/workers.
-- Nếu dùng `ssh2` (Rust binding tới libssh2, sync), mỗi session chạy trong dedicated blocking worker/thread với bounded worker budget, message queue điều khiển, cancellation token; **không chia sẻ session handle tùy tiện giữa nhiều thread**.
-- Terminal output stream có bounded buffer; backpressure hoặc drop behavior chỉ áp dụng diagnostics event, **không bỏ dữ liệu terminal tùy ý**. Với output quá lớn cần flow control/đọc có giới hạn, đo memory.
+- Main actor luôn đáp ứng UI; network I/O and transfer work runs in cancellable Swift tasks or dedicated utility workers.
+- The selected system OpenSSH transport runs as a managed `Process` with a fixed executable URL and typed argv. Keep process count bounded, retain its PTY/file descriptors in a session owner, and terminate/reap the process on cancellation or app exit.
+- Terminal output uses bounded buffers and backpressure; never drop terminal bytes silently. Measure memory under sustained output.
 - SFTP transfers có concurrency mặc định 2 và cap cấu hình; mỗi transfer có cancellation token, state persist độc lập.
-- UI render throttled theo animation frame; terminal nhận chunk hợp lý, không gửi mỗi byte qua Tauri event.
+- Drain output on the UI update cadence; do not dispatch one main-actor update per byte.
 
 ## 6. Session state machine
 
@@ -81,12 +81,12 @@ stateDiagram-v2
  Closed --> [*]
 ```
 
-Mọi state transition tạo typed event `session.statusChanged`; frontend không giả định thành công từ lệnh `connect` trả về việc request đã được nhận.
+Every state transition updates a typed Swift observable/session stream. UI code does not infer that a connection succeeded from the request being accepted.
 
 ## 7. Data and lifecycle
 
-- `app_state` snapshot metadata, host/group/settings trong SQLite; secret value không được cache vào Redux store hoặc localStorage.
-- On connect, Rust `SecretStore` lấy secret theo ref; giữ trong memory ngắn nhất có thể. Đóng session xóa reference buffers/handle best-effort; zeroization có giới hạn khi FFI/library giữ bản sao.
+- Workspace, host/group/settings metadata live in SQLite; secret values are never stored in SwiftUI state beyond the shortest form-entry lifetime.
+- On connect, a Swift Keychain service resolves a credential reference only when needed. Keep secret buffers short-lived and clear them best-effort; do not claim full zeroization across system processes.
 - Host key được xác minh **trước** auth. Known-hosts file/in-app trust DB cần theo hostname + port + key algorithm và fingerprint; đổi key tạo security event.
 - Local files path cần allowlist user-selected scope; không có lệnh arbitrary filesystem từ untrusted UI payload.
 - App exit: attempt graceful close, cancel transfer, persist known-safe states, không để SSH/SFTP worker/process orphan.
@@ -96,30 +96,30 @@ Mọi state transition tạo typed event `session.statusChanged`; frontend khôn
 ```mermaid
 sequenceDiagram
  actor User
- participant UI as React UI
- participant Core as Rust Core
+ participant UI as SwiftUI
+ participant Core as Swift AppCore
  participant DB as SQLite
  participant SSH as SSH Adapter
  participant Vault as Keychain
  participant Host as SSH Host
  User->>UI: Connect host
- UI->>Core: connect_host(hostId)
+ UI->>Core: connect(profileID)
  Core->>DB: get host profile
  Core->>SSH: resolve/connect/handshake
  SSH->>Host: exchange SSH host key
  SSH-->>Core: host key fingerprint
  Core->>DB: check known host
  alt unknown
-  Core-->>UI: trustRequest(fingerprint)
+  Core-->>UI: typed trust challenge(fingerprint)
   User->>UI: approve or reject
-  UI->>Core: resolveTrust(requestId, decision)
+  UI->>Core: approve/reject challenge
  else mismatch
   Core-->>UI: HOST_KEY_MISMATCH
  end
  Core->>Vault: retrieve auth secret (if needed)
  Core->>SSH: authenticate + create shell/PTY
- SSH-->>Core: session channel ready
- Core-->>UI: session.statusChanged CONNECTED
+ SSH-->>Core: session process ready
+ Core-->>UI: observable session state CONNECTED
 ```
 
 ## 9. Sequence: SFTP atomic upload
@@ -153,12 +153,11 @@ Nếu server không hỗ trợ POSIX atomic rename hoặc checksum, app phải c
 - RAM budget target TBD từ measurement; không hứa “nhẹ hơn Electron” nếu chưa benchmark.
 - App closes idle sessions only with explicit setting and clear warning; no invisible auto-kill.
 
-## 11. Cross-platform strategy
+## 11. Platform strategy
 
-- P0 macOS Keychain provider. Windows: Credential Manager; Linux: Secret Service/libsecret (future adapters).
-- macOS RDP external launcher là P1; platform-specific availability và supported CLI/options phải kiểm thử.
-- UI components và domain model portable; protocol feature flags riêng theo OS.
-- No shared native RDP binary shipping cho tới khi signing, Hardened Runtime, codecs và third-party licenses được audit.
+- macOS is the sole supported application target. Do not add Windows/Linux UI or credential-store adapters without a new product decision.
+- External RDP is a macOS launcher and its client availability/URL behavior must be tested on supported macOS versions.
+- No embedded RDP binary ships until AppKit embedding, signing, Hardened Runtime, codecs and third-party licenses pass a separate feasibility gate.
 
 ## 12. Observability and failure recovery
 

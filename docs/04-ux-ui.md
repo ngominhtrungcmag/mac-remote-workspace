@@ -100,7 +100,7 @@ Typography: system sans (SF Pro hệ thống, fallback), terminal monospace hệ
 
 - Minimum usable window target `1100×700` for dual-pane; below that SFTP panes switch to stacked view; sidebar collapsible.
 - Narrow sizes require no horizontal clipping on dialogs, keyboard shortcuts accessible.
-- Tauri multi-window: MVP one main window, dialogs as controlled UI overlays. Embedded RDP (P2) requires separate native surface/window lifecycle.
+- Native macOS windows: MVP uses one main window and native sheets/dialogs. Embedded RDP (P2) requires a separate AppKit surface/window lifecycle.
 
 ## 8. Accessibility checklist
 
