@@ -129,6 +129,23 @@ struct NativeInventoryView: View {
         organizationMenu
       }
       ToolbarItem {
+        Menu {
+          Button {
+            activeSheet = .importExport(.importTab)
+          } label: {
+            Label("Import Inventory…", systemImage: "tray.and.arrow.down")
+          }
+          Button {
+            activeSheet = .importExport(.export)
+          } label: {
+            Label("Export Inventory…", systemImage: "square.and.arrow.up")
+          }
+        } label: {
+          Label("Import or Export Inventory", systemImage: "arrow.up.arrow.down")
+        }
+        .accessibilityLabel("Import or Export Inventory")
+      }
+      ToolbarItem {
         Button {
           isInspectorPresented.toggle()
         } label: {

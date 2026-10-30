@@ -34,7 +34,20 @@ Host-trust workflow:
 - **Explicit Trust Decision**: Clicking "Trust & Connect" safely persists the exact endpoint/key into `known_hosts` (ensuring 0600 file permissions and 0700 parent directory) and proceeds with connection. Rejection or cancellation aborts without authenticating.
 - **Hard Block on Mismatch (TC-005)**: If an endpoint presents a key differing from existing `known_hosts` entries, connection is strictly blocked. No automatic override or replacement is permitted.
 
-The terminal supports plain-text PTY input/output, bounded Unicode output, manual reconnect, and cleanup on close or quit. ANSI/full-screen applications such as `vim` and `top`, tabs, and SFTP are not implemented.
+The terminal supports plain-text PTY input/output, bounded Unicode output, manual reconnect, and cleanup on close or quit. ANSI/full-screen applications such as `vim` and `top`, and tabs are not implemented.
+
+## SFTP File Browser and Safe Transfers (N3)
+
+Coverage: **US-011**, **US-012**, **US-013**, **FR-009**, **FR-010**, **FR-011**, **TC-008**, **TC-009**, and **TC-010**.
+
+The host detail inspector provides a "Browse Files (SFTP)" button launching a native SFTP file browser sheet:
+- **Strict Host Verification & Authentication**: Uses `NativeSFTPClient` backed by `/usr/bin/sftp` in batch mode (`-b -`), strictly honoring the owner's `known_hosts` and supporting ssh-agent or Keychain askpass authentication.
+- **Directory Browsing (FR-009 / US-011)**: Structured listing of files and directories with icons, permissions, byte sizes, modification dates, symlink resolution, and breadcrumb path navigation.
+- **Safe Staged Transfers (FR-010 / TC-010)**: Uploads stream to a unique staging file (`.mrw-part-[uuid]`) on the remote server and atomically rename to the destination only on success. Interrupted or cancelled transfers automatically clean up the staging file without modifying or corrupting the destination. Downloads follow an identical staging pattern locally.
+- **Collision Prevention (FR-010 / TC-010)**: Overwrites are blocked unless explicitly confirmed; silent overwrites are strictly rejected.
+- **Transfer Queue (FR-010 / US-012)**: Background transfer queue (`SFTPTransferQueue`) with bounded concurrency (2 active operations), real-time byte progress, and per-transfer cancellation. All active and finished transfers are observable under the **Workspace → Transfers** destination.
+- **Safe Deletion & Directory Operations (FR-011 / US-013)**: Creating folders, deleting files, and removing directories require explicit confirmation clearly displaying the exact target path.
+- Verified in `./run-ssh-fixture.sh` through live round-trip directory creation, upload, listing validation, download byte comparison, and remote cleanup against disposable `sshd` with `sftp-server`.
 
 ## Keychain credentials and SSH authentication (N1)
 
@@ -75,3 +88,20 @@ The disposable two-server fixture verifies successful terminal access and checks
 ```
 
 This slice supports one hop and the active SSH agent; jump settings are session-only and are not saved to the host inventory. The local forwarding listener is restricted to loopback and removed immediately after the target key probe.
+
+## Safe Metadata Export & Import (N4)
+
+Coverage: **US-003**, **US-004**, **US-007**, **US-015**, **FR-003**, **FR-013**, **FR-014**, **FR-015**, **FR-026**, **TC-001**, **TC-002**, **TC-012**, **TC-013**, and **TC-018**.
+
+- **Versioned Metadata Schema (FR-014 / US-004)**: Supports both JSON (`schema_version: 1`) and RFC 4180 CSV exports of Workspaces, Groups, and Hosts.
+- **Strict Secret Exclusion (TC-012 / SEC-T03 / BR-08)**: All passwords, private key bytes, Keychain item identifiers, tokens, and SSH trust decisions are strictly excluded from exported documents. `known_hosts` trust decisions are never imported or overwritten; hosts must be verified at the local endpoint.
+- **Dry-Run Import Preview (FR-014 / TC-012)**: Before mutating the database, imports run a non-destructive dry-run analysis that checks syntax, detects duplicate hosts (by address or display name in the target workspace), and surfaces validation errors.
+- **Conflict Resolution Policies**: User selects between `Skip existing` (preserves original), `Update existing` (updates address/environment), and `Import as copy` (renames with `(Imported)` suffix).
+- **Atomic Database Transactions (NFR-010 / TC-017)**: Bulk imports run within an immediate SQLite transaction with automatic rollback on any failure.
+- **Redacted Logging & Diagnostics Export (US-007 / FR-013 / FR-026 / TC-018)**:
+  - `RedactedLogger` automatically sanitizes PEM private keys, passwords, passphrases, tokens, and basic auth credentials before writing to memory or disk.
+  - Audit events are recorded in SQLite (`audit_events` table) with action, entity type, outcome (`success`, `failure`, `denied`), and error code.
+  - "Help → Export Diagnostics Report..." exports a sanitized markdown bundle with macOS version, system architecture, database health counts, and redacted recent logs without secrets.
+- **Accessibility & VoiceOver (US-015 / FR-015 / TC-013)**:
+  - Keyboard shortcuts (`⌘1`–`⌘4`, `⌘K`, `⌘,`, `⌘N`, `⌘E`, `⌘T`) validated for uniqueness and conflict avoidance.
+  - Meaningful VoiceOver labels and empty-state descriptions for all primary navigation destinations.

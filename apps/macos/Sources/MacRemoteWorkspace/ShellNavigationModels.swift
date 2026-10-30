@@ -53,6 +53,7 @@ enum InventorySheet: Identifiable {
   case addHost(workspaceID: String?, groupID: String?)
   case editHost(HostRecord)
   case organization(OrganizationSheetKind)
+  case importExport(ImportExportTab)
 
   var id: String {
     switch self {
@@ -62,6 +63,7 @@ enum InventorySheet: Identifiable {
     case .addHost: "add-host"
     case .editHost(let host): "edit-host-\(host.id)"
     case .organization(let kind): kind.id
+    case .importExport(let tab): "import-export-\(tab.rawValue)"
     }
   }
 }

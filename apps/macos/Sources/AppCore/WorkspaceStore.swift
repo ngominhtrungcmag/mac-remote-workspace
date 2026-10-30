@@ -123,6 +123,27 @@ public final class WorkspaceStore: ObservableObject {
     try reload()
   }
 
+  @discardableResult
+  public func importInventory(
+    workspaces: [ImportedWorkspaceDraft],
+    groups: [ImportedGroupDraft],
+    hosts: [ImportedHostDraft],
+    conflictPolicy: ImportConflictPolicy
+  ) throws -> ImportExecutionResult {
+    let result = try requiredRepository().importInventory(
+      workspaces: workspaces,
+      groups: groups,
+      hosts: hosts,
+      conflictPolicy: conflictPolicy
+    )
+    try reload()
+    return result
+  }
+
+  public var currentRepository: HostRepository? {
+    repository
+  }
+
   private func requiredRepository() throws -> HostRepository {
     guard let repository else { throw SQLiteRepositoryError.closed }
     return repository

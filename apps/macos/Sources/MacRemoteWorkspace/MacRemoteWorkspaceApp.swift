@@ -71,6 +71,7 @@ private struct WorkspaceShellView: View {
     }
     .focusedSceneValue(\.workspaceDestination, appDestinationBinding)
     .focusedSceneValue(\.commandPalette, $showPalette)
+    .focusedSceneValue(\.activeSheet, $activeSheet)
     .sheet(isPresented: $showPalette) {
       VStack(alignment: .leading, spacing: 12) {
         Text("Switch workspace").font(.headline)
@@ -367,6 +368,8 @@ private struct WorkspaceShellView: View {
       }
     case .organization(let kind):
       organizationSheet(for: kind)
+    case .importExport(let tab):
+      InventoryImportExportSheet(store: store, initialTab: tab)
     }
   }
 
@@ -404,10 +407,19 @@ private struct CommandPaletteKey: FocusedValueKey {
   typealias Value = Binding<Bool>
 }
 
+private struct ActiveSheetKey: FocusedValueKey {
+  typealias Value = Binding<InventorySheet?>
+}
+
 private extension FocusedValues {
   var commandPalette: Binding<Bool>? {
     get { self[CommandPaletteKey.self] }
     set { self[CommandPaletteKey.self] = newValue }
+  }
+
+  var activeSheet: Binding<InventorySheet?>? {
+    get { self[ActiveSheetKey.self] }
+    set { self[ActiveSheetKey.self] = newValue }
   }
 
   var workspaceDestination: Binding<AppDestination>? {
@@ -419,8 +431,21 @@ private extension FocusedValues {
 private struct WorkspaceCommands: Commands {
   @FocusedValue(\.workspaceDestination) private var destination: Binding<AppDestination>?
   @FocusedValue(\.commandPalette) private var commandPalette: Binding<Bool>?
+  @FocusedValue(\.activeSheet) private var activeSheet: Binding<InventorySheet?>?
 
   var body: some Commands {
+    CommandGroup(replacing: .importExport) {
+      Button("Import Inventory…") {
+        activeSheet?.wrappedValue = .importExport(.importTab)
+      }
+      .disabled(activeSheet == nil)
+
+      Button("Export Inventory…") {
+        activeSheet?.wrappedValue = .importExport(.export)
+      }
+      .disabled(activeSheet == nil)
+    }
+
     CommandMenu("Navigate") {
       Button("Command Palette…") { commandPalette?.wrappedValue = true }
         .keyboardShortcut("k", modifiers: .command)
@@ -432,6 +457,24 @@ private struct WorkspaceCommands: Commands {
         }
         .keyboardShortcut(KeyEquivalent(item.keyboardShortcut), modifiers: .command)
       }
+    }
+
+    CommandGroup(replacing: .help) {
+      Button("Export Diagnostics Report…") {
+        exportDiagnostics()
+      }
+    }
+  }
+
+  private func exportDiagnostics() {
+    let report = RedactedLogger.generateDiagnosticsReport(repository: nil)
+    let savePanel = NSSavePanel()
+    savePanel.canCreateDirectories = true
+    savePanel.title = "Save Diagnostics Report"
+    savePanel.nameFieldStringValue = "mrw-diagnostics-\(Date().formatted(.iso8601.year().month().day())).md"
+    savePanel.allowedContentTypes = [.plainText]
+    if savePanel.runModal() == .OK, let targetURL = savePanel.url {
+      try? report.write(to: targetURL, atomically: true, encoding: .utf8)
     }
   }
 }

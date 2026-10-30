@@ -123,6 +123,127 @@ public protocol HostRepository: AnyObject {
   func updateHost(id: String, expectedVersion: Int64, draft: HostDraft) throws -> HostRecord
   func moveHost(id: String, expectedVersion: Int64, toWorkspaceID: String, groupID: String?) throws -> HostRecord
   func deleteHost(id: String) throws
+  func importInventory(
+    workspaces: [ImportedWorkspaceDraft],
+    groups: [ImportedGroupDraft],
+    hosts: [ImportedHostDraft],
+    conflictPolicy: ImportConflictPolicy
+  ) throws -> ImportExecutionResult
+}
+
+// MARK: - Audit Events (FR-013, FR-026)
+
+public enum AuditOutcome: String, Sendable, Codable, Equatable {
+  case success
+  case failure
+  case denied
+}
+
+public struct AuditEventRecord: Equatable, Identifiable, Sendable {
+  public let id: String
+  public let action: String
+  public let entityType: String
+  public let entityID: String?
+  public let outcome: AuditOutcome
+  public let errorCode: String?
+  public let occurredAt: Date
+
+  public init(
+    id: String = UUID().uuidString.lowercased(),
+    action: String,
+    entityType: String,
+    entityID: String? = nil,
+    outcome: AuditOutcome,
+    errorCode: String? = nil,
+    occurredAt: Date = Date()
+  ) {
+    self.id = id
+    self.action = action
+    self.entityType = entityType
+    self.entityID = entityID
+    self.outcome = outcome
+    self.errorCode = errorCode
+    self.occurredAt = occurredAt
+  }
+}
+
+public protocol AuditRepository: AnyObject {
+  func recordAuditEvent(
+    action: String,
+    entityType: String,
+    entityID: String?,
+    outcome: AuditOutcome,
+    errorCode: String?
+  ) throws
+  func listAuditEvents(limit: Int) throws -> [AuditEventRecord]
+}
+
+// MARK: - Import & Export Models (FR-014, US-004)
+
+public struct ImportedWorkspaceDraft: Sendable, Equatable {
+  public let name: String
+  public init(name: String) { self.name = name }
+}
+
+public struct ImportedGroupDraft: Sendable, Equatable {
+  public let workspaceName: String
+  public let name: String
+  public init(workspaceName: String, name: String) {
+    self.workspaceName = workspaceName
+    self.name = name
+  }
+}
+
+public struct ImportedHostDraft: Sendable, Equatable {
+  public let workspaceName: String
+  public let groupName: String?
+  public let displayName: String
+  public let address: String
+  public let environment: HostEnvironment
+
+  public init(
+    workspaceName: String,
+    groupName: String?,
+    displayName: String,
+    address: String,
+    environment: HostEnvironment
+  ) {
+    self.workspaceName = workspaceName
+    self.groupName = groupName
+    self.displayName = displayName
+    self.address = address
+    self.environment = environment
+  }
+}
+
+public enum ImportConflictPolicy: String, CaseIterable, Identifiable, Sendable {
+  case skip = "Skip existing"
+  case overwrite = "Update existing"
+  case keepBoth = "Import as copy"
+
+  public var id: Self { self }
+}
+
+public struct ImportExecutionResult: Sendable, Equatable {
+  public let addedHostsCount: Int
+  public let updatedHostsCount: Int
+  public let skippedHostsCount: Int
+  public let createdWorkspacesCount: Int
+  public let createdGroupsCount: Int
+
+  public init(
+    addedHostsCount: Int = 0,
+    updatedHostsCount: Int = 0,
+    skippedHostsCount: Int = 0,
+    createdWorkspacesCount: Int = 0,
+    createdGroupsCount: Int = 0
+  ) {
+    self.addedHostsCount = addedHostsCount
+    self.updatedHostsCount = updatedHostsCount
+    self.skippedHostsCount = skippedHostsCount
+    self.createdWorkspacesCount = createdWorkspacesCount
+    self.createdGroupsCount = createdGroupsCount
+  }
 }
 
 /// Kind of secret a credential reference protects.
@@ -286,7 +407,7 @@ public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Uses the app's existing SQLite schema and migration history without replacing the database.
-public final class SQLiteHostRepository: HostRepository, CommandSnippetRepository {
+public final class SQLiteHostRepository: HostRepository, CommandSnippetRepository, AuditRepository {
   private var connection: OpaquePointer?
   private let databaseURL: URL
   private let databaseExistedWithData: Bool
@@ -1166,5 +1287,278 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     let message =
       connection.map { String(cString: sqlite3_errmsg($0)) } ?? "SQLite connection is closed"
     return .sqlite(code: status, message: message)
+  }
+
+  // MARK: - Audit Events (FR-013, FR-026)
+
+  public func recordAuditEvent(
+    action: String,
+    entityType: String,
+    entityID: String?,
+    outcome: AuditOutcome,
+    errorCode: String?
+  ) throws {
+    let id = UUID().uuidString.lowercased()
+    _ = try execute(
+      "INSERT INTO audit_events (id, action, entity_type, entity_id, outcome, error_code) VALUES (?, ?, ?, ?, ?, ?)",
+      [id, action, entityType, entityID ?? "", outcome.rawValue, errorCode ?? ""]
+    )
+  }
+
+  public func listAuditEvents(limit: Int = 100) throws -> [AuditEventRecord] {
+    let statement = try prepare(
+      "SELECT id, action, entity_type, entity_id, outcome, error_code, strftime('%Y-%m-%dT%H:%M:%SZ', occurred_at) "
+        + "FROM audit_events ORDER BY occurred_at DESC, id DESC LIMIT ?"
+    )
+    defer { sqlite3_finalize(statement) }
+    try bind([String(limit)], to: statement)
+    var events: [AuditEventRecord] = []
+    let formatter = ISO8601DateFormatter()
+    while true {
+      let status = sqlite3_step(statement)
+      if status == SQLITE_DONE { return events }
+      guard status == SQLITE_ROW else { throw lastError() }
+      let id = columnText(statement, 0)
+      let action = columnText(statement, 1)
+      let entityType = columnText(statement, 2)
+      let rawEntityID = optionalColumnText(statement, 3)
+      let entityID = (rawEntityID?.isEmpty == false) ? rawEntityID : nil
+      let rawOutcome = columnText(statement, 4)
+      let outcome = AuditOutcome(rawValue: rawOutcome) ?? .failure
+      let rawErrorCode = optionalColumnText(statement, 5)
+      let errorCode = (rawErrorCode?.isEmpty == false) ? rawErrorCode : nil
+      let occurredAtStr = columnText(statement, 6)
+      let occurredAt = formatter.date(from: occurredAtStr) ?? Date()
+      events.append(AuditEventRecord(
+        id: id,
+        action: action,
+        entityType: entityType,
+        entityID: entityID,
+        outcome: outcome,
+        errorCode: errorCode,
+        occurredAt: occurredAt
+      ))
+    }
+  }
+
+  // MARK: - Inventory Import (FR-014, US-004, TC-012)
+
+  public func importInventory(
+    workspaces: [ImportedWorkspaceDraft],
+    groups: [ImportedGroupDraft],
+    hosts: [ImportedHostDraft],
+    conflictPolicy: ImportConflictPolicy
+  ) throws -> ImportExecutionResult {
+    do {
+      let result = try inImmediateTransaction {
+        var addedHosts = 0
+        var updatedHosts = 0
+        var skippedHosts = 0
+        var createdWorkspaces = 0
+        var createdGroups = 0
+
+        // Build workspace cache by lowercase name
+        var workspaceByName: [String: WorkspaceRecord] = [:]
+        for ws in try listWorkspaces() {
+          workspaceByName[ws.name.lowercased()] = ws
+        }
+
+        // 1. Create missing workspaces
+        for wsDraft in workspaces {
+          let trimmed = try validatedOrganizationName(wsDraft.name)
+          let key = trimmed.lowercased()
+          if workspaceByName[key] == nil {
+            let id = UUID().uuidString.lowercased()
+            _ = try execute("INSERT INTO workspaces (id, name) VALUES (?, ?)", [id, trimmed])
+            guard let created = try workspace(id: id) else {
+              throw SQLiteRepositoryError.workspaceNotFound
+            }
+            workspaceByName[key] = created
+            createdWorkspaces += 1
+          }
+        }
+
+        // If no workspace was imported or exists, ensure at least "Local" workspace exists
+        if workspaceByName.isEmpty {
+          let defaultID = UUID().uuidString.lowercased()
+          _ = try execute("INSERT INTO workspaces (id, name) VALUES (?, 'Local')", [defaultID])
+          guard let created = try workspace(id: defaultID) else {
+            throw SQLiteRepositoryError.workspaceNotFound
+          }
+          workspaceByName["local"] = created
+          createdWorkspaces += 1
+        }
+
+        // Build group cache by "\(workspaceID):\(groupName.lowercased())"
+        var groupByName: [String: HostGroupRecord] = [:]
+        for ws in workspaceByName.values {
+          for grp in try listGroups(workspaceID: ws.id) {
+            groupByName["\(ws.id):\(grp.name.lowercased())"] = grp
+          }
+        }
+
+        // 2. Create missing groups
+        for grpDraft in groups {
+          let wsNameTrimmed = grpDraft.workspaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+          let wsKey = wsNameTrimmed.lowercased()
+          guard let targetWs = workspaceByName[wsKey] ?? workspaceByName.values.first else {
+            throw SQLiteRepositoryError.workspaceNotFound
+          }
+          let grpTrimmed = try validatedOrganizationName(grpDraft.name)
+          let grpKey = "\(targetWs.id):\(grpTrimmed.lowercased())"
+          if groupByName[grpKey] == nil {
+            let id = UUID().uuidString.lowercased()
+            let nextSort = try nextGroupSortOrder(workspaceID: targetWs.id)
+            _ = try execute(
+              "INSERT INTO host_groups (id, workspace_id, name, sort_order) VALUES (?, ?, ?, ?)",
+              [id, targetWs.id, grpTrimmed, String(nextSort)]
+            )
+            guard let created = try group(id: id) else {
+              throw SQLiteRepositoryError.groupNotFound
+            }
+            groupByName[grpKey] = created
+            createdGroups += 1
+          }
+        }
+
+        // 3. Process hosts
+        let existingHosts = try listHosts()
+
+        for hostDraft in hosts {
+          let wsName = hostDraft.workspaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+          let targetWs = workspaceByName[wsName.lowercased()] ?? workspaceByName.values.first!
+
+          var groupID: String? = nil
+          if let grpName = hostDraft.groupName?.trimmingCharacters(in: .whitespacesAndNewlines), !grpName.isEmpty {
+            let grpKey = "\(targetWs.id):\(grpName.lowercased())"
+            if let grp = groupByName[grpKey] {
+              groupID = grp.id
+            } else {
+              // Create the group if it didn't exist in groups list
+              let validGrpName = try validatedOrganizationName(grpName)
+              let id = UUID().uuidString.lowercased()
+              let nextSort = try nextGroupSortOrder(workspaceID: targetWs.id)
+              _ = try execute(
+                "INSERT INTO host_groups (id, workspace_id, name, sort_order) VALUES (?, ?, ?, ?)",
+                [id, targetWs.id, validGrpName, String(nextSort)]
+              )
+              guard let created = try group(id: id) else {
+                throw SQLiteRepositoryError.groupNotFound
+              }
+              groupByName[grpKey] = created
+              groupID = id
+              createdGroups += 1
+            }
+          }
+
+          let draft = try validated(HostDraft(
+            displayName: hostDraft.displayName,
+            address: hostDraft.address,
+            environment: hostDraft.environment,
+            workspaceID: targetWs.id,
+            groupID: groupID
+          ))
+
+          // Conflict detection in the target workspace:
+          // A conflict is defined as existing host in same workspace with same address OR same display name
+          let conflict = existingHosts.first { h in
+            h.workspaceID == targetWs.id && (
+              h.address.caseInsensitiveCompare(draft.address) == .orderedSame ||
+              h.displayName.caseInsensitiveCompare(draft.displayName) == .orderedSame
+            )
+          }
+
+          if let existing = conflict {
+            switch conflictPolicy {
+            case .skip:
+              skippedHosts += 1
+            case .overwrite:
+              if let groupID {
+                _ = try execute(
+                  "UPDATE hosts SET display_name = ?, address = ?, environment = ?, group_id = ?, "
+                    + "updated_at = CURRENT_TIMESTAMP, version = version + 1 WHERE id = ?",
+                  [draft.displayName, draft.address, draft.environment.rawValue, groupID, existing.id]
+                )
+              } else {
+                _ = try execute(
+                  "UPDATE hosts SET display_name = ?, address = ?, environment = ?, group_id = NULL, "
+                    + "updated_at = CURRENT_TIMESTAMP, version = version + 1 WHERE id = ?",
+                  [draft.displayName, draft.address, draft.environment.rawValue, existing.id]
+                )
+              }
+              updatedHosts += 1
+            case .keepBoth:
+              let renamed = "\(draft.displayName) (Imported)"
+              let newDraft = try validated(HostDraft(
+                displayName: renamed,
+                address: draft.address,
+                environment: draft.environment,
+                workspaceID: targetWs.id,
+                groupID: groupID
+              ))
+              let newID = UUID().uuidString.lowercased()
+              if let groupID {
+                _ = try execute(
+                  "INSERT INTO hosts (id, workspace_id, group_id, display_name, address, environment) "
+                    + "VALUES (?, ?, ?, ?, ?, ?)",
+                  [newID, targetWs.id, groupID, newDraft.displayName, newDraft.address, newDraft.environment.rawValue]
+                )
+              } else {
+                _ = try execute(
+                  "INSERT INTO hosts (id, workspace_id, display_name, address, environment) "
+                    + "VALUES (?, ?, ?, ?, ?)",
+                  [newID, targetWs.id, newDraft.displayName, newDraft.address, newDraft.environment.rawValue]
+                )
+              }
+              addedHosts += 1
+            }
+          } else {
+            let newID = UUID().uuidString.lowercased()
+            if let groupID {
+              _ = try execute(
+                "INSERT INTO hosts (id, workspace_id, group_id, display_name, address, environment) "
+                  + "VALUES (?, ?, ?, ?, ?, ?)",
+                [newID, targetWs.id, groupID, draft.displayName, draft.address, draft.environment.rawValue]
+              )
+            } else {
+              _ = try execute(
+                "INSERT INTO hosts (id, workspace_id, display_name, address, environment) "
+                  + "VALUES (?, ?, ?, ?, ?)",
+                [newID, targetWs.id, draft.displayName, draft.address, draft.environment.rawValue]
+              )
+            }
+            addedHosts += 1
+          }
+        }
+
+        let result = ImportExecutionResult(
+          addedHostsCount: addedHosts,
+          updatedHostsCount: updatedHosts,
+          skippedHostsCount: skippedHosts,
+          createdWorkspacesCount: createdWorkspaces,
+          createdGroupsCount: createdGroups
+        )
+
+        _ = try? recordAuditEvent(
+          action: "inventory.import",
+          entityType: "inventory",
+          entityID: nil,
+          outcome: .success,
+          errorCode: nil
+        )
+
+        return result
+      }
+      return result
+    } catch {
+      _ = try? recordAuditEvent(
+        action: "inventory.import",
+        entityType: "inventory",
+        entityID: nil,
+        outcome: .failure,
+        errorCode: error.localizedDescription
+      )
+      throw error
+    }
   }
 }
