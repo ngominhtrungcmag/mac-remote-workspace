@@ -8,7 +8,7 @@ Its Native Inventory view provides a searchable, selectable host table with nati
 
 `AppCore` owns host and workspace validation, SQLite persistence, and destination metadata. The SwiftUI target owns the window, navigation, menu, and inventory forms. Host deletion is confirmed and preserves saved credentials. Schema protection applies to persisted session/transfer rows; new native sessions are not registered in SQLite.
 
-Requirements: **US-024**, **US-001**, **US-002**, **US-006**, **FR-001**, **FR-002**, **FR-006**, and **FR-015**. Scope: `apps/macos/**`.
+Requirements: **US-024**, **US-001**, **US-002**, **US-006**, **US-018**, **FR-001**, **FR-002**, **FR-006**, **FR-015**, and **FR-017**. Scope: `apps/macos/**`.
 
 ## Build and run
 
@@ -37,6 +37,14 @@ Host-trust workflow:
 The terminal supports plain-text PTY input/output, bounded Unicode output, manual reconnect, and cleanup on close or quit. ANSI/full-screen applications such as `vim` and `top`, tabs, password UI, and SFTP are not implemented.
 
 External RDP hands off to Windows App without credentials and offers a copy-endpoint fallback. Launch does not mean connected; actual Windows App launch and connection remain unverified.
+
+## Managed local SSH tunnels (P1)
+
+Coverage: **US-018**, **FR-017**, **SEC-T10**, and **TC-015**.
+
+The connected SSH sheet can start up to four local forwards. Each OpenSSH child process binds only `127.0.0.1`, reuses the owner session's strict `known_hosts` and authentication configuration, disables agent/X11 forwarding, and uses `ExitOnForwardFailure=yes`. Tunnel processes are stopped when the user stops a tunnel, the owning SSH session disconnects, or the sheet closes. The user supplies an explicit local port and remote target host/port; port `0`, wildcard binds, dynamic forwarding, and remote forwarding are unsupported.
+
+`./run-ssh-fixture.sh` starts a disposable loopback echo service and verifies TCP echo through a tunnel, occupied-port failure, explicit stop, owner-session teardown, and host-key mismatch rejection before tunnel authentication.
 
 Run the disposable loopback SSH and host-trust fixture without `sudo`:
 

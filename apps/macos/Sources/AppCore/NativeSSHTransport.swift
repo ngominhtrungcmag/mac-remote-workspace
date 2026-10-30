@@ -49,6 +49,32 @@ public struct NativeSSHConfiguration: Sendable, Equatable {
   }
 }
 
+/// A managed local TCP forward owned by one SSH session.
+public struct NativeSSHLocalTunnelConfiguration: Sendable, Equatable {
+  public let localPort: Int
+  public let remoteHost: String
+  public let remotePort: Int
+
+  public init(localPort: Int, remoteHost: String, remotePort: Int) {
+    self.localPort = localPort
+    self.remoteHost = remoteHost
+    self.remotePort = remotePort
+  }
+}
+
+public enum NativeSSHTunnelState: Sendable, Equatable {
+  case starting
+  case running
+  case failed(exitCode: Int32)
+  case stopped
+}
+
+public struct NativeSSHTunnelSummary: Sendable, Equatable, Identifiable {
+  public let id: UUID
+  public let configuration: NativeSSHLocalTunnelConfiguration
+  public let state: NativeSSHTunnelState
+}
+
 /// High-level session lifecycle state.
 public enum NativeSSHSessionState: Sendable, Equatable {
   case idle
@@ -79,6 +105,8 @@ public enum NativeSSHError: Error, Equatable, LocalizedError {
   case sessionNotRunning
   case ptyClosed
   case operationTimedOut
+  case invalidTunnelHost
+  case tunnelLimitReached
 
   public var errorDescription: String? {
     switch self {
@@ -110,6 +138,10 @@ public enum NativeSSHError: Error, Equatable, LocalizedError {
       return "PTY descriptor closed."
     case .operationTimedOut:
       return "Operation timed out."
+    case .invalidTunnelHost:
+      return "Invalid remote tunnel target host."
+    case .tunnelLimitReached:
+      return "This SSH session already has the maximum number of local tunnels."
     }
   }
 }
@@ -124,8 +156,11 @@ public final class NativeSSHSession: @unchecked Sendable {
   private var process: Process?
   private var masterFD: Int32 = -1
   private var readSource: DispatchSourceRead?
+  private var tunnels: [UUID: NativeSSHTunnel] = [:]
   private var isClosed = false
   private var terminationStatus: Int32?
+
+  public static let maximumLocalTunnels = 4
 
   public var onOutput: (@Sendable (Data) -> Void)?
   public var onStateChange: (@Sendable (NativeSSHSessionState) -> Void)?
@@ -134,6 +169,12 @@ public final class NativeSSHSession: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return _state
+  }
+
+  public var localTunnelSummaries: [NativeSSHTunnelSummary] {
+    lock.lock()
+    defer { lock.unlock() }
+    return tunnels.values.map(\.summary).sorted { $0.id.uuidString < $1.id.uuidString }
   }
 
   public init(id: UUID = UUID(), configuration: NativeSSHConfiguration) {
@@ -462,6 +503,59 @@ public final class NativeSSHSession: @unchecked Sendable {
     }
   }
 
+  /// Start a local forward using a separate strict OpenSSH process tied to this SSH session.
+  public func startLocalTunnel(
+    configuration tunnelConfiguration: NativeSSHLocalTunnelConfiguration,
+    onStateChange: (@Sendable (NativeSSHTunnelState) -> Void)? = nil
+  ) throws -> NativeSSHTunnel {
+    try Self.validate(localTunnel: tunnelConfiguration)
+
+    lock.lock()
+    guard _state == .running, !isClosed else {
+      lock.unlock()
+      throw NativeSSHError.sessionNotRunning
+    }
+    let activeTunnelCount = tunnels.values.reduce(into: 0) { count, tunnel in
+      if tunnel.state == .starting || tunnel.state == .running {
+        count += 1
+      }
+    }
+    guard activeTunnelCount < Self.maximumLocalTunnels else {
+      lock.unlock()
+      throw NativeSSHError.tunnelLimitReached
+    }
+
+    let tunnel = NativeSSHTunnel(
+      sshConfiguration: configuration,
+      tunnelConfiguration: tunnelConfiguration,
+      onStateChange: onStateChange
+    )
+    tunnels[tunnel.id] = tunnel
+    lock.unlock()
+
+    do {
+      try tunnel.start()
+      return tunnel
+    } catch {
+      lock.lock()
+      tunnels.removeValue(forKey: tunnel.id)
+      lock.unlock()
+      throw error
+    }
+  }
+
+  /// Stop and forget one tunnel. Returns false when the tunnel is already absent.
+  @discardableResult
+  public func stopLocalTunnel(id: UUID) -> Bool {
+    lock.lock()
+    let tunnel = tunnels.removeValue(forKey: id)
+    lock.unlock()
+
+    guard let tunnel else { return false }
+    tunnel.stop()
+    return true
+  }
+
   /// Close and cleanup the session gracefully and terminate process if active.
   public func close() {
     lock.lock()
@@ -472,6 +566,9 @@ public final class NativeSSHSession: @unchecked Sendable {
     isClosed = true
     let proc = process
     process = nil
+
+    let activeTunnels = Array(tunnels.values)
+    tunnels.removeAll()
 
     let readSrc = readSource
     readSource = nil
@@ -496,6 +593,8 @@ public final class NativeSSHSession: @unchecked Sendable {
       Darwin.close(fdToCloseDirectly)
     }
 
+    activeTunnels.forEach { $0.stop() }
+
     if let proc = proc {
       Self.terminateProcess(proc)
     }
@@ -518,6 +617,9 @@ public final class NativeSSHSession: @unchecked Sendable {
     _state = .disconnected(exitCode: status)
     let callback = self.onStateChange
 
+    let activeTunnels = Array(tunnels.values)
+    tunnels.removeAll()
+
     let readSrc = readSource
     readSource = nil
 
@@ -536,10 +638,12 @@ public final class NativeSSHSession: @unchecked Sendable {
       Darwin.close(fdToCloseDirectly)
     }
 
+    activeTunnels.forEach { $0.stop() }
+
     callback?(.disconnected(exitCode: status))
   }
 
-  private static func terminateProcess(_ proc: Process) {
+  fileprivate static func terminateProcess(_ proc: Process) {
     guard proc.isRunning else {
       proc.waitUntilExit()
       return
@@ -567,8 +671,46 @@ public final class NativeSSHSession: @unchecked Sendable {
   /// - No password / keyboard-interactive fallback
   /// - Explicit host / port
   public static func buildSSHArguments(for config: NativeSSHConfiguration) -> [String] {
+    var args = strictSSHArguments(for: config, allocateTerminal: true, clearAllForwardings: true)
+
+    // Target host operand
+    args.append("\(config.username)@\(config.host)")
+    return args
+  }
+
+  public static func validate(localTunnel: NativeSSHLocalTunnelConfiguration) throws {
+    guard (1...65535).contains(localTunnel.localPort) else {
+      throw NativeSSHError.invalidPort(localTunnel.localPort)
+    }
+    guard (1...65535).contains(localTunnel.remotePort) else {
+      throw NativeSSHError.invalidPort(localTunnel.remotePort)
+    }
+    guard isValidTunnelTargetHost(localTunnel.remoteHost) else {
+      throw NativeSSHError.invalidTunnelHost
+    }
+  }
+
+  public static func buildLocalTunnelSSHArguments(
+    configuration config: NativeSSHConfiguration,
+    localTunnel: NativeSSHLocalTunnelConfiguration
+  ) -> [String] {
+    var args = strictSSHArguments(for: config, allocateTerminal: false, clearAllForwardings: false)
+    args.append(contentsOf: [
+      "-N",
+      "-o", "ExitOnForwardFailure=yes",
+      "-L", localForwardArgument(localTunnel),
+      "\(config.username)@\(config.host)",
+    ])
+    return args
+  }
+
+  private static func strictSSHArguments(
+    for config: NativeSSHConfiguration,
+    allocateTerminal: Bool,
+    clearAllForwardings: Bool
+  ) -> [String] {
     var args = [
-      "-tt",
+      allocateTerminal ? "-tt" : "-T",
       "-F", "/dev/null",
       "-p", String(config.port),
       "-o", "BatchMode=yes",
@@ -582,10 +724,13 @@ public final class NativeSSHSession: @unchecked Sendable {
       "-o", "PreferredAuthentications=publickey",
       "-o", "ConnectTimeout=10",
       "-o", "EscapeChar=none",
-      "-o", "ClearAllForwardings=yes",
       "-o", "ForwardAgent=no",
       "-o", "ForwardX11=no",
     ]
+
+    if clearAllForwardings {
+      args.append(contentsOf: ["-o", "ClearAllForwardings=yes"])
+    }
 
     switch config.authentication {
     case .agent(let socketURL):
@@ -602,8 +747,167 @@ public final class NativeSSHSession: @unchecked Sendable {
       ])
     }
 
-    // Target host operand
-    args.append("\(config.username)@\(config.host)")
     return args
+  }
+
+  private static func localForwardArgument(_ configuration: NativeSSHLocalTunnelConfiguration) -> String {
+    let remoteHost = configuration.remoteHost.contains(":")
+      ? "[\(configuration.remoteHost)]"
+      : configuration.remoteHost
+    return "127.0.0.1:\(configuration.localPort):\(remoteHost):\(configuration.remotePort)"
+  }
+
+  private static func isValidTunnelTargetHost(_ host: String) -> Bool {
+    guard !host.isEmpty,
+          host.utf8.count <= 253,
+          host == host.trimmingCharacters(in: .whitespacesAndNewlines),
+          !host.hasPrefix("-") else {
+      return false
+    }
+
+    let forbidden = CharacterSet.whitespacesAndNewlines
+      .union(.controlCharacters)
+      .union(CharacterSet(charactersIn: "\0@\";'`$|&<>{}()[]"))
+    guard host.rangeOfCharacter(from: forbidden) == nil else { return false }
+
+    if host.contains(":") {
+      var address = in6_addr()
+      return host.withCString { inet_pton(AF_INET6, $0, &address) == 1 }
+    }
+
+    let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard !labels.isEmpty, labels.count <= 127 else { return false }
+    return labels.allSatisfy { label in
+      guard !label.isEmpty, label.count <= 63,
+            label.first?.isASCIIAlphanumeric == true,
+            label.last?.isASCIIAlphanumeric == true else {
+        return false
+      }
+      return label.allSatisfy { $0.isASCIIAlphanumeric || $0 == "-" }
+    }
+  }
+}
+
+/// Owns the OpenSSH process and loopback listener for one local tunnel.
+public final class NativeSSHTunnel: @unchecked Sendable {
+  public let id = UUID()
+  public let configuration: NativeSSHLocalTunnelConfiguration
+
+  private let sshConfiguration: NativeSSHConfiguration
+  private let lock = NSLock()
+  private var _state: NativeSSHTunnelState = .starting
+  private var process: Process?
+  private var isStopping = false
+  private let stateCallback: (@Sendable (NativeSSHTunnelState) -> Void)?
+
+  public var state: NativeSSHTunnelState {
+    lock.lock()
+    defer { lock.unlock() }
+    return _state
+  }
+
+  public var summary: NativeSSHTunnelSummary {
+    lock.lock()
+    defer { lock.unlock() }
+    return NativeSSHTunnelSummary(id: id, configuration: configuration, state: _state)
+  }
+
+  fileprivate init(
+    sshConfiguration: NativeSSHConfiguration,
+    tunnelConfiguration: NativeSSHLocalTunnelConfiguration,
+    onStateChange: (@Sendable (NativeSSHTunnelState) -> Void)?
+  ) {
+    self.sshConfiguration = sshConfiguration
+    self.configuration = tunnelConfiguration
+    self.stateCallback = onStateChange
+  }
+
+  deinit {
+    stop()
+  }
+
+  fileprivate func start() throws {
+    let tunnelProcess = Process()
+    tunnelProcess.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+    tunnelProcess.arguments = NativeSSHSession.buildLocalTunnelSSHArguments(
+      configuration: sshConfiguration,
+      localTunnel: configuration
+    )
+    tunnelProcess.environment = [
+      "PATH": "/usr/bin:/bin",
+      "LC_ALL": "C",
+      "HOME": NSHomeDirectory(),
+    ]
+    switch sshConfiguration.authentication {
+    case .agent(let socketURL):
+      tunnelProcess.environment?["SSH_AUTH_SOCK"] = socketURL.path
+    case .identityFile:
+      tunnelProcess.environment?["SSH_AUTH_SOCK"] = ""
+    }
+    tunnelProcess.standardInput = FileHandle.nullDevice
+    tunnelProcess.standardOutput = FileHandle.nullDevice
+    tunnelProcess.standardError = FileHandle.nullDevice
+    tunnelProcess.terminationHandler = { [weak self] process in
+      self?.handleTermination(status: process.terminationStatus)
+    }
+
+    lock.lock()
+    guard _state == .starting, !isStopping else {
+      lock.unlock()
+      throw NativeSSHError.sessionNotRunning
+    }
+    process = tunnelProcess
+    do {
+      try tunnelProcess.run()
+    } catch {
+      process = nil
+      _state = .failed(exitCode: -1)
+      lock.unlock()
+      throw NativeSSHError.connectionFailed(details: error.localizedDescription)
+    }
+    _state = .running
+    lock.unlock()
+    stateCallback?(.running)
+  }
+
+  public func stop() {
+    lock.lock()
+    guard _state != .stopped, !isStopping else {
+      lock.unlock()
+      return
+    }
+    isStopping = true
+    let tunnelProcess = process
+    process = nil
+    lock.unlock()
+
+    if let tunnelProcess {
+      NativeSSHSession.terminateProcess(tunnelProcess)
+    }
+
+    lock.lock()
+    _state = .stopped
+    isStopping = false
+    lock.unlock()
+    stateCallback?(.stopped)
+  }
+
+  private func handleTermination(status: Int32) {
+    lock.lock()
+    guard !isStopping, _state != .stopped else {
+      lock.unlock()
+      return
+    }
+    process = nil
+    let finalState: NativeSSHTunnelState = status == 0 ? .stopped : .failed(exitCode: status)
+    _state = finalState
+    lock.unlock()
+    stateCallback?(finalState)
+  }
+}
+
+private extension Character {
+  var isASCIIAlphanumeric: Bool {
+    isASCII && (isLetter || isNumber)
   }
 }

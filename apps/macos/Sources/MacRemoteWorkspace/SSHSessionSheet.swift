@@ -9,6 +9,10 @@ struct SSHSessionSheet: View {
   @State private var username: String = NSUserName()
   @State private var portString: String = "22"
   @State private var validationError: String?
+  @State private var localPortString: String = "5432"
+  @State private var tunnelRemoteHost: String = "127.0.0.1"
+  @State private var tunnelRemotePortString: String = "5432"
+  @State private var tunnelValidationError: String?
   @FocusState private var inputFocused: Bool
 
   init(host: HostRecord) {
@@ -46,6 +50,11 @@ struct SSHSessionSheet: View {
         // Status header
         headerView
         Divider()
+
+        if isRunning || !viewModel.localTunnels.isEmpty {
+          localTunnelPanel
+          Divider()
+        }
 
         // Main content area: host trust challenge, host key mismatch, or terminal
         mainContentView
@@ -449,6 +458,103 @@ struct SSHSessionSheet: View {
         proxy.scrollTo("bottom", anchor: .bottom)
       }
     }
+  }
+
+  private var localTunnelPanel: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Label("Local SSH Tunnels", systemImage: "point.3.connected.trianglepath.dotted")
+          .font(.headline)
+        Spacer()
+        Text("Loopback only · \(viewModel.localTunnels.count)/\(NativeSSHSession.maximumLocalTunnels)")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+
+      HStack(spacing: 8) {
+        TextField("Local port", text: $localPortString)
+          .frame(width: 100)
+          .accessibilityLabel("Local tunnel port")
+        TextField("Remote host", text: $tunnelRemoteHost)
+          .accessibilityLabel("Remote tunnel target host")
+        TextField("Remote port", text: $tunnelRemotePortString)
+          .frame(width: 110)
+          .accessibilityLabel("Remote tunnel target port")
+        Button("Start Tunnel", systemImage: "plus") {
+          startTunnelFromForm()
+        }
+        .disabled(!isRunning || viewModel.localTunnels.count >= NativeSSHSession.maximumLocalTunnels)
+      }
+
+      if let error = tunnelValidationError ?? viewModel.tunnelError {
+        Text(error)
+          .font(.caption)
+          .foregroundStyle(.red)
+      }
+
+      if viewModel.localTunnels.isEmpty {
+        Text("No active tunnels. Choose a local port and remote service endpoint.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      } else {
+        ForEach(viewModel.localTunnels) { tunnel in
+          HStack(spacing: 10) {
+            Text("127.0.0.1:\(tunnel.configuration.localPort) → \(tunnel.configuration.remoteHost):\(tunnel.configuration.remotePort)")
+              .font(.system(.caption, design: .monospaced))
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+            tunnelStateLabel(tunnel.state)
+            Button("Stop") {
+              viewModel.stopLocalTunnel(id: tunnel.id)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("Stop tunnel on local port \(tunnel.configuration.localPort)")
+          }
+          .padding(.vertical, 3)
+        }
+      }
+    }
+    .padding(12)
+    .background(Color(nsColor: .controlBackgroundColor))
+  }
+
+  @ViewBuilder
+  private func tunnelStateLabel(_ state: NativeSSHTunnelState) -> some View {
+    switch state {
+    case .starting:
+      Label("Starting", systemImage: "hourglass")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    case .running:
+      Label("Running", systemImage: "checkmark.circle.fill")
+        .font(.caption)
+        .foregroundStyle(.green)
+    case .failed(let exitCode):
+      Label("Failed (\(exitCode))", systemImage: "exclamationmark.circle.fill")
+        .font(.caption)
+        .foregroundStyle(.red)
+    case .stopped:
+      Label("Stopped", systemImage: "stop.circle")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+  }
+
+  private func startTunnelFromForm() {
+    guard let localPort = Int(localPortString), (1...65535).contains(localPort) else {
+      tunnelValidationError = "Local port must be between 1 and 65535."
+      return
+    }
+    guard let remotePort = Int(tunnelRemotePortString), (1...65535).contains(remotePort) else {
+      tunnelValidationError = "Remote port must be between 1 and 65535."
+      return
+    }
+    tunnelValidationError = nil
+    viewModel.startLocalTunnel(
+      localPort: localPort,
+      remoteHost: tunnelRemoteHost.trimmingCharacters(in: .whitespacesAndNewlines),
+      remotePort: remotePort
+    )
   }
 
   private var placeholderText: String {

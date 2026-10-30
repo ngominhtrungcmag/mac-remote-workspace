@@ -20,6 +20,8 @@ public final class SSHSessionViewModel: ObservableObject {
   @Published public private(set) var status: SessionStatus = .idle
   @Published public private(set) var terminalOutput: String = ""
   @Published public var inputBuffer: String = ""
+  @Published public private(set) var localTunnels: [NativeSSHTunnelSummary] = []
+  @Published public private(set) var tunnelError: String?
 
   public let host: HostRecord
   private var session: NativeSSHSession?
@@ -99,6 +101,8 @@ public final class SSHSessionViewModel: ObservableObject {
     self.outputBuffer = SSHOutputBuffer(capacity: 102400)
     terminalOutput = ""
     inputBuffer = ""
+    localTunnels = []
+    tunnelError = nil
 
     // Close any previous session safely off main thread
     if let oldSession = self.session {
@@ -297,6 +301,7 @@ public final class SSHSessionViewModel: ObservableObject {
           self.status = .running
         case .disconnected(let code):
           self.drainOutput()
+          self.localTunnels = []
           self.status = .disconnected(exitCode: code)
         case .failed(let msg):
           self.drainOutput()
@@ -323,6 +328,8 @@ public final class SSHSessionViewModel: ObservableObject {
     sessionCoordinator.invalidate()
     self.activeChallenge = nil
     self.pendingConnectionTarget = nil
+    localTunnels = []
+    tunnelError = nil
     let currentSession = session
     session = nil
     if let currentSession {
@@ -339,12 +346,63 @@ public final class SSHSessionViewModel: ObservableObject {
     sessionCoordinator.invalidate()
     self.activeChallenge = nil
     self.pendingConnectionTarget = nil
+    localTunnels = []
+    tunnelError = nil
     drainTimerHolder.invalidate()
     let currentSession = session
     session = nil
     currentSession?.close()
     drainOutput()
     status = .disconnected(exitCode: nil)
+  }
+
+  /// Start a strictly authenticated local forward from the active SSH session.
+  public func startLocalTunnel(localPort: Int, remoteHost: String, remotePort: Int) {
+    guard status == .running, let session else {
+      tunnelError = "Connect to the SSH host before starting a tunnel."
+      return
+    }
+
+    tunnelError = nil
+    let tunnelConfiguration = NativeSSHLocalTunnelConfiguration(
+      localPort: localPort,
+      remoteHost: remoteHost,
+      remotePort: remotePort
+    )
+    let currentSession = session
+    ioQueue.async { [weak self, currentSession] in
+      do {
+        _ = try currentSession.startLocalTunnel(configuration: tunnelConfiguration) { [weak self, currentSession] _ in
+          DispatchQueue.main.async { [weak self, currentSession] in
+            guard let self, self.session === currentSession else { return }
+            self.localTunnels = currentSession.localTunnelSummaries
+          }
+        }
+        DispatchQueue.main.async { [weak self, currentSession] in
+          guard let self, self.session === currentSession else { return }
+          self.localTunnels = currentSession.localTunnelSummaries
+        }
+      } catch {
+        DispatchQueue.main.async { [weak self, currentSession] in
+          guard let self, self.session === currentSession else { return }
+          self.tunnelError = error.localizedDescription
+          self.localTunnels = currentSession.localTunnelSummaries
+        }
+      }
+    }
+  }
+
+  /// Explicitly stop a tunnel while keeping its owner SSH session alive.
+  public func stopLocalTunnel(id: UUID) {
+    guard let session else { return }
+    let currentSession = session
+    ioQueue.async { [weak self, currentSession] in
+      _ = currentSession.stopLocalTunnel(id: id)
+      DispatchQueue.main.async { [weak self, currentSession] in
+        guard let self, self.session === currentSession else { return }
+        self.localTunnels = currentSession.localTunnelSummaries
+      }
+    }
   }
 
   /// Send terminal input string over PTY.
