@@ -117,7 +117,8 @@ public enum SSHHostTrustError: Error, Equatable, LocalizedError {
 }
 
 /// Service providing safe native host key evaluation, inspection, and explicit trust persistence.
-/// All operations operate out-of-band BEFORE any SSH authentication takes place.
+/// Direct probes do not authenticate. Forwarded ProxyJump probes authenticate only to the already
+/// trusted jump host and never authenticate to the endpoint whose key is being inspected.
 public final class NativeSSHHostTrustService: Sendable {
   public let knownHostsFileURL: URL
 
@@ -346,15 +347,67 @@ public final class NativeSSHHostTrustService: Sendable {
     probeTimeoutSeconds: Int = 5,
     isCancelled: @escaping @Sendable () -> Bool = { false }
   ) throws -> SSHHostTrustStatus {
+    try evaluateEndpoint(
+      host: host,
+      port: port,
+      probeHost: host,
+      probePort: port,
+      probeTimeoutSeconds: probeTimeoutSeconds,
+      isCancelled: isCancelled
+    )
+  }
+
+  /// Evaluate the real endpoint while reaching it through a short-lived loopback SSH forward.
+  /// The trust store and challenge remain bound to `host` and `port`; the local forwarding address
+  /// is only a transport detail and is never persisted as host identity.
+  func evaluateEndpoint(
+    host: String,
+    port: Int,
+    throughLoopbackPort localPort: Int,
+    probeTimeoutSeconds: Int = 5,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws -> SSHHostTrustStatus {
+    guard (1...65535).contains(localPort) else {
+      throw SSHHostTrustError.invalidPort(localPort)
+    }
+    return try evaluateEndpoint(
+      host: host,
+      port: port,
+      probeHost: "127.0.0.1",
+      probePort: localPort,
+      probeTimeoutSeconds: probeTimeoutSeconds,
+      isCancelled: isCancelled
+    )
+  }
+
+  private func evaluateEndpoint(
+    host: String,
+    port: Int,
+    probeHost: String,
+    probePort: Int,
+    probeTimeoutSeconds: Int,
+    isCancelled: @escaping @Sendable () -> Bool
+  ) throws -> SSHHostTrustStatus {
     try Self.validateEndpoint(host: host, port: port)
 
     let recordedKeys = try queryRecordedKeys(host: host, port: port, isCancelled: isCancelled)
-    let presentedKey = try probePresentedKey(
-      host: host,
-      port: port,
+    let keyFromRoute = try probePresentedKey(
+      host: probeHost,
+      port: probePort,
       timeoutSeconds: probeTimeoutSeconds,
       isCancelled: isCancelled
     )
+    let presentedKey: SSHHostKeyRecord
+    if probeHost == host && probePort == port {
+      presentedKey = keyFromRoute
+    } else {
+      // Rebind the parsed public key to the requested endpoint before exposing the challenge or
+      // persisting trust. This keeps localhost forwarding metadata out of known_hosts.
+      presentedKey = try parseHostKeyLine(
+        "\(Self.formatHostPattern(host: host, port: port)) \(keyFromRoute.keyType) \(keyFromRoute.keyBase64)",
+        isCancelled: isCancelled
+      )
+    }
 
     if recordedKeys.isEmpty {
       let challenge = SSHHostTrustChallenge(

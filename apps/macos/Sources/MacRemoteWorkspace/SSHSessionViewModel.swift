@@ -6,6 +6,11 @@ import SwiftUI
 /// View model managing an interactive native SSH session lifecycle, host trust review, and terminal I/O.
 @MainActor
 public final class SSHSessionViewModel: ObservableObject {
+  enum TrustEndpointRole: Equatable, Sendable {
+    case jumpHost
+    case targetHost
+  }
+
   public enum SessionStatus: Equatable {
     case idle
     case verifyingHost(host: String, port: Int)
@@ -18,17 +23,28 @@ public final class SSHSessionViewModel: ObservableObject {
   }
 
   @Published public private(set) var status: SessionStatus = .idle
+  @Published private(set) var trustEndpointRole: TrustEndpointRole?
   @Published public private(set) var terminalOutput: String = ""
   @Published public var inputBuffer: String = ""
 
   public let host: HostRecord
+  var hasProxyJump: Bool { pendingConnectionTarget?.proxyJump != nil }
   private var session: NativeSSHSession?
 
   private let sessionCoordinator = NativeSSHSessionCoordinator()
 
   // Track active pending trust challenge and target connection parameters
   private var activeChallenge: SSHHostTrustChallenge?
-  private var pendingConnectionTarget: (username: String, port: Int, knownHostsURL: URL, agentSocketURL: URL?)?
+  private var activeChallengeRole: TrustEndpointRole?
+  private var pendingConnectionTarget: PendingConnectionTarget?
+
+  private struct PendingConnectionTarget: Sendable {
+    let username: String
+    let port: Int
+    let knownHostsURL: URL
+    let agentSocketURL: URL
+    let proxyJump: NativeSSHProxyJumpEndpoint?
+  }
 
   private var outputBuffer = SSHOutputBuffer(capacity: 102400) // 100 KB bounded buffer
   private final class DrainTimerHolder: @unchecked Sendable {
@@ -87,13 +103,16 @@ public final class SSHSessionViewModel: ObservableObject {
     username: String = NSUserName(),
     port: Int = 22,
     knownHostsURL: URL? = nil,
-    agentSocketURL: URL? = nil
+    agentSocketURL: URL? = nil,
+    proxyJump: NativeSSHProxyJumpEndpoint? = nil
   ) {
     guard status == .idle || isTerminalState else { return }
 
     // Invalidate sessionID at START of connect before closing old session or any prerequisite validation.
     let thisSessionID = sessionCoordinator.reset()
     self.activeChallenge = nil
+    self.activeChallengeRole = nil
+    self.trustEndpointRole = nil
     self.pendingConnectionTarget = nil
 
     self.outputBuffer = SSHOutputBuffer(capacity: 102400)
@@ -116,56 +135,134 @@ public final class SSHSessionViewModel: ObservableObject {
     }
     let agentURL = URL(fileURLWithPath: sockPath)
 
-    self.pendingConnectionTarget = (
+    self.pendingConnectionTarget = PendingConnectionTarget(
       username: username,
       port: port,
       knownHostsURL: hostsURL,
-      agentSocketURL: agentURL
+      agentSocketURL: agentURL,
+      proxyJump: proxyJump
     )
 
-    self.status = .verifyingHost(host: host.address, port: port)
+    if let proxyJump {
+      beginHostTrustEvaluation(
+        host: proxyJump.host,
+        port: proxyJump.port,
+        role: .jumpHost,
+        sessionID: thisSessionID
+      )
+    } else {
+      beginTargetTrustEvaluation(sessionID: thisSessionID)
+    }
+  }
 
-    let trustService = NativeSSHHostTrustService(knownHostsFileURL: hostsURL)
-    let targetHost = host.address
+  private func beginHostTrustEvaluation(
+    host endpointHost: String,
+    port endpointPort: Int,
+    role: TrustEndpointRole,
+    sessionID: UUID
+  ) {
+    guard let pending = pendingConnectionTarget else { return }
+    status = .verifyingHost(host: endpointHost, port: endpointPort)
+    trustEndpointRole = role
 
-    let coordinator = self.sessionCoordinator
-    let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(thisSessionID) }
-    // Run out-of-band host trust evaluation in background
+    let trustService = NativeSSHHostTrustService(knownHostsFileURL: pending.knownHostsURL)
+    let coordinator = sessionCoordinator
+    let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(sessionID) }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      guard coordinator.isValid(thisSessionID) else { return }
-
+      guard coordinator.isValid(sessionID) else { return }
       do {
-        let trustStatus = try trustService.evaluateEndpoint(host: targetHost, port: port, isCancelled: isCancelled)
+        let trustStatus = try trustService.evaluateEndpoint(
+          host: endpointHost,
+          port: endpointPort,
+          isCancelled: isCancelled
+        )
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, coordinator.isValid(thisSessionID) else { return }
-          switch trustStatus {
-          case .trusted:
-            // Host is strictly known and verified. Proceed directly with OpenSSH connection.
-            self.launchSSHSession(
-              username: username,
-              port: port,
-              knownHostsURL: hostsURL,
-              agentURL: agentURL,
-              sessionID: thisSessionID
-            )
-
-          case .unknown(let challenge):
-            // Unknown host key: require explicit out-of-band user approval.
-            self.activeChallenge = challenge
-            self.status = .hostTrustRequired(challenge: challenge)
-
-          case .mismatch(let recorded, let presented):
-            // Mismatch: hard block, no authentication attempt.
-            self.activeChallenge = nil
-            self.status = .hostKeyMismatch(recordedKeys: recorded, presentedKey: presented)
-          }
+          self?.consumeTrustStatus(trustStatus, role: role, sessionID: sessionID)
         }
       } catch {
         DispatchQueue.main.async { [weak self] in
-          guard let self = self, coordinator.isValid(thisSessionID) else { return }
+          guard let self, coordinator.isValid(sessionID) else { return }
           self.status = .failed("Host key verification failed: \(error.localizedDescription)")
         }
       }
+    }
+  }
+
+  private func beginTargetTrustEvaluation(sessionID: UUID) {
+    guard let pending = pendingConnectionTarget else { return }
+    status = .verifyingHost(host: host.address, port: pending.port)
+    trustEndpointRole = .targetHost
+
+    let trustService = NativeSSHHostTrustService(knownHostsFileURL: pending.knownHostsURL)
+    let targetHost = host.address
+    let coordinator = sessionCoordinator
+    let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(sessionID) }
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard coordinator.isValid(sessionID) else { return }
+      do {
+        let trustStatus: SSHHostTrustStatus
+        if let jump = pending.proxyJump {
+          let configuration = NativeSSHConfiguration(
+            host: targetHost,
+            port: pending.port,
+            username: pending.username,
+            knownHostsFileURL: pending.knownHostsURL,
+            authentication: .agent(socketURL: pending.agentSocketURL),
+            proxyJump: jump
+          )
+          trustStatus = try NativeSSHProxyJumpProbe.evaluateTargetHost(
+            configuration: configuration,
+            trustService: trustService,
+            isCancelled: isCancelled
+          )
+        } else {
+          trustStatus = try trustService.evaluateEndpoint(
+            host: targetHost,
+            port: pending.port,
+            isCancelled: isCancelled
+          )
+        }
+        DispatchQueue.main.async { [weak self] in
+          self?.consumeTrustStatus(trustStatus, role: .targetHost, sessionID: sessionID)
+        }
+      } catch {
+        DispatchQueue.main.async { [weak self] in
+          guard let self, coordinator.isValid(sessionID) else { return }
+          self.status = .failed("Host key verification failed: \(error.localizedDescription)")
+        }
+      }
+    }
+  }
+
+  private func consumeTrustStatus(_ trustStatus: SSHHostTrustStatus, role: TrustEndpointRole, sessionID: UUID) {
+    guard sessionCoordinator.isValid(sessionID), let pending = pendingConnectionTarget else { return }
+    switch trustStatus {
+    case .trusted:
+      activeChallenge = nil
+      activeChallengeRole = nil
+      if role == .jumpHost {
+        // Only after the jump key is already trusted may its credentials be used to probe the target.
+        beginTargetTrustEvaluation(sessionID: sessionID)
+      } else {
+        launchSSHSession(
+          username: pending.username,
+          port: pending.port,
+          knownHostsURL: pending.knownHostsURL,
+          agentURL: pending.agentSocketURL,
+          proxyJump: pending.proxyJump,
+          sessionID: sessionID
+        )
+      }
+    case .unknown(let challenge):
+      activeChallenge = challenge
+      activeChallengeRole = role
+      trustEndpointRole = role
+      status = .hostTrustRequired(challenge: challenge)
+    case .mismatch(let recorded, let presented):
+      activeChallenge = nil
+      activeChallengeRole = role
+      trustEndpointRole = role
+      status = .hostKeyMismatch(recordedKeys: recorded, presentedKey: presented)
     }
   }
 
@@ -177,12 +274,26 @@ public final class SSHSessionViewModel: ObservableObject {
     guard case .hostTrustRequired(let challenge) = status,
           let active = self.activeChallenge,
           active.id == challenge.id,
+          let challengeRole = self.activeChallengeRole,
           let target = self.pendingConnectionTarget else {
       return
     }
 
-    guard challenge.host == host.address, challenge.port == target.port else {
+    let expectedEndpoint: (host: String, port: Int)
+    switch challengeRole {
+    case .jumpHost:
+      guard let jump = target.proxyJump else {
+        failStaleTrustChallenge()
+        return
+      }
+      expectedEndpoint = (jump.host, jump.port)
+    case .targetHost:
+      expectedEndpoint = (host.address, target.port)
+    }
+
+    guard challenge.host == expectedEndpoint.host, challenge.port == expectedEndpoint.port else {
       self.activeChallenge = nil
+      self.activeChallengeRole = nil
       self.pendingConnectionTarget = nil
       self.status = .failed("Host trust challenge no longer matches the active connection.")
       return
@@ -191,7 +302,6 @@ public final class SSHSessionViewModel: ObservableObject {
     let thisSessionID = sessionCoordinator.reset()
     let trustService = NativeSSHHostTrustService(knownHostsFileURL: target.knownHostsURL)
     let coordinator = self.sessionCoordinator
-    let targetHost = host.address
     let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(thisSessionID) }
 
     self.status = .connecting
@@ -203,8 +313,8 @@ public final class SSHSessionViewModel: ObservableObject {
       do {
         try trustService.approveChallenge(
           challenge,
-          expectedHost: targetHost,
-          expectedPort: target.port,
+          expectedHost: expectedEndpoint.host,
+          expectedPort: expectedEndpoint.port,
           isCancelled: isCancelled,
           authorizePersistence: { persist in
             try coordinator.performIfValid(thisSessionID, operation: persist)
@@ -215,14 +325,19 @@ public final class SSHSessionViewModel: ObservableObject {
 
         DispatchQueue.main.async { [weak self] in
           guard let self = self, coordinator.isValid(thisSessionID) else { return }
-
-          self.launchSSHSession(
-            username: target.username,
-            port: target.port,
-            knownHostsURL: target.knownHostsURL,
-            agentURL: target.agentSocketURL,
-            sessionID: thisSessionID
-          )
+          self.activeChallengeRole = nil
+          if challengeRole == .jumpHost {
+            self.beginTargetTrustEvaluation(sessionID: thisSessionID)
+          } else {
+            self.launchSSHSession(
+              username: target.username,
+              port: target.port,
+              knownHostsURL: target.knownHostsURL,
+              agentURL: target.agentSocketURL,
+              proxyJump: target.proxyJump,
+              sessionID: thisSessionID
+            )
+          }
         }
       } catch {
         DispatchQueue.main.async { [weak self] in
@@ -237,8 +352,18 @@ public final class SSHSessionViewModel: ObservableObject {
   public func rejectTrustChallenge() {
     sessionCoordinator.invalidate()
     self.activeChallenge = nil
+    self.activeChallengeRole = nil
+    self.trustEndpointRole = nil
     self.pendingConnectionTarget = nil
     self.status = .disconnected(exitCode: nil)
+  }
+
+  private func failStaleTrustChallenge() {
+    activeChallenge = nil
+    activeChallengeRole = nil
+    pendingConnectionTarget = nil
+    trustEndpointRole = nil
+    status = .failed("Host trust challenge no longer matches the active connection.")
   }
 
   // MARK: - Internal Session Launch
@@ -248,6 +373,7 @@ public final class SSHSessionViewModel: ObservableObject {
     port: Int,
     knownHostsURL: URL,
     agentURL: URL?,
+    proxyJump: NativeSSHProxyJumpEndpoint?,
     sessionID: UUID
   ) {
     let authMethod: NativeSSHAuthentication
@@ -264,6 +390,7 @@ public final class SSHSessionViewModel: ObservableObject {
       username: username,
       knownHostsFileURL: knownHostsURL,
       authentication: authMethod,
+      proxyJump: proxyJump,
       initialTerminalSize: NativeSSHTerminalSize(rows: 24, columns: 80),
       termEnvironment: "xterm-256color"
     )
@@ -322,6 +449,8 @@ public final class SSHSessionViewModel: ObservableObject {
   public func disconnect() {
     sessionCoordinator.invalidate()
     self.activeChallenge = nil
+    self.activeChallengeRole = nil
+    self.trustEndpointRole = nil
     self.pendingConnectionTarget = nil
     let currentSession = session
     session = nil
@@ -338,6 +467,8 @@ public final class SSHSessionViewModel: ObservableObject {
   public func terminateSync() {
     sessionCoordinator.invalidate()
     self.activeChallenge = nil
+    self.activeChallengeRole = nil
+    self.trustEndpointRole = nil
     self.pendingConnectionTarget = nil
     drainTimerHolder.invalidate()
     let currentSession = session

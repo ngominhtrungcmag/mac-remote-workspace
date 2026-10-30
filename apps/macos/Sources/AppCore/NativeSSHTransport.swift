@@ -27,6 +27,7 @@ public struct NativeSSHConfiguration: Sendable, Equatable {
   public let username: String
   public let knownHostsFileURL: URL
   public let authentication: NativeSSHAuthentication
+  public let proxyJump: NativeSSHProxyJumpEndpoint?
   public let initialTerminalSize: NativeSSHTerminalSize
   public let termEnvironment: String
 
@@ -36,6 +37,7 @@ public struct NativeSSHConfiguration: Sendable, Equatable {
     username: String,
     knownHostsFileURL: URL,
     authentication: NativeSSHAuthentication,
+    proxyJump: NativeSSHProxyJumpEndpoint? = nil,
     initialTerminalSize: NativeSSHTerminalSize = NativeSSHTerminalSize(),
     termEnvironment: String = "xterm-256color"
   ) {
@@ -44,6 +46,7 @@ public struct NativeSSHConfiguration: Sendable, Equatable {
     self.username = username
     self.knownHostsFileURL = knownHostsFileURL
     self.authentication = authentication
+    self.proxyJump = proxyJump
     self.initialTerminalSize = initialTerminalSize
     self.termEnvironment = termEnvironment
   }
@@ -122,6 +125,7 @@ public final class NativeSSHSession: @unchecked Sendable {
   private let lock = NSRecursiveLock()
   private var _state: NativeSSHSessionState = .idle
   private var process: Process?
+  private var proxyJumpConfigurationFile: NativeSSHProxyJumpConfigurationFile?
   private var masterFD: Int32 = -1
   private var readSource: DispatchSourceRead?
   private var isClosed = false
@@ -181,6 +185,10 @@ public final class NativeSSHSession: @unchecked Sendable {
       throw NativeSSHError.invalidUsername(rawUser)
     }
 
+    if let proxyJump = configuration.proxyJump {
+      try validateProxyJump(proxyJump)
+    }
+
     // Validate known_hosts file
     let knownHostsPath = configuration.knownHostsFileURL.path
     var isDir: ObjCBool = false
@@ -204,11 +212,36 @@ public final class NativeSSHSession: @unchecked Sendable {
     }
   }
 
+  static func validateProxyJump(_ endpoint: NativeSSHProxyJumpEndpoint) throws {
+    do {
+      try NativeSSHHostTrustService.validateEndpoint(host: endpoint.host, port: endpoint.port)
+    } catch SSHHostTrustError.invalidPort(let port) {
+      throw NativeSSHError.invalidPort(port)
+    } catch {
+      throw NativeSSHError.invalidHost(endpoint.host)
+    }
+    let rawUser = endpoint.username
+    guard !rawUser.isEmpty,
+          rawUser == rawUser.trimmingCharacters(in: .whitespacesAndNewlines),
+          !rawUser.hasPrefix("-") else {
+      throw NativeSSHError.invalidUsername(rawUser)
+    }
+    let disallowedUserCharacters = CharacterSet.whitespacesAndNewlines
+      .union(.controlCharacters)
+      .union(CharacterSet(charactersIn: "\0@\";'`$|&<>{}()[]:"))
+    guard rawUser.rangeOfCharacter(from: disallowedUserCharacters) == nil else {
+      throw NativeSSHError.invalidUsername(rawUser)
+    }
+  }
+
   // MARK: - Lifecycle
 
   /// Launch the SSH session using local PTY and system `/usr/bin/ssh`.
   public func start() throws {
     try Self.validate(configuration: configuration)
+    let proxyConfigFile = try configuration.proxyJump.map { _ in
+      try NativeSSHProxyJumpConfigurationFile.create(for: configuration)
+    }
 
     lock.lock()
     guard _state == .idle, !isClosed else {
@@ -249,7 +282,11 @@ public final class NativeSSHSession: @unchecked Sendable {
     let slaveHandle = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-    proc.arguments = Self.buildSSHArguments(for: configuration)
+    proc.arguments = Self.buildSSHArguments(
+      for: configuration,
+      proxyJumpConfigURL: proxyConfigFile?.fileURL,
+      jumpAlias: proxyConfigFile?.jumpAlias
+    )
 
     var env: [String: String] = [
       "PATH": "/usr/bin:/bin",
@@ -283,6 +320,7 @@ public final class NativeSSHSession: @unchecked Sendable {
       throw NativeSSHError.sessionNotRunning
     }
     self.process = proc
+    self.proxyJumpConfigurationFile = proxyConfigFile
     self.masterFD = master
     // Keep launch and reader registration atomic with close().
 
@@ -292,6 +330,7 @@ public final class NativeSSHSession: @unchecked Sendable {
       Darwin.close(master)
       Darwin.close(slave)
       self.process = nil
+      self.proxyJumpConfigurationFile = nil
       self.masterFD = -1
       self._state = .idle
       lock.unlock()
@@ -472,6 +511,8 @@ public final class NativeSSHSession: @unchecked Sendable {
     isClosed = true
     let proc = process
     process = nil
+    let proxyConfigFile = proxyJumpConfigurationFile
+    proxyJumpConfigurationFile = nil
 
     let readSrc = readSource
     readSource = nil
@@ -499,6 +540,7 @@ public final class NativeSSHSession: @unchecked Sendable {
     if let proc = proc {
       Self.terminateProcess(proc)
     }
+    withExtendedLifetime(proxyConfigFile) {}
 
     if case .disconnected = priorState {
       // already informed if prior state was disconnected
@@ -517,6 +559,8 @@ public final class NativeSSHSession: @unchecked Sendable {
     }
     _state = .disconnected(exitCode: status)
     let callback = self.onStateChange
+    let proxyConfigFile = proxyJumpConfigurationFile
+    proxyJumpConfigurationFile = nil
 
     let readSrc = readSource
     readSource = nil
@@ -537,6 +581,7 @@ public final class NativeSSHSession: @unchecked Sendable {
     }
 
     callback?(.disconnected(exitCode: status))
+    withExtendedLifetime(proxyConfigFile) {}
   }
 
   private static func terminateProcess(_ proc: Process) {
@@ -567,9 +612,22 @@ public final class NativeSSHSession: @unchecked Sendable {
   /// - No password / keyboard-interactive fallback
   /// - Explicit host / port
   public static func buildSSHArguments(for config: NativeSSHConfiguration) -> [String] {
-    var args = [
-      "-tt",
-      "-F", "/dev/null",
+    buildSSHArguments(for: config, proxyJumpConfigURL: nil, jumpAlias: nil)
+  }
+
+  static func buildSSHArguments(
+    for config: NativeSSHConfiguration,
+    proxyJumpConfigURL: URL?,
+    jumpAlias: String?
+  ) -> [String] {
+    var args = ["-tt"]
+    if let proxyJumpConfigURL, let jumpAlias {
+      args.append(contentsOf: ["-F", proxyJumpConfigURL.path, "-J", jumpAlias])
+    } else {
+      args.append(contentsOf: ["-F", "/dev/null"])
+    }
+
+    args.append(contentsOf: [
       "-p", String(config.port),
       "-o", "BatchMode=yes",
       "-o", "StrictHostKeyChecking=yes",
@@ -585,7 +643,7 @@ public final class NativeSSHSession: @unchecked Sendable {
       "-o", "ClearAllForwardings=yes",
       "-o", "ForwardAgent=no",
       "-o", "ForwardX11=no",
-    ]
+    ])
 
     switch config.authentication {
     case .agent(let socketURL):

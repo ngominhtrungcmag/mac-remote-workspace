@@ -29,7 +29,7 @@ Coverage: **US-006**, **US-008**, **US-009**, **US-010**, **US-017**, **FR-005**
 The SSH action opens an interactive sheet. Username defaults to the macOS user and port to 22; both are editable before explicit connection. Authentication requires `SSH_AUTH_SOCK` with a loaded key and an approved known_hosts entry.
 
 Host-trust workflow:
-- **Strict Checking**: Host key verification is strictly enforced. Unknown or mismatched host keys reject SSH connection before any authentication request or secret transmission.
+- **Strict Checking**: Host key verification is strictly enforced. Unknown or mismatched host keys reject authentication to that endpoint. For a downstream ProxyJump target, only an already verified jump host may authenticate while the target key is inspected; target credentials remain withheld until target trust is recorded.
 - **Out-of-band Inspection (TC-004)**: Unknown endpoints display the algorithm, bit length, SHA256 fingerprint, and visual randomart for manual out-of-band verification.
 - **Explicit Trust Decision**: Clicking "Trust & Connect" safely persists the exact endpoint/key into `known_hosts` (ensuring 0600 file permissions and 0700 parent directory) and proceeds with connection. Rejection or cancellation aborts without authenticating.
 - **Hard Block on Mismatch (TC-005)**: If an endpoint presents a key differing from existing `known_hosts` entries, connection is strictly blocked. No automatic override or replacement is permitted.
@@ -43,3 +43,15 @@ Run the disposable loopback SSH and host-trust fixture without `sudo`:
 ```sh
 ./run-ssh-fixture.sh
 ```
+
+### SSH ProxyJump — US-027 / FR-022 / SEC-T03
+
+The native SSH sheet accepts one optional jump host. Its host key is independently checked first; if it is unknown, the user must approve its fingerprint before the app authenticates to that jump. The target key is then scanned through a short-lived `127.0.0.1` forward established over that trusted jump, and the challenge is stored against the target host and port. The target SSH credentials are sent only after the target key is trusted. The final PTY session uses OpenSSH `ProxyJump` with strict checking enabled for both hops.
+
+The disposable two-server fixture verifies successful terminal access and checks that a changed jump or target key is rejected before authentication to that endpoint:
+
+```sh
+./run-proxyjump-fixture.sh
+```
+
+This slice supports one hop and the active SSH agent; jump settings are session-only and are not saved to the host inventory. The local forwarding listener is restricted to loopback and removed immediately after the target key probe.

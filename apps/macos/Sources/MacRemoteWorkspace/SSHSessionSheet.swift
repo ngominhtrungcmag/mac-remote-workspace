@@ -8,6 +8,11 @@ struct SSHSessionSheet: View {
 
   @State private var username: String = NSUserName()
   @State private var portString: String = "22"
+  @State private var proxyJumpExpanded = false
+  @State private var proxyJumpEnabled = false
+  @State private var jumpHost = ""
+  @State private var jumpUsername: String = NSUserName()
+  @State private var jumpPortString: String = "22"
   @State private var validationError: String?
   @FocusState private var inputFocused: Bool
 
@@ -24,6 +29,11 @@ struct SSHSessionSheet: View {
 
   private var isPortValid: Bool {
     parsedPort != nil
+  }
+
+  private var parsedJumpPort: Int? {
+    guard let port = Int(jumpPortString), (1...65535).contains(port) else { return nil }
+    return port
   }
 
   private var isUsernameValid: Bool {
@@ -97,68 +107,84 @@ struct SSHSessionSheet: View {
   }
 
   private var configurationBar: some View {
-    HStack(spacing: 12) {
-      HStack(spacing: 4) {
-        Text("User:")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        TextField("username", text: $username)
-          .textFieldStyle(.roundedBorder)
-          .frame(width: 140)
-          .disabled(isRunning || isConnecting || isVerifying)
-          .accessibilityLabel("User")
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 12) {
+        HStack(spacing: 4) {
+          Text("User:")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          TextField("username", text: $username)
+            .textFieldStyle(.roundedBorder)
+            .frame(width: 140)
+            .disabled(isConnectionConfigurationLocked)
+            .accessibilityLabel("User")
+        }
+
+        HStack(spacing: 4) {
+          Text("Port:")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          TextField("22", text: $portString)
+            .textFieldStyle(.roundedBorder)
+            .frame(width: 70)
+            .disabled(isConnectionConfigurationLocked)
+            .accessibilityLabel("Port")
+        }
+
+        if let error = validationError {
+          Text(error)
+            .font(.caption2)
+            .foregroundStyle(.red)
+        }
+
+        Spacer()
+
+        if viewModel.status == .idle {
+          Button("Connect") { performConnect() }
+            .buttonStyle(.borderedProminent)
+        } else if case .disconnected = viewModel.status {
+          Button("Reconnect") { performConnect() }
+            .buttonStyle(.borderedProminent)
+        } else if case .failed = viewModel.status {
+          Button("Retry") { performConnect() }
+            .buttonStyle(.borderedProminent)
+        } else if isVerifying || isConnecting {
+          Button("Cancel") { viewModel.disconnect() }
+            .buttonStyle(.bordered)
+        } else if isRunning {
+          Button("Disconnect") { viewModel.disconnect() }
+            .buttonStyle(.bordered)
+        }
       }
 
-      HStack(spacing: 4) {
-        Text("Port:")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        TextField("22", text: $portString)
-          .textFieldStyle(.roundedBorder)
-          .frame(width: 70)
-          .disabled(isRunning || isConnecting || isVerifying)
-          .accessibilityLabel("Port")
+      DisclosureGroup("ProxyJump (optional)", isExpanded: $proxyJumpExpanded) {
+        VStack(alignment: .leading, spacing: 8) {
+          Toggle("Connect through an SSH jump host", isOn: $proxyJumpEnabled)
+            .disabled(isConnectionConfigurationLocked)
+          if proxyJumpEnabled {
+            HStack(spacing: 10) {
+              TextField("Jump host", text: $jumpHost)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Jump host")
+              TextField("Jump user", text: $jumpUsername)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 130)
+                .accessibilityLabel("Jump user")
+              TextField("Port", text: $jumpPortString)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 70)
+                .accessibilityLabel("Jump host port")
+            }
+            .disabled(isConnectionConfigurationLocked)
+            Text("The jump host key is verified first. The target key is checked through that hop before target credentials are sent.")
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+          }
+        }
+        .padding(.top, 6)
       }
-
-      if let error = validationError {
-        Text(error)
-          .font(.caption2)
-          .foregroundStyle(.red)
-      }
-
-      Spacer()
-
-      if viewModel.status == .idle {
-        Button("Connect") {
-          performConnect()
-        }
-        .buttonStyle(.borderedProminent)
-      } else if case .disconnected = viewModel.status {
-        Button("Reconnect") {
-          performConnect()
-        }
-        .buttonStyle(.borderedProminent)
-      } else if case .failed = viewModel.status {
-        Button("Retry") {
-          performConnect()
-        }
-        .buttonStyle(.borderedProminent)
-      } else if case .verifyingHost = viewModel.status {
-        Button("Cancel") {
-          viewModel.disconnect()
-        }
-        .buttonStyle(.bordered)
-      } else if case .connecting = viewModel.status {
-        Button("Cancel") {
-          viewModel.disconnect()
-        }
-        .buttonStyle(.bordered)
-      } else if case .running = viewModel.status {
-        Button("Disconnect") {
-          viewModel.disconnect()
-        }
-        .buttonStyle(.bordered)
-      }
+      .font(.caption)
+      .disabled(isConnectionConfigurationLocked)
     }
     .padding(12)
     .background(.bar)
@@ -187,8 +213,36 @@ struct SSHSessionSheet: View {
       validationError = "Port must be a valid integer between 1 and 65535"
       return
     }
+    let jump: NativeSSHProxyJumpEndpoint?
+    if proxyJumpEnabled {
+      let trimmedJumpHost = jumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
+      let trimmedJumpUsername = jumpUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmedJumpHost.isEmpty else {
+        validationError = "Jump host is required when ProxyJump is enabled."
+        return
+      }
+      guard !trimmedJumpUsername.isEmpty, !trimmedJumpUsername.hasPrefix("-") else {
+        validationError = "Jump user is required and cannot start with '-'."
+        return
+      }
+      guard let jumpPort = parsedJumpPort else {
+        validationError = "Jump port must be between 1 and 65535."
+        return
+      }
+      jump = NativeSSHProxyJumpEndpoint(
+        host: trimmedJumpHost,
+        port: jumpPort,
+        username: trimmedJumpUsername
+      )
+    } else {
+      jump = nil
+    }
     validationError = nil
-    viewModel.connect(username: username.trimmingCharacters(in: .whitespacesAndNewlines), port: port)
+    viewModel.connect(
+      username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+      port: port,
+      proxyJump: jump
+    )
   }
 
   @ViewBuilder
@@ -221,19 +275,22 @@ struct SSHSessionSheet: View {
         .font(.caption)
         .foregroundStyle(.secondary)
     case .verifyingHost(let host, let port):
-      Text("Verifying host key out-of-band for \(host):\(port)…")
+      let endpointRole = viewModel.trustEndpointRole == .jumpHost ? "jump host" : "target host"
+      Text("Verifying \(endpointRole) key out-of-band for \(host):\(port)…")
         .font(.caption)
         .foregroundStyle(.secondary)
     case .hostTrustRequired:
-      Text("Unknown host key — verification required before authentication")
+      Text(trustChallengeStatus)
         .font(.caption)
         .foregroundStyle(.orange)
     case .hostKeyMismatch:
-      Text("Host key mismatch — strictly blocked to prevent man-in-the-middle attacks")
+      Text(viewModel.trustEndpointRole == .jumpHost
+        ? "Jump host key mismatch — blocked before jump authentication"
+        : "Host key mismatch — target authentication is blocked")
         .font(.caption)
         .foregroundStyle(.red)
     case .connecting:
-      Text("Launching strict OpenSSH process…")
+      Text("Launching strict OpenSSH session through verified hops…")
         .font(.caption)
         .foregroundStyle(.secondary)
     case .running:
@@ -276,7 +333,7 @@ struct SSHSessionSheet: View {
             .font(.system(size: 32))
             .foregroundStyle(.orange)
           VStack(alignment: .leading, spacing: 4) {
-            Text("Unknown Host Key")
+            Text(viewModel.trustEndpointRole == .jumpHost ? "Unknown Jump Host Key" : "Unknown Host Key")
               .font(.headline)
             Text("The authenticity of endpoint '\(challenge.host):\(challenge.port)' cannot be established.")
               .font(.subheadline)
@@ -286,7 +343,7 @@ struct SSHSessionSheet: View {
 
         Divider()
 
-        Text("To prevent man-in-the-middle attacks, verify this SHA256 fingerprint out-of-band with your system administrator or infrastructure records before trusting this host.")
+        Text(trustReviewInstructions)
           .font(.callout)
 
         VStack(alignment: .leading, spacing: 10) {
@@ -322,11 +379,13 @@ struct SSHSessionSheet: View {
         }
 
         HStack(spacing: 12) {
-          Button("Trust & Connect") {
+          Button(viewModel.trustEndpointRole == .jumpHost ? "Trust & Continue" : "Trust & Connect") {
             viewModel.approveTrustChallenge()
           }
           .buttonStyle(.borderedProminent)
-          .accessibilityLabel("Trust host key and connect")
+          .accessibilityLabel(viewModel.trustEndpointRole == .jumpHost
+            ? "Trust jump host key and continue"
+            : "Trust host key and connect")
 
           Button("Reject & Cancel") {
             viewModel.rejectTrustChallenge()
@@ -357,7 +416,7 @@ struct SSHSessionSheet: View {
             Text("WARNING: Remote Host Identification Has Changed!")
               .font(.headline)
               .foregroundStyle(.red)
-            Text("Connection strictly blocked. No credentials were sent.")
+            Text(mismatchSummary)
               .font(.subheadline)
               .bold()
           }
@@ -365,7 +424,7 @@ struct SSHSessionSheet: View {
 
         Divider()
 
-        Text("Someone could be eavesdropping on you right now (man-in-the-middle attack), or the server host key has been rotated. In accordance with strict security requirements, Mac Remote Workspace cannot automatically trust or override mismatched host keys.")
+        Text(mismatchExplanation)
           .font(.callout)
 
         VStack(alignment: .leading, spacing: 10) {
@@ -401,7 +460,7 @@ struct SSHSessionSheet: View {
           }
         }
 
-        Text("Resolution: If this key rotation is authorized, manually remove the obsolete key from your known_hosts file using 'ssh-keygen -R \(viewModel.host.address)' in Terminal, then retry.")
+        Text("Resolution: If this key rotation is authorized, update the matching endpoint entry in known_hosts using ssh-keygen, then retry.")
           .font(.caption)
           .foregroundStyle(.secondary)
 
@@ -476,6 +535,50 @@ struct SSHSessionSheet: View {
   private var isRunning: Bool {
     if case .running = viewModel.status { return true }
     return false
+  }
+
+  private var isConnectionConfigurationLocked: Bool {
+    switch viewModel.status {
+    case .verifyingHost, .hostTrustRequired, .hostKeyMismatch, .connecting, .running:
+      return true
+    case .idle, .disconnected, .failed:
+      return false
+    }
+  }
+
+  private var trustReviewInstructions: String {
+    let verification = "Verify this SHA256 fingerprint out-of-band with your system administrator or infrastructure records before trusting this endpoint."
+    if viewModel.trustEndpointRole == .jumpHost {
+      return "This is the jump host. \(verification) The app authenticates to it only after approval, then checks the target key before sending target credentials."
+    }
+    if viewModel.hasProxyJump {
+      return "The target key was retrieved through the already verified jump host. \(verification) Target credentials have not been sent."
+    }
+    return "To prevent man-in-the-middle attacks, \(verification)"
+  }
+
+  private var trustChallengeStatus: String {
+    if viewModel.trustEndpointRole == .jumpHost {
+      return "Unknown jump key — approval required before jump authentication"
+    }
+    if viewModel.hasProxyJump {
+      return "Unknown target key — target authentication is withheld"
+    }
+    return "Unknown host key — verification required before authentication"
+  }
+
+  private var mismatchSummary: String {
+    if viewModel.trustEndpointRole == .targetHost && viewModel.hasProxyJump {
+      return "Blocked. Target credentials were not sent."
+    }
+    return "Connection strictly blocked. No credentials were sent."
+  }
+
+  private var mismatchExplanation: String {
+    if viewModel.trustEndpointRole == .targetHost && viewModel.hasProxyJump {
+      return "The target key does not match the recorded key. Target authentication is blocked; authentication to the verified jump host may have occurred to reach this endpoint."
+    }
+    return "Someone could be eavesdropping on you, or the server host key has been rotated. Mac Remote Workspace cannot automatically trust or override mismatched host keys."
   }
 
   private var inputBar: some View {
