@@ -18,6 +18,8 @@ From `apps/macos`:
 swift build
 swift test
 ./build-native.sh
+./bundle-app.sh           # Builds release .app bundle to .build/NativeApp/
+./bundle-app.sh --install # Builds and installs/replaces /Applications/Mac Remote Workspace.app
 ```
 
 The package targets macOS 14 or later and has no third-party dependencies.
