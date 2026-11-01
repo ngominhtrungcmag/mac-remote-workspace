@@ -386,7 +386,7 @@ public enum InventoryImportExportService {
     )
   }
 
-  private static func computePreview(
+  static func computePreview(
     totalHostsInFile: Int,
     workspaces: [ImportedWorkspaceDraft],
     groups: [ImportedGroupDraft],

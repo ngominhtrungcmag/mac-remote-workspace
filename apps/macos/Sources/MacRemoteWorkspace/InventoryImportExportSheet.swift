@@ -312,7 +312,7 @@ public struct InventoryImportExportSheet: View {
     openPanel.canChooseFiles = true
     openPanel.canChooseDirectories = false
     openPanel.allowsMultipleSelection = false
-    openPanel.allowedContentTypes = [UTType.json, UTType.commaSeparatedText, UTType.text]
+    openPanel.allowedContentTypes = [UTType.json, UTType.commaSeparatedText, UTType.text, UTType.data]
     openPanel.title = "Select Inventory File to Import"
 
     guard openPanel.runModal() == .OK, let fileURL = openPanel.url else { return }
@@ -331,7 +331,11 @@ public struct InventoryImportExportSheet: View {
     Task {
       do {
         let preview: InventoryImportPreview
-        if fileURL.pathExtension.lowercased() == "csv" {
+        if fileURL.lastPathComponent == "config" || fileURL.pathExtension.lowercased() == "sshconfig" {
+          // Declarative OpenSSH config source (P2); parsed as text only, never executed.
+          let content = try String(contentsOf: fileURL, encoding: .utf8)
+          preview = try InventoryImportExportService.previewSSHConfig(text: content, repository: repo)
+        } else if fileURL.pathExtension.lowercased() == "csv" {
           let content = try String(contentsOf: fileURL, encoding: .utf8)
           preview = try InventoryImportExportService.previewCSV(text: content, repository: repo)
         } else {
