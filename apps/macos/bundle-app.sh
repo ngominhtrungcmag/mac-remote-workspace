@@ -19,9 +19,8 @@ cp "$package_dir/.build/release/MacRemoteWorkspace" "$app_bundle/Contents/MacOS/
 cp "$package_dir/.build/release/RdpSessionHelper" "$app_bundle/Contents/MacOS/RdpSessionHelper"
 cp -R "$package_dir/.build/release/MacRemoteWorkspace_AppCore.bundle" "$app_bundle/Contents/Resources/"
 
-if [ -f "$repo_root/apps/desktop/src-tauri/icons/icon.icns" ]; then
-  cp "$repo_root/apps/desktop/src-tauri/icons/icon.icns" "$app_bundle/Contents/Resources/icon.icns"
-fi
+# Regenerate with: swift scripts/make-app-icon.swift <dir>/AppIcon.iconset && iconutil -c icns ...
+cp "$package_dir/Resources/AppIcon.icns" "$app_bundle/Contents/Resources/icon.icns"
 
 cat << 'EOF' > "$app_bundle/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>

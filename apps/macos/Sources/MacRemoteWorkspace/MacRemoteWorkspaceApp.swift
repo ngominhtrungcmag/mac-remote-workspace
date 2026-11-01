@@ -78,6 +78,7 @@ private struct WorkspaceShellView: View {
     NavigationSplitView {
       sidebarList
         .listStyle(.sidebar)
+        .labelStyle(SidebarIconLabelStyle())
         .navigationTitle("Mac Remote Workspace")
         .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
     } detail: {
@@ -503,6 +504,18 @@ private struct WorkspaceCommands: Commands {
     savePanel.allowedContentTypes = [.plainText]
     if savePanel.runModal() == .OK, let targetURL = savePanel.url {
       try? report.write(to: targetURL, atomically: true, encoding: .utf8)
+    }
+  }
+}
+
+/// Sidebar rows: fixed-width, medium-scale icons so titles align (Homebrew-style).
+private struct SidebarIconLabelStyle: LabelStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    HStack(spacing: 8) {
+      configuration.icon
+        .imageScale(.medium)
+        .frame(width: 20)
+      configuration.title
     }
   }
 }
