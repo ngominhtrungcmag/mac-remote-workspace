@@ -50,6 +50,7 @@ enum InventorySheet: Identifiable {
   case connectSsh(HostRecord)
   case launchRdp(HostRecord)
   case browseSftp(HostRecord)
+  case hostMetrics(HostRecord)
   case addHost(workspaceID: String?, groupID: String?)
   case editHost(HostRecord)
   case organization(OrganizationSheetKind)
@@ -61,6 +62,7 @@ enum InventorySheet: Identifiable {
     case .connectSsh(let host): "connect-ssh-\(host.id)"
     case .launchRdp(let host): "launch-rdp-\(host.id)"
     case .browseSftp(let host): "browse-sftp-\(host.id)"
+    case .hostMetrics(let host): "host-metrics-\(host.id)"
     case .addHost: "add-host"
     case .editHost(let host): "edit-host-\(host.id)"
     case .organization(let kind): kind.id

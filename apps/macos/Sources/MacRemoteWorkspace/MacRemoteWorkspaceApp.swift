@@ -369,6 +369,8 @@ private struct WorkspaceShellView: View {
       RdpLaunchSheet(host: host)
     case .serialConsole:
       SerialConsoleSheet()
+    case .hostMetrics(let host):
+      HostMetricsSheet(host: host)
     case .browseSftp(let host):
       SFTPBrowserSheet(host: host, transferQueue: transferQueue)
     case .addHost(let workspaceID, let groupID):
