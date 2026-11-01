@@ -47,7 +47,7 @@ public final class SSHSessionViewModel: ObservableObject {
   var hasLiveSession: Bool { session != nil || status == .connecting }
 
   private let sessionCoordinator = NativeSSHSessionCoordinator()
-  private var reconnectBackoff = SSHReconnectBackoff()
+  private var reconnectBackoff = SSHReconnectBackoff(jitter: 0.5)
   private let passwordAuthService: SSHPasswordAuthenticationServiceProtocol
   private final class EphemeralHolder: @unchecked Sendable {
     private let lock = NSLock()

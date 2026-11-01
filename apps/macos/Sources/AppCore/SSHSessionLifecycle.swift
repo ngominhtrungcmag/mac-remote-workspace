@@ -4,17 +4,22 @@ import Foundation
 public struct SSHReconnectBackoff: Sendable, Equatable {
   public let base: TimeInterval
   public let cap: TimeInterval
+  /// Fraction (0...1) of each delay that may be randomly shaved off; 0 disables jitter (FR-027).
+  public let jitter: Double
   public private(set) var consecutiveFailures = 0
   public private(set) var notBefore: Date?
 
-  public init(base: TimeInterval = 1, cap: TimeInterval = 30) {
+  public init(base: TimeInterval = 1, cap: TimeInterval = 30, jitter: Double = 0) {
+    self.jitter = min(1, max(0, jitter))
     self.base = max(0.001, base)
     self.cap = max(self.base, cap)
   }
 
-  public func delay(afterFailures n: Int) -> TimeInterval {
+  /// `sample` is a uniform value in 0..<1; the delay lands in [d * (1 - jitter), d] with d capped at `cap`.
+  public func delay(afterFailures n: Int, sample: Double = 0) -> TimeInterval {
     guard n > 0 else { return 0 }
-    return min(cap, base * pow(2, Double(min(n - 1, 30))))
+    let d = min(cap, base * pow(2, Double(min(n - 1, 30))))
+    return d * (1 - jitter * min(1, max(0, sample)))
   }
 
   /// Seconds the caller must still wait before another attempt (0 = allowed now).
@@ -23,9 +28,9 @@ public struct SSHReconnectBackoff: Sendable, Equatable {
     return max(0, notBefore.timeIntervalSince(now))
   }
 
-  public mutating func recordFailure(now: Date = Date()) {
+  public mutating func recordFailure(now: Date = Date(), sample: Double = .random(in: 0..<1)) {
     consecutiveFailures += 1
-    notBefore = now.addingTimeInterval(delay(afterFailures: consecutiveFailures))
+    notBefore = now.addingTimeInterval(delay(afterFailures: consecutiveFailures, sample: sample))
   }
 
   /// Successful connection or explicit user cancel clears the throttle.
