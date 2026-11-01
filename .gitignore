@@ -17,3 +17,5 @@ __pycache__/
 *.pyc
 .squad/
 locks/
+
+apps/macos/vendor/

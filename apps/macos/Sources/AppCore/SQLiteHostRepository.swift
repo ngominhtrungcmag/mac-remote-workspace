@@ -178,6 +178,13 @@ public protocol AuditRepository: AnyObject {
   func listAuditEvents(limit: Int) throws -> [AuditEventRecord]
 }
 
+public protocol RdpHostTrustRepository: AnyObject, Sendable {
+  func getRdpHostTrust(host: String, port: Int) throws -> RdpCertificateRecord?
+  func recordRdpHostTrust(record: RdpCertificateRecord) throws
+  func deleteRdpHostTrust(host: String, port: Int) throws
+  func listRdpHostTrust() throws -> [RdpCertificateRecord]
+}
+
 // MARK: - Import & Export Models (FR-014, US-004)
 
 public struct ImportedWorkspaceDraft: Sendable, Equatable {
@@ -407,7 +414,7 @@ public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Uses the app's existing SQLite schema and migration history without replacing the database.
-public final class SQLiteHostRepository: HostRepository, CommandSnippetRepository, AuditRepository {
+public final class SQLiteHostRepository: HostRepository, CommandSnippetRepository, AuditRepository, RdpHostTrustRepository, @unchecked Sendable {
   private var connection: OpaquePointer?
   private let databaseURL: URL
   private let databaseExistedWithData: Bool
@@ -899,6 +906,46 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     }
   }
 
+  /// Most recently updated RDP profile for a host: (username, credentialRefID), used to prefill launch UI.
+  public func rdpProfileDefaults(hostID: String) throws -> (username: String, credentialRefID: String?)? {
+    let statement = try prepare(
+      "SELECT username, credential_ref_id FROM connection_profiles "
+        + "WHERE host_id = ? AND protocol = 'rdp' ORDER BY updated_at DESC, rowid DESC LIMIT 1")
+    defer { sqlite3_finalize(statement) }
+    try bind([hostID], to: statement)
+    let status = sqlite3_step(statement)
+    if status == SQLITE_DONE { return nil }
+    guard status == SQLITE_ROW else { throw lastError() }
+    let ref = sqlite3_column_type(statement, 1) == SQLITE_NULL ? nil : columnText(statement, 1)
+    return (columnText(statement, 0), ref)
+  }
+
+  /// Upserts the single RDP profile for a host (username + credential reference only, never secrets).
+  public func upsertRdpProfile(hostID: String, port: Int, username: String, credentialRefID: String?) throws {
+    let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+    let method = credentialRefID == nil ? "external" : "password"
+    let find = try prepare(
+      "SELECT id FROM connection_profiles WHERE host_id = ? AND protocol = 'rdp' "
+        + "ORDER BY updated_at DESC, rowid DESC LIMIT 1")
+    defer { sqlite3_finalize(find) }
+    try bind([hostID], to: find)
+    let status = sqlite3_step(find)
+    guard status == SQLITE_ROW || status == SQLITE_DONE else { throw lastError() }
+    let existing = status == SQLITE_ROW ? columnText(find, 0) : nil
+    let ref = credentialRefID
+    if let existing {
+      let sql = "UPDATE connection_profiles SET port = ?, username = ?, auth_method = ?, "
+        + "credential_ref_id = \(ref == nil ? "NULL" : "?"), updated_at = CURRENT_TIMESTAMP, "
+        + "version = version + 1 WHERE id = ?"
+      try execute(sql, [String(port), user, method] + (ref.map { [$0] } ?? []) + [existing])
+    } else {
+      let sql = "INSERT INTO connection_profiles (id, host_id, protocol, port, username, auth_method, "
+        + "credential_ref_id) VALUES (?, ?, 'rdp', ?, ?, ?, \(ref == nil ? "NULL" : "?"))"
+      try execute(
+        sql, [UUID().uuidString.lowercased(), hostID, String(port), user, method] + (ref.map { [$0] } ?? []))
+    }
+  }
+
   public func credentialRefUsageCount(id: String) throws -> Int {
     let statement = try prepare(
       "SELECT COUNT(*) FROM connection_profiles WHERE credential_ref_id = ?")
@@ -1181,11 +1228,12 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     let currentVersion = try schemaVersion
     let migrations: [(Int32, String)] = [
       (1, "0001_initial.sql"), (2, "0002_rdp_profiles.sql"), (3, "0003_command_snippets.sql"),
+      (4, "0004_rdp_embedded_and_host_trust.sql"),
     ]
-    guard (0...3).contains(currentVersion) else {
+    guard (0...4).contains(currentVersion) else {
       throw SQLiteRepositoryError.unsupportedSchemaVersion(currentVersion)
     }
-    guard currentVersion < 3 else { return }
+    guard currentVersion < 4 else { return }
 
     if backUpExistingDatabase { try makePreMigrationBackup(version: currentVersion) }
     for (version, filename) in migrations where version > currentVersion {
@@ -1194,7 +1242,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
         throw SQLiteRepositoryError.missingMigration(filename)
       }
       let sql = try String(contentsOf: migrationURL, encoding: .utf8)
-      let rebuildsProfileTable = version == 2
+      let rebuildsProfileTable = version == 2 || version == 4
       if rebuildsProfileTable { try executeBatch("PRAGMA foreign_keys = OFF;") }
       do {
         try executeBatch("BEGIN IMMEDIATE;")
@@ -1559,6 +1607,90 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
         errorCode: error.localizedDescription
       )
       throw error
+    }
+  }
+
+  // MARK: - RDP Host Trust (ADR-011, FR-021, US-021)
+
+  public func getRdpHostTrust(host: String, port: Int) throws -> RdpCertificateRecord? {
+    let statement = try prepare(
+      "SELECT host, port, sha256_fingerprint, subject_cn, issuer_cn, created_at, updated_at, version "
+        + "FROM rdp_host_trust WHERE host = ? AND port = ?"
+    )
+    defer { sqlite3_finalize(statement) }
+    try bind([host, String(port)], to: statement)
+
+    let status = sqlite3_step(statement)
+    if status == SQLITE_DONE { return nil }
+    guard status == SQLITE_ROW else { throw lastError() }
+
+    let hostVal = columnText(statement, 0)
+    let portVal = Int(sqlite3_column_int(statement, 1))
+    let fp = columnText(statement, 2)
+    let subject = columnText(statement, 3)
+    let issuer = columnText(statement, 4)
+    let version = sqlite3_column_int64(statement, 7)
+    return RdpCertificateRecord(
+      host: hostVal,
+      port: portVal,
+      sha256Fingerprint: fp,
+      subjectCN: subject,
+      issuerCN: issuer,
+      version: version
+    )
+  }
+
+  public func recordRdpHostTrust(record: RdpCertificateRecord) throws {
+    let id = UUID().uuidString.lowercased()
+    try inImmediateTransaction {
+      let existing = try getRdpHostTrust(host: record.host, port: record.port)
+      if existing != nil {
+        _ = try execute(
+          "UPDATE rdp_host_trust SET sha256_fingerprint = ?, subject_cn = ?, issuer_cn = ?, updated_at = CURRENT_TIMESTAMP, version = version + 1 "
+            + "WHERE host = ? AND port = ?",
+          [record.sha256Fingerprint, record.subjectCN, record.issuerCN, record.host, String(record.port)]
+        )
+      } else {
+        _ = try execute(
+          "INSERT INTO rdp_host_trust (id, host, port, sha256_fingerprint, subject_cn, issuer_cn) "
+            + "VALUES (?, ?, ?, ?, ?, ?)",
+          [id, record.host, String(record.port), record.sha256Fingerprint, record.subjectCN, record.issuerCN]
+        )
+      }
+    }
+  }
+
+  public func deleteRdpHostTrust(host: String, port: Int) throws {
+    _ = try execute("DELETE FROM rdp_host_trust WHERE host = ? AND port = ?", [host, String(port)])
+  }
+
+  public func listRdpHostTrust() throws -> [RdpCertificateRecord] {
+    let statement = try prepare(
+      "SELECT host, port, sha256_fingerprint, subject_cn, issuer_cn, created_at, updated_at, version "
+        + "FROM rdp_host_trust ORDER BY host ASC, port ASC"
+    )
+    defer { sqlite3_finalize(statement) }
+
+    var results: [RdpCertificateRecord] = []
+    while true {
+      let status = sqlite3_step(statement)
+      if status == SQLITE_DONE { return results }
+      guard status == SQLITE_ROW else { throw lastError() }
+
+      let hostVal = columnText(statement, 0)
+      let portVal = Int(sqlite3_column_int(statement, 1))
+      let fp = columnText(statement, 2)
+      let subject = columnText(statement, 3)
+      let issuer = columnText(statement, 4)
+      let version = sqlite3_column_int64(statement, 7)
+      results.append(RdpCertificateRecord(
+        host: hostVal,
+        port: portVal,
+        sha256Fingerprint: fp,
+        subjectCN: subject,
+        issuerCN: issuer,
+        version: version
+      ))
     }
   }
 }

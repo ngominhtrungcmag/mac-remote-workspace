@@ -16,6 +16,7 @@ mkdir -p "$app_bundle/Contents/MacOS"
 mkdir -p "$app_bundle/Contents/Resources"
 
 cp "$package_dir/.build/release/MacRemoteWorkspace" "$app_bundle/Contents/MacOS/MacRemoteWorkspace"
+cp "$package_dir/.build/release/RdpSessionHelper" "$app_bundle/Contents/MacOS/RdpSessionHelper"
 cp -R "$package_dir/.build/release/MacRemoteWorkspace_AppCore.bundle" "$app_bundle/Contents/Resources/"
 
 if [ -f "$repo_root/apps/desktop/src-tauri/icons/icon.icns" ]; then
