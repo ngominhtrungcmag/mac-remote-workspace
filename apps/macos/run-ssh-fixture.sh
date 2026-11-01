@@ -191,7 +191,7 @@ echo "[127.0.0.1]:$fixture_port $wrong_key_type $wrong_key_b64" >"$fixture_dir/w
 # 3. Empty known_hosts
 touch "$fixture_dir/empty_known_hosts"
 
-echo "Running native SSH transport, host trust, connection diagnostics, and Keychain askpass suites against disposable loopback fixture..."
+echo "Running native SSH transport, SFTP large-transfer, host trust, connection diagnostics, and Keychain askpass suites against disposable loopback fixture..."
 MRW_NATIVE_SSH_HOST="127.0.0.1" \
 MRW_NATIVE_SSH_PORT="$fixture_port" \
 MRW_NATIVE_SSH_USER="$fixture_user" \
@@ -200,4 +200,4 @@ MRW_NATIVE_AGENT_SOCK="$agent_sock" \
 MRW_NATIVE_FIXTURE_ROOT="$fixture_dir" \
 MRW_NATIVE_ENC_KEY="$fixture_dir/enc_agent_key" \
 MRW_NATIVE_ASKPASS_ACCOUNT="$askpass_account" \
-swift test --package-path "$script_dir" --filter '(NativeSSH(Transport|HostTrust|KeychainAskpass)Tests|ConnectionDiagnosticsTests|NativeSFTPTests|SSHPasswordAuthenticationTests)'
+swift test --package-path "$script_dir" --filter '(NativeSSH(Transport|HostTrust|KeychainAskpass)Tests|ConnectionDiagnosticsTests|NativeSFTPTests|SSHPasswordAuthenticationTests|SFTPLargeTransferTests)'
