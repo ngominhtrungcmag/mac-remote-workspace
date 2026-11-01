@@ -40,35 +40,6 @@ public struct SSHReconnectBackoff: Sendable, Equatable {
   }
 }
 
-/// Decides whether a failed connect may be retried automatically (FR-027). Everything not known to be a
-/// transient network/timeout fault (bad credentials, host-key trust, validation, cancel) needs a manual retry.
-public enum SSHReconnectPolicy {
-  public static func allowsAutoRetry(_ error: Error) -> Bool {
-    switch error {
-    case let e as NativeSSHError:
-      switch e {
-      case .connectionFailed, .operationTimedOut, .ptyClosed, .systemCallFailed:
-        return true
-      case .invalidHost, .invalidPort, .invalidUsername, .missingKnownHostsFile, .missingIdentityFile,
-        .missingAgentSocket, .hostVerificationFailed, .authenticationFailed, .sessionAlreadyRunning,
-        .sessionNotRunning, .invalidTunnelHost, .tunnelLimitReached, .invalidAskpassReference,
-        .askpassUnavailable:
-        return false
-      }
-    case let e as SSHHostTrustError:
-      switch e {
-      case .probeFailed, .subprocessTimedOut:
-        return true
-      case .invalidHost, .invalidPort, .hostKeyNotFound, .parsingFailed, .knownHostsUnparseable,
-        .knownHostsFileUnwritable, .staleChallenge, .challengeMismatch, .mismatchBlocked:
-        return false
-      }
-    default:  // CancellationError, CredentialStoreError, unknown: never auto-retry
-      return false
-    }
-  }
-}
-
 /// Persisted placeholder for a session tab. Holds no credentials, output or commands (FR-012).
 public struct SSHSessionPlaceholder: Codable, Sendable, Equatable {
   public let hostID: String

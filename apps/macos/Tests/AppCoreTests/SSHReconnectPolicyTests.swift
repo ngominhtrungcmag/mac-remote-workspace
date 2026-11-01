@@ -45,38 +45,21 @@ final class SSHReconnectPolicyTests: XCTestCase {
     }
   }
 
-  // MARK: Classification
+  // MARK: Storm guard (FR-027)
 
-  func testNativeSSHErrorClassification() {
-    let retry: [NativeSSHError] = [
-      .connectionFailed(details: "x"), .operationTimedOut, .ptyClosed, .systemCallFailed("read", 5),
-    ]
-    let manual: [NativeSSHError] = [
-      .invalidHost("h"), .invalidPort(0), .invalidUsername("u"), .missingKnownHostsFile("p"),
-      .missingIdentityFile("p"), .missingAgentSocket("p"), .hostVerificationFailed(details: "x"),
-      .authenticationFailed(details: "x"), .sessionAlreadyRunning, .sessionNotRunning,
-      .invalidTunnelHost, .tunnelLimitReached, .invalidAskpassReference, .askpassUnavailable,
-    ]
-    retry.forEach { XCTAssertTrue(SSHReconnectPolicy.allowsAutoRetry($0), "\($0)") }
-    manual.forEach { XCTAssertFalse(SSHReconnectPolicy.allowsAutoRetry($0), "\($0)") }
-  }
-
-  func testHostTrustErrorClassification() {
-    let retry: [SSHHostTrustError] = [.probeFailed("x"), .subprocessTimedOut("ssh-keyscan")]
-    let manual: [SSHHostTrustError] = [
-      .invalidHost("h"), .invalidPort(0), .hostKeyNotFound(host: "h", port: 22), .parsingFailed("x"),
-      .knownHostsUnparseable("x"), .knownHostsFileUnwritable("p"), .staleChallenge,
-      .challengeMismatch(details: "x"), .mismatchBlocked(details: "x"),
-    ]
-    retry.forEach { XCTAssertTrue(SSHReconnectPolicy.allowsAutoRetry($0), "\($0)") }
-    manual.forEach { XCTAssertFalse(SSHReconnectPolicy.allowsAutoRetry($0), "\($0)") }
-  }
-
-  func testCancelCredentialAndUnknownErrorsNeverAutoRetry() {
-    struct Other: Error {}
-    XCTAssertFalse(SSHReconnectPolicy.allowsAutoRetry(CancellationError()))
-    XCTAssertFalse(SSHReconnectPolicy.allowsAutoRetry(CredentialStoreError.deniedOrLocked(-25293)))
-    XCTAssertFalse(SSHReconnectPolicy.allowsAutoRetry(Other()))
+  func testRepeatedFailuresOfAnyKindKeepGrowingWaitUpToCap() {
+    var b = SSHReconnectBackoff(base: 1, cap: 8, jitter: 0.5)
+    let t0 = Date(timeIntervalSince1970: 0)
+    var prevMin = 0.0
+    for _ in 0..<10 {
+      b.recordFailure(now: t0, sample: 0.999)  // worst-case jitter still forces a wait
+      let wait = b.remaining(now: t0)
+      XCTAssertGreaterThan(wait, 0)
+      XCTAssertGreaterThanOrEqual(wait, prevMin)
+      XCTAssertLessThanOrEqual(wait, 8)
+      prevMin = wait
+    }
+    XCTAssertGreaterThanOrEqual(b.remaining(now: t0), 4)  // at cap, floor is cap * (1 - jitter)
   }
 
   // MARK: No command replay (FR-008)

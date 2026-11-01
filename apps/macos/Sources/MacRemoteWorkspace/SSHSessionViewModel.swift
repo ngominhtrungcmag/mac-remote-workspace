@@ -589,8 +589,7 @@ public final class SSHSessionViewModel: ObservableObject {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, coordinator.isValid(sessionID) else { return }
           self.cleanupEphemeralCredential()
-          // Auth/host-key/validation failures are manual-retry only: don't arm the auto-retry throttle.
-          if SSHReconnectPolicy.allowsAutoRetry(error) { self.reconnectBackoff.recordFailure() }
+          self.reconnectBackoff.recordFailure()
           self.status = .failed(error.localizedDescription)
         }
       }
