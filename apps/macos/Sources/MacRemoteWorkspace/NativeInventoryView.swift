@@ -14,6 +14,8 @@ struct NativeInventoryView: View {
 
   @State private var selectedHostID: String?
   @State private var searchText: String = ""
+  @State private var tagFilter: String?
+  @State private var protocolFilter: String?
   @State private var isInspectorPresented: Bool = true
 
   private var selectedWorkspace: WorkspaceRecord? {
@@ -45,18 +47,15 @@ struct NativeInventoryView: View {
   }
 
   private var visibleHosts: [HostRecord] {
-    let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return scopedHosts }
-    return scopedHosts.filter { host in
-      let workspaceName = store.workspaces.first(where: { $0.id == host.workspaceID })?.name ?? ""
-      let groupName = host.groupID.flatMap { gid in store.groups.first(where: { $0.id == gid })?.name } ?? ""
+    let wsNames = Dictionary(store.workspaces.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+    let grpNames = Dictionary(store.groups.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+    return HostSearch.filter(
+      scopedHosts, query: searchText, tag: tagFilter, protocolName: protocolFilter,
+      workspaceNames: wsNames, groupNames: grpNames)
+  }
 
-      return host.displayName.localizedCaseInsensitiveContains(trimmed)
-        || host.address.localizedCaseInsensitiveContains(trimmed)
-        || host.environment.title.localizedCaseInsensitiveContains(trimmed)
-        || workspaceName.localizedCaseInsensitiveContains(trimmed)
-        || groupName.localizedCaseInsensitiveContains(trimmed)
-    }
+  private var availableTags: [String] {
+    Array(Set(scopedHosts.flatMap(\.tags))).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
   }
 
   /// Selected host strictly derived from visibleHosts so filtered-out/deleted hosts are never actionable
@@ -125,6 +124,25 @@ struct NativeInventoryView: View {
           Label("Add Host", systemImage: "plus")
         }
         .disabled(store.storageError != nil)
+      }
+      ToolbarItem {
+        Menu {
+          Picker("Protocol", selection: $protocolFilter) {
+            Text("Any Protocol").tag(String?.none)
+            Text("SSH").tag(String?.some("ssh"))
+            Text("RDP").tag(String?.some("rdp"))
+          }
+          Picker("Tag", selection: $tagFilter) {
+            Text("Any Tag").tag(String?.none)
+            ForEach(availableTags, id: \.self) { Text($0).tag(String?.some($0)) }
+          }
+        } label: {
+          Label(
+            "Filter",
+            systemImage: (tagFilter ?? protocolFilter) == nil
+              ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+        }
+        .help("Filter hosts by protocol or tag")
       }
       ToolbarItem {
         organizationMenu
