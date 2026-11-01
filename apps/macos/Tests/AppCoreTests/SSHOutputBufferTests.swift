@@ -47,4 +47,22 @@ final class SSHOutputBufferTests: XCTestCase {
     buffer.append("Hello world!\n".data(using: .utf8)!)
     XCTAssertEqual(buffer.drainDecodableString(), "Hello world!\n")
   }
+
+  func testDrainBytesReturnsRawEscapeSequencesAndSplitUTF8() {
+    let buffer = SSHOutputBuffer(capacity: 1000)
+    let bytes: [UInt8] = [0x1B, 0x5B, 0x32, 0x4A, 0xF0, 0x9F] // ESC[2J + partial emoji
+    buffer.append(Data(bytes))
+    XCTAssertEqual([UInt8](buffer.drainBytes()), bytes)
+    XCTAssertTrue(buffer.drainBytes().isEmpty)
+  }
+}
+
+extension SSHOutputBufferTests {
+  func testMalformedUTF8DoesNotDeadlockAndStaysBounded() {
+    let buffer = SSHOutputBuffer(capacity: 8)
+    buffer.append(Data([0xFF, 0xFF, 0xFF, 0xFF, 0xFF]))
+    XCTAssertFalse(buffer.drainDecodableString().isEmpty)
+    buffer.append(Data(repeating: 0x42, count: 1_000))
+    XCTAssertEqual(buffer.drainBytes().count, 8)
+  }
 }

@@ -28,6 +28,8 @@ public final class SSHSessionViewModel: ObservableObject {
     case sshAgent
     /// Use a Keychain-backed credential for password or key-passphrase auth.
     case keychainCredential(reference: CredentialRefRecord, identityFileURL: URL?)
+    /// Enter password directly: optionally saved to Keychain with a label, or session-scoped.
+    case password(secret: ProtectedSecret, saveToKeychain: Bool, label: String?)
   }
 
   @Published public private(set) var status: SessionStatus = .idle
@@ -36,12 +38,34 @@ public final class SSHSessionViewModel: ObservableObject {
   @Published public var inputBuffer: String = ""
   @Published public private(set) var localTunnels: [NativeSSHTunnelSummary] = []
   @Published public private(set) var tunnelError: String?
+  @Published public private(set) var newlySavedCredential: CredentialRefRecord?
 
   public let host: HostRecord
   var hasProxyJump: Bool { pendingConnectionTarget?.proxyJump != nil }
   private var session: NativeSSHSession?
 
   private let sessionCoordinator = NativeSSHSessionCoordinator()
+  private var reconnectBackoff = SSHReconnectBackoff()
+  private let passwordAuthService: SSHPasswordAuthenticationServiceProtocol
+  private final class EphemeralHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reference: KeychainCredentialReference?
+
+    func set(_ ref: KeychainCredentialReference?) {
+      lock.lock()
+      defer { lock.unlock() }
+      reference = ref
+    }
+
+    func take() -> KeychainCredentialReference? {
+      lock.lock()
+      defer { lock.unlock() }
+      let ref = reference
+      reference = nil
+      return ref
+    }
+  }
+  private let ephemeralHolder = EphemeralHolder()
 
   // Track active pending trust challenge and target connection parameters
   private var activeChallenge: SSHHostTrustChallenge?
@@ -52,11 +76,17 @@ public final class SSHSessionViewModel: ObservableObject {
     let username: String
     let port: Int
     let knownHostsURL: URL
-    let authentication: NativeSSHAuthentication
+    let authenticationChoice: AuthenticationChoice
     let proxyJump: NativeSSHProxyJumpEndpoint?
   }
 
   private var outputBuffer = SSHOutputBuffer(capacity: 102400) // 100 KB bounded buffer
+  /// Raw bytes for the VT emulator; bounded (1 MiB) while no terminal view is attached.
+  private var rawBuffer = SSHOutputBuffer(capacity: 1_048_576)
+  /// Set by the terminal view; receives raw PTY bytes on the main actor.
+  var terminalFeed: (([UInt8]) -> Void)?
+  /// Set by the terminal view; clears the emulator on (re)connect.
+  var terminalReset: (() -> Void)?
   private final class DrainTimerHolder: @unchecked Sendable {
     private var timer: Timer?
 
@@ -76,19 +106,29 @@ public final class SSHSessionViewModel: ObservableObject {
 
   private let ioQueue = DispatchQueue(label: "com.macremoteworkspace.ssh.io", qos: .userInitiated)
 
-  public init(host: HostRecord) {
+  public init(
+    host: HostRecord,
+    passwordAuthService: SSHPasswordAuthenticationServiceProtocol = SSHPasswordAuthenticationService()
+  ) {
     self.host = host
+    self.passwordAuthService = passwordAuthService
     startDrainTimer()
   }
 
   deinit {
     drainTimerHolder.invalidate()
     let currentSession = session
+    cleanupEphemeralCredential()
     if let currentSession {
       DispatchQueue.global(qos: .utility).async {
         currentSession.close()
       }
     }
+  }
+
+  nonisolated private func cleanupEphemeralCredential() {
+    guard let ref = ephemeralHolder.take() else { return }
+    passwordAuthService.cleanupEphemeralCredential(ref)
   }
 
   private func startDrainTimer() {
@@ -101,6 +141,10 @@ public final class SSHSessionViewModel: ObservableObject {
   }
 
   private func drainOutput() {
+    if let feed = terminalFeed {
+      let raw = rawBuffer.drainBytes()
+      if !raw.isEmpty { feed([UInt8](raw)) }
+    }
     let drained = outputBuffer.drainDecodableString()
     guard !drained.isEmpty else { return }
     appendOutput(drained)
@@ -117,6 +161,11 @@ public final class SSHSessionViewModel: ObservableObject {
     proxyJump: NativeSSHProxyJumpEndpoint? = nil
   ) {
     guard status == .idle || isTerminalState else { return }
+    let wait = reconnectBackoff.remaining()
+    if wait > 0 {
+      status = .failed("Too many failed attempts. Retry in \(Int(wait.rounded(.up)))s.")
+      return
+    }
 
     // Invalidate sessionID at START of connect before closing old session or any prerequisite validation.
     let thisSessionID = sessionCoordinator.reset()
@@ -124,8 +173,11 @@ public final class SSHSessionViewModel: ObservableObject {
     self.activeChallengeRole = nil
     self.trustEndpointRole = nil
     self.pendingConnectionTarget = nil
+    self.cleanupEphemeralCredential()
 
     self.outputBuffer = SSHOutputBuffer(capacity: 102400)
+    self.rawBuffer = SSHOutputBuffer(capacity: 1_048_576)
+    terminalReset?()
     terminalOutput = ""
     inputBuffer = ""
     localTunnels = []
@@ -139,12 +191,16 @@ public final class SSHSessionViewModel: ObservableObject {
       }
     }
 
+    if proxyJump != nil {
+      guard case .sshAgent = authentication else {
+        status = .failed("ProxyJump requires SSH agent authentication.")
+        return
+      }
+    }
+
     let hostsURL = knownHostsURL ?? NativeSSHHostTrustService.defaultKnownHostsURL
 
-    // Credential references are resolved to transport metadata only; no
-    // secret value is read from the Keychain until the host trust decision
-    // is complete (US-008 / FR-005 / TC-004).
-    let resolvedAuthentication: NativeSSHAuthentication
+    // Validate authentication prerequisites before network activity
     switch authentication {
     case .sshAgent:
       let sockPath = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] ?? ""
@@ -152,24 +208,20 @@ public final class SSHSessionViewModel: ObservableObject {
         status = .failed("No active SSH agent found (SSH_AUTH_SOCK is missing or invalid). Please start an agent or add your keys.")
         return
       }
-      resolvedAuthentication = .agent(socketURL: URL(fileURLWithPath: sockPath))
-    case .keychainCredential(let record, let identityFileURL):
-      guard let reference = KeychainCredentialReference.decode(record.keychainItemID) else {
+    case .keychainCredential(let record, _):
+      guard KeychainCredentialReference.decode(record.keychainItemID) != nil else {
         status = .failed("The saved credential reference is damaged. Recreate the credential in Security → Credentials.")
         return
       }
-      resolvedAuthentication = .keychainAskpass(
-        service: reference.service,
-        account: reference.account,
-        identityFile: identityFileURL
-      )
+    case .password:
+      break
     }
 
     self.pendingConnectionTarget = PendingConnectionTarget(
       username: username,
       port: port,
       knownHostsURL: hostsURL,
-      authentication: resolvedAuthentication,
+      authenticationChoice: authentication,
       proxyJump: proxyJump
     )
 
@@ -232,12 +284,17 @@ public final class SSHSessionViewModel: ObservableObject {
       do {
         let trustStatus: SSHHostTrustStatus
         if let jump = pending.proxyJump {
+          let resolvedAuth = try self?.resolveAuthentication(
+            pending.authenticationChoice,
+            username: pending.username
+          )
+          guard let resolvedAuth else { return }
           let configuration = NativeSSHConfiguration(
             host: targetHost,
             port: pending.port,
             username: pending.username,
             knownHostsFileURL: pending.knownHostsURL,
-            authentication: pending.authentication,
+            authentication: resolvedAuth,
             proxyJump: jump
           )
           trustStatus = try NativeSSHProxyJumpProbe.evaluateTargetHost(
@@ -278,7 +335,7 @@ public final class SSHSessionViewModel: ObservableObject {
           username: pending.username,
           port: pending.port,
           knownHostsURL: pending.knownHostsURL,
-          authentication: pending.authentication,
+          authenticationChoice: pending.authenticationChoice,
           proxyJump: pending.proxyJump,
           sessionID: sessionID
         )
@@ -292,6 +349,7 @@ public final class SSHSessionViewModel: ObservableObject {
       activeChallenge = nil
       activeChallengeRole = role
       trustEndpointRole = role
+      cleanupEphemeralCredential()
       status = .hostKeyMismatch(recordedKeys: recorded, presentedKey: presented)
     }
   }
@@ -325,6 +383,7 @@ public final class SSHSessionViewModel: ObservableObject {
       self.activeChallenge = nil
       self.activeChallengeRole = nil
       self.pendingConnectionTarget = nil
+      self.cleanupEphemeralCredential()
       self.status = .failed("Host trust challenge no longer matches the active connection.")
       return
     }
@@ -363,7 +422,7 @@ public final class SSHSessionViewModel: ObservableObject {
               username: target.username,
               port: target.port,
               knownHostsURL: target.knownHostsURL,
-              authentication: target.authentication,
+              authenticationChoice: target.authenticationChoice,
               proxyJump: target.proxyJump,
               sessionID: thisSessionID
             )
@@ -385,6 +444,7 @@ public final class SSHSessionViewModel: ObservableObject {
     self.activeChallengeRole = nil
     self.trustEndpointRole = nil
     self.pendingConnectionTarget = nil
+    self.cleanupEphemeralCredential()
     self.status = .disconnected(exitCode: nil)
   }
 
@@ -393,25 +453,81 @@ public final class SSHSessionViewModel: ObservableObject {
     activeChallengeRole = nil
     pendingConnectionTarget = nil
     trustEndpointRole = nil
+    cleanupEphemeralCredential()
     status = .failed("Host trust challenge no longer matches the active connection.")
   }
 
   // MARK: - Internal Session Launch
 
+  nonisolated private func resolveAuthentication(
+    _ choice: AuthenticationChoice,
+    username: String
+  ) throws -> NativeSSHAuthentication {
+    switch choice {
+    case .sshAgent:
+      let sockPath = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] ?? ""
+      guard !sockPath.isEmpty, FileManager.default.fileExists(atPath: sockPath) else {
+        throw NativeSSHError.connectionFailed(details: "No active SSH agent found (SSH_AUTH_SOCK is missing or invalid).")
+      }
+      return .agent(socketURL: URL(fileURLWithPath: sockPath))
+
+    case .keychainCredential(let record, let identityFileURL):
+      guard let reference = KeychainCredentialReference.decode(record.keychainItemID) else {
+        throw NativeSSHError.connectionFailed(details: "The saved credential reference is damaged.")
+      }
+      return .keychainAskpass(
+        service: reference.service,
+        account: reference.account,
+        identityFile: identityFileURL
+      )
+
+    case .password(let secret, let saveToKeychain, let label):
+      let defaultLabel = "\(host.displayName) (\(username))"
+      let prepared = try passwordAuthService.preparePasswordAuthentication(
+        secret: secret,
+        saveToKeychain: saveToKeychain,
+        label: label,
+        defaultLabel: defaultLabel
+      )
+      if let ephemeral = prepared.ephemeralReference {
+        self.ephemeralHolder.set(ephemeral)
+      }
+      if let saved = prepared.savedRecord {
+        DispatchQueue.main.async { [weak self] in
+          self?.newlySavedCredential = saved
+        }
+      }
+      return prepared.authentication
+    }
+  }
+
   private func launchSSHSession(
     username: String,
     port: Int,
     knownHostsURL: URL,
-    authentication: NativeSSHAuthentication,
+    authenticationChoice: AuthenticationChoice,
     proxyJump: NativeSSHProxyJumpEndpoint?,
     sessionID: UUID
   ) {
+    let resolvedAuth: NativeSSHAuthentication
+    do {
+      resolvedAuth = try resolveAuthentication(authenticationChoice, username: username)
+    } catch let error as CredentialStoreError {
+      cleanupEphemeralCredential()
+      status = .failed(error.localizedDescription)
+      return
+    } catch {
+      cleanupEphemeralCredential()
+      status = .failed("Authentication setup failed: \(error.localizedDescription)")
+      return
+    }
+
     let config = NativeSSHConfiguration(
       host: host.address,
       port: port,
       username: username,
       knownHostsFileURL: knownHostsURL,
-      authentication: authentication,
+      authentication: resolvedAuth,
       proxyJump: proxyJump,
       initialTerminalSize: NativeSSHTerminalSize(rows: 24, columns: 80),
       termEnvironment: "xterm-256color"
@@ -420,6 +536,7 @@ public final class SSHSessionViewModel: ObservableObject {
     do {
       try NativeSSHSession.validate(configuration: config)
     } catch {
+      cleanupEphemeralCredential()
       status = .failed(error.localizedDescription)
       return
     }
@@ -429,8 +546,10 @@ public final class SSHSessionViewModel: ObservableObject {
     self.status = .connecting
 
     let buf = self.outputBuffer
+    let raw = self.rawBuffer
     newSession.onOutput = { data in
       buf.append(data)
+      raw.append(data)
     }
 
     newSession.onStateChange = { [weak self, weak newSession] state in
@@ -443,13 +562,17 @@ public final class SSHSessionViewModel: ObservableObject {
         case .connecting:
           self.status = .connecting
         case .running:
+          self.reconnectBackoff.reset()
           self.status = .running
         case .disconnected(let code):
           self.drainOutput()
           self.localTunnels = []
+          self.cleanupEphemeralCredential()
           self.status = .disconnected(exitCode: code)
         case .failed(let msg):
           self.drainOutput()
+          self.cleanupEphemeralCredential()
+          self.reconnectBackoff.recordFailure()
           self.status = .failed(msg)
         }
       }
@@ -462,6 +585,8 @@ public final class SSHSessionViewModel: ObservableObject {
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, coordinator.isValid(sessionID) else { return }
+          self.cleanupEphemeralCredential()
+          self.reconnectBackoff.recordFailure()
           self.status = .failed(error.localizedDescription)
         }
       }
@@ -471,10 +596,12 @@ public final class SSHSessionViewModel: ObservableObject {
   /// Disconnect and terminate the underlying session process safely off main thread.
   public func disconnect() {
     sessionCoordinator.invalidate()
+    reconnectBackoff.reset()  // explicit cancel clears throttle
     self.activeChallenge = nil
     self.activeChallengeRole = nil
     self.trustEndpointRole = nil
     self.pendingConnectionTarget = nil
+    self.cleanupEphemeralCredential()
     localTunnels = []
     tunnelError = nil
     let currentSession = session
@@ -495,6 +622,7 @@ public final class SSHSessionViewModel: ObservableObject {
     self.activeChallengeRole = nil
     self.trustEndpointRole = nil
     self.pendingConnectionTarget = nil
+    self.cleanupEphemeralCredential()
     localTunnels = []
     tunnelError = nil
     drainTimerHolder.invalidate()
@@ -569,6 +697,23 @@ public final class SSHSessionViewModel: ObservableObject {
       guard let session = session else { return }
       do {
         try session.write(string: text)
+      } catch {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.session === session else { return }
+          self.appendOutput("\n[I/O error: \(error.localizedDescription)]\n")
+        }
+      }
+    }
+  }
+
+  /// Send raw emulator-generated bytes (keystrokes, escape replies) to the PTY.
+  func sendRaw(_ bytes: ArraySlice<UInt8>) {
+    guard let session = session, !bytes.isEmpty else { return }
+    let data = Data(bytes)
+    ioQueue.async { [weak self, weak session] in
+      guard let session = session else { return }
+      do {
+        try session.write(data: data)
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, self.session === session else { return }
