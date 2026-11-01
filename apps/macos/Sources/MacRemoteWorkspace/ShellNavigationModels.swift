@@ -54,6 +54,7 @@ enum InventorySheet: Identifiable {
   case editHost(HostRecord)
   case organization(OrganizationSheetKind)
   case importExport(ImportExportTab)
+  case serialConsole
 
   var id: String {
     switch self {
@@ -64,6 +65,7 @@ enum InventorySheet: Identifiable {
     case .editHost(let host): "edit-host-\(host.id)"
     case .organization(let kind): kind.id
     case .importExport(let tab): "import-export-\(tab.rawValue)"
+    case .serialConsole: "serial-console"
     }
   }
 }
