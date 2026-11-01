@@ -10,13 +10,16 @@ struct SSHTerminalView: NSViewRepresentable {
   /// True while the session is running; focus moves to the terminal on the transition.
   var isActive = false
   @Environment(\.colorScheme) private var colorScheme
+  @AppStorage("terminalFontSize") private var fontSize = 13.0
+  @AppStorage("terminalCursorStyle") private var cursorStyle: TerminalCursorStyle = .blinkBlock
+  @AppStorage("terminalOptionAsMeta") private var optionAsMeta = true
 
   func makeCoordinator() -> Coordinator { Coordinator(viewModel: viewModel) }
 
   func makeNSView(context: Context) -> TerminalView {
     let view = TerminalView(frame: .zero)
     view.terminalDelegate = context.coordinator
-    view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    view.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
     view.setAccessibilityLabel("SSH terminal for \(viewModel.host.displayName)")
     viewModel.terminalFeed = { [weak view] bytes in view?.feed(byteArray: bytes[...]) }
     viewModel.terminalReset = { [weak view] in view?.getTerminal().resetToInitialState() }
@@ -27,6 +30,14 @@ struct SSHTerminalView: NSViewRepresentable {
     // Follow system light/dark (colorScheme read above triggers this update on change).
     nsView.nativeBackgroundColor = .textBackgroundColor
     nsView.nativeForegroundColor = .textColor
+    nsView.optionAsMetaKey = optionAsMeta
+    if context.coordinator.cursorStyle != cursorStyle {
+      context.coordinator.cursorStyle = cursorStyle
+      nsView.getTerminal().setCursorStyle(cursorStyle.swiftTerm)
+    }
+    if nsView.font.pointSize != fontSize {
+      nsView.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+    }
     if isActive && !context.coordinator.didFocus {
       context.coordinator.didFocus = true
       DispatchQueue.main.async { nsView.window?.makeFirstResponder(nsView) }
@@ -48,6 +59,7 @@ struct SSHTerminalView: NSViewRepresentable {
   final class Coordinator: NSObject, @preconcurrency TerminalViewDelegate {
     let viewModel: SSHSessionViewModel
     var didFocus = false
+    var cursorStyle: TerminalCursorStyle?
     init(viewModel: SSHSessionViewModel) { self.viewModel = viewModel }
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) { viewModel.sendRaw(data) }
@@ -71,6 +83,24 @@ struct SSHTerminalView: NSViewRepresentable {
     }
     func clipboardCopy(source: TerminalView, content: Data) {
       guard TerminalSecurityPolicy.allowsRemoteClipboardWrite else { return }  // OSC 52 denied
+    }
+  }
+}
+
+enum TerminalCursorStyle: String, CaseIterable, Identifiable {
+  case blinkBlock = "Block (blinking)", steadyBlock = "Block"
+  case blinkBar = "Bar (blinking)", steadyBar = "Bar"
+  case blinkUnderline = "Underline (blinking)", steadyUnderline = "Underline"
+  var id: String { rawValue }
+
+  var swiftTerm: CursorStyle {
+    switch self {
+    case .blinkBlock: .blinkBlock
+    case .steadyBlock: .steadyBlock
+    case .blinkBar: .blinkBar
+    case .steadyBar: .steadyBar
+    case .blinkUnderline: .blinkUnderline
+    case .steadyUnderline: .steadyUnderline
     }
   }
 }

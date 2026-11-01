@@ -6,8 +6,9 @@ import Foundation
 struct SSHConnectionPreset: Codable, Equatable {
   enum Auth: String, Codable, CaseIterable { case password, keychainCredential, sshAgent }
 
-  var username = NSUserName()
-  var port = 22
+  // Defaults come from Settings > SSH.
+  var username = UserDefaults.standard.string(forKey: "defaultSSHUsername").flatMap { $0.isEmpty ? nil : $0 } ?? NSUserName()
+  var port = UserDefaults.standard.object(forKey: "defaultSSHPort") as? Int ?? 22
   var auth = Auth.password
   var credentialID: String?
   var keyFilePath = ""

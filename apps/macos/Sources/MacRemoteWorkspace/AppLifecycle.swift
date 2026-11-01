@@ -53,7 +53,8 @@ final class AppLifecycle {
     alert.informativeText = "Quitting will cancel \(parts.joined(separator: " and ")). Unfinished transfers are discarded."
     alert.addButton(withTitle: "Cancel and Quit")
     alert.addButton(withTitle: "Keep Running")
-    guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+    let confirm = UserDefaults.standard.object(forKey: "confirmQuit") as? Bool ?? true
+    guard !confirm || alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
 
     Task { @MainActor in
       await transferQueue.cancelAllAndWait()
@@ -67,6 +68,11 @@ final class AppLifecycle {
 
 /// Thin adaptor target; SwiftUI instantiates its own delegate, so forward to the shared state.
 final class AppDelegate: NSObject, NSApplicationDelegate {
+  @MainActor
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    (UserDefaults.standard.string(forKey: "appearance").flatMap(AppAppearance.init) ?? .system).apply()
+  }
+
   @MainActor
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     AppLifecycle.shared.shouldTerminate(sender)
