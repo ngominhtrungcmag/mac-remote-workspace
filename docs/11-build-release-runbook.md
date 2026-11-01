@@ -42,6 +42,7 @@ The repository's active app is a Swift Package in `apps/macos`. The React/Tauri/
 - `codesign --verify --deep --strict --verbose=2 /path/MacRemoteWorkspace.app` (verification starting point).
 - Submit through Apple notary service using Xcode or `xcrun notarytool submit ... --wait` with secret profile, then staple using `xcrun stapler staple ...` where applicable.
 - Verify on clean Mac with Gatekeeper enabled (`spctl`, actual Finder launch, app network functions). For sidecar/bundles, inspect code signatures individually.
+- Tooling: `scripts/release-macos.sh [App.app]` (env `DEVELOPER_ID`, `NOTARY_PROFILE`; dry-run when unset) signs nested code including `RdpSessionHelper`, then the bundle, with Hardened Runtime and `scripts/MacRemoteWorkspace.entitlements`, and notarizes/staples. Build the bundle first with `apps/macos/bundle-app.sh`. Status: tooling only, never executed against Apple (no credentials); TC-020 evidence still outstanding.
 - macOS App Store is not promised: sandbox and RDP/SSH integration behavior may require a separate design/entitlements strategy.
 
 ## 4. Dependency compliance
