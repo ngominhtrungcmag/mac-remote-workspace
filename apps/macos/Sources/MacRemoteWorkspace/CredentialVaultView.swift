@@ -15,6 +15,7 @@ struct CredentialVaultView: View {
   @State private var deleteTarget: CredentialRefRecord?
   @State private var deleteUsageCount: Int = 0
   @State private var deleteBlockedReason: String?
+  @State private var selectedCredentialID: CredentialRefRecord.ID?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -90,7 +91,7 @@ struct CredentialVaultView: View {
   }
 
   private var credentialTable: some View {
-    Table(credentialRefs) {
+    Table(credentialRefs, selection: $selectedCredentialID) {
       TableColumn("Label") { record in
         VStack(alignment: .leading, spacing: 2) {
           Text(record.label)
@@ -120,6 +121,18 @@ struct CredentialVaultView: View {
           .buttonStyle(.link)
           .accessibilityLabel("Delete credential \(record.label)")
         }
+      }
+    }
+    .contextMenu(forSelectionType: CredentialRefRecord.ID.self) { ids in
+      if let record = credentialRefs.first(where: { ids.contains($0.id) }) {
+        Button("Rename…") { renameTarget = record }
+        Divider()
+        Button("Delete…", role: .destructive) { requestDeletion(record) }
+      }
+    }
+    .onDeleteCommand {
+      if let record = credentialRefs.first(where: { $0.id == selectedCredentialID }) {
+        requestDeletion(record)
       }
     }
     .padding(.bottom, 8)
@@ -235,11 +248,11 @@ struct CredentialVaultView: View {
         deleteBlockedReason = "\(record.label) is still referenced by \(usageCount) saved connection profile(s). Unlink it before deleting."
         return
       }
-      try repository.deleteCredentialRef(id: record.id)
-      let reference = KeychainCredentialReference.decode(record.keychainItemID)
-      if let reference {
-        try KeychainCredentialStore().delete(reference)
+      // Keychain first: a denied/locked delete must leave metadata intact so the user can retry.
+      if let reference = KeychainCredentialReference.decode(record.keychainItemID) {
+        do { try KeychainCredentialStore().delete(reference) } catch CredentialStoreError.notFound {}
       }
+      try repository.deleteCredentialRef(id: record.id)
       try loadCredentialRefsSync()
     } catch let error as SQLiteRepositoryError where error == .credentialRefInUse {
       deleteBlockedReason = "\(record.label) is still referenced by a saved connection profile. Unlink it before deleting."

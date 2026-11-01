@@ -80,6 +80,16 @@ public final class ProtectedSecret: @unchecked Sendable {
   }
 }
 
+extension ProtectedSecret: Equatable {
+  public static func == (lhs: ProtectedSecret, rhs: ProtectedSecret) -> Bool {
+    lhs.withBytes { lhsBytes in
+      rhs.withBytes { rhsBytes in
+        lhsBytes == rhsBytes
+      } ?? false
+    } ?? false
+  }
+}
+
 public enum CredentialStoreError: Error, Equatable, LocalizedError {
   /// macOS could not address the Keychain at all (unavailable environment).
   case unavailable(OSStatus)
@@ -98,8 +108,15 @@ public enum CredentialStoreError: Error, Equatable, LocalizedError {
     switch self {
     case .unavailable:
       return "The macOS Keychain is unavailable in this environment."
-    case .deniedOrLocked:
-      return "Access to the saved credential was denied or the Keychain is locked."
+    case .deniedOrLocked(let status):
+      switch status {
+      case errSecUserCanceled:
+        return "Keychain access was cancelled. No credential was used."
+      case errSecInteractionNotAllowed:
+        return "The Keychain is locked or cannot prompt right now. Unlock it and retry."
+      default:
+        return "Access to the saved credential was denied. Allow access in the Keychain prompt and retry."
+      }
     case .notFound:
       return "The referenced credential no longer exists in the Keychain."
     case .duplicate:
@@ -233,7 +250,7 @@ public final class KeychainCredentialStore: CredentialSecretStore, @unchecked Se
     return Data(bytes)
   }
 
-  private static func map(status: OSStatus) -> CredentialStoreError? {
+  static func map(status: OSStatus) -> CredentialStoreError? {
     switch status {
     case errSecSuccess: return nil
     case errSecItemNotFound: return .notFound

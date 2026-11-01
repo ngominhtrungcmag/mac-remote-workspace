@@ -112,3 +112,41 @@ final class KeychainCredentialStoreTests: XCTestCase {
       service: String(repeating: "a", count: 300), account: "a"))
   }
 }
+
+final class KeychainFailureHandlingTests: XCTestCase {
+  func testOSStatusMapsToTypedErrors() {
+    XCTAssertNil(KeychainCredentialStore.map(status: errSecSuccess))
+    XCTAssertEqual(KeychainCredentialStore.map(status: errSecItemNotFound), .notFound)
+    for status in [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled] {
+      XCTAssertEqual(KeychainCredentialStore.map(status: status), .deniedOrLocked(status))
+    }
+    XCTAssertEqual(KeychainCredentialStore.map(status: errSecParam), .unexpected(errSecParam))
+  }
+
+  func testUserFacingMessagesDistinguishCancelLockedDenied() {
+    let msgs = [errSecUserCanceled, errSecInteractionNotAllowed, errSecAuthFailed].map {
+      CredentialStoreError.deniedOrLocked($0).errorDescription ?? ""
+    }
+    XCTAssertEqual(Set(msgs).count, 3)
+    XCTAssertTrue(msgs[0].contains("cancelled"))
+    XCTAssertTrue(msgs[1].contains("locked"))
+  }
+
+  func testMissingItemThroughAskpassScriptExitsNonZeroWithEmptyStdout() throws {
+    // Same command the askpass helper execs; ssh treats non-zero as aborted prompt (no empty password).
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", KeychainAskpassHelper.scriptContents]
+    p.environment = [
+      KeychainAskpassHelper.serviceEnvironmentKey: "com.macremoteworkspace.tests.missing",
+      KeychainAskpassHelper.accountEnvironmentKey: "missing-\(UUID().uuidString)",
+    ]
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = Pipe()
+    try p.run()
+    p.waitUntilExit()
+    XCTAssertNotEqual(p.terminationStatus, 0)
+    XCTAssertTrue(out.fileHandleForReading.readDataToEndOfFile().isEmpty)
+  }
+}
