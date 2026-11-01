@@ -107,12 +107,21 @@ public struct TransfersQueueView: View {
 
       Divider()
 
+      if filteredItems.isEmpty {
+        ContentUnavailableView(
+          filter == .active ? "No active transfers" : "No finished transfers",
+          systemImage: "tray",
+          description: Text("Switch the filter to All to see every transfer.")
+        )
+        .frame(maxHeight: .infinity)
+      } else {
       List(filteredItems) { item in
         TransferRow(item: item, onCancel: {
           queue.cancelTransfer(id: item.id)
         })
       }
       .listStyle(.inset(alternatesRowBackgrounds: true))
+      }
     }
   }
 }
@@ -134,6 +143,8 @@ private struct TransferRow: View {
             Text(item.sourceDescription)
               .font(.headline)
               .lineLimit(1)
+              .truncationMode(.middle)
+              .help(item.sourceDescription)
 
             Image(systemName: "arrow.right")
               .font(.caption2)
@@ -143,12 +154,16 @@ private struct TransferRow: View {
               .font(.caption)
               .foregroundStyle(.secondary)
               .lineLimit(1)
+              .truncationMode(.middle)
+              .help(item.destinationDescription)
           }
 
           HStack(spacing: 8) {
             Text(statusDescription)
               .font(.caption.weight(.medium))
               .foregroundStyle(statusColor)
+              .lineLimit(2)
+              .help(statusDescription)
 
             if item.totalBytes > 0 {
               Text("•")
@@ -166,12 +181,15 @@ private struct TransferRow: View {
           Button("Cancel", role: .destructive, action: onCancel)
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .accessibilityLabel("Cancel \(item.sourceDescription)")
         }
       }
 
       if case .running(let progress) = item.status {
         ProgressView(value: progress)
           .progressViewStyle(.linear)
+          .accessibilityLabel("Transfer progress")
+          .accessibilityValue("\(Int((progress * 100).rounded())) percent")
           .padding(.top, 2)
       }
     }

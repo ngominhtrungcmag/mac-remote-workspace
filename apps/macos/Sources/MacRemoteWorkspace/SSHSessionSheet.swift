@@ -6,6 +6,8 @@ struct SSHSessionSheet: View {
   @Environment(\.dismiss) private var dismiss
   @StateObject private var viewModel: SSHSessionViewModel
   private let group: HostGroupRecord?
+  private let embedded: Bool
+  private let onRunningChange: ((Bool) -> Void)?
 
   @State private var username: String = NSUserName()
   @State private var portString: String = "22"
@@ -23,11 +25,15 @@ struct SSHSessionSheet: View {
   @State private var tunnelValidationError: String?
 
   private enum SheetAuthenticationMode: Hashable {
-    case sshAgent
+    case password
     case keychainCredential
+    case sshAgent
   }
 
-  @State private var authenticationMode: SheetAuthenticationMode = .sshAgent
+  @State private var authenticationMode: SheetAuthenticationMode = .password
+  @State private var password: String = ""
+  @State private var savePasswordToKeychain: Bool = false
+  @State private var passwordCredentialLabel: String = ""
   @State private var credentialRefs: [CredentialRefRecord] = []
   @State private var selectedCredentialID: String?
   @State private var credentialKeyFilePath: String = ""
@@ -36,8 +42,12 @@ struct SSHSessionSheet: View {
   @State private var isShowingCommandSnippets = false
   @State private var snippetStorageError: String?
   @FocusState private var inputFocused: Bool
+  @State private var showConnectionSettings = false
+  @State private var confirmClose = false
 
-  init(host: HostRecord, group: HostGroupRecord? = nil) {
+  init(host: HostRecord, group: HostGroupRecord? = nil, embedded: Bool = false, onRunningChange: ((Bool) -> Void)? = nil) {
+    self.embedded = embedded
+    self.onRunningChange = onRunningChange
     self.group = group?.id == host.groupID ? group : nil
     _viewModel = StateObject(wrappedValue: SSHSessionViewModel(host: host))
   }
@@ -64,15 +74,60 @@ struct SSHSessionSheet: View {
   }
 
   var body: some View {
-    NavigationStack {
+    if embedded {
+      sessionContent
+    } else {
+      NavigationStack {
+        sessionContent
+          .navigationTitle("SSH: \(viewModel.host.displayName)")
+          .interactiveDismissDisabled(isRunning)
+          .confirmationDialog("Disconnect and close?", isPresented: $confirmClose) {
+            Button("Disconnect and Close", role: .destructive) {
+              viewModel.disconnect()
+              dismiss()
+            }
+            Button("Keep Session", role: .cancel) {}
+          } message: {
+            Text("The running SSH session to \(viewModel.host.displayName) will end.")
+          }
+          .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+              Button("Close") {
+                if isRunning { confirmClose = true } else { dismiss() }
+              }
+            }
+            ToolbarItem(placement: .primaryAction) { snippetsButton }
+          }
+      }
+    }
+  }
+
+  private var snippetsButton: some View {
+    Button("Snippets", systemImage: "text.alignleft", action: openCommandSnippets)
+      .help("Manage host and group command snippets")
+      .accessibilityLabel("Command snippets for \(viewModel.host.displayName)")
+      .disabled(isShowingCommandSnippets)
+  }
+
+  private var sessionContent: some View {
       VStack(spacing: 0) {
         // Environment warning banner
         if viewModel.host.environment == .production {
           productionWarningBanner
         }
 
-        // Configuration bar
-        configurationBar
+        // Configuration bar (collapsed once connected)
+        if isRunning && !showConnectionSettings {
+          Button("Show connection settings", systemImage: "chevron.down") { showConnectionSettings = true }
+            .buttonStyle(.plain)
+            .font(.caption)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.bar)
+        } else {
+          configurationBar
+        }
         if isDiagnosingConnection || diagnosticsReport != nil {
           SSHConnectionDiagnosticsPanel(isRunning: isDiagnosingConnection, report: diagnosticsReport)
         }
@@ -95,27 +150,25 @@ struct SSHSessionSheet: View {
         inputBar
       }
       .frame(minWidth: 700, minHeight: 540)
-      .navigationTitle("SSH: \(viewModel.host.displayName)")
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button("Close") {
-            viewModel.disconnect()
-            dismiss()
-          }
-        }
-        ToolbarItem(placement: .primaryAction) {
-          Button("Snippets", systemImage: "text.alignleft", action: openCommandSnippets)
-            .help("Manage host and group command snippets")
-            .accessibilityLabel("Command snippets for \(viewModel.host.displayName)")
-            .disabled(isShowingCommandSnippets)
-        }
-      }
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
         viewModel.terminateSync()
       }
+      .onChange(of: viewModel.status) { _, _ in
+        let running = isRunning
+        if !running { showConnectionSettings = false }
+        onRunningChange?(running)
+      }
+      .onChange(of: viewModel.newlySavedCredential) { _, newRecord in
+        if let newRecord {
+          loadCredentialRefs()
+          selectedCredentialID = newRecord.id
+        }
+      }
       .onDisappear {
+        password = ""
         viewModel.disconnect()
         closeSnippetRepository()
+        closeCredentialRepository()
       }
       .sheet(isPresented: $isShowingCommandSnippets, onDismiss: closeSnippetRepository) {
         if let repository = snippetRepository {
@@ -152,13 +205,16 @@ struct SSHSessionSheet: View {
       .onChange(of: jumpPortString) { _, _ in
         diagnosticsReport = nil
       }
+      .onChange(of: authenticationMode) { _, newMode in
+        validationError = nil
+        if newMode == .keychainCredential && credentialRefs.isEmpty {
+          loadCredentialRefs()
+        }
+      }
       .task {
+        applyPreset()
         loadCredentialRefs()
       }
-      .onDisappear {
-        closeCredentialRepository()
-      }
-    }
   }
 
   // MARK: - Subviews
@@ -185,15 +241,17 @@ struct SSHSessionSheet: View {
   }
 
   private var configurationBar: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 12) {
+    VStack(alignment: .leading, spacing: 10) {
+      // Row 1: Connection targets, auth method selection, and actions
+      HStack(spacing: 10) {
         HStack(spacing: 4) {
           Text("User:")
             .font(.caption)
             .foregroundStyle(.secondary)
+            .fixedSize()
           TextField("username", text: $username)
             .textFieldStyle(.roundedBorder)
-            .frame(width: 140)
+            .frame(width: 100)
             .disabled(isConnectionConfigurationLocked)
             .accessibilityLabel("User")
         }
@@ -202,9 +260,10 @@ struct SSHSessionSheet: View {
           Text("Port:")
             .font(.caption)
             .foregroundStyle(.secondary)
+            .fixedSize()
           TextField("22", text: $portString)
             .textFieldStyle(.roundedBorder)
-            .frame(width: 70)
+            .frame(width: 50)
             .disabled(isConnectionConfigurationLocked)
             .accessibilityLabel("Port")
         }
@@ -213,76 +272,46 @@ struct SSHSessionSheet: View {
           Text("Auth:")
             .font(.caption)
             .foregroundStyle(.secondary)
+            .fixedSize()
           Picker("Authentication", selection: $authenticationMode) {
-            Text("SSH agent").tag(SheetAuthenticationMode.sshAgent)
+            Text("Password").tag(SheetAuthenticationMode.password)
             Text("Keychain credential").tag(SheetAuthenticationMode.keychainCredential)
+            Text("SSH agent").tag(SheetAuthenticationMode.sshAgent)
           }
+          .labelsHidden()
           .pickerStyle(.menu)
-          .frame(width: 170)
+          .frame(minWidth: 140, maxWidth: 165)
           .disabled(isConnectionConfigurationLocked)
           .accessibilityLabel("Authentication method")
         }
 
-        if authenticationMode == .keychainCredential {
-          HStack(spacing: 4) {
-            Picker("Credential", selection: $selectedCredentialID) {
-              Text("Choose…").tag(String?.none)
-              ForEach(credentialRefs) { record in
-                Text("\(record.label) — \(record.kind.title)").tag(String?.some(record.id))
-              }
-            }
-            .pickerStyle(.menu)
-            .frame(width: 220)
-            .disabled(isConnectionConfigurationLocked)
-            .accessibilityLabel("Keychain credential")
-          }
-
-          HStack(spacing: 4) {
-            Text("Key file (optional):")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-            TextField("~/.ssh/id_ed25519", text: $credentialKeyFilePath)
-              .textFieldStyle(.roundedBorder)
-              .frame(width: 180)
-              .disabled(isConnectionConfigurationLocked)
-              .accessibilityLabel("Optional private key file path for passphrase authentication")
-          }
-        }
-
-        if let error = validationError {
-          Text(error)
-            .font(.caption2)
-            .foregroundStyle(.red)
-        }
-
         Spacer()
 
-        Button(proxyJumpEnabled ? "Diagnose Jump Host" : "Diagnose Connection") {
+        Button(proxyJumpEnabled ? "Diagnose Jump" : "Diagnose") {
           performDiagnostics()
         }
         .buttonStyle(.bordered)
         .disabled(isDiagnosingConnection || isConnectionConfigurationLocked)
+        .accessibilityLabel(proxyJumpEnabled ? "Diagnose Jump Host" : "Diagnose Connection")
         .accessibilityHint("Checks DNS, TCP, and SSH negotiation without signing in or verifying host trust.")
 
-        if viewModel.status == .idle {
-          Button("Connect") { performConnect() }
-            .buttonStyle(.borderedProminent)
-            .disabled(isDiagnosingConnection)
-        } else if case .disconnected = viewModel.status {
-          Button("Reconnect") { performConnect() }
-            .buttonStyle(.borderedProminent)
-            .disabled(isDiagnosingConnection)
-        } else if case .failed = viewModel.status {
-          Button("Retry") { performConnect() }
-            .buttonStyle(.borderedProminent)
-            .disabled(isDiagnosingConnection)
-        } else if isVerifying || isConnecting {
-          Button("Cancel") { viewModel.disconnect() }
-            .buttonStyle(.bordered)
-        } else if isRunning {
-          Button("Disconnect") { viewModel.disconnect() }
-            .buttonStyle(.bordered)
+        connectActionButton
+      }
+
+      // Row 2: Authentication parameter row with ample horizontal space
+      authenticationParametersRow
+
+      // Row 3: Actionable validation or credential error banner
+      if let error = validationError {
+        HStack(spacing: 6) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.caption)
+            .foregroundStyle(.red)
+          Text(error)
+            .font(.caption)
+            .foregroundStyle(.red)
         }
+        .accessibilityElement(children: .combine)
       }
 
       DisclosureGroup("ProxyJump (optional)", isExpanded: $proxyJumpExpanded) {
@@ -318,6 +347,121 @@ struct SSHSessionSheet: View {
     .background(.bar)
   }
 
+  @ViewBuilder
+  private var authenticationParametersRow: some View {
+    HStack(spacing: 12) {
+      switch authenticationMode {
+      case .password:
+        HStack(spacing: 6) {
+          Text("Password:")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize()
+          SecureField("Password", text: $password)
+            .textFieldStyle(.roundedBorder)
+            .frame(minWidth: 150, maxWidth: 200)
+            .disabled(isConnectionConfigurationLocked)
+            .privacySensitive()
+            .accessibilityLabel("SSH Password")
+            .accessibilityHint("Account password for remote SSH authentication")
+        }
+
+        Toggle("Save to Keychain", isOn: $savePasswordToKeychain)
+          .toggleStyle(.checkbox)
+          .font(.caption)
+          .fixedSize()
+          .disabled(isConnectionConfigurationLocked)
+          .accessibilityLabel("Save password to macOS Keychain")
+          .accessibilityHint("Securely saves password in Apple Keychain for future connections")
+
+        if savePasswordToKeychain {
+          HStack(spacing: 4) {
+            Text("Label:")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .fixedSize()
+            TextField("Optional label", text: $passwordCredentialLabel)
+              .textFieldStyle(.roundedBorder)
+              .frame(minWidth: 120, maxWidth: 180)
+              .disabled(isConnectionConfigurationLocked)
+              .accessibilityLabel("Keychain credential label")
+          }
+        }
+
+        Text("Stored via Keychain askpass; never in plaintext or logs.")
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+
+      case .keychainCredential:
+        HStack(spacing: 6) {
+          Text("Credential:")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize()
+          Picker("Keychain credential", selection: $selectedCredentialID) {
+            Text("Choose…").tag(String?.none)
+            ForEach(credentialRefs) { record in
+              Text("\(record.label) — \(record.kind.title)").tag(String?.some(record.id))
+            }
+          }
+          .pickerStyle(.menu)
+          .frame(minWidth: 160, maxWidth: 240)
+          .disabled(isConnectionConfigurationLocked)
+          .accessibilityLabel("Saved Keychain credential")
+        }
+
+        HStack(spacing: 6) {
+          Text("Key file (optional):")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize()
+          TextField("~/.ssh/id_ed25519", text: $credentialKeyFilePath)
+            .textFieldStyle(.roundedBorder)
+            .frame(minWidth: 140, maxWidth: 200)
+            .disabled(isConnectionConfigurationLocked)
+            .accessibilityLabel("Optional private key file path for passphrase authentication")
+        }
+
+      case .sshAgent:
+        Label("Using active agent from SSH_AUTH_SOCK", systemImage: "key.fill")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize()
+      }
+
+      Spacer()
+    }
+  }
+
+  @ViewBuilder
+  private var connectActionButton: some View {
+    if viewModel.status == .idle {
+      Button("Connect") { performConnect() }
+        .buttonStyle(.borderedProminent)
+        .disabled(isDiagnosingConnection)
+    } else if case .disconnected(let exitCode) = viewModel.status {
+      let isAuthFailure = exitCode == 255 && isAuthRejectionOutput
+      Button(isAuthFailure ? "Retry" : "Reconnect") { performConnect() }
+        .buttonStyle(.borderedProminent)
+        .disabled(isDiagnosingConnection)
+    } else if case .failed = viewModel.status {
+      Button("Retry") { performConnect() }
+        .buttonStyle(.borderedProminent)
+        .disabled(isDiagnosingConnection)
+    } else if isVerifying || isConnecting {
+      Button("Cancel") { viewModel.disconnect() }
+        .buttonStyle(.bordered)
+    } else if isRunning {
+      Button("Disconnect") { viewModel.disconnect() }
+        .buttonStyle(.bordered)
+    }
+  }
+
+  private var isAuthRejectionOutput: Bool {
+    viewModel.terminalOutput.localizedCaseInsensitiveContains("Permission denied") ||
+    viewModel.terminalOutput.localizedCaseInsensitiveContains("Authentication failed")
+  }
+
   private var headerView: some View {
     HStack(spacing: 12) {
       statusIndicator
@@ -327,6 +471,7 @@ struct SSHSessionSheet: View {
         statusDescription
       }
       Spacer()
+      EnvironmentBadge(environment: viewModel.host.environment)
     }
     .padding(12)
     .background(.ultraThinMaterial)
@@ -369,8 +514,18 @@ struct SSHSessionSheet: View {
     validationError = nil
     let authenticationChoice: SSHSessionViewModel.AuthenticationChoice
     switch authenticationMode {
-    case .sshAgent:
-      authenticationChoice = .sshAgent
+    case .password:
+      guard !password.isEmpty else {
+        validationError = "Password cannot be empty"
+        return
+      }
+      let secret = ProtectedSecret(data: Data(password.utf8))
+      let trimmedLabel = passwordCredentialLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+      authenticationChoice = .password(
+        secret: secret,
+        saveToKeychain: savePasswordToKeychain,
+        label: trimmedLabel.isEmpty ? nil : trimmedLabel
+      )
     case .keychainCredential:
       guard let selectedCredentialID,
         let record = credentialRefs.first(where: { $0.id == selectedCredentialID }) else {
@@ -383,6 +538,8 @@ struct SSHSessionSheet: View {
         ? nil
         : URL(fileURLWithPath: (trimmedKeyPath as NSString).expandingTildeInPath)
       authenticationChoice = .keychainCredential(reference: record, identityFileURL: identityFileURL)
+    case .sshAgent:
+      authenticationChoice = .sshAgent
     }
     viewModel.connect(
       username: username.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -461,6 +618,19 @@ struct SSHSessionSheet: View {
 
   // MARK: - Credential Metadata (US-005)
 
+  private func applyPreset() {
+    guard let preset = SSHConnectionPreset.load(hostID: viewModel.host.id) else { return }
+    username = preset.username
+    portString = String(preset.port)
+    credentialKeyFilePath = preset.keyFilePath
+    selectedCredentialID = preset.credentialID
+    authenticationMode = switch preset.auth {
+    case .password: .password
+    case .keychainCredential: .keychainCredential
+    case .sshAgent: .sshAgent
+    }
+  }
+
   private func loadCredentialRefs() {
     do {
       let repository = try openCredentialRepository()
@@ -471,7 +641,9 @@ struct SSHSessionSheet: View {
     } catch {
       credentialRefs = []
       credentialRepository = nil
-      validationError = "Credential metadata unavailable: \(error.localizedDescription)"
+      if authenticationMode == .keychainCredential {
+        validationError = "Credential metadata unavailable: \(error.localizedDescription)"
+      }
     }
   }
 
@@ -510,8 +682,12 @@ struct SSHSessionSheet: View {
       ProgressView().controlSize(.small)
     case .running:
       Circle().fill(Color.green).frame(width: 10, height: 10)
-    case .disconnected:
-      Circle().fill(Color.secondary).frame(width: 10, height: 10)
+    case .disconnected(let exitCode):
+      if exitCode == 255 && isAuthRejectionOutput {
+        Circle().fill(Color.red).frame(width: 10, height: 10)
+      } else {
+        Circle().fill(Color.secondary).frame(width: 10, height: 10)
+      }
     case .failed:
       Circle().fill(Color.red).frame(width: 10, height: 10)
     }
@@ -548,9 +724,15 @@ struct SSHSessionSheet: View {
         .font(.caption)
         .foregroundStyle(.secondary)
     case .disconnected(let exitCode):
-      Text("Disconnected (exit code: \(exitCode.map(String.init) ?? "unknown"))")
-        .font(.caption)
-        .foregroundStyle(.secondary)
+      if exitCode == 255 && isAuthRejectionOutput {
+        Text("Authentication failed: remote host rejected credentials (exit code: 255). Check username and password, then retry.")
+          .font(.caption)
+          .foregroundStyle(.red)
+      } else {
+        Text("Disconnected (exit code: \(exitCode.map(String.init) ?? "unknown"))")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
     case .failed(let message):
       Text("Connection failed: \(message)")
         .font(.caption)
@@ -733,30 +915,16 @@ struct SSHSessionSheet: View {
   // MARK: - Terminal Area
 
   private var terminalArea: some View {
-    ScrollViewReader { proxy in
-      ScrollView {
-        VStack(alignment: .leading, spacing: 0) {
-          // Bounded honest basic terminal notice
-          HStack {
-            Image(systemName: "info.circle")
-            Text("Plain-text PTY stream. ANSI/full-screen applications (vim, top), hyperlinks, OSC escape actions, and automatic clipboard commands are unsupported.")
-          }
-          .font(.caption2)
-          .foregroundStyle(.secondary)
-          .padding(.bottom, 8)
-
-          Text(viewModel.terminalOutput.isEmpty ? placeholderText : viewModel.terminalOutput)
-            .font(.system(.body, design: .monospaced))
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-            .id("bottom")
-        }
-        .padding(12)
+    VStack(spacing: 0) {
+      HStack {
+        Image(systemName: "info.circle")
+        Text("VT100/xterm emulation (vim, top supported). Remote clipboard writes (OSC 52) and link opens are blocked.")
       }
-      .background(Color(nsColor: .textBackgroundColor))
-      .onChange(of: viewModel.terminalOutput) { _, _ in
-        proxy.scrollTo("bottom", anchor: .bottom)
-      }
+      .font(.caption2)
+      .foregroundStyle(.secondary)
+      .padding(.horizontal, 12)
+      .padding(.vertical, 4)
+      SSHTerminalView(viewModel: viewModel, isActive: isRunning)
     }
   }
 
@@ -857,18 +1025,6 @@ struct SSHSessionSheet: View {
     )
   }
 
-  private var placeholderText: String {
-    if isVerifying {
-      return "Verifying host key out-of-band before authentication..."
-    } else if isConnecting {
-      return "Connecting to host..."
-    } else if viewModel.status == .idle {
-      return "Ready to connect."
-    } else {
-      return "No output received."
-    }
-  }
-
   private var isVerifying: Bool {
     if case .verifyingHost = viewModel.status { return true }
     return false
@@ -931,7 +1087,7 @@ struct SSHSessionSheet: View {
 
   private var inputBar: some View {
     HStack(spacing: 8) {
-      TextField("Send command or input…", text: $viewModel.inputBuffer)
+      TextField("Quick command", text: $viewModel.inputBuffer, prompt: Text("Quick command — sent with Return"))
         .textFieldStyle(.roundedBorder)
         .font(.system(.body, design: .monospaced))
         .focused($inputFocused)
@@ -940,13 +1096,15 @@ struct SSHSessionSheet: View {
           viewModel.inputBuffer.append("\n")
           viewModel.sendInput()
         }
-        .accessibilityLabel("Terminal command input")
+        .accessibilityLabel("Quick command")
 
       Button("Send") {
         viewModel.inputBuffer.append("\n")
         viewModel.sendInput()
       }
       .disabled(!isRunning || viewModel.inputBuffer.isEmpty)
+
+      if embedded { snippetsButton.labelStyle(.iconOnly) }
 
       Menu {
         Button("Ctrl+C (SIGINT)") { viewModel.sendControlCharacter("C") }

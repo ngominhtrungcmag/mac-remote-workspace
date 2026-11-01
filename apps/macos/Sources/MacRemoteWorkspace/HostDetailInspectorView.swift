@@ -2,7 +2,7 @@ import AppCore
 import SwiftUI
 
 /// Right-hand detail inspector for the selected host.
-/// Shows host metadata, environment, actions (SSH, Windows App, Edit, Move, Delete).
+/// Shows host metadata, environment, actions (SSH, RDP, Edit, Move, Delete).
 struct HostDetailInspectorView: View {
   let host: HostRecord
   let workspaces: [WorkspaceRecord]
@@ -65,12 +65,12 @@ struct HostDetailInspectorView: View {
           Button {
             onLaunchRDP(host)
           } label: {
-            Label("Open in Windows App", systemImage: "arrow.up.forward.app")
+            Label("Remote Desktop (RDP)…", systemImage: "display")
               .frame(maxWidth: .infinity)
           }
           .buttonStyle(.bordered)
           .controlSize(.regular)
-          .accessibilityLabel("Open \(host.displayName) in Windows App")
+          .accessibilityLabel("Remote Desktop (RDP) to \(host.displayName)")
 
           Button {
             onBrowseSFTP(host)

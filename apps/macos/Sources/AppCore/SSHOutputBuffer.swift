@@ -54,6 +54,15 @@ public final class SSHOutputBuffer: @unchecked Sendable {
     return String(decoding: validData, as: UTF8.self)
   }
 
+  /// Drains all buffered raw bytes (for a terminal emulator that handles UTF-8/escape sequences itself).
+  public func drainBytes() -> Data {
+    lock.lock()
+    defer { lock.unlock() }
+    let out = buffer
+    buffer.removeAll(keepingCapacity: true)
+    return out
+  }
+
   /// Clears buffer.
   public func reset() {
     lock.lock()

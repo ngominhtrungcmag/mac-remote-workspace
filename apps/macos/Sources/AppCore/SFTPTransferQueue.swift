@@ -28,6 +28,7 @@ public final class SFTPTransferQueue: ObservableObject {
   private var activeCount = 0
   private var pendingTransfers: [UUID: @Sendable () async -> Void] = [:]
   private var cancellationBoxes: [UUID: CancellationBox] = [:]
+  private var activeTransfers: Set<UUID> = []
 
   public init() {}
 
@@ -121,13 +122,11 @@ public final class SFTPTransferQueue: ObservableObject {
   // MARK: - Cancellation & Cleanup
 
   public func cancelTransfer(id: UUID) {
-    cancellationBoxes[id]?.cancel()
-    cancellationBoxes.removeValue(forKey: id)
-    pendingTransfers.removeValue(forKey: id)
-
-    if let idx = items.firstIndex(where: { $0.id == id }) {
-      items[idx].status = .cancelled
-      items[idx].finishedAt = Date()
+    guard let box = cancellationBoxes[id] else { return }
+    box.cancel()
+    if pendingTransfers.removeValue(forKey: id) != nil {
+      cancellationBoxes.removeValue(forKey: id)
+      updateStatus(id: id, status: .cancelled)
     }
   }
 
@@ -144,6 +143,12 @@ public final class SFTPTransferQueue: ObservableObject {
   public func insertItemForTesting(_ item: SFTPTransferItem) {
     items.append(item)
   }
+
+  func insertActiveItemForTesting(_ item: SFTPTransferItem) {
+    items.append(item)
+    cancellationBoxes[item.id] = CancellationBox()
+    activeTransfers.insert(item.id)
+  }
   #endif
 
   // MARK: - Queue Dispatcher
@@ -155,6 +160,8 @@ public final class SFTPTransferQueue: ObservableObject {
     let (id, work) = nextPair
     pendingTransfers.removeValue(forKey: id)
     activeCount += 1
+    activeTransfers.insert(id)
+    updateStatus(id: id, status: .running(progress: 0))
 
     Task {
       await work()
@@ -171,8 +178,6 @@ public final class SFTPTransferQueue: ObservableObject {
     overwrite: Bool,
     isCancelled: @escaping @Sendable () -> Bool
   ) async {
-    updateStatus(id: id, status: .running(progress: 0))
-
     let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
       do {
         try client.uploadFile(
@@ -181,11 +186,7 @@ public final class SFTPTransferQueue: ObservableObject {
           overwrite: overwrite,
           onProgress: { transferred, total in
             Task { @MainActor in
-              let progress = total > 0 ? Double(transferred) / Double(total) : 1.0
-              if let idx = self.items.firstIndex(where: { $0.id == id }) {
-                self.items[idx].transferredBytes = transferred
-                self.items[idx].status = .running(progress: progress)
-              }
+              self.updateProgress(id: id, transferred: transferred, total: total)
             }
           },
           isCancelled: isCancelled
@@ -196,16 +197,7 @@ public final class SFTPTransferQueue: ObservableObject {
       }
     }.value
 
-    switch result {
-    case .success:
-      updateStatus(id: id, status: .completed)
-    case .failure(let err):
-      if case SFTPError.cancelled = err {
-        updateStatus(id: id, status: .cancelled)
-      } else {
-        updateStatus(id: id, status: .failed(err.localizedDescription))
-      }
-    }
+    finishTransfer(id: id, result: result)
   }
 
   private func executeDownload(
@@ -217,8 +209,6 @@ public final class SFTPTransferQueue: ObservableObject {
     overwrite: Bool,
     isCancelled: @escaping @Sendable () -> Bool
   ) async {
-    updateStatus(id: id, status: .running(progress: 0))
-
     let result: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
       do {
         let savedURL = try client.downloadFile(
@@ -228,11 +218,7 @@ public final class SFTPTransferQueue: ObservableObject {
           overwrite: overwrite,
           onProgress: { transferred, total in
             Task { @MainActor in
-              let progress = total > 0 ? Double(transferred) / Double(total) : 1.0
-              if let idx = self.items.firstIndex(where: { $0.id == id }) {
-                self.items[idx].transferredBytes = transferred
-                self.items[idx].status = .running(progress: progress)
-              }
+              self.updateProgress(id: id, transferred: transferred, total: total)
             }
           },
           isCancelled: isCancelled
@@ -243,6 +229,20 @@ public final class SFTPTransferQueue: ObservableObject {
       }
     }.value
 
+    finishTransfer(id: id, result: result.map { _ in () })
+  }
+
+  func updateProgress(id: UUID, transferred: Int64, total: Int64) {
+    guard activeTransfers.contains(id), cancellationBoxes[id]?.isCancelled == false,
+          let idx = items.firstIndex(where: { $0.id == id }),
+          case .running = items[idx].status else { return }
+    items[idx].transferredBytes = transferred
+    items[idx].status = .running(progress: total > 0 ? Double(transferred) / Double(total) : 1.0)
+  }
+
+  func finishTransfer(id: UUID, result: Result<Void, Error>) {
+    guard activeTransfers.remove(id) != nil else { return }
+    cancellationBoxes.removeValue(forKey: id)
     switch result {
     case .success:
       updateStatus(id: id, status: .completed)

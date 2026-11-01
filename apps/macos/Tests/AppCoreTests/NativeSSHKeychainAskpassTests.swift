@@ -138,8 +138,8 @@ final class NativeSSHKeychainAskpassTests: XCTestCase {
     return environment["SSH_ASKPASS"] ?? ""
   }
 
-  func testProxyJumpConfigForCredentialAuthKeepsStrictTrustAndSinglePrompt() throws {
-    let contents = try NativeSSHProxyJumpConfigurationFile.contents(
+  func testProxyJumpRejectsCredentialAuthAndKeepsAgentStrict() throws {
+    XCTAssertThrowsError(try NativeSSHProxyJumpConfigurationFile.contents(
       jump: NativeSSHProxyJumpEndpoint(host: "127.0.0.1", port: 2222, username: "jump-user"),
       knownHostsFileURL: dummyKnownHosts,
       authentication: .keychainAskpass(
@@ -147,10 +147,9 @@ final class NativeSSHKeychainAskpassTests: XCTestCase {
         account: "70ED860A-6D32-4326-9D42-B6E5B2E9411C",
         identityFile: nil),
       alias: "_mrw_jump_test"
-    )
-    XCTAssertFalse(contents.contains("BatchMode yes"), "Askpass auth must not be batch-suppressed.")
-    XCTAssertTrue(contents.contains("StrictHostKeyChecking yes"))
-    XCTAssertTrue(contents.contains("NumberOfPasswordPrompts 1"))
+    )) { error in
+      XCTAssertTrue(error.localizedDescription.contains("ProxyJump requires SSH agent"))
+    }
 
     let strictContents = try NativeSSHProxyJumpConfigurationFile.contents(
       jump: NativeSSHProxyJumpEndpoint(host: "127.0.0.1", port: 2222, username: "jump-user"),
@@ -158,6 +157,7 @@ final class NativeSSHKeychainAskpassTests: XCTestCase {
       authentication: .agent(socketURL: dummyKnownHosts),
       alias: "_mrw_jump_test"
     )
+    XCTAssertTrue(strictContents.contains("StrictHostKeyChecking yes"))
     XCTAssertTrue(strictContents.contains("BatchMode yes"))
     XCTAssertTrue(strictContents.contains("PasswordAuthentication no"))
   }

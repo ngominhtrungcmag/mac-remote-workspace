@@ -94,6 +94,40 @@ final class InventoryImportExportTests: XCTestCase {
 
   // MARK: - CSV Export & Import Round-Trip (FR-014 / TC-012)
 
+  func testDuplicateJSONIdentifiersRejectPreviewAndLeaveInventoryUnchanged() throws {
+    let workspace = try repository.createWorkspace(name: "Existing")
+    let group = try repository.createGroup(workspaceID: workspace.id, name: "Existing group")
+    _ = try repository.createHost(HostDraft(displayName: "Existing host", address: "existing.test",
+      environment: .production, workspaceID: workspace.id, groupID: group.id))
+    let beforeWorkspaces = try repository.listWorkspaces()
+    let beforeGroups = try repository.listGroups(workspaceID: workspace.id)
+    let beforeHosts = try repository.listHosts()
+
+    let documents: [(InventoryExportDocument, String)] = [
+      (InventoryExportDocument(workspaces: [
+        ExportedWorkspace(id: "duplicate", name: "One"),
+        ExportedWorkspace(id: "duplicate", name: "Two")
+      ], groups: [], hosts: []), "workspace"),
+      (InventoryExportDocument(workspaces: [ExportedWorkspace(id: "ws", name: "Workspace")], groups: [
+        ExportedGroup(id: "duplicate", workspaceId: "ws", name: "One"),
+        ExportedGroup(id: "duplicate", workspaceId: "ws", name: "Two")
+      ], hosts: []), "group")
+    ]
+    for (document, kind) in documents {
+      let data = try JSONEncoder().encode(document)
+      XCTAssertThrowsError(try {
+        let preview = try InventoryImportExportService.previewJSON(data: data, repository: repository)
+        return try repository.importInventory(workspaces: preview.workspaces, groups: preview.groups,
+          hosts: preview.hosts, conflictPolicy: .skip)
+      }()) { error in
+        XCTAssertEqual(error as? InventoryImportExportError, .duplicateIdentifier(kind))
+      }
+      XCTAssertEqual(try repository.listWorkspaces(), beforeWorkspaces)
+      XCTAssertEqual(try repository.listGroups(workspaceID: workspace.id), beforeGroups)
+      XCTAssertEqual(try repository.listHosts(), beforeHosts)
+    }
+  }
+
   func testCSVExportAndImportRoundTrip() throws {
     let ws = try repository.createWorkspace(name: "Staging Fleet")
     let grp = try repository.createGroup(workspaceID: ws.id, name: "App Servers")

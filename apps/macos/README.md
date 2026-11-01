@@ -36,7 +36,7 @@ Host-trust workflow:
 - **Explicit Trust Decision**: Clicking "Trust & Connect" safely persists the exact endpoint/key into `known_hosts` (ensuring 0600 file permissions and 0700 parent directory) and proceeds with connection. Rejection or cancellation aborts without authenticating.
 - **Hard Block on Mismatch (TC-005)**: If an endpoint presents a key differing from existing `known_hosts` entries, connection is strictly blocked. No automatic override or replacement is permitted.
 
-The terminal supports plain-text PTY input/output, bounded Unicode output, manual reconnect, and cleanup on close or quit. ANSI/full-screen applications such as `vim` and `top`, and tabs are not implemented.
+The terminal is a SwiftTerm-based VT100/xterm-256color emulator (ANSI colors, full-screen apps such as `vim` and `top`, resize, scrollback) with bounded buffering, manual reconnect, and cleanup on close or quit. The sheet supports up to 8 independent session tabs per host, each with its own host-trust flow and PTY; closing a tab or the sheet disconnects it. Remote OSC 52 clipboard writes and OSC 8 link opens are ignored. Limitations: no terminal-title or cwd integration, no per-tab credentials sharing, and tabs are not restored across launches.
 
 ## SFTP File Browser and Safe Transfers (N3)
 

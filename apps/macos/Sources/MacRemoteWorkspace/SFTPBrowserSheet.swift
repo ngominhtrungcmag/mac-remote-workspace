@@ -87,6 +87,8 @@ public struct SFTPBrowserSheet: View {
 
       Spacer()
 
+      EnvironmentBadge(environment: host.environment)
+
       Button("Close") {
         dismiss()
       }

@@ -189,38 +189,22 @@ struct NativeInventoryView: View {
     Table(visibleHosts, selection: $selectedHostID) {
       TableColumn("Host") { host in
         VStack(alignment: .leading, spacing: 3) {
-          Text(host.displayName).font(.headline)
-          Text(host.address).font(.caption).foregroundStyle(.secondary)
+          Text(host.displayName).font(.headline).lineLimit(1).truncationMode(.middle)
+          Text(host.address).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
         }
         .padding(.vertical, 4)
       }
       TableColumn("Workspace") { host in
         Text(store.workspaces.first(where: { $0.id == host.workspaceID })?.name ?? "Unknown")
+          .lineLimit(1).truncationMode(.middle)
       }
       TableColumn("Group") { host in
         Text(host.groupID.flatMap { id in store.groups.first(where: { $0.id == id })?.name } ?? "Ungrouped")
           .foregroundStyle(.secondary)
+          .lineLimit(1).truncationMode(.middle)
       }
       TableColumn("Environment") { host in
-        let isProduction = host.environment == .production
-        let isSelected = selectedHostID == host.id
-        Text(host.environment.title)
-          .font(.caption.weight(.semibold))
-          .padding(.horizontal, 8)
-          .padding(.vertical, 3)
-          .background(
-            Capsule()
-              .fill(
-                isSelected
-                  ? (isProduction ? Color.white : Color.white.opacity(0.2))
-                  : (isProduction ? Color.red.opacity(0.18) : Color.primary.opacity(0.08))
-              )
-          )
-          .foregroundStyle(
-            isSelected
-              ? (isProduction ? Color.red : Color.white)
-              : (isProduction ? Color.red : Color.secondary)
-          )
+        EnvironmentBadge(environment: host.environment)
       }
     }
     .tableStyle(.inset(alternatesRowBackgrounds: false))
@@ -235,7 +219,13 @@ struct NativeInventoryView: View {
         Button {
           activeSheet = .launchRdp(host)
         } label: {
-          Label("Open in Windows App", systemImage: "arrow.up.forward.app")
+          Label("Remote Desktop (RDP)…", systemImage: "display")
+        }
+
+        Button {
+          activeSheet = .browseSftp(host)
+        } label: {
+          Label("Browse Files (SFTP)", systemImage: "folder")
         }
 
         Divider()

@@ -155,6 +155,7 @@ public struct InventoryImportPreview: Sendable, Equatable {
 public enum InventoryImportExportError: LocalizedError, Equatable {
   case unsupportedSchemaVersion(Int)
   case invalidJSON
+  case duplicateIdentifier(String)
   case invalidCSV(String)
   case secretsDetectedInExport
   case emptyDocument
@@ -163,6 +164,7 @@ public enum InventoryImportExportError: LocalizedError, Equatable {
     switch self {
     case .unsupportedSchemaVersion(let v): "Unsupported schema version \(v). This app supports version 1."
     case .invalidJSON: "The import file is not valid JSON."
+    case .duplicateIdentifier(let kind): "The import file contains duplicate \(kind) identifiers."
     case .invalidCSV(let detail): "The import CSV file is invalid: \(detail)"
     case .secretsDetectedInExport: "Export aborted: secrets or credentials detected in output."
     case .emptyDocument: "The file contains no host records to import."
@@ -260,8 +262,18 @@ public enum InventoryImportExportService {
       throw InventoryImportExportError.unsupportedSchemaVersion(doc.schemaVersion)
     }
 
-    let wsMap = Dictionary(uniqueKeysWithValues: doc.workspaces.map { ($0.id, $0.name) })
-    let grpMap = Dictionary(uniqueKeysWithValues: doc.groups.map { ($0.id, ($0.name, wsMap[$0.workspaceId] ?? "Local")) })
+    var wsMap: [String: String] = [:]
+    for workspace in doc.workspaces {
+      guard wsMap.updateValue(workspace.name, forKey: workspace.id) == nil else {
+        throw InventoryImportExportError.duplicateIdentifier("workspace")
+      }
+    }
+    var grpMap: [String: (String, String)] = [:]
+    for group in doc.groups {
+      guard grpMap.updateValue((group.name, wsMap[group.workspaceId] ?? "Local"), forKey: group.id) == nil else {
+        throw InventoryImportExportError.duplicateIdentifier("group")
+      }
+    }
 
     let wsDrafts: [ImportedWorkspaceDraft] = doc.workspaces.map { ImportedWorkspaceDraft(name: $0.name) }
     let grpDrafts: [ImportedGroupDraft] = doc.groups.compactMap { grp in

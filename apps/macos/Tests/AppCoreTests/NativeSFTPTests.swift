@@ -25,13 +25,11 @@ final class NativeSFTPTests: XCTestCase {
     XCTAssertEqual(try NativeSFTPClient.sanitizeRemotePath("/"), "/")
     XCTAssertEqual(try NativeSFTPClient.sanitizeRemotePath("/var/log/"), "/var/log")
     XCTAssertEqual(try NativeSFTPClient.sanitizeRemotePath("/home/user/file.txt"), "/home/user/file.txt")
-    XCTAssertEqual(try NativeSFTPClient.sanitizeRemotePath("  /etc/ssh  "), "/etc/ssh")
+    XCTAssertEqual(try NativeSFTPClient.sanitizeRemotePath("  /etc/ssh  "), "  /etc/ssh  ")
+    XCTAssertEqual(try NativeSFTPClient.sanitizeRemotePath("   "), "   ")
 
     // Empty or whitespace
     XCTAssertThrowsError(try NativeSFTPClient.sanitizeRemotePath("")) { err in
-      guard case SFTPError.invalidPath = err else { return XCTFail("Expected invalidPath, got \(err)") }
-    }
-    XCTAssertThrowsError(try NativeSFTPClient.sanitizeRemotePath("   ")) { err in
       guard case SFTPError.invalidPath = err else { return XCTFail("Expected invalidPath, got \(err)") }
     }
 
@@ -85,6 +83,25 @@ final class NativeSFTPTests: XCTestCase {
     XCTAssertEqual(entries[3].size, 1024)
   }
 
+  func testListingPreservesFilenameWhitespace() {
+    let line = "-rw-r--r-- 1 user staff 3 Oct 30 19:45   name  "
+    let entries = NativeSFTPClient.parseListingOutput(line, inDirectory: "/tmp")
+    XCTAssertEqual(entries.first?.name, "  name  ")
+    XCTAssertEqual(entries.first?.path, "/tmp/  name  ")
+  }
+
+  func testOutputCollectorBoundsMemoryAndRecordsOverflow() {
+    let collector = SFTPOutputCollector(limit: 4)
+    collector.append(Data([1, 2]))
+    collector.append(Data([3, 4]))
+    XCTAssertEqual(collector.data.count, 4)
+    XCTAssertFalse(collector.didExceedLimit)
+    collector.append(Data([5]))
+    collector.append(Data([6, 7]))
+    XCTAssertTrue(collector.didExceedLimit)
+    XCTAssertEqual(collector.data, Data([1, 2, 3, 4]))
+  }
+
   // MARK: - Safe Transfer Collision Tests (TC-010 / FR-010)
 
   func testSafeDownloadCollisionCheckPreventsSilentOverwrite() throws {
@@ -126,6 +143,49 @@ final class NativeSFTPTests: XCTestCase {
     XCTAssertEqual(preserved, "original content")
   }
 
+  func testDownloadCommitRejectsDestinationCreatedAfterPreflight() throws {
+    let stage = tempDir.appendingPathComponent("stage")
+    let target = tempDir.appendingPathComponent("target")
+    try "download".write(to: stage, atomically: true, encoding: .utf8)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    try "original".write(to: target, atomically: true, encoding: .utf8)
+    XCTAssertThrowsError(try NativeSFTPClient.commitDownloadedFile(stage, to: target, overwrite: false)) { error in
+      XCTAssertEqual(error as? SFTPError, .collision(target.path))
+    }
+    XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "original")
+    XCTAssertEqual(try String(contentsOf: stage, encoding: .utf8), "download")
+  }
+
+  func testDownloadCommitPreservesDanglingSymlinkAndMovesWhenAbsent() throws {
+    let stage = tempDir.appendingPathComponent("stage")
+    let target = tempDir.appendingPathComponent("target")
+    try "download".write(to: stage, atomically: true, encoding: .utf8)
+    try FileManager.default.createSymbolicLink(atPath: target.path, withDestinationPath: "missing")
+    XCTAssertThrowsError(try NativeSFTPClient.commitDownloadedFile(stage, to: target, overwrite: false)) { error in
+      XCTAssertEqual(error as? SFTPError, .collision(target.path))
+    }
+    XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: target.path), "missing")
+    try FileManager.default.removeItem(at: target)
+    try NativeSFTPClient.commitDownloadedFile(stage, to: target, overwrite: false)
+    XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "download")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+  }
+
+  func testDownloadRejectsPathTraversalFilenameBeforeConnecting() throws {
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    let agent = tempDir.appendingPathComponent("agent.sock")
+    try Data().write(to: knownHosts)
+    try Data().write(to: agent)
+    let client = try NativeSFTPClient(configuration: NativeSSHConfiguration(
+      host: "127.0.0.1", username: "user", knownHostsFileURL: knownHosts,
+      authentication: .agent(socketURL: agent)))
+    for name in ["../outside", "/absolute", ".", "..", "a/b", "bad\0name"] {
+      XCTAssertThrowsError(try client.downloadFile(from: "/remote/file", to: tempDir, filename: name, overwrite: false)) { error in
+        guard case SFTPError.invalidPath = error else { return XCTFail("Expected invalid path, got \(error)") }
+      }
+    }
+  }
+
   func testSafeUploadNonexistentLocalFileThrowsFileNotFound() throws {
     let dummyKnownHosts = tempDir.appendingPathComponent("known_hosts")
     try "".write(to: dummyKnownHosts, atomically: true, encoding: .utf8)
@@ -151,6 +211,35 @@ final class NativeSFTPTests: XCTestCase {
         return XCTFail("Expected fileNotFound, got \(err)")
       }
     }
+  }
+
+  func testCancelledUploadStopsBeforeConnecting() throws {
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    let agent = tempDir.appendingPathComponent("agent.sock")
+    let local = tempDir.appendingPathComponent("upload")
+    try Data().write(to: knownHosts)
+    try Data().write(to: agent)
+    try Data().write(to: local)
+    let client = try NativeSFTPClient(configuration: NativeSSHConfiguration(
+      host: "127.0.0.1", username: "user", knownHostsFileURL: knownHosts,
+      authentication: .agent(socketURL: agent)))
+    XCTAssertThrowsError(try client.uploadFile(from: local, to: "/remote/file", overwrite: false,
+      isCancelled: { true })) { error in
+      XCTAssertEqual(error as? SFTPError, .cancelled)
+    }
+  }
+
+  func testUploadPropagatesDirectoryListingFailure() throws {
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    let agent = tempDir.appendingPathComponent("agent.sock")
+    let local = tempDir.appendingPathComponent("upload")
+    try Data().write(to: knownHosts)
+    try Data().write(to: agent)
+    try Data().write(to: local)
+    let client = try NativeSFTPClient(configuration: NativeSSHConfiguration(
+      host: "127.0.0.1", port: 1, username: "user", knownHostsFileURL: knownHosts,
+      authentication: .agent(socketURL: agent)))
+    XCTAssertThrowsError(try client.uploadFile(from: local, to: "/remote/file", overwrite: false))
   }
 
   // MARK: - Transfer Queue Lifecycle & Cancellation (FR-010)
@@ -179,18 +268,68 @@ final class NativeSFTPTests: XCTestCase {
       status: .completed
     )
 
-    queue.insertItemForTesting(item1)
+    queue.insertActiveItemForTesting(item1)
     queue.insertItemForTesting(item2)
 
     XCTAssertTrue(queue.hasActiveTransfers)
 
     queue.cancelTransfer(id: item1.id)
-    XCTAssertFalse(queue.hasActiveTransfers)
+    XCTAssertTrue(queue.hasActiveTransfers)
     XCTAssertEqual(queue.items.first(where: { $0.id == item2.id })?.status, .completed)
-    XCTAssertEqual(queue.items.first(where: { $0.id == item1.id })?.status, .cancelled)
+    XCTAssertEqual(queue.items.first(where: { $0.id == item1.id })?.status, .running(progress: 0.5))
+    queue.updateProgress(id: item1.id, transferred: 900, total: 1000)
+    XCTAssertEqual(queue.items.first(where: { $0.id == item1.id })?.transferredBytes, 500)
+    queue.clearFinished()
+    XCTAssertEqual(queue.items.map(\.id), [item1.id])
+    queue.finishTransfer(id: item1.id, result: .failure(SFTPError.cancelled))
+    queue.updateProgress(id: item1.id, transferred: 1000, total: 1000)
+    XCTAssertEqual(queue.items.first?.status, .cancelled)
+    XCTAssertNotNil(queue.items.first?.finishedAt)
+    XCTAssertFalse(queue.hasActiveTransfers)
 
     queue.clearFinished()
     XCTAssertTrue(queue.items.isEmpty)
+  }
+
+  @MainActor
+  func testTransferQueueReportsActualOutcomeAfterCancellation() {
+    let queue = SFTPTransferQueue()
+    let success = SFTPTransferItem(kind: .upload, sourceDescription: "a", destinationDescription: "b",
+      totalBytes: 10, transferredBytes: 0, status: .running(progress: 0))
+    let failure = SFTPTransferItem(kind: .upload, sourceDescription: "c", destinationDescription: "d",
+      totalBytes: 10, transferredBytes: 0, status: .running(progress: 0))
+    queue.insertActiveItemForTesting(success)
+    queue.insertActiveItemForTesting(failure)
+    queue.cancelTransfer(id: success.id)
+    queue.cancelTransfer(id: failure.id)
+    queue.finishTransfer(id: success.id, result: .success(()))
+    queue.finishTransfer(id: failure.id, result: .failure(SFTPError.remoteError("failed")))
+    queue.updateProgress(id: success.id, transferred: 1, total: 10)
+    XCTAssertEqual(queue.items.first(where: { $0.id == success.id })?.status, .completed)
+    guard case .failed = queue.items.first(where: { $0.id == failure.id })?.status else {
+      return XCTFail("Expected actual failure")
+    }
+  }
+
+  @MainActor
+  func testQueuedTransferCanCancelAndClearImmediately() throws {
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    let agent = tempDir.appendingPathComponent("agent.sock")
+    try Data().write(to: knownHosts)
+    try Data().write(to: agent)
+    let client = try NativeSFTPClient(configuration: NativeSSHConfiguration(
+      host: "127.0.0.1", username: "user", knownHostsFileURL: knownHosts,
+      authentication: .agent(socketURL: agent)))
+    let queue = SFTPTransferQueue()
+    let missing = tempDir.appendingPathComponent("missing")
+    _ = queue.enqueueUpload(client: client, localURL: missing, remotePath: "/one", overwrite: false)
+    _ = queue.enqueueUpload(client: client, localURL: missing, remotePath: "/two", overwrite: false)
+    let pending = queue.enqueueUpload(client: client, localURL: missing, remotePath: "/three", overwrite: false)
+    XCTAssertEqual(queue.items.first(where: { $0.id == pending })?.status, .queued)
+    queue.cancelTransfer(id: pending)
+    XCTAssertEqual(queue.items.first(where: { $0.id == pending })?.status, .cancelled)
+    queue.clearFinished()
+    XCTAssertFalse(queue.items.contains(where: { $0.id == pending }))
   }
 
   // MARK: - Live Fixture Integration Tests (FR-009, FR-010, TC-008, TC-010)
@@ -222,6 +361,13 @@ final class NativeSFTPTests: XCTestCase {
     // 1. Create remote directory
     try client.createDirectory(at: remoteTestDir)
 
+    let spacedName = "  spaced name  "
+    let spacedURL = URL(fileURLWithPath: remoteTestDir).appendingPathComponent(spacedName)
+    try "spaced".write(to: spacedURL, atomically: true, encoding: .utf8)
+    let spacedEntry = try XCTUnwrap(client.listDirectory(at: remoteTestDir).first { $0.name == spacedName })
+    XCTAssertEqual(spacedEntry.path, spacedURL.path)
+    try client.deleteFile(at: spacedEntry.path)
+
     // 2. List parent directory and verify new folder exists
     let parentEntries = try client.listDirectory(at: root)
     XCTAssertTrue(parentEntries.contains { $0.name == testDirName && $0.isDirectory })
@@ -233,6 +379,14 @@ final class NativeSFTPTests: XCTestCase {
 
     let remoteFilePath = "\(remoteTestDir)/uploaded.txt"
     try client.uploadFile(from: localFile, to: remoteFilePath, overwrite: false)
+
+    let racedPath = "\(remoteTestDir)/raced.txt"
+    XCTAssertThrowsError(try client.uploadFile(from: localFile, to: racedPath, overwrite: false,
+      onProgress: { transferred, _ in
+        if transferred == 0 { try? "other writer".write(toFile: racedPath, atomically: true, encoding: .utf8) }
+      }))
+    XCTAssertEqual(try String(contentsOfFile: racedPath, encoding: .utf8), "other writer")
+    try client.deleteFile(at: racedPath)
 
     // 4. List remote test directory
     let dirEntries = try client.listDirectory(at: remoteTestDir)

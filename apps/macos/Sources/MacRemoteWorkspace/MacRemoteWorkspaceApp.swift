@@ -16,6 +16,18 @@ struct MacRemoteWorkspaceApp: App {
       WorkspaceCommands()
     }
 
+    // SSH sessions open in their own movable/resizable window instead of a sheet.
+    WindowGroup("SSH Session", for: String.self) { $hostID in
+      if let host = store.hosts.first(where: { $0.id == hostID }) {
+        SSHSessionTabsSheet(
+          host: host,
+          group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
+        )
+        .navigationTitle("SSH: \(host.displayName)")
+      }
+    }
+    .defaultSize(width: 1000, height: 720)
+
     Settings {
       NativeSettingsView()
     }
@@ -28,6 +40,7 @@ private struct WorkspaceShellView: View {
   @State private var selection: ShellDestination = .inventory(.all)
   @State private var showPalette = false
   @State private var paletteQuery = ""
+  @Environment(\.openWindow) private var openWindow
 
   // Sheets and alerts managed at shell level
   @State private var activeSheet: InventorySheet?
@@ -70,6 +83,9 @@ private struct WorkspaceShellView: View {
       detailContent
     }
     .focusedSceneValue(\.workspaceDestination, appDestinationBinding)
+    .onReceive(NotificationCenter.default.publisher(for: .openCredentialsVault)) { _ in
+      selection = .security(.credentials)
+    }
     .focusedSceneValue(\.commandPalette, $showPalette)
     .focusedSceneValue(\.activeSheet, $activeSheet)
     .sheet(isPresented: $showPalette) {
@@ -89,6 +105,7 @@ private struct WorkspaceShellView: View {
       .onDisappear { paletteQuery = "" }
     }
     .sheet(item: $activeSheet, content: sheetContent)
+    .onChange(of: activeSheet?.id) { _, _ in openSshWindowIfNeeded(activeSheet) }
     .confirmationDialog(
       deleteTarget?.title ?? "Delete item?",
       isPresented: deleteConfirmationPresented,
@@ -334,11 +351,17 @@ private struct WorkspaceShellView: View {
 
   // MARK: - Sheets
 
+  private func openSshWindowIfNeeded(_ sheet: InventorySheet?) {
+    guard case .connectSsh(let host) = sheet else { return }
+    activeSheet = nil
+    openWindow(value: host.id)
+  }
+
   @ViewBuilder
   private func sheetContent(for sheet: InventorySheet) -> some View {
     switch sheet {
     case .connectSsh(let host):
-      SSHSessionSheet(
+      SSHSessionTabsSheet(
         host: host,
         group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
       )
@@ -354,7 +377,7 @@ private struct WorkspaceShellView: View {
         preferredWorkspaceID: workspaceID,
         preferredGroupID: groupID
       ) { draft in
-        _ = try store.createHost(draft)
+        try store.createHost(draft)
       }
     case .editHost(let host):
       HostEditorSheet(
@@ -364,7 +387,7 @@ private struct WorkspaceShellView: View {
         preferredWorkspaceID: nil,
         preferredGroupID: nil
       ) { draft in
-        _ = try store.updateHost(id: host.id, expectedVersion: host.version, draft: draft)
+        try store.updateHost(id: host.id, expectedVersion: host.version, draft: draft)
       }
     case .organization(let kind):
       organizationSheet(for: kind)

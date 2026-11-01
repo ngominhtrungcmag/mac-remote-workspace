@@ -68,6 +68,9 @@ final class NativeSSHProxyJumpConfigurationFile: @unchecked Sendable {
     authentication: NativeSSHAuthentication,
     alias: String
   ) throws -> String {
+    guard case .agent = authentication else {
+      throw NativeSSHError.connectionFailed(details: "ProxyJump requires SSH agent authentication.")
+    }
     try NativeSSHSession.validateProxyJump(jump)
     guard alias.range(of: "^[A-Za-z0-9_]+$", options: .regularExpression) != nil else {
       throw NativeSSHError.connectionFailed(details: "Invalid internal ProxyJump alias.")

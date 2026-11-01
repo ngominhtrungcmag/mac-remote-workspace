@@ -54,6 +54,31 @@ final class NativeSSHProxyJumpTests: XCTestCase {
     XCTAssertFalse(configuration.contains("StrictHostKeyChecking no"))
   }
 
+  func testProxyJumpRejectsNonAgentCredentialsBeforeProbeOrSessionStart() throws {
+    let jump = NativeSSHProxyJumpEndpoint(host: "jump.example.net", username: "relay")
+    let knownHostsURL = URL(fileURLWithPath: "/dev/null")
+    let authenticationMethods: [NativeSSHAuthentication] = [
+      .keychainAskpass(service: "test", account: "target", identityFile: nil),
+      .identityFile(URL(fileURLWithPath: "/dev/null"))
+    ]
+    for authentication in authenticationMethods {
+      let configuration = NativeSSHConfiguration(
+        host: "target.example.net", username: "deploy", knownHostsFileURL: knownHostsURL,
+        authentication: authentication, proxyJump: jump
+      )
+      XCTAssertThrowsError(try NativeSSHProxyJumpProbe.evaluateTargetHost(
+        configuration: configuration,
+        trustService: NativeSSHHostTrustService(knownHostsFileURL: knownHostsURL)
+      )) { error in
+        XCTAssertTrue(error.localizedDescription.contains("ProxyJump requires SSH agent"))
+      }
+      let session = NativeSSHSession(configuration: configuration)
+      XCTAssertThrowsError(try session.start()) { error in
+        XCTAssertTrue(error.localizedDescription.contains("ProxyJump requires SSH agent"))
+      }
+    }
+  }
+
   func testProxyJumpArgumentsKeepTargetAndJumpSeparate() {
     let knownHostsURL = URL(fileURLWithPath: "/tmp/known_hosts")
     let configURL = URL(fileURLWithPath: "/tmp/mrw-ssh-config")

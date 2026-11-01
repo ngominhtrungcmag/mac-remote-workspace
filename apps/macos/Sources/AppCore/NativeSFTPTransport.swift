@@ -126,6 +126,35 @@ public struct SFTPTransferItem: Sendable, Equatable, Identifiable {
   }
 }
 
+final class SFTPOutputCollector: @unchecked Sendable {
+  private let lock = NSLock()
+  private let limit: Int
+  private var stored = Data()
+  private var exceeded = false
+
+  init(limit: Int) { self.limit = limit }
+
+  func append(_ data: Data) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !exceeded else { return }
+    guard data.count <= limit - stored.count else { exceeded = true; return }
+    stored.append(data)
+  }
+
+  var didExceedLimit: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return exceeded
+  }
+
+  var data: Data {
+    lock.lock()
+    defer { lock.unlock() }
+    return stored
+  }
+}
+
 // MARK: - Native SFTP Client
 
 /// Thread-safe client performing native SFTP operations over OpenSSH's `/usr/bin/sftp` in batch mode.
@@ -143,17 +172,16 @@ public final class NativeSFTPClient: Sendable {
   /// - Disallows NUL bytes, CR, LF
   /// - Strips redundant trailing slashes unless root
   public static func sanitizeRemotePath(_ path: String) throws -> String {
-    let trimmed = path.trimmingCharacters(in: .whitespaces)
-    guard !trimmed.isEmpty else { throw SFTPError.invalidPath(path) }
+    guard !path.isEmpty else { throw SFTPError.invalidPath(path) }
 
     // Disallow NUL and newlines to prevent command injection in batch mode
     let disallowed = CharacterSet(charactersIn: "\0\r\n")
-    guard trimmed.rangeOfCharacter(from: disallowed) == nil else {
+    guard path.rangeOfCharacter(from: disallowed) == nil else {
       throw SFTPError.invalidPath(path)
     }
 
-    if trimmed == "/" { return "/" }
-    var cleaned = trimmed
+    if path == "/" { return "/" }
+    var cleaned = path
     while cleaned.hasSuffix("/") && cleaned.count > 1 {
       cleaned.removeLast()
     }
@@ -252,37 +280,40 @@ public final class NativeSFTPClient: Sendable {
     stdinPipe.fileHandleForWriting.closeFile()
 
     // Asynchronously drain stdout and stderr to prevent deadlocks
-    final class Collector: @unchecked Sendable {
-      var data = Data()
-      let lock = NSLock()
-      func append(_ chunk: Data) {
-        lock.lock()
-        data.append(chunk)
-        lock.unlock()
-      }
-    }
-
-    let outCollector = Collector()
-    let errCollector = Collector()
+    let outCollector = SFTPOutputCollector(limit: 4 * 1024 * 1024)
+    let errCollector = SFTPOutputCollector(limit: 4 * 1024 * 1024)
     let group = DispatchGroup()
 
     group.enter()
     DispatchQueue.global(qos: .userInitiated).async {
-      let d = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-      outCollector.append(d)
+      while true {
+        let chunk = stdoutPipe.fileHandleForReading.readData(ofLength: 65536)
+        if chunk.isEmpty { break }
+        outCollector.append(chunk)
+      }
       group.leave()
     }
 
     group.enter()
     DispatchQueue.global(qos: .userInitiated).async {
-      let d = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-      errCollector.append(d)
+      while true {
+        let chunk = stderrPipe.fileHandleForReading.readData(ofLength: 65536)
+        if chunk.isEmpty { break }
+        errCollector.append(chunk)
+      }
       group.leave()
     }
 
     // Monitor cancellation or timeout
     let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutSeconds * 1_000_000_000)
     while process.isRunning {
+      if outCollector.didExceedLimit || errCollector.didExceedLimit {
+        process.terminate()
+        _ = kill(process.processIdentifier, SIGKILL)
+        group.wait()
+        _ = askpassHelper
+        throw SFTPError.remoteError("SFTP output exceeded the 4 MiB limit.")
+      }
       if isCancelled() {
         process.terminate()
         _ = kill(process.processIdentifier, SIGKILL)
@@ -304,8 +335,13 @@ public final class NativeSFTPClient: Sendable {
     group.wait()
     _ = askpassHelper
 
-    let stdoutStr = String(data: outCollector.data, encoding: .utf8) ?? ""
-    let stderrStr = String(data: errCollector.data, encoding: .utf8) ?? ""
+    guard !outCollector.didExceedLimit, !errCollector.didExceedLimit else {
+      throw SFTPError.remoteError("SFTP output exceeded the 4 MiB limit.")
+    }
+    guard let stdoutStr = String(data: outCollector.data, encoding: .utf8),
+          let stderrStr = String(data: errCollector.data, encoding: .utf8) else {
+      throw SFTPError.remoteError("SFTP output is not valid UTF-8.")
+    }
 
     return (process.terminationStatus, stdoutStr, stderrStr)
   }
@@ -346,7 +382,7 @@ public final class NativeSFTPClient: Sendable {
     let lines = output.components(separatedBy: .newlines)
 
     for rawLine in lines {
-      let line = rawLine.trimmingCharacters(in: .whitespaces)
+      let line = rawLine
       guard !line.isEmpty else { continue }
       // Skip prompts or headers
       if line.hasPrefix("sftp>") || line.hasPrefix("Changing to:") { continue }
@@ -364,7 +400,9 @@ public final class NativeSFTPClient: Sendable {
       let dateString = String(line[tokens[5].startIndex..<tokens[7].endIndex])
 
       // Name is everything after the 8th token (tokens[7])
-      let rawName = String(line[tokens[7].endIndex...].trimmingCharacters(in: .whitespaces))
+      let suffix = line[tokens[7].endIndex...]
+      guard let separator = suffix.first, separator.isWhitespace else { continue }
+      let rawName = String(suffix.dropFirst())
       guard !rawName.isEmpty, rawName != ".", rawName != ".." else { continue }
 
       let isDirectory = perms.hasPrefix("d")
@@ -487,7 +525,7 @@ public final class NativeSFTPClient: Sendable {
   /// 1. Verifies local file exists and is readable.
   /// 2. If not `overwrite`, checks whether destination exists; if so, throws `SFTPError.collision`.
   /// 3. Uploads to `.mrw-part-[uuid]` temporary staging path.
-  /// 4. On success, renames staging path to target path.
+  /// 4. Atomically links the staged file when overwrite is disallowed; otherwise renames it.
   /// 5. On cancellation or failure, removes temporary staging file; target is never corrupted.
   public func uploadFile(
     from localURL: URL,
@@ -496,6 +534,7 @@ public final class NativeSFTPClient: Sendable {
     onProgress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in },
     isCancelled: @escaping @Sendable () -> Bool = { false }
   ) throws {
+    guard !isCancelled() else { throw SFTPError.cancelled }
     guard FileManager.default.fileExists(atPath: localURL.path) else {
       throw SFTPError.fileNotFound(localURL.path)
     }
@@ -507,8 +546,8 @@ public final class NativeSFTPClient: Sendable {
 
     // Collision check
     if !overwrite {
-      let existing = try? listDirectory(at: parentDir, isCancelled: isCancelled)
-      if let existing, existing.contains(where: { $0.name == fileName }) {
+      let existing = try listDirectory(at: parentDir, isCancelled: isCancelled)
+      if existing.contains(where: { $0.name == fileName }) {
         throw SFTPError.collision(cleanRemote)
       }
     }
@@ -521,18 +560,24 @@ public final class NativeSFTPClient: Sendable {
     onProgress(0, localSize)
 
     do {
-      let res = try executeBatchCommands([
-        "put \(quotedLocal) \(quotedStaging)",
-        "rename \(quotedStaging) \(quotedTarget)"
-      ], timeoutSeconds: 300, isCancelled: isCancelled)
-
+      let res = try executeBatchCommands(["put \(quotedLocal) \(quotedStaging)"],
+        timeoutSeconds: 300, isCancelled: isCancelled)
       if res.exitCode != 0 {
-        // Attempt cleanup of staging path
-        _ = try? executeBatchCommands(["-rm \(quotedStaging)"])
         let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         throw SFTPError.remoteError(err.isEmpty ? "Upload failed." : err)
       }
-
+      guard !isCancelled() else { throw SFTPError.cancelled }
+      // Hard-link creation fails if the destination exists; unsupported servers fail closed.
+      let commitCommand = overwrite ? "rename" : "ln"
+      let commit = try executeBatchCommands(["\(commitCommand) \(quotedStaging) \(quotedTarget)"],
+        isCancelled: isCancelled)
+      guard commit.exitCode == 0 else {
+        let err = commit.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        throw SFTPError.remoteError(overwrite
+          ? (err.isEmpty ? "Upload failed." : err)
+          : "Upload could not safely create the destination; it may already exist or the server may not support hard links. \(err)")
+      }
+      if !overwrite { _ = try? executeBatchCommands(["-rm \(quotedStaging)"]) }
       onProgress(localSize, localSize)
     } catch {
       // Clean up staging file on cancellation or failure
@@ -556,6 +601,10 @@ public final class NativeSFTPClient: Sendable {
     isCancelled: @escaping @Sendable () -> Bool = { false }
   ) throws -> URL {
     let cleanRemote = try Self.sanitizeRemotePath(remotePath)
+    guard !filename.isEmpty, filename != ".", filename != "..",
+          filename.rangeOfCharacter(from: CharacterSet(charactersIn: "/\0\r\n")) == nil else {
+      throw SFTPError.invalidPath(filename)
+    }
     let finalLocalURL = localDirectoryURL.appendingPathComponent(filename)
 
     if !overwrite && FileManager.default.fileExists(atPath: finalLocalURL.path) {
@@ -577,12 +626,8 @@ public final class NativeSFTPClient: Sendable {
         throw SFTPError.remoteError(err.isEmpty ? "Download failed." : err)
       }
 
-      // Move into place atomically
-      if FileManager.default.fileExists(atPath: finalLocalURL.path) {
-        _ = try FileManager.default.replaceItemAt(finalLocalURL, withItemAt: tempLocalURL)
-      } else {
-        try FileManager.default.moveItem(at: tempLocalURL, to: finalLocalURL)
-      }
+      guard !isCancelled() else { throw SFTPError.cancelled }
+      try Self.commitDownloadedFile(tempLocalURL, to: finalLocalURL, overwrite: overwrite)
 
       let downloadedSize = (try? FileManager.default.attributesOfItem(atPath: finalLocalURL.path)[.size] as? Int64) ?? 0
       onProgress(downloadedSize, downloadedSize)
@@ -592,4 +637,20 @@ public final class NativeSFTPClient: Sendable {
       throw error
     }
   }
+  static func commitDownloadedFile(_ staging: URL, to destination: URL, overwrite: Bool) throws {
+    if overwrite {
+      if FileManager.default.fileExists(atPath: destination.path) {
+        _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
+      } else {
+        try FileManager.default.moveItem(at: staging, to: destination)
+      }
+      return
+    }
+    if renamex_np(staging.path, destination.path, UInt32(RENAME_EXCL)) != 0 {
+      let code = errno
+      if code == EEXIST { throw SFTPError.collision(destination.path) }
+      throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+  }
+
 }

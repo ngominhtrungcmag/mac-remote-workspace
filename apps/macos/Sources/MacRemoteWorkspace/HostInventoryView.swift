@@ -10,13 +10,17 @@ struct HostEditorSheet: View {
   @State private var workspaceID: String
   @State private var groupID: String
   @State private var validationError: String?
+  @State private var preset: SSHConnectionPreset
+  @State private var portString: String
+  @State private var credentialRefs: [CredentialRefRecord] = []
+  @State private var password = ""
 
   let host: HostRecord?
   let workspaces: [WorkspaceRecord]
   let groups: [HostGroupRecord]
   let preferredWorkspaceID: String?
   let preferredGroupID: String?
-  let onSave: (HostDraft) throws -> Void
+  let onSave: (HostDraft) throws -> HostRecord
 
   init(
     host: HostRecord?,
@@ -24,7 +28,7 @@ struct HostEditorSheet: View {
     groups: [HostGroupRecord],
     preferredWorkspaceID: String?,
     preferredGroupID: String?,
-    onSave: @escaping (HostDraft) throws -> Void
+    onSave: @escaping (HostDraft) throws -> HostRecord
   ) {
     self.host = host
     self.workspaces = workspaces
@@ -37,6 +41,9 @@ struct HostEditorSheet: View {
     _environment = State(initialValue: host?.environment ?? .development)
     _workspaceID = State(initialValue: host?.workspaceID ?? preferredWorkspaceID ?? workspaces.first?.id ?? "")
     _groupID = State(initialValue: host?.groupID ?? preferredGroupID ?? "")
+    let preset = host.flatMap { SSHConnectionPreset.load(hostID: $0.id) } ?? SSHConnectionPreset()
+    _preset = State(initialValue: preset)
+    _portString = State(initialValue: String(preset.port))
   }
 
   private var selectedWorkspaceGroups: [HostGroupRecord] {
@@ -58,6 +65,8 @@ struct HostEditorSheet: View {
             }
           }
         }
+
+        sshSection
 
         Section("Workspace") {
           if let host {
@@ -118,7 +127,45 @@ struct HostEditorSheet: View {
       }
       .frame(minWidth: 440, minHeight: 380)
       .onAppear { nameFocused = host == nil }
+      .task { loadCredentialRefs() }
     }
+  }
+
+  private var sshSection: some View {
+    Section {
+      TextField("Username", text: $preset.username)
+      TextField("Port", text: $portString)
+      Picker("Authentication", selection: $preset.auth) {
+        Text("Password").tag(SSHConnectionPreset.Auth.password)
+        Text("Saved Keychain credential").tag(SSHConnectionPreset.Auth.keychainCredential)
+        Text("SSH agent").tag(SSHConnectionPreset.Auth.sshAgent)
+      }
+      if preset.auth == .password {
+        SecureField("Password", text: $password, prompt: Text("Leave empty to ask on connect"))
+          .accessibilityLabel("SSH password, saved to Keychain")
+      }
+      if preset.auth == .keychainCredential {
+        Picker("Credential", selection: $preset.credentialID) {
+          Text("Choose…").tag(String?.none)
+          ForEach(credentialRefs) { record in
+            Text("\(record.label) — \(record.kind.title)").tag(String?.some(record.id))
+          }
+        }
+        TextField("Key file (optional)", text: $preset.keyFilePath, prompt: Text("~/.ssh/id_ed25519"))
+      }
+    } header: {
+      Text("SSH Connection")
+    } footer: {
+      Text("Pre-fills Connect. A password entered here is stored in Keychain, never in plaintext.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+  }
+
+  private func loadCredentialRefs() {
+    guard let repository = try? SQLiteHostRepository.openApplicationRepository() else { return }
+    credentialRefs = (try? repository.listCredentialRefs()) ?? []
+    try? repository.close()
   }
 
   private func save() {
@@ -130,8 +177,34 @@ struct HostEditorSheet: View {
       workspaceID: workspaceID.isEmpty ? nil : workspaceID,
       groupID: selectedGroupID
     )
+    let username = preset.username.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let port = Int(portString), (1...65535).contains(port) else {
+      validationError = "SSH port must be between 1 and 65535."
+      return
+    }
+    guard !username.isEmpty, !username.hasPrefix("-") else {
+      validationError = "SSH username is invalid."
+      return
+    }
     do {
-      try onSave(draft)
+      let saved = try onSave(draft)
+      var preset = preset
+      preset.username = username
+      preset.port = port
+      if preset.auth == .password && !password.isEmpty {
+        let prepared = try SSHPasswordAuthenticationService().preparePasswordAuthentication(
+          secret: ProtectedSecret(data: Data(password.utf8)),
+          saveToKeychain: true,
+          label: nil,
+          defaultLabel: "\(saved.displayName) (\(username))"
+        )
+        password = ""
+        if let record = prepared.savedRecord {
+          preset.auth = .keychainCredential
+          preset.credentialID = record.id
+        }
+      }
+      preset.save(hostID: saved.id)
       dismiss()
     } catch {
       validationError = error.localizedDescription
