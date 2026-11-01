@@ -864,6 +864,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
         [id, label, kind.rawValue, keychainItemID]
       )
     } catch let error as SQLiteRepositoryError {
+      RedactedLogger.shared.error("credential", "create failed")
       if case .sqlite(let code, _) = error, code & 0xff == SQLITE_CONSTRAINT {
         throw CredentialRefValidationError.invalidLabel
       }
@@ -872,6 +873,8 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     guard let record = try credentialRef(id: id) else {
       throw SQLiteRepositoryError.credentialRefNotFound
     }
+    _ = try? recordAuditEvent(
+      action: "credential.create", entityType: "credential", entityID: id, outcome: .success, errorCode: nil)
     return record
   }
 
@@ -898,7 +901,10 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
       guard try execute("DELETE FROM credential_refs WHERE id = ?", [id]) > 0 else {
         throw SQLiteRepositoryError.credentialRefNotFound
       }
+      _ = try? recordAuditEvent(
+        action: "credential.delete", entityType: "credential", entityID: id, outcome: .success, errorCode: nil)
     } catch let error as SQLiteRepositoryError {
+      RedactedLogger.shared.error("credential", "delete failed \(id)")
       if case .sqlite(let code, _) = error, code & 0xff == SQLITE_CONSTRAINT {
         throw SQLiteRepositoryError.credentialRefInUse
       }
@@ -1595,10 +1601,12 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
           errorCode: nil
         )
 
+        RedactedLogger.shared.info("import", "inventory import succeeded")
         return result
       }
       return result
     } catch {
+      RedactedLogger.shared.error("import", "inventory import failed")
       _ = try? recordAuditEvent(
         action: "inventory.import",
         entityType: "inventory",

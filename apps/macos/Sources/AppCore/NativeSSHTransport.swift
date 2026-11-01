@@ -423,6 +423,7 @@ public final class NativeSSHSession: @unchecked Sendable {
       self.masterFD = -1
       self._state = .idle
       lock.unlock()
+      RedactedLogger.shared.error("ssh", "connect failed \(configuration.host):\(configuration.port)")
       throw NativeSSHError.connectionFailed(details: error.localizedDescription)
     }
 
@@ -453,6 +454,7 @@ public final class NativeSSHSession: @unchecked Sendable {
     }
 
     if notifyRunning {
+      RedactedLogger.shared.info("ssh", "connected \(configuration.host):\(configuration.port)")
       stateCallback?(.running)
     }
   }
@@ -709,6 +711,7 @@ public final class NativeSSHSession: @unchecked Sendable {
       return
     }
     _state = .disconnected(exitCode: status)
+    RedactedLogger.shared.info("ssh", "closed \(configuration.host):\(configuration.port) exit=\(status)")
     let callback = self.onStateChange
     let proxyConfigFile = proxyJumpConfigurationFile
     proxyJumpConfigurationFile = nil

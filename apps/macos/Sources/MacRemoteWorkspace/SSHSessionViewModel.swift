@@ -247,7 +247,7 @@ public final class SSHSessionViewModel: ObservableObject {
     status = .verifyingHost(host: endpointHost, port: endpointPort)
     trustEndpointRole = role
 
-    let trustService = NativeSSHHostTrustService(knownHostsFileURL: pending.knownHostsURL)
+    let trustService = NativeSSHHostTrustService(knownHostsFileURL: pending.knownHostsURL, audit: NativeSSHHostTrustService.appAuditSink)
     let coordinator = sessionCoordinator
     let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(sessionID) }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -275,7 +275,7 @@ public final class SSHSessionViewModel: ObservableObject {
     status = .verifyingHost(host: host.address, port: pending.port)
     trustEndpointRole = .targetHost
 
-    let trustService = NativeSSHHostTrustService(knownHostsFileURL: pending.knownHostsURL)
+    let trustService = NativeSSHHostTrustService(knownHostsFileURL: pending.knownHostsURL, audit: NativeSSHHostTrustService.appAuditSink)
     let targetHost = host.address
     let coordinator = sessionCoordinator
     let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(sessionID) }
@@ -389,7 +389,7 @@ public final class SSHSessionViewModel: ObservableObject {
     }
 
     let thisSessionID = sessionCoordinator.reset()
-    let trustService = NativeSSHHostTrustService(knownHostsFileURL: target.knownHostsURL)
+    let trustService = NativeSSHHostTrustService(knownHostsFileURL: target.knownHostsURL, audit: NativeSSHHostTrustService.appAuditSink)
     let coordinator = self.sessionCoordinator
     let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(thisSessionID) }
 
