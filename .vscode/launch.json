@@ -1,0 +1,44 @@
+{
+  "configurations": [
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:mac-remote-workspace}/apps/macos",
+      "name": "Debug MacRemoteWorkspace (apps/macos)",
+      "target": "MacRemoteWorkspace",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug MacRemoteWorkspace (apps/macos)"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:mac-remote-workspace}/apps/macos",
+      "name": "Release MacRemoteWorkspace (apps/macos)",
+      "target": "MacRemoteWorkspace",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release MacRemoteWorkspace (apps/macos)"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:mac-remote-workspace}/apps/macos",
+      "name": "Debug RdpSessionHelper (apps/macos)",
+      "target": "RdpSessionHelper",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug RdpSessionHelper (apps/macos)"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:mac-remote-workspace}/apps/macos",
+      "name": "Release RdpSessionHelper (apps/macos)",
+      "target": "RdpSessionHelper",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release RdpSessionHelper (apps/macos)"
+    }
+  ]
+}
