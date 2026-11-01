@@ -1,6 +1,8 @@
 # P0 Traceability and Security Acceptance (US-016, N4)
 
-Review date: 2026-11-02. Basis: source and test names in `apps/macos/` read directly; "docs claims" were not trusted. Tests were **not re-run** for this review. Status: **verified** = implemented and covered by an automated test that exercises the behavior; **partial** = implemented but test or behavior is incomplete; **missing** = no implementation or no evidence. Abbreviations: SQLRepo = `SQLiteHostRepository.swift`; Trust = `NativeSSHHostTrustService.swift`; SSHT = `NativeSSHTransport.swift`; SFTP = `NativeSFTPTransport.swift`. All source under `apps/macos/Sources/{AppCore,MacRemoteWorkspace}`, tests under `apps/macos/Tests/AppCoreTests`.
+Updated 2026-11-02 (post-N4 fixes): rows and gaps below reflect commits e545c62 (host search), 109e086/2a16e99 (logging and audit wiring), 552f2d1/167b32f (terminal security policy), 4ee7d69 (SBOM script, injected ephemeral credential store) and 88c78f0 (quit confirmation, SFTP delete/rename). Validation on 2026-11-02: `swift build` OK; `swift test` executed 244 tests, 12 skipped (optional SSH/SFTP fixture tests, skipped because no fixture was running), 0 failures. Statuses below were set from source and test reading, not from commit messages.
+
+Review date: 2026-11-02 (baseline written at commit 930979b). Basis: source and test names in `apps/macos/` read directly; "docs claims" were not trusted. Tests were not re-run for the baseline review; see the update note above for the post-fix run. Status: **verified** = implemented and covered by an automated test that exercises the behavior; **partial** = implemented but test or behavior is incomplete; **missing** = no implementation or no evidence. Abbreviations: SQLRepo = `SQLiteHostRepository.swift`; Trust = `NativeSSHHostTrustService.swift`; SSHT = `NativeSSHTransport.swift`; SFTP = `NativeSFTPTransport.swift`. All source under `apps/macos/Sources/{AppCore,MacRemoteWorkspace}`, tests under `apps/macos/Tests/AppCoreTests`.
 
 ## 1. Requirement matrix
 
@@ -8,7 +10,7 @@ Review date: 2026-11-02. Basis: source and test names in `apps/macos/` read dire
 |---|---|---|---|---|
 | FR-001 / US-001 / TC-001 | SQLRepo, `HostInventoryView`, `HostDetailInspectorView` | SQLiteHostRepositoryTests (create/update/delete, invalid input) | verified | Constraints and invalid input covered |
 | FR-002 / US-002 | SQLRepo, `WorkspaceStore`, `OrganizationNameSheet` | SQLiteHostRepositoryTests (workspace/group CRUD, stale versions), WorkspaceStoreTests | verified | |
-| FR-003 / US-003 / TC-002 | `NativeInventoryView.visibleHosts` (in-memory filter on name/address/env/workspace/group) | none | partial | Filter lives in the view, untested; no tag or protocol filter; no 1k/10k benchmark (TC-002) |
+| FR-003 / US-003 / TC-002 | `HostSearch.filter` (AppCore, pure: case/diacritic-insensitive query over name/address/env/workspace/group/tag/protocol, exact tag and protocol filters, AND-combined), used by `NativeInventoryView.visibleHosts` with a Filter toolbar menu | HostSearchTests (correctness, workspace/group names, 10k-host perf) | verified | 10k filter x2 took about 75 ms in the 2026-11-02 run (asserted < 1 s; printed, not stored as evidence). Filter menu UI is not UI-tested. Only the 10k case is measured, no separate 1k run; search is in-memory, no SQL index |
 | FR-004 / US-005 / TC-003 | `KeychainCredentialStore`, SQLRepo credential refs, `CredentialVaultView` | KeychainCredentialStoreTests, CredentialRefMetadataTests (SQLite canary scan) | verified | |
 | FR-005 / US-008 / TC-006 | SSHT, `SSHPasswordAuthenticationService`, Keychain askpass helper | SSHPasswordAuthenticationTests, NativeSSHKeychainAskpassTests, NativeSSHTransportTests | partial | Password, key passphrase and agent argv/askpass paths covered; real login only against optional fixture (skips when absent); distinct error codes not asserted end-to-end |
 | FR-006 / US-006 / TC-004 / TC-005 | Trust, `KnownHostsViewModel` | NativeSSHHostTrustTests (fail-closed, mismatch recheck, cancel), fixture test if available | verified | "Hard block, no auth" proven at service level; no UI-tampering test (gate 2) |
@@ -17,17 +19,17 @@ Review date: 2026-11-02. Basis: source and test names in `apps/macos/` read dire
 | FR-027 / TC-024 | `SSHSessionLifecycle` (exponential backoff, cap, reset) | SSHSessionLifecycleTests (grow/cap, block/allow, overflow) | partial | Backoff verified; jitter and "no retry on invalid credentials" not shown; no command replay test |
 | FR-009 / US-011 / TC-008 | SFTP (`sanitizeRemotePath`, listing parser), `SFTPBrowserSheet`, `SFTPBrowserViewModel` | NativeSFTPTests | verified | Unicode/whitespace/control chars; symlink display not explicitly tested |
 | FR-010 / US-012 / TC-009 / TC-010 | SFTP, `SFTPTransferQueue`, `TransfersQueueView` | NativeSFTPTests (collision, commit-race, cancel outcome, traversal) | partial | Safe overwrite and honest cancel verified; no 10MB/1GB byte-verification run (TC-009); `.part` verified only through commit tests |
-| FR-011 / US-013 | SFTP `deleteFile/deleteDirectory/rename`, `SFTPBrowserViewModel`, confirmation dialog in `SFTPBrowserSheet` | none for delete/rename | partial | Implemented with confirm UI; zero automated tests (security-relevant) |
+| FR-011 / US-013 | SFTP `deleteFile/deleteDirectory/rename` (`deleteFileCommand`, `renameCommand`, `mapRemoteError`, `renameTarget`, `deleteConfirmationMessage`), `SFTPBrowserViewModel` (delete only for the confirmed entry), confirmation dialog in `SFTPBrowserSheet` | NativeSFTPTests (command quoting, error mapping, rename target validation, confirmation text names exact path, invalid paths rejected before spawn, cancel; fixture-only live rename/delete with collision and error mapping) | partial | Rename now refuses to replace an existing destination (`collision`) and rejects empty, `.`, `..` and slash names. Command building, validation and error mapping are unit-tested; the live rename/delete test runs only with an SSH fixture (skipped in the 2026-11-02 run). Confirm dialog and view-model guard are not UI-tested. No recursive delete (`rmdir` only) |
 | FR-012 / US-014 / TC-011 | `SSHSessionRestoreStore` (tab count), `WorkspaceStore` | SSHSessionLifecycleTests (restore round-trip, corrupt file) | partial | Only tab count restored; layout restore minimal; no auto-login by default is by design, not tested |
-| FR-013 / US-007 / TC-018 | `RedactedLogger`, diagnostics export (`MacRemoteWorkspaceApp`), `AuditRepository` | RedactedLoggerTests (PEM, passwords, bearer, URL, permissions, report) | partial | **Gap:** `RedactedLogger.shared.log/info/error` has no production call site; audit events are recorded only for `inventory.import`. Redaction logic is correct but the logger and audit trail are not wired to SSH, SFTP, trust or credential events |
+| FR-013 / US-007 / TC-018 | `RedactedLogger`, diagnostics export (`MacRemoteWorkspaceApp`), `AuditRepository`; logger calls in SSH transport (connect/close), SFTP transfer queue (complete/fail), RDP launcher and session transport, host-key trust, import/export, credential create/delete; audit events `ssh.hostkey.trusted/rejected/removed`, `credential.create/delete`, `rdp.cert.trusted/rejected`, `inventory.import` | RedactedLoggerTests (PEM, passwords, bearer, URL, permissions, report), LoggingAuditTests (host-key trust/reject/remove audit; credential audit with secret canary absent from audit rows and logger; RDP cert trust/mismatch audit) | partial | Logger and audit are now wired to trust, credential and RDP certificate events and tested. SSH connect/close, SFTP transfer and RDP session lifecycle are logger-only (no audit rows, and no test asserts those log lines exist or are secret-free). Host-key rotation audit (docs/09 section 4) not covered here; no log-file secret scan (gate 3) |
 | FR-014 / US-004 / TC-012 | `InventoryImportExportService`, `InventoryImportExportSheet` | InventoryImportExportTests (JSON/CSV round-trip, canary, conflict policies, schema, rollback) | verified | |
 | TC-017 | SQLRepo migrations (backup before upgrade, future-version reject, ROLLBACK) | SQLiteHostRepositoryTests (v1/v2/v3 upgrade, backup, future schema); import rollback test | partial | No injected mid-migration failure test |
 | FR-015 / US-015 / TC-013 | `AppDestination` shortcuts, 68 `accessibilityLabel` uses, `EnvironmentBadge` | AccessibilityTests, AppDestinationTests | partial | Metadata (shortcuts, titles) tested; no keyboard-only or VoiceOver run (manual evidence missing) |
 | FR-025 / TC-023 | SQLRepo (usage count, delete blocked while shared), `CredentialVaultView` | CredentialRefMetadataTests | verified | Orphan secret cleanup UX not tested |
-| FR-026 | `SSHTerminalView` (OSC 8 links and OSC 52 ignored) | none | implemented-local | `TerminalSecurityPolicy` (AppCore): OSC 52 clipboard denied; Cmd-click opens only validated http/https after confirmation of full URL; `TerminalSecurityPolicyTests` (TC-019) |
-| FR-028 / TC-016 | `SSHSessionSheet` (willTerminate close), `SSHSessionViewModel` sync close | NativeSSHTransportTests (close races) | partial | SSH child cleanup covered; no quit prompt or cancel for running SFTP transfers found |
+| FR-026 | `TerminalSecurityPolicy` (AppCore: `allowsRemoteClipboardWrite = false`; `validatedLinkURL` allows only http/https with host, no userinfo, no control/whitespace, <= 2048 bytes); `SSHTerminalView` SwiftTerm delegate (`clipboardCopy` returns early, `requestOpenLink` goes through `validatedLinkURL`) | TerminalSecurityPolicyTests (clipboard flag; URL allowlist and rejects for file/javascript/ssh/custom/mailto/whitespace/ESC/userinfo/empty/oversize) | partial | TC-019 policy logic verified. The delegate wiring in `SSHTerminalView` is view code with no test; the clipboard test asserts a constant, not that an OSC 52 sequence fed to SwiftTerm leaves the pasteboard untouched. Confirmation of the full URL before opening is in the view only |
+| FR-028 / TC-016 | `AppLifecycle.shouldTerminate` (NSAlert listing active SFTP transfers, live SSH and RDP sessions; honors `confirmQuit` default; then `SFTPTransferQueue.cancelAllAndWait`, SSH `terminateSync`, RDP `disconnect`); shared transfer queue; `SSHSessionViewModel` sync close | NativeSFTPTests (`testCancelAllAndWaitDrainsQueueAndNeverReportsSuccess`: queue drains, nothing reported completed, no `.mrw-part-` leftovers; fixture-only live upload cancel leaves no part file), NativeSSHTransportTests (close races) | partial | Queue cancellation and SSH close are tested. The quit alert, the `confirmQuit` setting and SSH/RDP teardown on quit are AppKit code with no automated test (manual check needed); the live-upload quit test is skipped without a fixture |
 | US-016 / NFR-011 / TC-020 | `apps/macos/bundle-app.sh` (ad-hoc), `scripts/release-macos.sh` (this task) | none | missing | No Developer ID signature, notarization or clean-Mac evidence exists. Tooling is ready but was not executed (no credentials, no Apple contact) |
-| TC-014 / TC-015 / TC-019 / TC-021 / TC-022 | P1 or cross-cut | RDP launcher, local tunnel, diagnostics and snippet tests exist | out of N4 | TC-019 missing (see FR-026) |
+| TC-014 / TC-015 / TC-019 / TC-021 / TC-022 | P1 or cross-cut | RDP launcher, local tunnel, diagnostics and snippet tests exist | out of N4 | TC-019 policy covered (see FR-026) |
 
 ## 2. Security acceptance checklist (docs/09-security.md section 10 and STRIDE)
 
@@ -37,8 +39,8 @@ Review date: 2026-11-02. Basis: source and test names in `apps/macos/` read dire
 | Gate 2 mismatch cannot reach auth | partial | Service-level fail-closed tests; SSH args force strict host checking (`testBuildSSHArgumentsEnforcesStrictIsolation`). No test tampering with UI state |
 | Gate 3 RDP no secret in argv/profile/log | partial | RdpLauncher/RdpCredentialResolver/RdpHelperSecurity tests exist (P1/P2 scope, not re-reviewed here); no log scan |
 | Gate 4 malformed remote filenames | verified | `testSanitizeRemotePath...`, `testDownloadRejectsPathTraversalFilenameBeforeConnecting`, listing whitespace test |
-| Gate 5 OSC 52 cannot touch clipboard | partial | Implemented as ignored in `SSHTerminalView`; no automated test (view code, SwiftTerm delegate) |
-| Gate 6 disconnect/quit clears handles; transfers have terminal status | partial | Close-race tests and honest transfer outcome tests; quit-with-active-transfer unhandled |
+| Gate 5 OSC 52 cannot touch clipboard | partial | `TerminalSecurityPolicy` denies clipboard write and the SwiftTerm delegate returns early (`SSHTerminalView.clipboardCopy`); policy tests pass, but no test drives an OSC 52 sequence through SwiftTerm (delegate wiring is view code) |
+| Gate 6 disconnect/quit clears handles; transfers have terminal status | partial | Close-race tests, honest transfer outcome tests and the `cancelAllAndWait` test (no completed status, no part files). Quit prompt and SSH/RDP teardown on quit (`AppLifecycle`) are not automated |
 | Gate 7 Gatekeeper on clean Mac | missing | No signed/notarized artifact |
 | SEC-T01 typed service boundary | partial | Input validation tests (host/port/username/endpoint); no tamper-style test |
 | SEC-T02 Keychain, opaque refs | verified | KeychainCredentialStoreTests, askpass argv/env tests |
@@ -47,8 +49,8 @@ Review date: 2026-11-02. Basis: source and test names in `apps/macos/` read dire
 | SEC-T05 transfer temp/rename | partial | Commit/collision tests; no interrupted large-transfer test; TOCTOU limitation not disclosed in UI |
 | SEC-T06 RDP no secret argv | partial | See gate 3 |
 | SEC-T07 local DB | partial | 0600 file permission test (`testDatabaseFilePermissionsAreRestricted`) plus canary scan; backup also 0600 in code |
-| SEC-T08 supply chain | missing | No SBOM, license inventory, or advisory scan; `Package.resolved` untracked; FreeRDP xcframework vendored |
-| SEC-T09 terminal escapes/links | partial | See gate 5 |
+| SEC-T08 supply chain | partial | `scripts/sbom-macos.sh` (offline) generates `docs/implementation/SBOM.md` from the tracked `apps/macos/Package.resolved` (SwiftTerm 1.5.0, swift-argument-parser 1.8.2) plus FreeRDP 3.10.2 and OpenSSL 3.4.1 pins; the release runbook has the step. Open: script has no test; FreeRDP/OpenSSL licenses marked "verify"; FreeRDP transitive codecs not enumerated; advisory scan is manual with no recorded result; no SPDX/CycloneDX output |
+| SEC-T09 terminal escapes/links | partial | See gate 5 and FR-026: URL allowlist verified, delegate wiring untested |
 | SEC-T10 tunnel loopback | verified | `testLocalTunnelValidationAndArgumentsAreLoopbackOnly`, echo/teardown test |
 | Section 8 privacy: no telemetry | verified by review | No network code outside SSH/RDP; not tested |
 | Section 9 hardened runtime/notarization | missing | Script and entitlements added, not executed |
@@ -56,13 +58,14 @@ Review date: 2026-11-02. Basis: source and test names in `apps/macos/` read dire
 ## 3. Top gaps (priority order)
 
 1. TC-020 / gate 7: no Developer ID signed, notarized, clean-Mac-verified build (needs credentials and a clean Mac).
-2. FR-013: RedactedLogger and audit trail not wired to operational events (only `inventory.import`); host-key rotation audit (docs/09 section 4) absent.
-3. FR-011: SFTP delete/rename have no automated tests.
-4. FR-028 / TC-016: no quit prompt or cancellation for running SFTP transfers.
-5. FR-003 / TC-002: search untested, no tag/protocol filter, no 1k/10k performance record.
+2. FR-028 / TC-016 / gate 6: quit confirmation and SSH/RDP teardown on quit exist but are AppKit code with no automated test; the live-upload quit test skips without an SSH fixture.
+3. FR-026 / TC-019 / gate 5: policy tested; SwiftTerm delegate wiring (OSC 52, link open) not exercised by a test.
+4. FR-013: SSH connect/close, SFTP transfer and RDP session events are logged but not audited or tested; host-key rotation audit (docs/09 section 4) not covered; no log-file secret scan (gate 3).
+5. FR-011: live rename/delete behavior verified only with an SSH fixture (skipped by default); confirm dialog not UI-tested.
 6. TC-009 / TC-007 / TC-013: no large-file, PTY resize/parallel shell, or VoiceOver evidence.
-7. FR-026 / TC-019 / gate 5: closed by `TerminalSecurityPolicy` + tests (SwiftTerm delegate wiring is not UI-tested).
-8. SEC-T08: SBOM, license inventory, advisory scan, tracked `Package.resolved`.
+7. SEC-T08: SBOM and license inventory exist; advisory scan result not recorded, FreeRDP transitive codecs and licenses unverified, no SPDX/CycloneDX.
+
+Closed since the baseline: FR-003 / TC-002 (`HostSearch` plus tests; no separate 1k run, filter menu not UI-tested).
 
 ## 4. Release tooling note
 
