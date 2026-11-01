@@ -158,6 +158,27 @@ public final class SFTPBrowserViewModel: ObservableObject {
     }
   }
 
+  /// Explicit, user-confirmed replacement of the recorded key after a mismatch (audited as ssh.hostkey.rotated).
+  public func rotateTrustAndConnect() {
+    guard let mismatch = mismatchBlocked else { return }
+    let challenge = SSHHostTrustChallenge(host: host.address, port: port, presentedKey: mismatch.presented)
+    isConnecting = true
+    Task.detached(priority: .userInitiated) { [trustService] in
+      do {
+        try trustService.rotateKnownHostKey(challenge, expectedHost: challenge.host, expectedPort: challenge.port)
+        await MainActor.run {
+          self.mismatchBlocked = nil
+          self.proceedWithSFTPConnection()
+        }
+      } catch {
+        await MainActor.run {
+          self.isConnecting = false
+          self.errorMessage = "Failed to rotate host key: \(error.localizedDescription)"
+        }
+      }
+    }
+  }
+
   public func cancelTrust() {
     trustChallenge = nil
     isConnecting = false

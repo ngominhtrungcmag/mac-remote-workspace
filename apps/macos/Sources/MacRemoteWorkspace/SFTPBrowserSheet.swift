@@ -8,6 +8,7 @@ public struct SFTPBrowserSheet: View {
   @Environment(\.dismiss) private var dismiss
 
   @State private var renameText: String = ""
+  @State private var confirmingRotation = false
   @State private var showingRenameDialog: Bool = false
   @State private var showingNewFolderDialog: Bool = false
   @State private var newFolderName: String = ""
@@ -231,10 +232,25 @@ public struct SFTPBrowserSheet: View {
         .font(.caption)
         .foregroundStyle(.secondary)
 
-      Button("Close") {
-        dismiss()
+      HStack {
+        Button("Close") {
+          dismiss()
+        }
+        .buttonStyle(.bordered)
+        Button("Replace Trusted Key…", role: .destructive) {
+          confirmingRotation = true
+        }
+        .buttonStyle(.bordered)
       }
-      .buttonStyle(.bordered)
+      .confirmationDialog(
+        "Replace the trusted key for this host?", isPresented: $confirmingRotation, titleVisibility: .visible
+      ) {
+        Button("Replace Key (verified with administrator)", role: .destructive) {
+          viewModel.rotateTrustAndConnect()
+        }
+      } message: {
+        Text("New fingerprint: \(mismatch.presented.fingerprintSHA256). Only continue if it matches what the server administrator gave you. This is recorded in the audit log.")
+      }
     }
     .padding(20)
     .background(Color.red.opacity(0.1))

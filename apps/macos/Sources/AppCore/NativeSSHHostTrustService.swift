@@ -1066,10 +1066,16 @@ public final class NativeSSHHostTrustService: Sendable {
       throw SSHHostTrustError.parsingFailed("Failed to encode updated known_hosts.")
     }
 
-    guard lseek(fd, 0, SEEK_SET) >= 0 else {
-      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to rewind \(filePath)")
-    }
+    try Self.overwrite(fd: fd, with: data, path: filePath)
+    RedactedLogger.shared.info("hostkey", "ssh.hostkey.removed success")
+    audit?("ssh.hostkey.removed", entry.hostPattern, .success, nil)
+  }
 
+  /// Rewrites the whole (already locked) known_hosts descriptor with `data`, truncating and syncing.
+  private static func overwrite(fd: Int32, with data: Data, path: String) throws {
+    guard lseek(fd, 0, SEEK_SET) >= 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to rewind \(path)")
+    }
     var offset = 0
     try data.withUnsafeBytes { ptr in
       guard let baseAddress = ptr.baseAddress else { return }
@@ -1080,18 +1086,91 @@ public final class NativeSSHHostTrustService: Sendable {
         } else if written < 0 && errno == EINTR {
           continue
         } else {
-          throw SSHHostTrustError.knownHostsFileUnwritable("Failed to write to \(filePath)")
+          throw SSHHostTrustError.knownHostsFileUnwritable("Failed to write to \(path)")
         }
       }
     }
-
     guard ftruncate(fd, off_t(data.count)) == 0 else {
-      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to truncate \(filePath)")
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to truncate \(path)")
     }
     guard fsync(fd) == 0 else {
-      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to sync \(filePath)")
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to sync \(path)")
     }
-    RedactedLogger.shared.info("hostkey", "ssh.hostkey.removed success")
-    audit?("ssh.hostkey.removed", entry.hostPattern, .success, nil)
+  }
+
+  /// Explicit user-confirmed rotation (docs/09-security §4): atomically (under the known_hosts POSIX lock)
+  /// replaces every recorded key for host:port with the presented one and emits `ssh.hostkey.rotated`
+  /// carrying host:port plus old/new SHA-256 fingerprints (public values). Fails if nothing is trusted yet
+  /// (use `approveChallenge`) or if the presented key is already the recorded one. Never called implicitly:
+  /// a mismatch during evaluate/approve still fails closed.
+  public func rotateKnownHostKey(
+    _ challenge: SSHHostTrustChallenge,
+    expectedHost: String,
+    expectedPort: Int,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws {
+    guard challenge.host == expectedHost, challenge.port == expectedPort else {
+      throw SSHHostTrustError.challengeMismatch(
+        details: "Challenge endpoint \(challenge.host):\(challenge.port) does not match requested \(expectedHost):\(expectedPort)"
+      )
+    }
+    try Self.validateEndpoint(host: expectedHost, port: expectedPort)
+    guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
+
+    let filePath = knownHostsFileURL.path
+    guard let fd = try openSecureKnownHostsFile(createIfMissing: false, writable: true) else {
+      throw SSHHostTrustError.hostKeyNotFound(host: expectedHost, port: expectedPort)
+    }
+    defer {
+      flock(fd, LOCK_UN)
+      close(fd)
+    }
+    guard flock(fd, LOCK_EX) == 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to acquire lock on \(filePath)")
+    }
+
+    let old = try queryRecordedKeys(host: expectedHost, port: expectedPort, isCancelled: isCancelled)
+    guard !old.isEmpty else {
+      throw SSHHostTrustError.hostKeyNotFound(host: expectedHost, port: expectedPort)
+    }
+    let new = challenge.presentedKey
+    if old.contains(where: { $0.keyType == new.keyType && $0.keyBase64 == new.keyBase64 }) {
+      throw SSHHostTrustError.challengeMismatch(details: "Presented key is already trusted for \(expectedHost):\(expectedPort)")
+    }
+
+    guard let originalData = try? Data(contentsOf: knownHostsFileURL),
+          let contents = String(data: originalData, encoding: .utf8) else {
+      throw SSHHostTrustError.knownHostsUnparseable("Cannot read \(filePath)")
+    }
+    let oldLines = Set(old.map(\.rawLine))
+    var kept: [String] = []
+    var removedCount = 0
+    for line in contents.components(separatedBy: .newlines) {
+      if oldLines.contains(line.trimmingCharacters(in: .whitespaces)) {
+        removedCount += 1
+      } else {
+        kept.append(line)
+      }
+    }
+    guard removedCount >= old.count else {
+      throw SSHHostTrustError.knownHostsUnparseable("Could not locate existing entries for \(expectedHost):\(expectedPort)")
+    }
+    while let last = kept.last, last.isEmpty { kept.removeLast() }
+    kept.append("\(Self.formatHostPattern(host: expectedHost, port: expectedPort)) \(new.keyType) \(new.keyBase64)")
+    guard let data = (kept.joined(separator: "\n") + "\n").data(using: .utf8) else {
+      throw SSHHostTrustError.parsingFailed("Failed to encode updated known_hosts.")
+    }
+    guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
+
+    do {
+      try Self.overwrite(fd: fd, with: data, path: filePath)
+    } catch {
+      try? Self.overwrite(fd: fd, with: originalData, path: filePath)
+      throw error
+    }
+    let oldFP = old.map(\.fingerprintSHA256).joined(separator: ",")
+    let entity = "\(expectedHost):\(expectedPort) old=\(oldFP) new=\(new.fingerprintSHA256)"
+    RedactedLogger.shared.info("hostkey", "ssh.hostkey.rotated \(entity)")
+    audit?("ssh.hostkey.rotated", entity, .success, nil)
   }
 }

@@ -95,6 +95,19 @@ public final class HostMetricsViewModel: ObservableObject {
     }
   }
 
+  /// Explicit, user-confirmed replacement of the recorded key after a mismatch (audited as ssh.hostkey.rotated).
+  public func rotateTrustAndRefresh() {
+    guard let mismatch = mismatchBlocked else { return }
+    let challenge = SSHHostTrustChallenge(host: host.address, port: port, presentedKey: mismatch.presented)
+    do {
+      try trustService.rotateKnownHostKey(challenge, expectedHost: challenge.host, expectedPort: challenge.port)
+      mismatchBlocked = nil
+      refresh()
+    } catch {
+      errorMessage = "Failed to rotate host key: \(error.localizedDescription)"
+    }
+  }
+
   public func cancelTrust() { trustChallenge = nil }
 
   public func stop() {

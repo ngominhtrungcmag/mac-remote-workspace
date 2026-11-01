@@ -12,6 +12,7 @@ struct SSHSessionSheet: View {
   @State private var username: String = NSUserName()
   @State private var portString: String = "22"
   @State private var proxyJumpExpanded = false
+  @State private var confirmingRotation = false
   @State private var proxyJumpEnabled = false
   @State private var jumpHost = ""
   @State private var jumpUsername: String = NSUserName()
@@ -892,7 +893,7 @@ struct SSHSessionSheet: View {
           }
         }
 
-        Text("Resolution: If this key rotation is authorized, update the matching endpoint entry in known_hosts using ssh-keygen, then retry.")
+        Text("Resolution: If this key rotation is authorized, verify the new fingerprint with the server administrator, then replace the trusted key. The rotation is recorded in the audit log.")
           .font(.caption)
           .foregroundStyle(.secondary)
 
@@ -902,6 +903,18 @@ struct SSHSessionSheet: View {
           }
           .buttonStyle(.borderedProminent)
           .accessibilityLabel("Acknowledge host key mismatch and close")
+
+          Button("Replace Trusted Key…", role: .destructive) { confirmingRotation = true }
+            .accessibilityLabel("Replace trusted host key")
+            .confirmationDialog(
+              "Replace the trusted key for this host?", isPresented: $confirmingRotation, titleVisibility: .visible
+            ) {
+              Button("Replace Key (verified with administrator)", role: .destructive) {
+                viewModel.rotateMismatchedHostKey()
+              }
+            } message: {
+              Text("New fingerprint: \(presentedKey.fingerprintSHA256). Only continue if it matches what the server administrator gave you.")
+            }
 
           Spacer()
         }
