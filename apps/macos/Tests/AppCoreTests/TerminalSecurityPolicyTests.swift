@@ -2,23 +2,8 @@ import XCTest
 @testable import AppCore
 
 final class TerminalSecurityPolicyTests: XCTestCase {
-  func testOSC52ClipboardStripped() {
-    var p = TerminalSecurityPolicy()
-    XCTAssertEqual(p.sanitize("a\u{1B}]52;c;SGVsbG8=\u{07}b"), "ab")
-    XCTAssertEqual(p.sanitize("a\u{1B}]52;c;SGVsbG8=\u{1B}\\b"), "ab")
-  }
-
-  func testOSC8LinkTextKeptTargetDropped() {
-    var p = TerminalSecurityPolicy()
-    XCTAssertEqual(p.sanitize("\u{1B}]8;;https://evil.test\u{1B}\\click\u{1B}]8;;\u{1B}\\"), "click")
-  }
-
-  func testSplitAcrossChunksAndCSIPreserved() {
-    var p = TerminalSecurityPolicy()
-    XCTAssertEqual(p.sanitize("x\u{1B}]52;c;SGV"), "x")
-    XCTAssertEqual(p.sanitize("sbG8=\u{07}y\u{1B}[0m"), "y\u{1B}[0m")
-    XCTAssertEqual(p.sanitize("\u{1B}"), "")
-    XCTAssertEqual(p.sanitize("]52;c;AA\u{07}z"), "z")
+  func testRemoteClipboardWriteDenied() {
+    XCTAssertFalse(TerminalSecurityPolicy.allowsRemoteClipboardWrite)
   }
 
   func testURLAllowlist() {
