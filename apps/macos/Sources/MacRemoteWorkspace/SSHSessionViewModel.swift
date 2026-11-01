@@ -47,7 +47,7 @@ public final class SSHSessionViewModel: ObservableObject {
   var hasLiveSession: Bool { session != nil || status == .connecting }
 
   private let sessionCoordinator = NativeSSHSessionCoordinator()
-  private var reconnectBackoff = SSHReconnectBackoff()
+  private var reconnectBackoff = SSHReconnectBackoff(jitter: 0.5)
   private let passwordAuthService: SSHPasswordAuthenticationServiceProtocol
   private final class EphemeralHolder: @unchecked Sendable {
     private let lock = NSLock()
@@ -589,7 +589,8 @@ public final class SSHSessionViewModel: ObservableObject {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, coordinator.isValid(sessionID) else { return }
           self.cleanupEphemeralCredential()
-          self.reconnectBackoff.recordFailure()
+          // Auth/host-key/validation failures are manual-retry only: don't arm the auto-retry throttle.
+          if SSHReconnectPolicy.allowsAutoRetry(error) { self.reconnectBackoff.recordFailure() }
           self.status = .failed(error.localizedDescription)
         }
       }
