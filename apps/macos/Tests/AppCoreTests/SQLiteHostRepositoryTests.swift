@@ -253,7 +253,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     XCTAssertThrowsError(try repository.deleteHost(id: host.id)) { error in
       XCTAssertEqual(error as? SQLiteRepositoryError, .hostInUse)
     }
-    XCTAssertEqual(try repository.listHosts(), [host])
+    XCTAssertEqual(try repository.listHosts().map(\.id), [host.id])
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM recent_sessions WHERE id = 'active-session'", at: databaseURL), 1)
   }
 
@@ -280,7 +280,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     XCTAssertThrowsError(try repository.deleteHost(id: host.id)) { error in
       XCTAssertEqual(error as? SQLiteRepositoryError, .hostInUse)
     }
-    XCTAssertEqual(try repository.listHosts(), [host])
+    XCTAssertEqual(try repository.listHosts().map(\.id), [host.id])
     XCTAssertEqual(
       try scalar("SELECT COUNT(*) FROM transfer_jobs WHERE id = 'active-transfer'", at: databaseURL), 1)
   }

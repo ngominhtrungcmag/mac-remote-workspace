@@ -89,6 +89,9 @@ public struct HostRecord: Equatable, Identifiable, Sendable {
   public let address: String
   public let environment: HostEnvironment
   public let version: Int64
+  /// Tag names and connection protocols ("ssh"/"rdp"); populated by listHosts for search/filter (FR-003).
+  public let tags: [String]
+  public let protocols: [String]
 
   public init(
     id: String,
@@ -97,8 +100,12 @@ public struct HostRecord: Equatable, Identifiable, Sendable {
     displayName: String,
     address: String,
     environment: HostEnvironment,
-    version: Int64
+    version: Int64,
+    tags: [String] = [],
+    protocols: [String] = []
   ) {
+    self.tags = tags
+    self.protocols = protocols
     self.id = id
     self.workspaceID = workspaceID
     self.groupID = groupID
@@ -627,8 +634,10 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
 
   public func listHosts() throws -> [HostRecord] {
     let statement = try prepare(
-      "SELECT id, workspace_id, group_id, display_name, address, environment, version FROM hosts "
-        + "ORDER BY display_name COLLATE NOCASE ASC, created_at ASC")
+      "SELECT id, workspace_id, group_id, display_name, address, environment, version, "
+        + "(SELECT group_concat(t.name, char(31)) FROM host_tags ht JOIN tags t ON t.id = ht.tag_id WHERE ht.host_id = hosts.id), "
+        + "(SELECT group_concat(DISTINCT p.protocol) FROM connection_profiles p WHERE p.host_id = hosts.id) "
+        + "FROM hosts ORDER BY display_name COLLATE NOCASE ASC, created_at ASC")
     defer { sqlite3_finalize(statement) }
 
     var hosts: [HostRecord] = []
@@ -636,7 +645,14 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
       let status = sqlite3_step(statement)
       if status == SQLITE_DONE { return hosts }
       guard status == SQLITE_ROW else { throw lastError() }
-      hosts.append(try host(from: statement))
+      let base = try host(from: statement)
+      hosts.append(
+        HostRecord(
+          id: base.id, workspaceID: base.workspaceID, groupID: base.groupID,
+          displayName: base.displayName, address: base.address, environment: base.environment,
+          version: base.version,
+          tags: (optionalColumnText(statement, 7) ?? "").split(separator: "\u{1F}").map(String.init),
+          protocols: (optionalColumnText(statement, 8) ?? "").split(separator: ",").map(String.init)))
     }
   }
 
