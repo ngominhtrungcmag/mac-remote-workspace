@@ -1,3 +1,4 @@
+import AppCore
 import AppKit
 import SwiftTerm
 import SwiftUI
@@ -58,7 +59,18 @@ struct SSHTerminalView: NSViewRepresentable {
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func scrolled(source: TerminalView, position: Double) {}
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
-    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
-    func clipboardCopy(source: TerminalView, content: Data) {}
+    /// Reached only on user Cmd-click: open validated http/https after showing the full URL.
+    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+      guard let url = TerminalSecurityPolicy.validatedLinkURL(link) else { return }
+      let alert = NSAlert()
+      alert.messageText = "Open link from remote terminal?"
+      alert.informativeText = url.absoluteString
+      alert.addButton(withTitle: "Cancel")
+      alert.addButton(withTitle: "Open")
+      if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(url) }
+    }
+    func clipboardCopy(source: TerminalView, content: Data) {
+      guard TerminalSecurityPolicy.allowsRemoteClipboardWrite else { return }  // OSC 52 denied
+    }
   }
 }

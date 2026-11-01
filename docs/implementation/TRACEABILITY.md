@@ -24,7 +24,7 @@ Review date: 2026-11-02. Basis: source and test names in `apps/macos/` read dire
 | TC-017 | SQLRepo migrations (backup before upgrade, future-version reject, ROLLBACK) | SQLiteHostRepositoryTests (v1/v2/v3 upgrade, backup, future schema); import rollback test | partial | No injected mid-migration failure test |
 | FR-015 / US-015 / TC-013 | `AppDestination` shortcuts, 68 `accessibilityLabel` uses, `EnvironmentBadge` | AccessibilityTests, AppDestinationTests | partial | Metadata (shortcuts, titles) tested; no keyboard-only or VoiceOver run (manual evidence missing) |
 | FR-025 / TC-023 | SQLRepo (usage count, delete blocked while shared), `CredentialVaultView` | CredentialRefMetadataTests | verified | Orphan secret cleanup UX not tested |
-| FR-026 | `SSHTerminalView` (OSC 8 links and OSC 52 ignored) | none | partial | Denied by no-op handlers; no allowlisted-URL opener exists; TC-019 missing |
+| FR-026 | `SSHTerminalView` (OSC 8 links and OSC 52 ignored) | none | implemented-local | `TerminalSecurityPolicy` (AppCore): OSC 52 clipboard denied; Cmd-click opens only validated http/https after confirmation of full URL; `TerminalSecurityPolicyTests` (TC-019) |
 | FR-028 / TC-016 | `SSHSessionSheet` (willTerminate close), `SSHSessionViewModel` sync close | NativeSSHTransportTests (close races) | partial | SSH child cleanup covered; no quit prompt or cancel for running SFTP transfers found |
 | US-016 / NFR-011 / TC-020 | `apps/macos/bundle-app.sh` (ad-hoc), `scripts/release-macos.sh` (this task) | none | missing | No Developer ID signature, notarization or clean-Mac evidence exists. Tooling is ready but was not executed (no credentials, no Apple contact) |
 | TC-014 / TC-015 / TC-019 / TC-021 / TC-022 | P1 or cross-cut | RDP launcher, local tunnel, diagnostics and snippet tests exist | out of N4 | TC-019 missing (see FR-026) |
@@ -61,7 +61,7 @@ Review date: 2026-11-02. Basis: source and test names in `apps/macos/` read dire
 4. FR-028 / TC-016: no quit prompt or cancellation for running SFTP transfers.
 5. FR-003 / TC-002: search untested, no tag/protocol filter, no 1k/10k performance record.
 6. TC-009 / TC-007 / TC-013: no large-file, PTY resize/parallel shell, or VoiceOver evidence.
-7. FR-026 / TC-019 / gate 5: OSC 52 and link policy untested; no safe-URL opener.
+7. FR-026 / TC-019 / gate 5: closed by `TerminalSecurityPolicy` + tests (SwiftTerm delegate wiring is not UI-tested).
 8. SEC-T08: SBOM, license inventory, advisory scan, tracked `Package.resolved`.
 
 ## 4. Release tooling note
