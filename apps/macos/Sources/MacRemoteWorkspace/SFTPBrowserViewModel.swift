@@ -56,7 +56,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
 
   public init(
     host: HostRecord,
-    trustService: NativeSSHHostTrustService = NativeSSHHostTrustService(knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL),
+    trustService: NativeSSHHostTrustService = NativeSSHHostTrustService(knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL, audit: NativeSSHHostTrustService.appAuditSink),
     credentialRepository: SQLiteHostRepository? = nil
   ) {
     self.host = host

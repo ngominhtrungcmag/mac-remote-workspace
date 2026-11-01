@@ -196,10 +196,12 @@ public struct RdpLauncher: RdpClientLaunching, Sendable {
     let uri = try Self.makeRdpURI(endpoint: endpoint)
 
     guard isClientAvailable() else {
+      RedactedLogger.shared.error("rdp", "session start failed: client not found")
       throw RdpLauncherError.clientNotFound
     }
 
-    try await Task.detached(priority: .userInitiated) {
+    RedactedLogger.shared.info("rdp", "session start \(endpoint)")
+    do { try await Task.detached(priority: .userInitiated) {
       // Execute /usr/bin/open directly without any shell
       let process = Process()
       process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -223,5 +225,9 @@ public struct RdpLauncher: RdpClientLaunching, Sendable {
         throw RdpLauncherError.launchFailed(error.localizedDescription)
       }
     }.value
+    } catch {
+      RedactedLogger.shared.error("rdp", "session start failed \(endpoint)")
+      throw error
+    }
   }
 }

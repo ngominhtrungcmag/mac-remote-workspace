@@ -17,7 +17,8 @@ public final class KnownHostsViewModel: ObservableObject {
 
   public init(
     trustService: NativeSSHHostTrustService = NativeSSHHostTrustService(
-      knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL
+      knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL,
+      audit: NativeSSHHostTrustService.appAuditSink
     )
   ) {
     self.trustService = trustService

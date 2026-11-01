@@ -261,8 +261,10 @@ public final class SFTPTransferQueue: ObservableObject {
       if case .completed = status {
         items[idx].finishedAt = Date()
         items[idx].transferredBytes = items[idx].totalBytes
+        RedactedLogger.shared.info("sftp", "transfer \(id) completed")
       } else if case .failed = status {
         items[idx].finishedAt = Date()
+        RedactedLogger.shared.error("sftp", "transfer \(id) failed")
       } else if case .cancelled = status {
         items[idx].finishedAt = Date()
       }

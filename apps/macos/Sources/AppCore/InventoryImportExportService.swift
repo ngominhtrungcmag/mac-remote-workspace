@@ -184,6 +184,7 @@ public enum InventoryImportExportService {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let data = try encoder.encode(doc)
+    RedactedLogger.shared.info("export", "inventory export JSON")
 
     // Security check: ensure no canary or secret leaked
     if let jsonString = String(data: data, encoding: .utf8) {

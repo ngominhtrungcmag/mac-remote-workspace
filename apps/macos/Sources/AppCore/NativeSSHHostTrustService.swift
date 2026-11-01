@@ -148,9 +148,24 @@ public enum SSHHostTrustError: Error, Equatable, LocalizedError {
 /// trusted jump host and never authenticate to the endpoint whose key is being inspected.
 public final class NativeSSHHostTrustService: Sendable {
   public let knownHostsFileURL: URL
+  /// Optional audit sink: (action, "host:port", outcome, errorCode). Metadata only.
+  public typealias AuditSink = @Sendable (String, String, AuditOutcome, String?) -> Void
+  private let audit: AuditSink?
 
-  public init(knownHostsFileURL: URL) {
+  public init(knownHostsFileURL: URL, audit: AuditSink? = nil) {
     self.knownHostsFileURL = knownHostsFileURL
+    self.audit = audit
+  }
+
+  private func record(_ action: String, _ host: String, _ port: Int, _ outcome: AuditOutcome = .success, _ code: String? = nil) {
+    RedactedLogger.shared.info("hostkey", "\(action) \(host):\(port) \(outcome.rawValue)")
+    audit?(action, "\(host):\(port)", outcome, code)
+  }
+
+  /// Production sink writing to the application audit table.
+  public static let appAuditSink: AuditSink = { action, entity, outcome, code in
+    guard let repo = try? SQLiteHostRepository.openApplicationRepository() else { return }
+    try? repo.recordAuditEvent(action: action, entityType: "ssh_host_key", entityID: entity, outcome: outcome, errorCode: code)
   }
 
   /// Default known_hosts URL in user's ~/.ssh directory.
@@ -453,6 +468,7 @@ public final class NativeSSHHostTrustService: Sendable {
     }
 
     // Keys exist for this endpoint, but none matched the presented key
+    record("ssh.hostkey.rejected", host, port, .failure, "mismatch")
     return .mismatch(recordedKeys: recordedKeys, presentedKey: presentedKey)
   }
 
@@ -840,6 +856,7 @@ public final class NativeSSHHostTrustService: Sendable {
     for recorded in currentRecorded {
       // If any existing key doesn't match the approved challenge key, fail closed
       if recorded.keyType != challenge.presentedKey.keyType || recorded.keyBase64 != challenge.presentedKey.keyBase64 {
+        record("ssh.hostkey.rejected", expectedHost, expectedPort, .failure, "mismatch")
         throw SSHHostTrustError.mismatchBlocked(
           details: "Refusing to overwrite existing recorded key (\(recorded.keyType)) for \(expectedHost):\(expectedPort)"
         )
@@ -918,6 +935,7 @@ public final class NativeSSHHostTrustService: Sendable {
       guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
       try persist()
     }
+    record("ssh.hostkey.trusted", expectedHost, expectedPort)
   }
 
   // MARK: - Known Hosts Management
@@ -1073,5 +1091,7 @@ public final class NativeSSHHostTrustService: Sendable {
     guard fsync(fd) == 0 else {
       throw SSHHostTrustError.knownHostsFileUnwritable("Failed to sync \(filePath)")
     }
+    RedactedLogger.shared.info("hostkey", "ssh.hostkey.removed success")
+    audit?("ssh.hostkey.removed", entry.hostPattern, .success, nil)
   }
 }
