@@ -195,6 +195,25 @@ public final class NativeSFTPClient: Sendable {
     return "\"\(escaped)\""
   }
 
+  // MARK: - Command Building & Error Mapping (FR-011)
+
+  static func deleteFileCommand(_ cleanPath: String) -> String { "rm \(quoteForBatch(cleanPath))" }
+  static func deleteDirectoryCommand(_ cleanPath: String) -> String { "rmdir \(quoteForBatch(cleanPath))" }
+  static func renameCommand(from old: String, to new: String) -> String {
+    "rename \(quoteForBatch(old)) \(quoteForBatch(new))"
+  }
+
+  /// Maps sftp stderr to a typed error. `fallback` is used when stderr is empty/unrecognized.
+  static func mapRemoteError(stderr: String, path: String, fallback: String) -> SFTPError {
+    let err = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+    if err.localizedCaseInsensitiveContains("Permission denied") {
+      return .permissionDenied(path)
+    } else if err.localizedCaseInsensitiveContains("No such file") {
+      return .fileNotFound(path)
+    }
+    return .remoteError(err.isEmpty ? fallback : err)
+  }
+
   // MARK: - Execution Engine
 
   private func executeBatchCommands(
@@ -469,18 +488,9 @@ public final class NativeSFTPClient: Sendable {
     isCancelled: @escaping @Sendable () -> Bool = { false }
   ) throws {
     let cleanPath = try Self.sanitizeRemotePath(remotePath)
-    let quoted = Self.quoteForBatch(cleanPath)
-
-    let res = try executeBatchCommands(["rm \(quoted)"], isCancelled: isCancelled)
+    let res = try executeBatchCommands([Self.deleteFileCommand(cleanPath)], isCancelled: isCancelled)
     if res.exitCode != 0 {
-      let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-      if err.localizedCaseInsensitiveContains("Permission denied") {
-        throw SFTPError.permissionDenied(cleanPath)
-      } else if err.localizedCaseInsensitiveContains("No such file") {
-        throw SFTPError.fileNotFound(cleanPath)
-      } else {
-        throw SFTPError.remoteError(err.isEmpty ? "Failed to delete file." : err)
-      }
+      throw Self.mapRemoteError(stderr: res.stderr, path: cleanPath, fallback: "Failed to delete file.")
     }
   }
 
@@ -489,19 +499,13 @@ public final class NativeSFTPClient: Sendable {
     isCancelled: @escaping @Sendable () -> Bool = { false }
   ) throws {
     let cleanPath = try Self.sanitizeRemotePath(remotePath)
-    let quoted = Self.quoteForBatch(cleanPath)
-
-    let res = try executeBatchCommands(["rmdir \(quoted)"], isCancelled: isCancelled)
+    let res = try executeBatchCommands([Self.deleteDirectoryCommand(cleanPath)], isCancelled: isCancelled)
     if res.exitCode != 0 {
-      let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-      if err.localizedCaseInsensitiveContains("Permission denied") {
-        throw SFTPError.permissionDenied(cleanPath)
-      } else {
-        throw SFTPError.remoteError(err.isEmpty ? "Failed to delete directory." : err)
-      }
+      throw Self.mapRemoteError(stderr: res.stderr, path: cleanPath, fallback: "Failed to delete directory.")
     }
   }
 
+  /// Renames a remote path. Never replaces an existing destination: throws `SFTPError.collision`.
   public func rename(
     from oldPath: String,
     to newPath: String,
@@ -509,14 +513,35 @@ public final class NativeSFTPClient: Sendable {
   ) throws {
     let cleanOld = try Self.sanitizeRemotePath(oldPath)
     let cleanNew = try Self.sanitizeRemotePath(newPath)
-    let quotedOld = Self.quoteForBatch(cleanOld)
-    let quotedNew = Self.quoteForBatch(cleanNew)
 
-    let res = try executeBatchCommands(["rename \(quotedOld) \(quotedNew)"], isCancelled: isCancelled)
-    if res.exitCode != 0 {
-      let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-      throw SFTPError.remoteError(err.isEmpty ? "Failed to rename path." : err)
+    let parentDir = (cleanNew as NSString).deletingLastPathComponent
+    let newName = (cleanNew as NSString).lastPathComponent
+    let existing = try listDirectory(at: parentDir.isEmpty ? "/" : parentDir, isCancelled: isCancelled)
+    if existing.contains(where: { $0.name == newName }) {
+      throw SFTPError.collision(cleanNew)
     }
+
+    let res = try executeBatchCommands([Self.renameCommand(from: cleanOld, to: cleanNew)], isCancelled: isCancelled)
+    if res.exitCode != 0 {
+      throw Self.mapRemoteError(stderr: res.stderr, path: cleanOld, fallback: "Failed to rename path.")
+    }
+  }
+
+  /// Resolves a user-typed new name into a sibling path. Rejects empty names, separators, "." and "..".
+  public static func renameTarget(for oldPath: String, newName: String) throws -> String {
+    let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
+      throw SFTPError.invalidPath(newName)
+    }
+    let cleanOld = try sanitizeRemotePath(oldPath)
+    let parent = (cleanOld as NSString).deletingLastPathComponent
+    let target = parent == "/" || parent.isEmpty ? "/\(name)" : "\(parent)/\(name)"
+    return try sanitizeRemotePath(target)
+  }
+
+  /// Confirmation text that always names the exact remote target (FR-011).
+  public static func deleteConfirmationMessage(for entry: SFTPFileEntry) -> String {
+    "Are you sure you want to delete this \(entry.isDirectory ? "directory" : "file")?\n\nTarget path: '\(entry.path)'\nThis operation cannot be undone."
   }
 
   // MARK: - Safe Upload & Download (FR-010 / TC-010)

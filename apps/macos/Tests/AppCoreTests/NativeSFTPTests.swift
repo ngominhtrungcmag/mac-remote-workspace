@@ -414,4 +414,147 @@ final class NativeSFTPTests: XCTestCase {
     let entriesAfterClean = try client.listDirectory(at: root)
     XCTAssertFalse(entriesAfterClean.contains { $0.name == testDirName })
   }
+
+  // MARK: - Delete / Rename (FR-011 / US-013)
+
+  func testDeleteAndRenameCommandBuildingQuotesPaths() {
+    XCTAssertEqual(NativeSFTPClient.deleteFileCommand("/a b/\"x\".txt"), "rm \"/a b/\\\"x\\\".txt\"")
+    XCTAssertEqual(NativeSFTPClient.deleteDirectoryCommand("/tmp/d"), "rmdir \"/tmp/d\"")
+    XCTAssertEqual(NativeSFTPClient.renameCommand(from: "/a", to: "/b c"), "rename \"/a\" \"/b c\"")
+  }
+
+  func testRemoteErrorMapping() {
+    XCTAssertEqual(NativeSFTPClient.mapRemoteError(stderr: "Couldn't remove: Permission denied", path: "/p", fallback: "f"), .permissionDenied("/p"))
+    XCTAssertEqual(NativeSFTPClient.mapRemoteError(stderr: "Couldn't stat: No such file or directory", path: "/p", fallback: "f"), .fileNotFound("/p"))
+    XCTAssertEqual(NativeSFTPClient.mapRemoteError(stderr: "  \n", path: "/p", fallback: "fallback"), .remoteError("fallback"))
+    XCTAssertEqual(NativeSFTPClient.mapRemoteError(stderr: "Failure", path: "/p", fallback: "f"), .remoteError("Failure"))
+  }
+
+  func testRenameTargetValidation() throws {
+    XCTAssertEqual(try NativeSFTPClient.renameTarget(for: "/home/u/old.txt", newName: " new.txt "), "/home/u/new.txt")
+    XCTAssertEqual(try NativeSFTPClient.renameTarget(for: "/old", newName: "new"), "/new")
+    for bad in ["", "  ", ".", "..", "a/b", "x\ny"] {
+      XCTAssertThrowsError(try NativeSFTPClient.renameTarget(for: "/home/u/old", newName: bad), bad) { err in
+        guard case SFTPError.invalidPath = err else { return XCTFail("Expected invalidPath, got \(err)") }
+      }
+    }
+  }
+
+  func testDeleteConfirmationMessageNamesExactTarget() {
+    let dir = SFTPFileEntry(name: "d", path: "/srv/prod/d", isDirectory: true, isSymlink: false, size: 0, permissions: "drwxr-xr-x", modificationDateString: "", symlinkTarget: nil)
+    let msg = NativeSFTPClient.deleteConfirmationMessage(for: dir)
+    XCTAssertTrue(msg.contains("'/srv/prod/d'"))
+    XCTAssertTrue(msg.contains("directory"))
+  }
+
+  func testDeleteRenameRejectInvalidPathsBeforeSpawning() throws {
+    let client = try makeDummyClient()
+    XCTAssertThrowsError(try client.deleteFile(at: "")) { XCTAssertEqual($0 as? SFTPError, .invalidPath("")) }
+    XCTAssertThrowsError(try client.deleteDirectory(at: "/a\nb")) { guard case SFTPError.invalidPath = $0 else { return XCTFail() } }
+    XCTAssertThrowsError(try client.rename(from: "/a", to: "")) { XCTAssertEqual($0 as? SFTPError, .invalidPath("")) }
+    XCTAssertThrowsError(try client.deleteFile(at: "/x", isCancelled: { true })) { XCTAssertEqual($0 as? SFTPError, .cancelled) }
+  }
+
+  private func makeDummyClient() throws -> NativeSFTPClient {
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    try "".write(to: knownHosts, atomically: true, encoding: .utf8)
+    let sock = tempDir.appendingPathComponent("agent.sock")
+    FileManager.default.createFile(atPath: sock.path, contents: Data())
+    return try NativeSFTPClient(configuration: NativeSSHConfiguration(
+      host: "127.0.0.1", port: 22, username: "user", knownHostsFileURL: knownHosts,
+      authentication: .agent(socketURL: sock)))
+  }
+
+  private func makeFixtureClient() throws -> (NativeSFTPClient, String) {
+    let env = ProcessInfo.processInfo.environment
+    guard let host = env["MRW_NATIVE_SSH_HOST"],
+          let port = env["MRW_NATIVE_SSH_PORT"].flatMap(Int.init),
+          let user = env["MRW_NATIVE_SSH_USER"],
+          let root = env["MRW_NATIVE_FIXTURE_ROOT"],
+          let sock = env["MRW_NATIVE_AGENT_SOCK"] else {
+      throw XCTSkip("MRW_NATIVE_SSH fixture environment not configured.")
+    }
+    let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+    return (try NativeSFTPClient(configuration: NativeSSHConfiguration(
+      host: host, port: port, username: user,
+      knownHostsFileURL: rootURL.appendingPathComponent("known_hosts"),
+      authentication: .agent(socketURL: URL(fileURLWithPath: sock)))), root)
+  }
+
+  func testRenameDeleteLiveWithCollisionAndErrorMappingIfFixtureAvailable() throws {
+    let (client, root) = try makeFixtureClient()
+    let dir = "\(root)/fr011-\(UUID().uuidString.prefix(8))"
+    try client.createDirectory(at: dir)
+
+    for name in ["a.txt", "b.txt"] {
+      let local = tempDir.appendingPathComponent(name)
+      try name.write(to: local, atomically: true, encoding: .utf8)
+      try client.uploadFile(from: local, to: "\(dir)/\(name)", overwrite: false)
+    }
+
+    // Collision: rename onto existing file is refused and both survive.
+    XCTAssertThrowsError(try client.rename(from: "\(dir)/a.txt", to: "\(dir)/b.txt")) { err in
+      XCTAssertEqual(err as? SFTPError, .collision("\(dir)/b.txt"))
+    }
+    XCTAssertEqual(try client.listDirectory(at: dir).map(\.name).sorted(), ["a.txt", "b.txt"])
+
+    // Successful rename.
+    try client.rename(from: "\(dir)/a.txt", to: "\(dir)/c.txt")
+    XCTAssertEqual(try client.listDirectory(at: dir).map(\.name).sorted(), ["b.txt", "c.txt"])
+
+    // Rename of a missing source maps to fileNotFound.
+    XCTAssertThrowsError(try client.rename(from: "\(dir)/missing.txt", to: "\(dir)/z.txt")) { err in
+      XCTAssertEqual(err as? SFTPError, .fileNotFound("\(dir)/missing.txt"))
+    }
+
+    // Delete: missing file maps to fileNotFound; non-empty dir refuses rmdir; then clean delete.
+    XCTAssertThrowsError(try client.deleteFile(at: "\(dir)/missing.txt")) { err in
+      XCTAssertEqual(err as? SFTPError, .fileNotFound("\(dir)/missing.txt"))
+    }
+    XCTAssertThrowsError(try client.deleteDirectory(at: dir))
+    XCTAssertEqual(try client.listDirectory(at: dir).count, 2)
+
+    try client.deleteFile(at: "\(dir)/b.txt")
+    try client.deleteFile(at: "\(dir)/c.txt")
+    try client.deleteDirectory(at: dir)
+    XCTAssertFalse(try client.listDirectory(at: root).contains { $0.name == (dir as NSString).lastPathComponent })
+  }
+
+  // MARK: - App quit with running transfers (FR-028 / TC-016)
+
+  @MainActor
+  func testCancelAllAndWaitDrainsQueueAndNeverReportsSuccess() async throws {
+    let client = try makeDummyClient()
+    let queue = SFTPTransferQueue()
+    for i in 0..<4 {  // more than maxConcurrency so some stay queued
+      _ = queue.enqueueDownload(client: client, remotePath: "/r\(i)", localDirectoryURL: tempDir, filename: "f\(i)", overwrite: false)
+    }
+    await queue.cancelAllAndWait(timeoutSeconds: 20)
+    XCTAssertFalse(queue.hasActiveTransfers)
+    XCTAssertTrue(queue.items.allSatisfy { if case .completed = $0.status { return false }; return true })
+    let leftovers = try FileManager.default.contentsOfDirectory(atPath: tempDir.path).filter { $0.contains(".mrw-part-") }
+    XCTAssertTrue(leftovers.isEmpty)
+  }
+
+  @MainActor
+  func testQuitCancelsLiveUploadAndLeavesNoPartFileIfFixtureAvailable() async throws {
+    let (client, root) = try makeFixtureClient()
+    let big = tempDir.appendingPathComponent("big.bin")
+    FileManager.default.createFile(atPath: big.path, contents: nil)
+    let handle = try FileHandle(forWritingTo: big)
+    try handle.truncate(atOffset: 4 * 1024 * 1024 * 1024)  // sparse 4 GiB so loopback cannot finish before cancel
+    try handle.close()
+    let dir = "\(root)/tc016-\(UUID().uuidString.prefix(8))"
+    try client.createDirectory(at: dir)
+    defer { try? client.deleteDirectory(at: dir) }
+
+    let queue = SFTPTransferQueue()
+    let id = queue.enqueueUpload(client: client, localURL: big, remotePath: "\(dir)/big.bin", overwrite: false)
+    try await Task.sleep(nanoseconds: 700_000_000)
+    await queue.cancelAllAndWait(timeoutSeconds: 30)
+
+    XCTAssertEqual(queue.items.first { $0.id == id }?.status, .cancelled)
+    XCTAssertFalse(queue.hasActiveTransfers)
+    XCTAssertEqual(try client.listDirectory(at: dir).map(\.name), [], "no target or .mrw-part file may remain")
+  }
 }

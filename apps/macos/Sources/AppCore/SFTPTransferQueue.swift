@@ -130,6 +130,21 @@ public final class SFTPTransferQueue: ObservableObject {
     }
   }
 
+  /// App-quit path (FR-028): cancels every queued/running transfer, then waits (bounded) for
+  /// in-flight workers to exit so sftp children are killed and `.mrw-part-*` files are removed.
+  public func cancelAllAndWait(timeoutSeconds: TimeInterval = 10) async {
+    for item in items {
+      switch item.status {
+      case .queued, .running: cancelTransfer(id: item.id)
+      default: break
+      }
+    }
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while activeCount > 0 && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+  }
+
   public func clearFinished() {
     items.removeAll { item in
       switch item.status {

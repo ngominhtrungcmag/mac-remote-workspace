@@ -48,7 +48,7 @@ public struct SFTPBrowserSheet: View {
       }
     } message: {
       if let target = viewModel.entryPendingDeletion {
-        Text("Are you sure you want to delete this \(target.isDirectory ? "directory and its contents" : "file")?\n\nTarget path: '\(target.path)'\nThis operation cannot be undone.")
+        Text(NativeSFTPClient.deleteConfirmationMessage(for: target))
       }
     }
     .sheet(isPresented: $showingRenameDialog) {
