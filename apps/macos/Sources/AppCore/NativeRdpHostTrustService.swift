@@ -133,6 +133,13 @@ public actor NativeRdpCertificateTrustService: RdpHostCertificateVerifier {
     self.repository = repository
   }
 
+  /// Metadata-only audit + log; audits only when the repository is also an AuditRepository (SQLite).
+  private func record(_ action: String, _ host: String, _ port: Int, _ outcome: AuditOutcome = .success, _ code: String? = nil) {
+    RedactedLogger.shared.info("rdp", "\(action) \(host):\(port) \(outcome.rawValue)")
+    try? (repository as? AuditRepository)?.recordAuditEvent(
+      action: action, entityType: "rdp_cert", entityID: "\(host):\(port)", outcome: outcome, errorCode: code)
+  }
+
   // MARK: - Validation
 
   public static func validateHost(_ host: String) throws -> String {
@@ -200,6 +207,7 @@ public actor NativeRdpCertificateTrustService: RdpHostCertificateVerifier {
       if existing.sha256Fingerprint == validFingerprint {
         return .trusted(matched: existing)
       } else {
+        record("rdp.cert.rejected", validHost, validPort, .failure, "mismatch")
         return .mismatch(recorded: existing, presented: normalizedPresented)
       }
     } else {
@@ -231,6 +239,7 @@ public actor NativeRdpCertificateTrustService: RdpHostCertificateVerifier {
     } catch {
       throw RdpCertificateTrustError.persistenceFailed(error.localizedDescription)
     }
+    record("rdp.cert.trusted", challenge.host, challenge.port)
   }
 
   public func revokeTrust(host: String, port: Int) async throws {
@@ -241,6 +250,7 @@ public actor NativeRdpCertificateTrustService: RdpHostCertificateVerifier {
     } catch {
       throw RdpCertificateTrustError.persistenceFailed(error.localizedDescription)
     }
+    record("rdp.cert.revoked", validHost, validPort)
   }
 
   public func listTrustedCertificates() async throws -> [RdpCertificateRecord] {

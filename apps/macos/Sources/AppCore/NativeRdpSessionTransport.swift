@@ -159,6 +159,12 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
     _state = newState
     let callback = onStateChange
     lock.unlock()
+    switch newState {
+    case .connected: RedactedLogger.shared.info("rdp", "session connected \(configuration.host):\(configuration.port)")
+    case .failed: RedactedLogger.shared.error("rdp", "session failed \(configuration.host):\(configuration.port)")
+    case .disconnected: RedactedLogger.shared.info("rdp", "session closed \(configuration.host):\(configuration.port)")
+    default: break
+    }
     callback?(newState)
   }
 

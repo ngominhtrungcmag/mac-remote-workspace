@@ -57,4 +57,24 @@ final class LoggingAuditTests: XCTestCase {
     XCTAssertFalse(dump.contains(ref.encoded))
     XCTAssertFalse(RedactedLogger.shared.recentEntries().map(\.message).joined().contains(canary))
   }
+
+  func testRdpCertTrustAndMismatchAreAudited() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("mrw-audit-\(UUID().uuidString).sqlite")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let repo = try SQLiteHostRepository(databaseURL: url)
+    defer { try? repo.close() }
+    let service = NativeRdpCertificateTrustService(repository: repo)
+    func cert(_ c: String) -> RdpCertificateRecord {
+      RdpCertificateRecord(host: "rdp.example.com", port: 3389,
+        sha256Fingerprint: String(repeating: c, count: 64), subjectCN: "s", issuerCN: "i")
+    }
+    guard case .unknown(let challenge) = try await service.evaluateTrust(
+      host: "rdp.example.com", port: 3389, presented: cert("A")) else { return XCTFail("expected unknown") }
+    try await service.approveChallenge(challenge)
+    guard case .mismatch = try await service.evaluateTrust(
+      host: "rdp.example.com", port: 3389, presented: cert("B")) else { return XCTFail("expected mismatch") }
+    let actions = try repo.listAuditEvents(limit: 10).map(\.action)
+    XCTAssertTrue(actions.contains("rdp.cert.trusted"))
+    XCTAssertTrue(actions.contains("rdp.cert.rejected"))
+  }
 }
