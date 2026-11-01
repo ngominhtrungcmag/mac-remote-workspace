@@ -200,4 +200,4 @@ MRW_NATIVE_AGENT_SOCK="$agent_sock" \
 MRW_NATIVE_FIXTURE_ROOT="$fixture_dir" \
 MRW_NATIVE_ENC_KEY="$fixture_dir/enc_agent_key" \
 MRW_NATIVE_ASKPASS_ACCOUNT="$askpass_account" \
-swift test --package-path "$script_dir" --filter '(NativeSSH(Transport|HostTrust|KeychainAskpass)Tests|ConnectionDiagnosticsTests|NativeSFTPTests|SSHPasswordAuthenticationTests|SFTPLargeTransferTests)'
+swift test --package-path "$script_dir" --filter '(NativeSSH(Transport|HostTrust|KeychainAskpass)Tests|ConnectionDiagnosticsTests|NativeSFTPTests|SSHPasswordAuthenticationTests|SFTPLargeTransferTests|SSHPTYParallelSessionTests)'
