@@ -440,6 +440,51 @@ public final class SSHSessionViewModel: ObservableObject {
     }
   }
 
+  /// Explicit, user-confirmed replacement of the recorded key for the endpoint that mismatched
+  /// (target or jump host). Audited as ssh.hostkey.rotated; then continues like `approveTrustChallenge`.
+  public func rotateMismatchedHostKey() {
+    guard case .hostKeyMismatch(_, let presented) = status,
+          let role = activeChallengeRole,
+          let target = pendingConnectionTarget else { return }
+    let endpoint: (host: String, port: Int)
+    switch role {
+    case .jumpHost:
+      guard let jump = target.proxyJump else { failStaleTrustChallenge(); return }
+      endpoint = (jump.host, jump.port)
+    case .targetHost:
+      endpoint = (host.address, target.port)
+    }
+    let challenge = SSHHostTrustChallenge(host: endpoint.host, port: endpoint.port, presentedKey: presented)
+    let sessionID = sessionCoordinator.reset()
+    let trustService = NativeSSHHostTrustService(knownHostsFileURL: target.knownHostsURL, audit: NativeSSHHostTrustService.appAuditSink)
+    let coordinator = sessionCoordinator
+    let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(sessionID) }
+    status = .connecting
+
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      do {
+        try trustService.rotateKnownHostKey(
+          challenge, expectedHost: endpoint.host, expectedPort: endpoint.port, isCancelled: isCancelled)
+        DispatchQueue.main.async { [weak self] in
+          guard let self, coordinator.isValid(sessionID) else { return }
+          self.activeChallengeRole = nil
+          if role == .jumpHost {
+            self.beginTargetTrustEvaluation(sessionID: sessionID)
+          } else {
+            self.launchSSHSession(
+              username: target.username, port: target.port, knownHostsURL: target.knownHostsURL,
+              authenticationChoice: target.authenticationChoice, proxyJump: target.proxyJump, sessionID: sessionID)
+          }
+        }
+      } catch {
+        DispatchQueue.main.async { [weak self] in
+          guard let self, coordinator.isValid(sessionID) else { return }
+          self.status = .failed("Failed to rotate host key: \(error.localizedDescription)")
+        }
+      }
+    }
+  }
+
   /// User rejects the trust challenge or cancels. No authentication attempt is made.
   public func rejectTrustChallenge() {
     sessionCoordinator.invalidate()

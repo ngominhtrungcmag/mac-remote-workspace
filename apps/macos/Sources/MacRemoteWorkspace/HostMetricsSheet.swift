@@ -4,6 +4,7 @@ import SwiftUI
 public struct HostMetricsSheet: View {
   let host: HostRecord
   @StateObject private var viewModel: HostMetricsViewModel
+  @State private var confirmingRotation = false
   @Environment(\.dismiss) private var dismiss
 
   public init(host: HostRecord) {
@@ -39,6 +40,16 @@ public struct HostMetricsSheet: View {
             .foregroundStyle(.red)
           Text("The presented key (\(mismatch.presented.fingerprintSHA256)) differs from the trusted key. No command was run.")
             .font(.caption)
+          Button("Replace Trusted Key…", role: .destructive) { confirmingRotation = true }
+            .confirmationDialog(
+              "Replace the trusted key for this host?", isPresented: $confirmingRotation, titleVisibility: .visible
+            ) {
+              Button("Replace Key (verified with administrator)", role: .destructive) {
+                viewModel.rotateTrustAndRefresh()
+              }
+            } message: {
+              Text("New fingerprint: \(mismatch.presented.fingerprintSHA256). Only continue if it matches what the server administrator gave you. This is recorded in the audit log.")
+            }
         }
       } else {
         connectionForm
