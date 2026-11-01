@@ -129,6 +129,13 @@ struct NativeInventoryView: View {
         organizationMenu
       }
       ToolbarItem {
+        Button {
+          activeSheet = .serialConsole
+        } label: {
+          Label("Serial Console", systemImage: "cable.connector")
+        }
+      }
+      ToolbarItem {
         Menu {
           Button {
             activeSheet = .importExport(.importTab)
