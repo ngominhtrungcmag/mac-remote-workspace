@@ -10,6 +10,7 @@ struct HostDetailInspectorView: View {
   let onConnectSSH: (HostRecord) -> Void
   let onLaunchRDP: (HostRecord) -> Void
   let onBrowseSFTP: (HostRecord) -> Void
+  let onShowMetrics: (HostRecord) -> Void
   let onEdit: (HostRecord) -> Void
   let onMove: (HostRecord, WorkspaceRecord, String?) -> Void
   let onDelete: (HostRecord) -> Void
@@ -81,6 +82,16 @@ struct HostDetailInspectorView: View {
           .buttonStyle(.bordered)
           .controlSize(.regular)
           .accessibilityLabel("Browse SFTP files on \(host.displayName)")
+
+          Button {
+            onShowMetrics(host)
+          } label: {
+            Label("Host Metrics", systemImage: "gauge.with.dots.needle.33percent")
+              .frame(maxWidth: .infinity)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.regular)
+          .accessibilityLabel("Show metrics for \(host.displayName)")
         }
 
         Divider()

@@ -838,6 +838,17 @@ public final class NativeSSHSession: @unchecked Sendable {
     return args
   }
 
+  /// Arguments for one fixed, non-interactive, read-only metrics command (FR-023).
+  /// Same strict trust policy as sessions; no PTY, no forwardings. ProxyJump is unsupported.
+  static func buildMetricsSSHArguments(for config: NativeSSHConfiguration) -> [String] {
+    precondition(config.proxyJump == nil, "Metrics do not support ProxyJump.")
+    var args = strictSSHArguments(
+      for: config, allocateTerminal: false, clearAllForwardings: true,
+      proxyJumpConfigURL: nil, jumpAlias: nil)
+    args.append(contentsOf: ["\(config.username)@\(config.host)", RemoteHostMetricsParser.command])
+    return args
+  }
+
   private static func strictSSHArguments(
     for config: NativeSSHConfiguration,
     allocateTerminal: Bool,
