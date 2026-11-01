@@ -314,11 +314,13 @@ struct RdpLaunchSheet: View {
       username: user,
       credentialRefID: refID
     )
-    activeEmbeddedSession = NativeRdpSession(
+    let session = NativeRdpSession(
       configuration: config,
       certificateVerifier: verifier,
       credentialResolver: resolver
     )
+    AppLifecycle.shared.register(session)
+    activeEmbeddedSession = session
   }
 
   private func performLaunch() {

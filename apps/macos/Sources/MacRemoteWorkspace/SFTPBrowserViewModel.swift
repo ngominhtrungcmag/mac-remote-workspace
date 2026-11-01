@@ -287,7 +287,8 @@ public final class SFTPBrowserViewModel: ObservableObject {
   }
 
   public func deleteEntry(_ entry: SFTPFileEntry) {
-    guard let client = sftpClient else { return }
+    // FR-011: delete only runs for the entry the user explicitly confirmed.
+    guard let client = sftpClient, entryPendingDeletion?.id == entry.id else { return }
     let target = entry.path
 
     Task.detached(priority: .userInitiated) {
@@ -311,10 +312,15 @@ public final class SFTPBrowserViewModel: ObservableObject {
   }
 
   public func renameEntry(_ entry: SFTPFileEntry, to newName: String) {
-    let cleanName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanName.isEmpty, let client = sftpClient else { return }
-    let parent = (entry.path as NSString).deletingLastPathComponent
-    let target = parent == "/" ? "/\(cleanName)" : "\(parent)/\(cleanName)"
+    guard let client = sftpClient else { return }
+    let target: String
+    do {
+      target = try NativeSFTPClient.renameTarget(for: entry.path, newName: newName)
+    } catch {
+      entryPendingRename = nil
+      errorMessage = error.localizedDescription
+      return
+    }
 
     Task.detached(priority: .userInitiated) {
       do {

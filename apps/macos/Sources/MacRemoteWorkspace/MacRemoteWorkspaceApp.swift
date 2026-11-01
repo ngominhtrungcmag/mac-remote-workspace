@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct MacRemoteWorkspaceApp: App {
+  @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
   @StateObject private var store = WorkspaceStore()
 
   var body: some Scene {
@@ -36,7 +37,7 @@ struct MacRemoteWorkspaceApp: App {
 
 private struct WorkspaceShellView: View {
   @ObservedObject var store: WorkspaceStore
-  @StateObject private var transferQueue = SFTPTransferQueue()
+  @ObservedObject private var transferQueue = AppLifecycle.shared.transferQueue
   @State private var selection: ShellDestination = .inventory(.all)
   @State private var showPalette = false
   @State private var paletteQuery = ""

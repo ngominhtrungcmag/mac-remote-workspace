@@ -43,6 +43,8 @@ public final class SSHSessionViewModel: ObservableObject {
   public let host: HostRecord
   var hasProxyJump: Bool { pendingConnectionTarget?.proxyJump != nil }
   private var session: NativeSSHSession?
+  /// True while an SSH session (or connection attempt) is live; used by the quit confirmation (FR-028).
+  var hasLiveSession: Bool { session != nil || status == .connecting }
 
   private let sessionCoordinator = NativeSSHSessionCoordinator()
   private var reconnectBackoff = SSHReconnectBackoff()
@@ -113,6 +115,7 @@ public final class SSHSessionViewModel: ObservableObject {
     self.host = host
     self.passwordAuthService = passwordAuthService
     startDrainTimer()
+    AppLifecycle.shared.register(self)
   }
 
   deinit {
