@@ -49,6 +49,8 @@ The repository's active app is a Swift Package in `apps/macos`. The React/Tauri/
 
 Track Swift Package dependencies, native system integrations, and approved RDP clients. Produce an SPDX or CycloneDX SBOM when preparing a release and keep license attributions. FreeRDP is a P2 feasibility candidate only; audit transitive native codecs and optional components before embedding. Run dependency advisory scans and establish a remediation SLA by severity.
 
+Release step (SEC-T08): run `scripts/sbom-macos.sh` (offline) to regenerate `docs/implementation/SBOM.md` from `apps/macos/Package.resolved` and the FreeRDP/OpenSSL pins in `scripts/build-freerdp-macos.sh`, and commit it. Advisory scanning is a **manual** step: check every SBOM entry (SwiftTerm, swift-argument-parser, FreeRDP, OpenSSL and FreeRDP's transitive codecs) against GitHub Security Advisories / NVD / OSV and record the result in the release evidence.
+
 ## 5. Privacy default and support diagnostics
 
 - No telemetry sent automatically; update check opt-in or first-run disclosure if enabled.

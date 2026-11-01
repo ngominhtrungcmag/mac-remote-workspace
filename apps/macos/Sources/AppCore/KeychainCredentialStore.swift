@@ -135,6 +135,8 @@ public enum CredentialStoreError: Error, Equatable, LocalizedError {
 /// Implementations must never fall back to plaintext storage.
 public protocol CredentialSecretStore: AnyObject, Sendable {
   func create(secret: ProtectedSecret) throws -> KeychainCredentialReference
+  /// Stores a secret under a caller-chosen reference (e.g. ephemeral session items).
+  func create(reference: KeychainCredentialReference, secret: ProtectedSecret) throws
   func read(_ reference: KeychainCredentialReference) throws -> ProtectedSecret
   func update(_ reference: KeychainCredentialReference, secret: ProtectedSecret) throws
   func delete(_ reference: KeychainCredentialReference) throws
@@ -155,11 +157,11 @@ public final class KeychainCredentialStore: CredentialSecretStore, @unchecked Se
 
   public func create(secret: ProtectedSecret) throws -> KeychainCredentialReference {
     let reference = Self.freshReference()
-    try Self.create(reference: reference, secret: secret)
+    try create(reference: reference, secret: secret)
     return reference
   }
 
-  public static func create(reference: KeychainCredentialReference, secret: ProtectedSecret) throws {
+  public func create(reference: KeychainCredentialReference, secret: ProtectedSecret) throws {
     guard Self.isValidReference(reference) else { throw CredentialStoreError.invalidReference }
     var query = Self.baseQuery(for: reference)
     query[kSecValueData as String] = try Self.secretBytes(secret)

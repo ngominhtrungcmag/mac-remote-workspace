@@ -99,7 +99,7 @@ public final class SSHPasswordAuthenticationService: SSHPasswordAuthenticationSe
         service: Self.ephemeralService,
         account: UUID().uuidString.lowercased()
       )
-      try KeychainCredentialStore.create(reference: ephemeralRef, secret: secret)
+      try credentialStore.create(reference: ephemeralRef, secret: secret)
       return PreparedPasswordAuthentication(
         authentication: .keychainAskpass(
           service: ephemeralRef.service,

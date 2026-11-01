@@ -12,6 +12,10 @@ private final class MockCredentialSecretStore: CredentialSecretStore, @unchecked
     return ref
   }
 
+  func create(reference: KeychainCredentialReference, secret: ProtectedSecret) throws {
+    storage[reference] = secret
+  }
+
   func read(_ reference: KeychainCredentialReference) throws -> ProtectedSecret {
     guard let secret = storage[reference] else {
       throw CredentialStoreError.notFound
