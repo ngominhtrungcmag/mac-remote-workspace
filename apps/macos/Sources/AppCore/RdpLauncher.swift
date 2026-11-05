@@ -1,19 +1,30 @@
 import Foundation
 
-public enum RdpLauncherError: Error, Equatable, LocalizedError {
+public enum RdpLauncherError: Error, Equatable, AppCoreLocalizedError {
   case invalidEndpoint(String)
   case clientNotFound
   case launchFailed(String)
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .invalidEndpoint(let reason):
-      return "Invalid RDP endpoint: \(reason)"
+      return AppCoreLocalization.format(
+        "Invalid RDP endpoint: %1$@", Self.localizedEndpointReason(reason, locale: locale), locale: locale)
     case .clientNotFound:
-      return "Windows App was not found. Install it in /Applications or copy the endpoint manually."
+      return AppCoreLocalization.string("Windows App was not found. Install it in /Applications or copy the endpoint manually.", locale: locale)
     case .launchFailed(let message):
-      return "Could not open Windows App: \(message)"
+      return AppCoreLocalization.format("Could not open Windows App: %1$@", message, locale: locale)
     }
+  }
+
+  private static func localizedEndpointReason(_ reason: String, locale: Locale?) -> String {
+    let prefix = "Invalid port in endpoint: '"
+    guard reason.hasPrefix(prefix), reason.hasSuffix("'.") else {
+      return AppCoreLocalization.string(reason, locale: locale)
+    }
+    let start = reason.index(reason.startIndex, offsetBy: prefix.count)
+    let end = reason.index(reason.endIndex, offsetBy: -2)
+    return AppCoreLocalization.format("Invalid port in endpoint: '%1$@'.", String(reason[start..<end]), locale: locale)
   }
 }
 

@@ -10,7 +10,7 @@ public enum RdpDisconnectReason: Sendable, Equatable {
 }
 
 /// Errors raised by the RDP session transport.
-public enum RdpSessionError: Error, Equatable, LocalizedError {
+public enum RdpSessionError: Error, Equatable, AppCoreLocalizedError {
   case unavailable
   case invalidEndpoint(String)
   case dnsResolutionFailed(String)
@@ -21,26 +21,28 @@ public enum RdpSessionError: Error, Equatable, LocalizedError {
   case protocolViolation(String)
   case helperProcessFailed(String)
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .unavailable:
-      return "Embedded RDP is not available. Use an external RDP client."
+      return AppCoreLocalization.string("Embedded RDP is not available. Use an external RDP client.", locale: locale)
     case .invalidEndpoint(let msg):
-      return "Invalid RDP endpoint: \(msg)"
+      return AppCoreLocalization.format(
+        "Invalid RDP endpoint: %1$@", AppCoreLocalization.string(msg, locale: locale), locale: locale)
     case .dnsResolutionFailed(let host):
-      return "DNS resolution failed for RDP host: \(host)"
+      return AppCoreLocalization.format("DNS resolution failed for RDP host: %1$@", host, locale: locale)
     case .tcpConnectionFailed(let reason):
-      return "TCP connection to RDP port failed: \(reason)"
+      return AppCoreLocalization.format("TCP connection to RDP port failed: %1$@", reason, locale: locale)
     case .tlsHandshakeFailed(let reason):
-      return "TLS handshake with Windows host failed: \(reason)"
+      return AppCoreLocalization.format("TLS handshake with Windows host failed: %1$@", reason, locale: locale)
     case .certificateMismatch(let details):
-      return "Strict RDP certificate verification failed: \(details). Connection blocked."
+      return AppCoreLocalization.format("Strict RDP certificate verification failed: %1$@. Connection blocked.", details, locale: locale)
     case .credentialUnavailable(let reason):
-      return "RDP credentials unavailable: \(reason)"
+      return AppCoreLocalization.format("RDP credentials unavailable: %1$@", reason, locale: locale)
     case .protocolViolation(let msg):
-      return "RDP protocol violation: \(msg)"
+      return AppCoreLocalization.format(
+        "RDP protocol violation: %1$@", AppCoreLocalization.string(msg, locale: locale), locale: locale)
     case .helperProcessFailed(let msg):
-      return "RDP helper process failure: \(msg)"
+      return AppCoreLocalization.format("RDP helper process failure: %1$@", msg, locale: locale)
     }
   }
 }
@@ -122,9 +124,35 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
   private var pendingFailure: RdpSessionError?
   private let trustDecision = DispatchSemaphore(value: 0)
   private var trustAccepted = false
+  private var _onStateChange: (@Sendable (NativeRdpSessionState) -> Void)?
+  private var clipboardFocused = false
+  private var _onClipboardStatus: (@Sendable (String, Bool) -> Void)?
+  private var _onFrameReady: (@Sendable (RdpFramebuffer) -> Void)?
 
-  public var onStateChange: (@Sendable (NativeRdpSessionState) -> Void)?
-  public var onFrameReady: (@Sendable (RdpFramebuffer) -> Void)?
+  public var onStateChange: (@Sendable (NativeRdpSessionState) -> Void)? {
+    get { lock.withLock { _onStateChange } }
+    set { lock.withLock { _onStateChange = newValue } }
+  }
+  public var onFrameReady: (@Sendable (RdpFramebuffer) -> Void)? {
+    get { lock.withLock { _onFrameReady } }
+    set { lock.withLock { _onFrameReady = newValue } }
+  }
+
+  public var onClipboardStatus: (@Sendable (String, Bool) -> Void)? {
+    get { lock.withLock { _onClipboardStatus } }
+    set { lock.withLock { _onClipboardStatus = newValue } }
+  }
+
+  public func cancelClipboardFiles() { lock.withLock { client }?.cancelClipboardFiles() }
+
+  public func setClipboardFocused(_ focused: Bool) {
+    let helper = lock.withLock { () -> RdpHelperProcess? in
+      guard clipboardFocused != focused else { return nil }
+      clipboardFocused = focused
+      return client
+    }
+    helper?.setClipboardFocused(focused)
+  }
 
   /// Test hook: pid of the running helper.
   var helperProcessIdentifier: Int32? { lock.withLock { client }?.processIdentifier }
@@ -157,7 +185,7 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
     lock.lock()
     if isClosed && !force { lock.unlock(); return }
     _state = newState
-    let callback = onStateChange
+    let callback = _onStateChange
     lock.unlock()
     switch newState {
     case .connected: RedactedLogger.shared.info("rdp", "session connected \(configuration.host):\(configuration.port)")
@@ -220,13 +248,17 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
           self?.transition(to: .connected)
           self?.resumeMilestone(.success(()))
         },
-        onFrame: { [weak self] frame in self?.onFrameReady?(frame) },
+        onFrame: { [weak self] frame in self?.forwardFrame(frame) },
         onEnded: { [weak self] code, message, wasConnected in
           self?.handleEnded(code: code, message: message, wasConnected: wasConnected)
         },
-        onCrash: { [weak self] wasConnected in self?.handleHelperCrash(wasConnected: wasConnected) }
+        onCrash: { [weak self] wasConnected in self?.handleHelperCrash(wasConnected: wasConnected) },
+        onClipboardStatus: { [weak self] message, busy in
+          self?.lock.withLock { self?._onClipboardStatus }?(message, busy)
+        }
       ))
-    lock.withLock { self.client = client }
+    let focused = lock.withLock { self.client = client; return clipboardFocused }
+    client.setClipboardFocused(focused)
     do {
       // start inside the body so no helper message can arrive before the milestone is armed
       try await awaitMilestone {
@@ -311,6 +343,11 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
     let error = specific ?? mapFreeRdpError(code: code, message: message).0
     transition(to: .failed(error: error))
     resumeMilestone(.failure(error))
+  }
+
+  private func forwardFrame(_ frame: RdpFramebuffer) {
+    let callback = lock.withLock { !isClosed && _state == .connected ? _onFrameReady : nil }
+    callback?(frame)
   }
 
   /// Helper died without reporting an end: surface it and release anything waiting on it.
@@ -419,6 +456,7 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
     isClosed = true
     let client = self.client
     activeChallenge = nil
+    _onFrameReady = nil
     lock.unlock()
     guard first else { return nil }
     decideTrust(false)

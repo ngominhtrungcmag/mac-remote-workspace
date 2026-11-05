@@ -102,7 +102,7 @@ public struct KnownHostEntry: Sendable, Equatable, Identifiable, Hashable {
 }
 
 /// Errors raised by NativeSSHHostTrustService.
-public enum SSHHostTrustError: Error, Equatable, LocalizedError {
+public enum SSHHostTrustError: Error, Equatable, AppCoreLocalizedError {
   case invalidHost(String)
   case invalidPort(Int)
   case probeFailed(String)
@@ -115,30 +115,30 @@ public enum SSHHostTrustError: Error, Equatable, LocalizedError {
   case challengeMismatch(details: String)
   case mismatchBlocked(details: String)
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .invalidHost(let host):
-      return "Invalid host '\(host)'."
+      return AppCoreLocalization.format("Invalid host '%1$@'.", host, locale: locale)
     case .invalidPort(let port):
-      return "Invalid port '\(port)'."
+      return AppCoreLocalization.format("Invalid port '%1$@'.", String(port), locale: locale)
     case .probeFailed(let details):
-      return "Failed to probe host key: \(details)"
+      return AppCoreLocalization.format("Failed to probe host key: %1$@", details, locale: locale)
     case .hostKeyNotFound(let host, let port):
-      return "No host key offered by \(host):\(port)."
+      return AppCoreLocalization.format("No host key offered by %1$@:%2$@.", host, String(port), locale: locale)
     case .parsingFailed(let details):
-      return "Failed to parse host key: \(details)"
+      return AppCoreLocalization.format("Failed to parse host key: %1$@", details, locale: locale)
     case .knownHostsUnparseable(let details):
-      return "known_hosts file contains unreadable or malformed entries: \(details)"
+      return AppCoreLocalization.format("known_hosts file contains unreadable or malformed entries: %1$@", details, locale: locale)
     case .knownHostsFileUnwritable(let path):
-      return "Known hosts file is not writable: \(path)"
+      return AppCoreLocalization.format("Known hosts file is not writable: %1$@", path, locale: locale)
     case .subprocessTimedOut(let executable):
-      return "Host-trust helper timed out: \(executable)"
+      return AppCoreLocalization.format("Host-trust helper timed out: %1$@", executable, locale: locale)
     case .staleChallenge:
-      return "Trust challenge has expired or does not match the active session."
+      return AppCoreLocalization.string("Trust challenge has expired or does not match the active session.", locale: locale)
     case .challengeMismatch(let details):
-      return "Challenge mismatch: \(details)"
+      return AppCoreLocalization.format("Challenge mismatch: %1$@", details, locale: locale)
     case .mismatchBlocked(let details):
-      return "Host key mismatch blocked: \(details)"
+      return AppCoreLocalization.format("Host key mismatch blocked: %1$@", details, locale: locale)
     }
   }
 }

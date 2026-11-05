@@ -13,6 +13,14 @@ struct SSHConnectionPreset: Codable, Equatable {
   var credentialID: String?
   var keyFilePath = ""
 
+  var canConnectWithoutPrompt: Bool {
+    switch auth {
+    case .password: false
+    case .keychainCredential: credentialID != nil
+    case .sshAgent: true
+    }
+  }
+
   private static func key(_ hostID: String) -> String { "ssh.preset.\(hostID)" }
 
   static func load(hostID: String) -> SSHConnectionPreset? {

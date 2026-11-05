@@ -81,7 +81,7 @@ public struct RdpCertificateTrustChallenge: Sendable, Equatable, Identifiable {
 }
 
 /// Typed errors for RDP certificate trust operations.
-public enum RdpCertificateTrustError: Error, Equatable, LocalizedError {
+public enum RdpCertificateTrustError: Error, Equatable, AppCoreLocalizedError {
   case invalidHost(String)
   case invalidPort(Int)
   case invalidFingerprint(String)
@@ -90,22 +90,22 @@ public enum RdpCertificateTrustError: Error, Equatable, LocalizedError {
   case mismatchBlocked(details: String)
   case persistenceFailed(String)
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .invalidHost(let host):
-      return "Invalid RDP host: '\(host)'."
+      return AppCoreLocalization.format("Invalid RDP host: '%1$@'.", host, locale: locale)
     case .invalidPort(let port):
-      return "Invalid RDP port: \(port). Port must be between 1 and 65535."
+      return AppCoreLocalization.format("Invalid RDP port: %1$@. Port must be between 1 and 65535.", String(port), locale: locale)
     case .invalidFingerprint(let fp):
-      return "Invalid SHA-256 fingerprint '\(fp)'. Must be a 64-character hexadecimal string."
+      return AppCoreLocalization.format("Invalid SHA-256 fingerprint '%1$@'. Must be a 64-character hexadecimal string.", fp, locale: locale)
     case .challengeExpired:
-      return "The certificate trust challenge has expired. Please retry connection."
+      return AppCoreLocalization.string("The certificate trust challenge has expired. Please retry connection.", locale: locale)
     case .challengeNonceMismatch:
-      return "Certificate challenge nonce verification failed."
+      return AppCoreLocalization.string("Certificate challenge nonce verification failed.", locale: locale)
     case .mismatchBlocked(let details):
-      return "Strict RDP certificate verification failed: \(details). Connection blocked to prevent potential MITM attack."
+      return AppCoreLocalization.format("Strict RDP certificate verification failed: %1$@. Connection blocked to prevent potential MITM attack.", details, locale: locale)
     case .persistenceFailed(let message):
-      return "Failed to persist RDP host trust record: \(message)"
+      return AppCoreLocalization.format("Failed to persist RDP host trust record: %1$@", message, locale: locale)
     }
   }
 }

@@ -98,7 +98,7 @@ public enum NativeSSHSessionState: Sendable, Equatable {
 }
 
 /// Errors raised by the NativeSSH subsystem.
-public enum NativeSSHError: Error, Equatable, LocalizedError {
+public enum NativeSSHError: Error, Equatable, AppCoreLocalizedError {
   case invalidHost(String)
   case invalidPort(Int)
   case invalidUsername(String)
@@ -118,44 +118,48 @@ public enum NativeSSHError: Error, Equatable, LocalizedError {
   case invalidAskpassReference
   case askpassUnavailable
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .invalidHost(let host):
-      return "Invalid host '\(host)'. Host must be a valid DNS hostname or IPv4/IPv6 address and cannot start with '-'."
+      return AppCoreLocalization.format(
+        "Invalid host '%1$@'. Host must be a valid DNS hostname or IPv4/IPv6 address and cannot start with '-'.",
+        host, locale: locale)
     case .invalidPort(let port):
-      return "Invalid port '\(port)'. Port must be between 1 and 65535."
+      return AppCoreLocalization.format("Invalid port '%1$@'. Port must be between 1 and 65535.", String(port), locale: locale)
     case .invalidUsername(let user):
-      return "Invalid username '\(user)'. Username cannot be empty, start with '-', or contain control characters."
+      return AppCoreLocalization.format(
+        "Invalid username '%1$@'. Username cannot be empty, start with '-', or contain control characters.",
+        user, locale: locale)
     case .missingKnownHostsFile(let path):
-      return "Known hosts file does not exist or is not readable: \(path)"
+      return AppCoreLocalization.format("Known hosts file does not exist or is not readable: %1$@", path, locale: locale)
     case .missingIdentityFile(let path):
-      return "Identity file does not exist or is not readable: \(path)"
+      return AppCoreLocalization.format("Identity file does not exist or is not readable: %1$@", path, locale: locale)
     case .missingAgentSocket(let path):
-      return "SSH agent socket does not exist: \(path)"
+      return AppCoreLocalization.format("SSH agent socket does not exist: %1$@", path, locale: locale)
     case .hostVerificationFailed(let details):
-      return "Strict host key verification failed: \(details)"
+      return AppCoreLocalization.format("Strict host key verification failed: %1$@", details, locale: locale)
     case .authenticationFailed(let details):
-      return "SSH authentication failed: \(details)"
+      return AppCoreLocalization.format("SSH authentication failed: %1$@", details, locale: locale)
     case .connectionFailed(let details):
-      return "SSH connection failed: \(details)"
+      return AppCoreLocalization.format("SSH connection failed: %1$@", details, locale: locale)
     case .systemCallFailed(let name, let errno):
-      return "System call '\(name)' failed with errno \(errno)."
+      return AppCoreLocalization.format("System call '%1$@' failed with errno %2$@.", name, String(errno), locale: locale)
     case .sessionAlreadyRunning:
-      return "Session is already active."
+      return AppCoreLocalization.string("Session is already active.", locale: locale)
     case .sessionNotRunning:
-      return "Session is not running."
+      return AppCoreLocalization.string("Session is not running.", locale: locale)
     case .ptyClosed:
-      return "PTY descriptor closed."
+      return AppCoreLocalization.string("PTY descriptor closed.", locale: locale)
     case .operationTimedOut:
-      return "Operation timed out."
+      return AppCoreLocalization.string("Operation timed out.", locale: locale)
     case .invalidTunnelHost:
-      return "Invalid remote tunnel target host."
+      return AppCoreLocalization.string("Invalid remote tunnel target host.", locale: locale)
     case .tunnelLimitReached:
-      return "This SSH session already has the maximum number of local tunnels."
+      return AppCoreLocalization.string("This SSH session already has the maximum number of local tunnels.", locale: locale)
     case .invalidAskpassReference:
-      return "The Keychain credential reference is invalid."
+      return AppCoreLocalization.string("The Keychain credential reference is invalid.", locale: locale)
     case .askpassUnavailable:
-      return "The Keychain askpass helper could not be prepared."
+      return AppCoreLocalization.string("The Keychain askpass helper could not be prepared.", locale: locale)
     }
   }
 }

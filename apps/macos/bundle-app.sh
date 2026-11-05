@@ -18,6 +18,7 @@ mkdir -p "$app_bundle/Contents/Resources"
 cp "$package_dir/.build/release/MacRemoteWorkspace" "$app_bundle/Contents/MacOS/MacRemoteWorkspace"
 cp "$package_dir/.build/release/RdpSessionHelper" "$app_bundle/Contents/MacOS/RdpSessionHelper"
 cp -R "$package_dir/.build/release/MacRemoteWorkspace_AppCore.bundle" "$app_bundle/Contents/Resources/"
+cp -R "$package_dir/.build/release/MacRemoteWorkspace_MacRemoteWorkspace.bundle" "$app_bundle/Contents/Resources/"
 
 # Regenerate with: swift scripts/make-app-icon.swift <dir>/AppIcon.iconset && iconutil -c icns ...
 cp "$package_dir/Resources/AppIcon.icns" "$app_bundle/Contents/Resources/icon.icns"

@@ -7,6 +7,8 @@ struct SSHSessionSheet: View {
   @StateObject private var viewModel: SSHSessionViewModel
   private let group: HostGroupRecord?
   private let embedded: Bool
+  private let connectOnOpen: Bool
+  @State private var didPrepareConnection = false
   private let onRunningChange: ((Bool) -> Void)?
 
   @State private var username: String = NSUserName()
@@ -46,8 +48,9 @@ struct SSHSessionSheet: View {
   @State private var showConnectionSettings = false
   @State private var confirmClose = false
 
-  init(host: HostRecord, group: HostGroupRecord? = nil, embedded: Bool = false, onRunningChange: ((Bool) -> Void)? = nil) {
+  init(host: HostRecord, group: HostGroupRecord? = nil, embedded: Bool = false, connectOnOpen: Bool = false, onRunningChange: ((Bool) -> Void)? = nil) {
     self.embedded = embedded
+    self.connectOnOpen = connectOnOpen
     self.onRunningChange = onRunningChange
     self.group = group?.id == host.groupID ? group : nil
     _viewModel = StateObject(wrappedValue: SSHSessionViewModel(host: host))
@@ -80,20 +83,20 @@ struct SSHSessionSheet: View {
     } else {
       NavigationStack {
         sessionContent
-          .navigationTitle("SSH: \(viewModel.host.displayName)")
+          .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: viewModel.host.displayName)))
           .interactiveDismissDisabled(isRunning)
-          .confirmationDialog("Disconnect and close?", isPresented: $confirmClose) {
-            Button("Disconnect and Close", role: .destructive) {
+          .confirmationDialog(AppLocalization.string("Disconnect and close?"), isPresented: $confirmClose) {
+            Button(AppLocalization.string("Disconnect and Close"), role: .destructive) {
               viewModel.disconnect()
               dismiss()
             }
-            Button("Keep Session", role: .cancel) {}
+            Button(AppLocalization.string("Keep Session"), role: .cancel) {}
           } message: {
-            Text("The running SSH session to \(viewModel.host.displayName) will end.")
+            Text(AppLocalization.format("The running SSH session to %1$@ will end.", String(describing: viewModel.host.displayName)))
           }
           .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-              Button("Close") {
+              Button(AppLocalization.string("Close")) {
                 if isRunning { confirmClose = true } else { dismiss() }
               }
             }
@@ -104,9 +107,9 @@ struct SSHSessionSheet: View {
   }
 
   private var snippetsButton: some View {
-    Button("Snippets", systemImage: "text.alignleft", action: openCommandSnippets)
-      .help("Manage host and group command snippets")
-      .accessibilityLabel("Command snippets for \(viewModel.host.displayName)")
+    Button(AppLocalization.string("Snippets"), systemImage: "text.alignleft", action: openCommandSnippets)
+      .help(AppLocalization.string("Manage host and group command snippets"))
+      .accessibilityLabel(AppLocalization.format("Command snippets for %1$@", String(describing: viewModel.host.displayName)))
       .disabled(isShowingCommandSnippets)
   }
 
@@ -119,7 +122,7 @@ struct SSHSessionSheet: View {
 
         // Configuration bar (collapsed once connected)
         if isRunning && !showConnectionSettings {
-          Button("Show connection settings", systemImage: "chevron.down") { showConnectionSettings = true }
+          Button(AppLocalization.string("Show connection settings"), systemImage: "chevron.down") { showConnectionSettings = true }
             .buttonStyle(.plain)
             .font(.caption)
             .padding(.horizontal, 12)
@@ -127,7 +130,13 @@ struct SSHSessionSheet: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.bar)
         } else {
-          configurationBar
+          ViewThatFits(in: .vertical) {
+            configurationBar
+            ScrollView {
+              configurationBar
+            }
+            .frame(maxHeight: 280)
+          }
         }
         if isDiagnosingConnection || diagnosticsReport != nil {
           SSHConnectionDiagnosticsPanel(isRunning: isDiagnosingConnection, report: diagnosticsReport)
@@ -182,17 +191,17 @@ struct SSHSessionSheet: View {
           )
         } else {
           ContentUnavailableView(
-            "Snippets unavailable",
+            AppLocalization.string("Snippets unavailable"),
             systemImage: "exclamationmark.triangle",
-            description: Text("The local snippet database could not be opened.")
+            description: Text(AppLocalization.string("The local snippet database could not be opened."))
           )
           .frame(minWidth: 480, minHeight: 240)
         }
       }
-      .alert("Command snippets unavailable", isPresented: snippetStorageErrorPresented) {
-        Button("OK", role: .cancel) { snippetStorageError = nil }
+      .alert(AppLocalization.string("Command snippets unavailable"), isPresented: snippetStorageErrorPresented) {
+        Button(AppLocalization.string("OK"), role: .cancel) { snippetStorageError = nil }
       } message: {
-        Text(snippetStorageError ?? "The snippet store could not be opened.")
+        Text(snippetStorageError ?? AppLocalization.string("The snippet store could not be opened."))
       }
       .onChange(of: portString) { _, _ in
         diagnosticsReport = nil
@@ -213,8 +222,14 @@ struct SSHSessionSheet: View {
         }
       }
       .task {
+        guard !didPrepareConnection else { return }
+        didPrepareConnection = true
         applyPreset()
         loadCredentialRefs()
+        if connectOnOpen,
+           SSHConnectionPreset.load(hostID: viewModel.host.id)?.canConnectWithoutPrompt == true {
+          performConnect()
+        }
       }
   }
 
@@ -225,7 +240,7 @@ struct SSHSessionSheet: View {
     HStack(spacing: 8) {
       Image(systemName: "exclamationmark.triangle.fill")
         .foregroundStyle(.yellow)
-      Text("Caution: You are connecting to a PRODUCTION environment host. All remote terminal actions directly affect production systems.")
+      Text(AppLocalization.string("Caution: You are connecting to a PRODUCTION environment host. All remote terminal actions directly affect production systems."))
         .font(.caption)
         .bold()
       Spacer()
@@ -236,29 +251,30 @@ struct SSHSessionSheet: View {
     .overlay(
       Rectangle()
         .frame(height: 1)
-        .foregroundColor(.yellow.opacity(0.3)),
+        .foregroundStyle(.yellow.opacity(0.3)),
       alignment: .bottom
     )
   }
 
   private var configurationBar: some View {
     VStack(alignment: .leading, spacing: 10) {
-      // Row 1: Connection targets, auth method selection, and actions
+      // Preserve access to configuration actions in narrow windows.
+      ScrollView(.horizontal) {
       HStack(spacing: 10) {
         HStack(spacing: 4) {
-          Text("User:")
+          Text(AppLocalization.string("User:"))
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize()
-          TextField("username", text: $username)
+          TextField(AppLocalization.string("username"), text: $username)
             .textFieldStyle(.roundedBorder)
             .frame(width: 100)
             .disabled(isConnectionConfigurationLocked)
-            .accessibilityLabel("User")
+            .accessibilityLabel(AppLocalization.string("User"))
         }
 
         HStack(spacing: 4) {
-          Text("Port:")
+          Text(AppLocalization.string("Port:"))
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize()
@@ -266,37 +282,38 @@ struct SSHSessionSheet: View {
             .textFieldStyle(.roundedBorder)
             .frame(width: 50)
             .disabled(isConnectionConfigurationLocked)
-            .accessibilityLabel("Port")
+            .accessibilityLabel(AppLocalization.string("Port"))
         }
 
         HStack(spacing: 4) {
-          Text("Auth:")
+          Text(AppLocalization.string("Auth:"))
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize()
-          Picker("Authentication", selection: $authenticationMode) {
-            Text("Password").tag(SheetAuthenticationMode.password)
-            Text("Keychain credential").tag(SheetAuthenticationMode.keychainCredential)
-            Text("SSH agent").tag(SheetAuthenticationMode.sshAgent)
+          Picker(AppLocalization.string("Authentication"), selection: $authenticationMode) {
+            Text(AppLocalization.string("Password")).tag(SheetAuthenticationMode.password)
+            Text(AppLocalization.string("Keychain credential")).tag(SheetAuthenticationMode.keychainCredential)
+            Text(AppLocalization.string("SSH agent")).tag(SheetAuthenticationMode.sshAgent)
           }
           .labelsHidden()
           .pickerStyle(.menu)
           .frame(minWidth: 140, maxWidth: 165)
           .disabled(isConnectionConfigurationLocked)
-          .accessibilityLabel("Authentication method")
+          .accessibilityLabel(AppLocalization.string("Authentication method"))
         }
 
         Spacer()
 
-        Button(proxyJumpEnabled ? "Diagnose Jump" : "Diagnose") {
+        Button(proxyJumpEnabled ? AppLocalization.string("Diagnose Jump") : AppLocalization.string("Diagnose")) {
           performDiagnostics()
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(WorkspaceSecondaryButtonStyle())
         .disabled(isDiagnosingConnection || isConnectionConfigurationLocked)
-        .accessibilityLabel(proxyJumpEnabled ? "Diagnose Jump Host" : "Diagnose Connection")
-        .accessibilityHint("Checks DNS, TCP, and SSH negotiation without signing in or verifying host trust.")
+        .accessibilityLabel(proxyJumpEnabled ? AppLocalization.string("Diagnose Jump Host") : AppLocalization.string("Diagnose Connection"))
+        .accessibilityHint(AppLocalization.string("Checks DNS, TCP, and SSH negotiation without signing in or verifying host trust."))
 
         connectActionButton
+      }
       }
 
       // Row 2: Authentication parameter row with ample horizontal space
@@ -315,27 +332,27 @@ struct SSHSessionSheet: View {
         .accessibilityElement(children: .combine)
       }
 
-      DisclosureGroup("ProxyJump (optional)", isExpanded: $proxyJumpExpanded) {
+      DisclosureGroup(AppLocalization.string("ProxyJump (optional)"), isExpanded: $proxyJumpExpanded) {
         VStack(alignment: .leading, spacing: 8) {
-          Toggle("Connect through an SSH jump host", isOn: $proxyJumpEnabled)
+          Toggle(AppLocalization.string("Connect through an SSH jump host"), isOn: $proxyJumpEnabled)
             .disabled(isConnectionConfigurationLocked)
           if proxyJumpEnabled {
             HStack(spacing: 10) {
-              TextField("Jump host", text: $jumpHost)
+              TextField(AppLocalization.string("Jump host"), text: $jumpHost)
                 .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("Jump host")
-              TextField("Jump user", text: $jumpUsername)
+                .accessibilityLabel(AppLocalization.string("Jump host"))
+              TextField(AppLocalization.string("Jump user"), text: $jumpUsername)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 130)
-                .accessibilityLabel("Jump user")
-              TextField("Port", text: $jumpPortString)
+                .accessibilityLabel(AppLocalization.string("Jump user"))
+              TextField(AppLocalization.string("Port"), text: $jumpPortString)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 70)
-                .accessibilityLabel("Jump host port")
+                .accessibilityLabel(AppLocalization.string("Jump host port"))
             }
             .disabled(isConnectionConfigurationLocked)
-            Text("The jump host key is verified first. The target key is checked through that hop before target credentials are sent.")
-              .font(.caption2)
+            Text(AppLocalization.string("The jump host key is verified first. The target key is checked through that hop before target credentials are sent."))
+              .font(.caption)
               .foregroundStyle(.secondary)
           }
         }
@@ -354,65 +371,65 @@ struct SSHSessionSheet: View {
       switch authenticationMode {
       case .password:
         HStack(spacing: 6) {
-          Text("Password:")
+          Text(AppLocalization.string("Password:"))
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize()
-          SecureField("Password", text: $password)
+          SecureField(AppLocalization.string("Password"), text: $password)
             .textFieldStyle(.roundedBorder)
             .frame(minWidth: 150, maxWidth: 200)
             .disabled(isConnectionConfigurationLocked)
             .privacySensitive()
-            .accessibilityLabel("SSH Password")
-            .accessibilityHint("Account password for remote SSH authentication")
+            .accessibilityLabel(AppLocalization.string("SSH Password"))
+            .accessibilityHint(AppLocalization.string("Account password for remote SSH authentication"))
         }
 
-        Toggle("Save to Keychain", isOn: $savePasswordToKeychain)
+        Toggle(AppLocalization.string("Save to Keychain"), isOn: $savePasswordToKeychain)
           .toggleStyle(.checkbox)
           .font(.caption)
           .fixedSize()
           .disabled(isConnectionConfigurationLocked)
-          .accessibilityLabel("Save password to macOS Keychain")
-          .accessibilityHint("Securely saves password in Apple Keychain for future connections")
+          .accessibilityLabel(AppLocalization.string("Save password to macOS Keychain"))
+          .accessibilityHint(AppLocalization.string("Securely saves password in Apple Keychain for future connections"))
 
         if savePasswordToKeychain {
           HStack(spacing: 4) {
-            Text("Label:")
+            Text(AppLocalization.string("Label:"))
               .font(.caption)
               .foregroundStyle(.secondary)
               .fixedSize()
-            TextField("Optional label", text: $passwordCredentialLabel)
+            TextField(AppLocalization.string("Optional label"), text: $passwordCredentialLabel)
               .textFieldStyle(.roundedBorder)
               .frame(minWidth: 120, maxWidth: 180)
               .disabled(isConnectionConfigurationLocked)
-              .accessibilityLabel("Keychain credential label")
+              .accessibilityLabel(AppLocalization.string("Keychain credential label"))
           }
         }
 
-        Text("Stored via Keychain askpass; never in plaintext or logs.")
-          .font(.caption2)
+        Text(AppLocalization.string("Stored via Keychain askpass; never in plaintext or logs."))
+          .font(.caption)
           .foregroundStyle(.secondary)
 
       case .keychainCredential:
         HStack(spacing: 6) {
-          Text("Credential:")
+          Text(AppLocalization.string("Credential:"))
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize()
-          Picker("Keychain credential", selection: $selectedCredentialID) {
-            Text("Choose…").tag(String?.none)
+          Picker(AppLocalization.string("Keychain credential"), selection: $selectedCredentialID) {
+            Text(AppLocalization.string("Choose…")).tag(String?.none)
             ForEach(credentialRefs) { record in
-              Text("\(record.label) — \(record.kind.title)").tag(String?.some(record.id))
+              Text("\(record.label) — \(record.kind.localizedTitle)").tag(String?.some(record.id))
             }
           }
           .pickerStyle(.menu)
           .frame(minWidth: 160, maxWidth: 240)
           .disabled(isConnectionConfigurationLocked)
-          .accessibilityLabel("Saved Keychain credential")
+          .accessibilityLabel(AppLocalization.string("Saved Keychain credential"))
         }
 
         HStack(spacing: 6) {
-          Text("Key file (optional):")
+          Text(AppLocalization.string("Key file (optional):"))
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize()
@@ -420,11 +437,11 @@ struct SSHSessionSheet: View {
             .textFieldStyle(.roundedBorder)
             .frame(minWidth: 140, maxWidth: 200)
             .disabled(isConnectionConfigurationLocked)
-            .accessibilityLabel("Optional private key file path for passphrase authentication")
+            .accessibilityLabel(AppLocalization.string("Optional private key file path for passphrase authentication"))
         }
 
       case .sshAgent:
-        Label("Using active agent from SSH_AUTH_SOCK", systemImage: "key.fill")
+        Label(AppLocalization.string("Using active agent from SSH_AUTH_SOCK"), systemImage: "key.fill")
           .font(.caption)
           .foregroundStyle(.secondary)
           .fixedSize()
@@ -437,24 +454,24 @@ struct SSHSessionSheet: View {
   @ViewBuilder
   private var connectActionButton: some View {
     if viewModel.status == .idle {
-      Button("Connect") { performConnect() }
-        .buttonStyle(.borderedProminent)
+      Button(AppLocalization.string("Connect")) { performConnect() }
+        .buttonStyle(WorkspacePrimaryButtonStyle())
         .disabled(isDiagnosingConnection)
     } else if case .disconnected(let exitCode) = viewModel.status {
       let isAuthFailure = exitCode == 255 && isAuthRejectionOutput
-      Button(isAuthFailure ? "Retry" : "Reconnect") { performConnect() }
-        .buttonStyle(.borderedProminent)
+      Button(isAuthFailure ? AppLocalization.string("Retry") : AppLocalization.string("Reconnect")) { performConnect() }
+        .buttonStyle(WorkspacePrimaryButtonStyle())
         .disabled(isDiagnosingConnection)
     } else if case .failed = viewModel.status {
-      Button("Retry") { performConnect() }
-        .buttonStyle(.borderedProminent)
+      Button(AppLocalization.string("Retry")) { performConnect() }
+        .buttonStyle(WorkspacePrimaryButtonStyle())
         .disabled(isDiagnosingConnection)
     } else if isVerifying || isConnecting {
-      Button("Cancel") { viewModel.disconnect() }
-        .buttonStyle(.bordered)
+      Button(AppLocalization.string("Cancel")) { viewModel.disconnect() }
+        .buttonStyle(WorkspaceSecondaryButtonStyle())
     } else if isRunning {
-      Button("Disconnect") { viewModel.disconnect() }
-        .buttonStyle(.bordered)
+      Button(AppLocalization.string("Disconnect")) { viewModel.disconnect() }
+        .buttonStyle(WorkspaceSecondaryButtonStyle())
     }
   }
 
@@ -475,17 +492,17 @@ struct SSHSessionSheet: View {
       EnvironmentBadge(environment: viewModel.host.environment)
     }
     .padding(12)
-    .background(.ultraThinMaterial)
+    .background(.background)
   }
 
   private func performConnect() {
     diagnosticsReport = nil
     guard isUsernameValid else {
-      validationError = "Username is required and cannot start with '-'"
+      validationError = AppLocalization.string("Username is required and cannot start with '-'")
       return
     }
     guard let port = parsedPort else {
-      validationError = "Port must be a valid integer between 1 and 65535"
+      validationError = AppLocalization.string("Port must be a valid integer between 1 and 65535")
       return
     }
     let jump: NativeSSHProxyJumpEndpoint?
@@ -493,15 +510,15 @@ struct SSHSessionSheet: View {
       let trimmedJumpHost = jumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
       let trimmedJumpUsername = jumpUsername.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmedJumpHost.isEmpty else {
-        validationError = "Jump host is required when ProxyJump is enabled."
+        validationError = AppLocalization.string("Jump host is required when ProxyJump is enabled.")
         return
       }
       guard !trimmedJumpUsername.isEmpty, !trimmedJumpUsername.hasPrefix("-") else {
-        validationError = "Jump user is required and cannot start with '-'."
+        validationError = AppLocalization.string("Jump user is required and cannot start with '-'.")
         return
       }
       guard let jumpPort = parsedJumpPort else {
-        validationError = "Jump port must be between 1 and 65535."
+        validationError = AppLocalization.string("Jump port must be between 1 and 65535.")
         return
       }
       jump = NativeSSHProxyJumpEndpoint(
@@ -517,7 +534,7 @@ struct SSHSessionSheet: View {
     switch authenticationMode {
     case .password:
       guard !password.isEmpty else {
-        validationError = "Password cannot be empty"
+        validationError = AppLocalization.string("Password cannot be empty")
         return
       }
       let secret = ProtectedSecret(data: Data(password.utf8))
@@ -530,7 +547,7 @@ struct SSHSessionSheet: View {
     case .keychainCredential:
       guard let selectedCredentialID,
         let record = credentialRefs.first(where: { $0.id == selectedCredentialID }) else {
-        validationError = "Choose a saved Keychain credential, or manage credentials in Security → Credentials."
+        validationError = AppLocalization.string("Choose a saved Keychain credential, or manage credentials in Security → Credentials.")
         return
       }
       let trimmedKeyPath = credentialKeyFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -556,18 +573,18 @@ struct SSHSessionSheet: View {
     if proxyJumpEnabled {
       let trimmedJumpHost = jumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmedJumpHost.isEmpty else {
-        validationError = "Jump host is required when ProxyJump is enabled."
+        validationError = AppLocalization.string("Jump host is required when ProxyJump is enabled.")
         return
       }
       guard let jumpPort = parsedJumpPort else {
-        validationError = "Jump port must be between 1 and 65535."
+        validationError = AppLocalization.string("Jump port must be between 1 and 65535.")
         return
       }
       host = trimmedJumpHost
       port = jumpPort
     } else {
       guard let targetPort = parsedPort else {
-        validationError = "Port must be a valid integer between 1 and 65535"
+        validationError = AppLocalization.string("Port must be a valid integer between 1 and 65535")
         return
       }
       host = viewModel.host.address
@@ -643,7 +660,7 @@ struct SSHSessionSheet: View {
       credentialRefs = []
       credentialRepository = nil
       if authenticationMode == .keychainCredential {
-        validationError = "Credential metadata unavailable: \(error.localizedDescription)"
+        validationError = AppLocalization.format("Credential metadata unavailable: %1$@", error.localizedDescription)
       }
     }
   }
@@ -698,12 +715,12 @@ struct SSHSessionSheet: View {
   private var statusDescription: some View {
     switch viewModel.status {
     case .idle:
-      Text("Session idle — verify host trust, choose authentication, then click Connect")
+      Text(AppLocalization.string("Session idle — verify host trust, choose authentication, then click Connect"))
         .font(.caption)
         .foregroundStyle(.secondary)
     case .verifyingHost(let host, let port):
-      let endpointRole = viewModel.trustEndpointRole == .jumpHost ? "jump host" : "target host"
-      Text("Verifying \(endpointRole) key out-of-band for \(host):\(port)…")
+      let endpointRole = AppLocalization.string(viewModel.trustEndpointRole == .jumpHost ? "jump host" : "target host")
+      Text(AppLocalization.format("Verifying %1$@ key out-of-band for %2$@:%3$@…", endpointRole, host, String(port)))
         .font(.caption)
         .foregroundStyle(.secondary)
     case .hostTrustRequired:
@@ -712,30 +729,33 @@ struct SSHSessionSheet: View {
         .foregroundStyle(.orange)
     case .hostKeyMismatch:
       Text(viewModel.trustEndpointRole == .jumpHost
-        ? "Jump host key mismatch — blocked before jump authentication"
-        : "Host key mismatch — target authentication is blocked")
+        ? AppLocalization.string("Jump host key mismatch — blocked before jump authentication")
+        : AppLocalization.string("Host key mismatch — target authentication is blocked"))
         .font(.caption)
         .foregroundStyle(.red)
     case .connecting:
-      Text("Launching strict OpenSSH session through verified hops…")
+      Text(AppLocalization.string("Launching strict OpenSSH session through verified hops…"))
         .font(.caption)
         .foregroundStyle(.secondary)
     case .running:
-      Text("SSH process running (interactive PTY active)")
+      Text(AppLocalization.string("SSH process running (interactive PTY active)"))
         .font(.caption)
         .foregroundStyle(.secondary)
     case .disconnected(let exitCode):
       if exitCode == 255 && isAuthRejectionOutput {
-        Text("Authentication failed: remote host rejected credentials (exit code: 255). Check username and password, then retry.")
+        Text(AppLocalization.string("Authentication failed: remote host rejected credentials (exit code: 255). Check username and password, then retry."))
           .font(.caption)
           .foregroundStyle(.red)
       } else {
-        Text("Disconnected (exit code: \(exitCode.map(String.init) ?? "unknown"))")
+                Text(AppLocalization.format(
+                  "Disconnected (exit code: %1$@)",
+                  exitCode.map(String.init) ?? AppLocalization.string("unknown")
+                ))
           .font(.caption)
           .foregroundStyle(.secondary)
       }
     case .failed(let message):
-      Text("Connection failed: \(message)")
+      Text(AppLocalization.format("Connection failed: %1$@", String(describing: message)))
         .font(.caption)
         .foregroundStyle(.red)
     }
@@ -766,9 +786,9 @@ struct SSHSessionSheet: View {
             .font(.system(size: 32))
             .foregroundStyle(.orange)
           VStack(alignment: .leading, spacing: 4) {
-            Text(viewModel.trustEndpointRole == .jumpHost ? "Unknown Jump Host Key" : "Unknown Host Key")
+            Text(viewModel.trustEndpointRole == .jumpHost ? AppLocalization.string("Unknown Jump Host Key") : AppLocalization.string("Unknown Host Key"))
               .font(.headline)
-            Text("The authenticity of endpoint '\(challenge.host):\(challenge.port)' cannot be established.")
+            Text(AppLocalization.format("The authenticity of endpoint '%1$@:%2$@' cannot be established.", String(describing: challenge.host), String(describing: challenge.port)))
               .font(.subheadline)
               .foregroundStyle(.secondary)
           }
@@ -780,19 +800,24 @@ struct SSHSessionSheet: View {
           .font(.callout)
 
         VStack(alignment: .leading, spacing: 10) {
-          LabeledContent("Endpoint") {
+          LabeledContent(AppLocalization.string("Endpoint")) {
             Text("\(challenge.host):\(challenge.port)")
               .font(.system(.body, design: .monospaced))
           }
-          LabeledContent("Algorithm") {
-            Text("\(challenge.presentedKey.algorithm) (\(challenge.presentedKey.keyType))\(challenge.presentedKey.bitLength.map { " \($0) bits" } ?? "")")
+          LabeledContent(AppLocalization.string("Algorithm")) {
+            Text(AppLocalization.format(
+              "%1$@ (%2$@)%3$@",
+              challenge.presentedKey.algorithm,
+              challenge.presentedKey.keyType,
+              challenge.presentedKey.bitLength.map { " " + AppLocalization.format("%1$@ bits", String($0)) } ?? ""
+            ))
               .font(.system(.body, design: .monospaced))
           }
-          LabeledContent("SHA256 Fingerprint") {
+          LabeledContent(AppLocalization.string("SHA256 Fingerprint")) {
             Text(challenge.presentedKey.fingerprintSHA256)
               .font(.system(.body, design: .monospaced).bold())
               .textSelection(.enabled)
-              .accessibilityLabel("SHA256 Fingerprint \(challenge.presentedKey.fingerprintSHA256)")
+              .accessibilityLabel(AppLocalization.format("SHA256 Fingerprint %1$@", String(describing: challenge.presentedKey.fingerprintSHA256)))
           }
         }
         .padding(12)
@@ -800,7 +825,7 @@ struct SSHSessionSheet: View {
         .cornerRadius(8)
 
         if let art = challenge.presentedKey.visualArt {
-          DisclosureGroup("View Key Randomart") {
+          DisclosureGroup(AppLocalization.string("View Key Randomart")) {
             Text(art)
               .font(.system(.caption, design: .monospaced))
               .textSelection(.enabled)
@@ -812,19 +837,19 @@ struct SSHSessionSheet: View {
         }
 
         HStack(spacing: 12) {
-          Button(viewModel.trustEndpointRole == .jumpHost ? "Trust & Continue" : "Trust & Connect") {
+          Button(viewModel.trustEndpointRole == .jumpHost ? AppLocalization.string("Trust & Continue") : AppLocalization.string("Trust & Connect")) {
             viewModel.approveTrustChallenge()
           }
-          .buttonStyle(.borderedProminent)
+          .buttonStyle(WorkspacePrimaryButtonStyle())
           .accessibilityLabel(viewModel.trustEndpointRole == .jumpHost
-            ? "Trust jump host key and continue"
-            : "Trust host key and connect")
+            ? AppLocalization.string("Trust jump host key and continue")
+            : AppLocalization.string("Trust host key and connect"))
 
-          Button("Reject & Cancel") {
+          Button(AppLocalization.string("Reject & Cancel")) {
             viewModel.rejectTrustChallenge()
           }
-          .buttonStyle(.bordered)
-          .accessibilityLabel("Reject host key and cancel connection")
+          .buttonStyle(WorkspaceSecondaryButtonStyle())
+          .accessibilityLabel(AppLocalization.string("Reject host key and cancel connection"))
 
           Spacer()
         }
@@ -846,7 +871,7 @@ struct SSHSessionSheet: View {
             .font(.system(size: 32))
             .foregroundStyle(.red)
           VStack(alignment: .leading, spacing: 4) {
-            Text("WARNING: Remote Host Identification Has Changed!")
+            Text(AppLocalization.string("WARNING: Remote Host Identification Has Changed!"))
               .font(.headline)
               .foregroundStyle(.red)
             Text(mismatchSummary)
@@ -861,12 +886,12 @@ struct SSHSessionSheet: View {
           .font(.callout)
 
         VStack(alignment: .leading, spacing: 10) {
-          Text("Presented by remote server:")
+          Text(AppLocalization.string("Presented by remote server:"))
             .font(.caption).bold().foregroundStyle(.secondary)
           VStack(alignment: .leading, spacing: 4) {
-            Text("Algorithm: \(presentedKey.algorithm) (\(presentedKey.keyType))")
+            Text(AppLocalization.format("Algorithm: %1$@ (%2$@)", String(describing: presentedKey.algorithm), String(describing: presentedKey.keyType)))
               .font(.system(.caption, design: .monospaced))
-            Text("Fingerprint: \(presentedKey.fingerprintSHA256)")
+            Text(AppLocalization.format("Fingerprint: %1$@", String(describing: presentedKey.fingerprintSHA256)))
               .font(.system(.caption, design: .monospaced).bold())
               .textSelection(.enabled)
           }
@@ -876,13 +901,13 @@ struct SSHSessionSheet: View {
           .cornerRadius(6)
 
           if let existing = recordedKeys.first {
-            Text("Previously recorded in known_hosts:")
+            Text(AppLocalization.string("Previously recorded in known_hosts:"))
               .font(.caption).bold().foregroundStyle(.secondary)
               .padding(.top, 4)
             VStack(alignment: .leading, spacing: 4) {
-              Text("Algorithm: \(existing.algorithm) (\(existing.keyType))")
+              Text(AppLocalization.format("Algorithm: %1$@ (%2$@)", String(describing: existing.algorithm), String(describing: existing.keyType)))
                 .font(.system(.caption, design: .monospaced))
-              Text("Fingerprint: \(existing.fingerprintSHA256)")
+              Text(AppLocalization.format("Fingerprint: %1$@", String(describing: existing.fingerprintSHA256)))
                 .font(.system(.caption, design: .monospaced))
                 .textSelection(.enabled)
             }
@@ -893,27 +918,27 @@ struct SSHSessionSheet: View {
           }
         }
 
-        Text("Resolution: If this key rotation is authorized, verify the new fingerprint with the server administrator, then replace the trusted key. The rotation is recorded in the audit log.")
+        Text(AppLocalization.string("Resolution: If this key rotation is authorized, verify the new fingerprint with the server administrator, then replace the trusted key. The rotation is recorded in the audit log."))
           .font(.caption)
           .foregroundStyle(.secondary)
 
         HStack {
-          Button("Acknowledge & Close") {
+          Button(AppLocalization.string("Acknowledge & Close")) {
             viewModel.disconnect()
           }
-          .buttonStyle(.borderedProminent)
-          .accessibilityLabel("Acknowledge host key mismatch and close")
+          .buttonStyle(WorkspacePrimaryButtonStyle())
+          .accessibilityLabel(AppLocalization.string("Acknowledge host key mismatch and close"))
 
-          Button("Replace Trusted Key…", role: .destructive) { confirmingRotation = true }
-            .accessibilityLabel("Replace trusted host key")
+          Button(AppLocalization.string("Replace Trusted Key…"), role: .destructive) { confirmingRotation = true }
+            .accessibilityLabel(AppLocalization.string("Replace trusted host key"))
             .confirmationDialog(
-              "Replace the trusted key for this host?", isPresented: $confirmingRotation, titleVisibility: .visible
+              AppLocalization.string("Replace the trusted key for this host?"), isPresented: $confirmingRotation, titleVisibility: .visible
             ) {
-              Button("Replace Key (verified with administrator)", role: .destructive) {
+              Button(AppLocalization.string("Replace Key (verified with administrator)"), role: .destructive) {
                 viewModel.rotateMismatchedHostKey()
               }
             } message: {
-              Text("New fingerprint: \(presentedKey.fingerprintSHA256). Only continue if it matches what the server administrator gave you.")
+              Text(AppLocalization.format("New fingerprint: %1$@. Only continue if it matches what the server administrator gave you.", String(describing: presentedKey.fingerprintSHA256)))
             }
 
           Spacer()
@@ -931,9 +956,9 @@ struct SSHSessionSheet: View {
     VStack(spacing: 0) {
       HStack {
         Image(systemName: "info.circle")
-        Text("VT100/xterm emulation (vim, top supported). Remote clipboard writes (OSC 52) and link opens are blocked.")
+        Text(AppLocalization.string("VT100/xterm emulation (vim, top supported). Remote clipboard writes (OSC 52) and link opens are blocked."))
       }
-      .font(.caption2)
+      .font(.caption)
       .foregroundStyle(.secondary)
       .padding(.horizontal, 12)
       .padding(.vertical, 4)
@@ -944,24 +969,24 @@ struct SSHSessionSheet: View {
   private var localTunnelPanel: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
-        Label("Local SSH Tunnels", systemImage: "point.3.connected.trianglepath.dotted")
+        Label(AppLocalization.string("Local SSH Tunnels"), systemImage: "point.3.connected.trianglepath.dotted")
           .font(.headline)
         Spacer()
-        Text("Loopback only · \(viewModel.localTunnels.count)/\(NativeSSHSession.maximumLocalTunnels)")
+        Text(AppLocalization.format("Loopback only · %1$@/%2$@", String(describing: viewModel.localTunnels.count), String(describing: NativeSSHSession.maximumLocalTunnels)))
           .font(.caption)
           .foregroundStyle(.secondary)
       }
 
       HStack(spacing: 8) {
-        TextField("Local port", text: $localPortString)
+        TextField(AppLocalization.string("Local port"), text: $localPortString)
           .frame(width: 100)
-          .accessibilityLabel("Local tunnel port")
-        TextField("Remote host", text: $tunnelRemoteHost)
-          .accessibilityLabel("Remote tunnel target host")
-        TextField("Remote port", text: $tunnelRemotePortString)
+          .accessibilityLabel(AppLocalization.string("Local tunnel port"))
+        TextField(AppLocalization.string("Remote host"), text: $tunnelRemoteHost)
+          .accessibilityLabel(AppLocalization.string("Remote tunnel target host"))
+        TextField(AppLocalization.string("Remote port"), text: $tunnelRemotePortString)
           .frame(width: 110)
-          .accessibilityLabel("Remote tunnel target port")
-        Button("Start Tunnel", systemImage: "plus") {
+          .accessibilityLabel(AppLocalization.string("Remote tunnel target port"))
+        Button(AppLocalization.string("Start Tunnel"), systemImage: "plus") {
           startTunnelFromForm()
         }
         .disabled(!isRunning || viewModel.localTunnels.count >= NativeSSHSession.maximumLocalTunnels)
@@ -974,7 +999,7 @@ struct SSHSessionSheet: View {
       }
 
       if viewModel.localTunnels.isEmpty {
-        Text("No active tunnels. Choose a local port and remote service endpoint.")
+        Text(AppLocalization.string("No active tunnels. Choose a local port and remote service endpoint."))
           .font(.caption)
           .foregroundStyle(.secondary)
       } else {
@@ -985,11 +1010,11 @@ struct SSHSessionSheet: View {
               .textSelection(.enabled)
               .frame(maxWidth: .infinity, alignment: .leading)
             tunnelStateLabel(tunnel.state)
-            Button("Stop") {
+            Button(AppLocalization.string("Stop")) {
               viewModel.stopLocalTunnel(id: tunnel.id)
             }
-            .buttonStyle(.bordered)
-            .accessibilityLabel("Stop tunnel on local port \(tunnel.configuration.localPort)")
+            .buttonStyle(WorkspaceSecondaryButtonStyle())
+            .accessibilityLabel(AppLocalization.format("Stop tunnel on local port %1$@", String(describing: tunnel.configuration.localPort)))
           }
           .padding(.vertical, 3)
         }
@@ -1003,19 +1028,19 @@ struct SSHSessionSheet: View {
   private func tunnelStateLabel(_ state: NativeSSHTunnelState) -> some View {
     switch state {
     case .starting:
-      Label("Starting", systemImage: "hourglass")
+      Label(AppLocalization.string("Starting"), systemImage: "hourglass")
         .font(.caption)
         .foregroundStyle(.secondary)
     case .running:
-      Label("Running", systemImage: "checkmark.circle.fill")
+      Label(AppLocalization.string("Running"), systemImage: "checkmark.circle.fill")
         .font(.caption)
         .foregroundStyle(.green)
     case .failed(let exitCode):
-      Label("Failed (\(exitCode))", systemImage: "exclamationmark.circle.fill")
+      Label(AppLocalization.format("Failed (%1$@)", String(describing: exitCode)), systemImage: "exclamationmark.circle.fill")
         .font(.caption)
         .foregroundStyle(.red)
     case .stopped:
-      Label("Stopped", systemImage: "stop.circle")
+      Label(AppLocalization.string("Stopped"), systemImage: "stop.circle")
         .font(.caption)
         .foregroundStyle(.secondary)
     }
@@ -1023,11 +1048,11 @@ struct SSHSessionSheet: View {
 
   private func startTunnelFromForm() {
     guard let localPort = Int(localPortString), (1...65535).contains(localPort) else {
-      tunnelValidationError = "Local port must be between 1 and 65535."
+      tunnelValidationError = AppLocalization.string("Local port must be between 1 and 65535.")
       return
     }
     guard let remotePort = Int(tunnelRemotePortString), (1...65535).contains(remotePort) else {
-      tunnelValidationError = "Remote port must be between 1 and 65535."
+      tunnelValidationError = AppLocalization.string("Remote port must be between 1 and 65535.")
       return
     }
     tunnelValidationError = nil
@@ -1064,43 +1089,49 @@ struct SSHSessionSheet: View {
   }
 
   private var trustReviewInstructions: String {
-    let verification = "Verify this SHA256 fingerprint out-of-band with your system administrator or infrastructure records before trusting this endpoint."
+    let verification = AppLocalization.string("Verify this SHA256 fingerprint out-of-band with your system administrator or infrastructure records before trusting this endpoint.")
     if viewModel.trustEndpointRole == .jumpHost {
-      return "This is the jump host. \(verification) The app authenticates to it only after approval, then checks the target key before sending target credentials."
+      return AppLocalization.format(
+        "This is the jump host. %1$@ The app authenticates to it only after approval, then checks the target key before sending target credentials.",
+        verification
+      )
     }
     if viewModel.hasProxyJump {
-      return "The target key was retrieved through the already verified jump host. \(verification) Target credentials have not been sent."
+      return AppLocalization.format(
+        "The target key was retrieved through the already verified jump host. %1$@ Target credentials have not been sent.",
+        verification
+      )
     }
-    return "To prevent man-in-the-middle attacks, \(verification)"
+    return AppLocalization.format("To prevent man-in-the-middle attacks, %1$@", verification)
   }
 
   private var trustChallengeStatus: String {
     if viewModel.trustEndpointRole == .jumpHost {
-      return "Unknown jump key — approval required before jump authentication"
+      return AppLocalization.string("Unknown jump key — approval required before jump authentication")
     }
     if viewModel.hasProxyJump {
-      return "Unknown target key — target authentication is withheld"
+      return AppLocalization.string("Unknown target key — target authentication is withheld")
     }
-    return "Unknown host key — verification required before authentication"
+    return AppLocalization.string("Unknown host key — verification required before authentication")
   }
 
   private var mismatchSummary: String {
     if viewModel.trustEndpointRole == .targetHost && viewModel.hasProxyJump {
-      return "Blocked. Target credentials were not sent."
+      return AppLocalization.string("Blocked. Target credentials were not sent.")
     }
-    return "Connection strictly blocked. No credentials were sent."
+    return AppLocalization.string("Connection strictly blocked. No credentials were sent.")
   }
 
   private var mismatchExplanation: String {
     if viewModel.trustEndpointRole == .targetHost && viewModel.hasProxyJump {
-      return "The target key does not match the recorded key. Target authentication is blocked; authentication to the verified jump host may have occurred to reach this endpoint."
+      return AppLocalization.string("The target key does not match the recorded key. Target authentication is blocked; authentication to the verified jump host may have occurred to reach this endpoint.")
     }
-    return "Someone could be eavesdropping on you, or the server host key has been rotated. Mac Remote Workspace cannot automatically trust or override mismatched host keys."
+    return AppLocalization.string("Someone could be eavesdropping on you, or the server host key has been rotated. Mac Remote Workspace cannot automatically trust or override mismatched host keys.")
   }
 
   private var inputBar: some View {
     HStack(spacing: 8) {
-      TextField("Quick command", text: $viewModel.inputBuffer, prompt: Text("Quick command — sent with Return"))
+      TextField(AppLocalization.string("Quick command"), text: $viewModel.inputBuffer, prompt: Text(AppLocalization.string("Quick command — sent with Return")))
         .textFieldStyle(.roundedBorder)
         .font(.system(.body, design: .monospaced))
         .focused($inputFocused)
@@ -1109,9 +1140,9 @@ struct SSHSessionSheet: View {
           viewModel.inputBuffer.append("\n")
           viewModel.sendInput()
         }
-        .accessibilityLabel("Quick command")
+        .accessibilityLabel(AppLocalization.string("Quick command"))
 
-      Button("Send") {
+      Button(AppLocalization.string("Send")) {
         viewModel.inputBuffer.append("\n")
         viewModel.sendInput()
       }
@@ -1120,12 +1151,12 @@ struct SSHSessionSheet: View {
       if embedded { snippetsButton.labelStyle(.iconOnly) }
 
       Menu {
-        Button("Ctrl+C (SIGINT)") { viewModel.sendControlCharacter("C") }
-        Button("Ctrl+D (EOF)") { viewModel.sendControlCharacter("D") }
-        Button("Ctrl+Z (SIGTSTP)") { viewModel.sendControlCharacter("Z") }
-        Button("Ctrl+\\ (SIGQUIT)") { viewModel.sendControlCharacter("\\") }
+        Button(AppLocalization.string("Ctrl+C (SIGINT)")) { viewModel.sendControlCharacter("C") }
+        Button(AppLocalization.string("Ctrl+D (EOF)")) { viewModel.sendControlCharacter("D") }
+        Button(AppLocalization.string("Ctrl+Z (SIGTSTP)")) { viewModel.sendControlCharacter("Z") }
+        Button(AppLocalization.string("Ctrl+\\ (SIGQUIT)")) { viewModel.sendControlCharacter("\\") }
       } label: {
-        Label("Signals", systemImage: "bolt.fill")
+        Label(AppLocalization.string("Signals"), systemImage: "bolt.fill")
       }
       .disabled(!isRunning)
     }

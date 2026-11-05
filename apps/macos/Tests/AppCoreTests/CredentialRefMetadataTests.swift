@@ -86,6 +86,24 @@ final class CredentialRefMetadataTests: XCTestCase {
     XCTAssertEqual(try repository.listCredentialRefs().count, 0)
   }
 
+  func testCreateRdpPasswordCredentialRef() throws {
+    let databaseURL = try makeTemporaryDatabase()
+    defer { try? FileManager.default.removeItem(at: databaseURL) }
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+
+    let reference = KeychainCredentialStore.freshReference()
+    let record = try repository.createCredentialRef(
+      label: "Domain Admin (AD)", kind: .rdpPassword, keychainItemID: reference.encoded)
+    XCTAssertEqual(record.label, "Domain Admin (AD)")
+    XCTAssertEqual(record.kind, .rdpPassword)
+    XCTAssertEqual(record.kind.title, "Windows / RDP password")
+
+    let fetched = try repository.listCredentialRefs()
+    XCTAssertEqual(fetched.count, 1)
+    XCTAssertEqual(fetched.first?.kind, .rdpPassword)
+  }
+
   func testUsageCountTracksConnectionProfilesAndSharedDeleteIsBlocked() throws {
     let databaseURL = try makeTemporaryDatabase()
     defer { try? FileManager.default.removeItem(at: databaseURL) }

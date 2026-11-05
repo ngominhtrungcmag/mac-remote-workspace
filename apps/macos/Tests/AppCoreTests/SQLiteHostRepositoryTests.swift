@@ -112,7 +112,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 4)
+    XCTAssertEqual(try repository.schemaVersion, 5)
     XCTAssertEqual(try repository.listHosts().first?.displayName, "Existing host")
     XCTAssertEqual(try repository.listWorkspaces().first?.id, "legacy-workspace")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
@@ -134,7 +134,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 4)
+    XCTAssertEqual(try repository.schemaVersion, 5)
     XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM recent_sessions", at: databaseURL), 1)
@@ -159,7 +159,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 4)
+    XCTAssertEqual(try repository.schemaVersion, 5)
     XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM rdp_host_trust", at: databaseURL), 0)
@@ -183,6 +183,35 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     try repository.deleteRdpHostTrust(host: "win-test.local", port: 3389)
     XCTAssertNil(try repository.getRdpHostTrust(host: "win-test.local", port: 3389))
+  }
+
+  func testVersionFourDatabaseUpgradesToVersionFiveAndSupportsRdpPassword() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("metadata.sqlite")
+    try createFixture(at: databaseURL, version: 4)
+
+    let repository = try SQLiteHostRepository(databaseURL: databaseURL)
+    defer { try? repository.close() }
+    XCTAssertEqual(try repository.schemaVersion, 5)
+    XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
+    XCTAssertTrue(
+      try FileManager.default.contentsOfDirectory(atPath: directory.path).contains {
+        $0.hasPrefix("metadata.sqlite.bak-v4-")
+      })
+
+    let ref = KeychainCredentialStore.freshReference()
+    let rdpCred = try repository.createCredentialRef(
+      label: "Windows Server 2022",
+      kind: .rdpPassword,
+      keychainItemID: ref.encoded
+    )
+    XCTAssertEqual(rdpCred.kind, .rdpPassword)
+    XCTAssertEqual(rdpCred.label, "Windows Server 2022")
+
+    let listed = try repository.listCredentialRefs()
+    XCTAssertTrue(listed.contains { $0.id == rdpCred.id && $0.kind == .rdpPassword })
   }
 
   func testRdpProfileDefaultsReturnsUsernameAndCredentialRef() throws {
@@ -218,15 +247,18 @@ final class SQLiteHostRepositoryTests: XCTestCase {
       at: databaseURL)
     try repository.upsertRdpProfile(hostID: host.id, port: 3389, username: " alice ", credentialRefID: nil)
     var d = try XCTUnwrap(try repository.rdpProfileDefaults(hostID: host.id))
+    XCTAssertEqual(d.port, 3389)
     XCTAssertEqual(d.username, "alice")
     XCTAssertNil(d.credentialRefID)
     try repository.upsertRdpProfile(hostID: host.id, port: 3390, username: "bob", credentialRefID: "cr1")
     d = try XCTUnwrap(try repository.rdpProfileDefaults(hostID: host.id))
+    XCTAssertEqual(d.port, 3390)
     XCTAssertEqual(d.username, "bob")
     XCTAssertEqual(d.credentialRefID, "cr1")
     XCTAssertEqual(try repository.credentialRefUsageCount(id: "cr1"), 1)
     try repository.upsertRdpProfile(hostID: host.id, port: 3390, username: "bob", credentialRefID: nil)
     d = try XCTUnwrap(try repository.rdpProfileDefaults(hostID: host.id))
+    XCTAssertEqual(d.port, 3390)
     XCTAssertNil(d.credentialRefID)
     try repository.close()
   }
@@ -290,14 +322,14 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: directory) }
     let databaseURL = directory.appendingPathComponent("metadata.sqlite")
     try execute(
-      "CREATE TABLE keep_me (value TEXT); INSERT INTO keep_me VALUES ('preserved'); PRAGMA user_version = 5;",
+      "CREATE TABLE keep_me (value TEXT); INSERT INTO keep_me VALUES ('preserved'); PRAGMA user_version = 6;",
       at: databaseURL
     )
 
     XCTAssertThrowsError(try SQLiteHostRepository(databaseURL: databaseURL)) { error in
-      XCTAssertEqual(error as? SQLiteRepositoryError, .unsupportedSchemaVersion(5))
+      XCTAssertEqual(error as? SQLiteRepositoryError, .unsupportedSchemaVersion(6))
     }
-    XCTAssertEqual(try scalar("PRAGMA user_version", at: databaseURL), 5)
+    XCTAssertEqual(try scalar("PRAGMA user_version", at: databaseURL), 6)
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM keep_me", at: databaseURL), 1)
   }
 
@@ -504,6 +536,8 @@ final class SQLiteHostRepositoryTests: XCTestCase {
       contentsOf: migrationDirectory.appendingPathComponent("0002_rdp_profiles.sql"), encoding: .utf8)
     let commandSnippets = try String(
       contentsOf: migrationDirectory.appendingPathComponent("0003_command_snippets.sql"), encoding: .utf8)
+    let rdpHostTrust = try String(
+      contentsOf: migrationDirectory.appendingPathComponent("0004_rdp_embedded_and_host_trust.sql"), encoding: .utf8)
     let groupSeed = includeGroup
       ? "INSERT INTO host_groups (id, workspace_id, name) VALUES ('legacy-group', 'legacy-workspace', 'Legacy group');\n"
       : ""
@@ -514,7 +548,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
       \(groupSeed)INSERT INTO hosts (id, workspace_id, \(hostGroupColumns)display_name, address, environment)
         VALUES ('legacy-host', 'legacy-workspace', \(hostGroupValues)'Existing host', 'legacy.example', 'staging');
       INSERT INTO credential_refs (id, label, kind, keychain_item_id)
-        VALUES ('credential-ref', 'Existing reference', 'password', 'mrw.cred.existing');
+        VALUES ('credential-ref', 'Existing reference', 'password', 'mrw.cred/existing');
       INSERT INTO connection_profiles (id, host_id, protocol, port, username, auth_method,
         private_key_path, credential_ref_id, options_json)
         VALUES ('profile', 'legacy-host', 'ssh', 22, 'tester', 'password', NULL, 'credential-ref', '{}');
@@ -528,7 +562,8 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     let sql = switch version {
     case 1: "\(initial)\n\(seed)"
     case 2: "\(initial)\n\(rdpProfiles)\n\(seed)"
-    default: "\(initial)\n\(rdpProfiles)\n\(commandSnippets)\n\(seed)"
+    case 3: "\(initial)\n\(rdpProfiles)\n\(commandSnippets)\n\(seed)"
+    default: "\(initial)\n\(rdpProfiles)\n\(commandSnippets)\n\(rdpHostTrust)\n\(seed)"
     }
     try execute(sql, at: url)
   }

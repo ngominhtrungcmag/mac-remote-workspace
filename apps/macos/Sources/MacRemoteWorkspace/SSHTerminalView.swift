@@ -20,7 +20,7 @@ struct SSHTerminalView: NSViewRepresentable {
     let view = TerminalView(frame: .zero)
     view.terminalDelegate = context.coordinator
     view.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-    view.setAccessibilityLabel("SSH terminal for \(viewModel.host.displayName)")
+    view.setAccessibilityLabel(AppLocalization.format("SSH terminal for %1$@", String(describing: viewModel.host.displayName)))
     viewModel.terminalFeed = { [weak view] bytes in view?.feed(byteArray: bytes[...]) }
     viewModel.terminalReset = { [weak view] in view?.getTerminal().resetToInitialState() }
     return view
@@ -75,10 +75,10 @@ struct SSHTerminalView: NSViewRepresentable {
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
       guard let url = TerminalSecurityPolicy.validatedLinkURL(link) else { return }
       let alert = NSAlert()
-      alert.messageText = "Open link from remote terminal?"
+      alert.messageText = AppLocalization.string("Open link from remote terminal?")
       alert.informativeText = url.absoluteString
-      alert.addButton(withTitle: "Cancel")
-      alert.addButton(withTitle: "Open")
+      alert.addButton(withTitle: AppLocalization.string("Cancel"))
+      alert.addButton(withTitle: AppLocalization.string("Open"))
       if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(url) }
     }
     func clipboardCopy(source: TerminalView, content: Data) {
@@ -92,6 +92,7 @@ enum TerminalCursorStyle: String, CaseIterable, Identifiable {
   case blinkBar = "Bar (blinking)", steadyBar = "Bar"
   case blinkUnderline = "Underline (blinking)", steadyUnderline = "Underline"
   var id: String { rawValue }
+  var localizedTitle: String { AppLocalization.string(rawValue) }
 
   var swiftTerm: CursorStyle {
     switch self {

@@ -11,7 +11,7 @@ struct EnvironmentBadge: View {
     let onSelection = prominence == .increased
     HStack(spacing: 3) {
       if isProduction { Image(systemName: "exclamationmark.triangle.fill").imageScale(.small) }
-      Text(environment.title)
+      Text(environment.localizedTitle)
     }
     .font(.caption.weight(.semibold))
     .padding(.horizontal, 8)
@@ -27,6 +27,6 @@ struct EnvironmentBadge: View {
       onSelection ? Color.primary : (isProduction ? Color(nsColor: .systemRed) : Color.secondary)
     )
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel("Environment: \(environment.title)")
+    .accessibilityLabel(AppLocalization.format("Environment: %1$@", environment.localizedTitle))
   }
 }

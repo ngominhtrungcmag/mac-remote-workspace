@@ -9,16 +9,18 @@ import Foundation
 /// Secrets (`trustDecision` credentials) only ever travel over this socket, after the app's trust decision.
 enum RdpHelperMessage: Equatable, Sendable, Codable {
   // app -> helper
-  case start(host: String, port: Int, width: UInt32, height: UInt32, scaleFactor: UInt32)
+  case start(host: String, port: Int, width: UInt32, height: UInt32, scaleFactor: UInt32, clipboardDirectory: String? = nil)
   case trustDecision(accepted: Bool, username: String?, domain: String?, password: String?)
   case key(scancode: UInt16, isExtended: Bool, isKeyUp: Bool)
   case pointer(x: UInt16, y: UInt16, buttonFlags: UInt16)
   case resize(width: UInt32, height: UInt32, scaleFactor: UInt32)
   case clipboardActive(Bool)
+  case cancelClipboardFiles
   case abort
   // helper -> app
   case certificate(host: String, port: Int, sha256: String, subjectCN: String, issuerCN: String, changed: Bool)
   case connected
+  case clipboardStatus(message: String, busy: Bool)
   case frame(width: Int, height: Int, bytesPerRow: Int, data: Data)
   case ended(code: UInt32, message: String, connected: Bool)
 
@@ -52,7 +54,10 @@ enum RdpHelperMessage: Equatable, Sendable, Codable {
       let w = Int(readBE32(payload, base)), h = Int(readBE32(payload, base + 4))
       let bpr = Int(readBE32(payload, base + 8))
       let pixels = Data(payload.dropFirst(12))
-      guard w > 0, h > 0, bpr >= w * 4, pixels.count == bpr * h else { throw RdpHelperProtocolError.malformed }
+      guard w > 0, h > 0,
+        w <= Int(RdpDisplayResolution.maximumDimension), h <= Int(RdpDisplayResolution.maximumDimension),
+        bpr >= w * 4, bpr <= Int.max / h, pixels.count == bpr * h
+      else { throw RdpHelperProtocolError.malformed }
       return .frame(width: w, height: h, bytesPerRow: bpr, data: pixels)
     default:
       throw RdpHelperProtocolError.malformed
@@ -77,6 +82,7 @@ enum RdpHelperProtocolError: Error, Equatable {
 final class RdpHelperChannel: @unchecked Sendable {
   private let fd: Int32
   private let writeLock = NSLock()
+  private let readLock = NSLock()
   private let closeLock = NSLock()
   private var closed = false
 
@@ -94,6 +100,7 @@ final class RdpHelperChannel: @unchecked Sendable {
     guard let bytes = try? message.encoded() else { return false }
     writeLock.lock()
     defer { writeLock.unlock() }
+    guard !closeLock.withLock({ closed }) else { return false }
     return bytes.withUnsafeBytes { raw in
       var offset = 0
       while offset < raw.count {
@@ -108,6 +115,9 @@ final class RdpHelperChannel: @unchecked Sendable {
 
   /// nil on EOF or error; throws on a malformed message.
   func receive() throws -> RdpHelperMessage? {
+    readLock.lock()
+    defer { readLock.unlock() }
+    guard !closeLock.withLock({ closed }) else { return nil }
     guard let header = readExactly(4) else { return nil }
     let length = (Int(header[0]) << 24) | (Int(header[1]) << 16) | (Int(header[2]) << 8) | Int(header[3])
     guard length > 0, length <= RdpHelperMessage.maxBodyBytes else { throw RdpHelperProtocolError.tooLarge }
@@ -117,11 +127,15 @@ final class RdpHelperChannel: @unchecked Sendable {
 
   func close() {
     closeLock.lock()
-    defer { closeLock.unlock() }
-    guard !closed else { return }
+    guard !closed else { closeLock.unlock(); return }
     closed = true
     Darwin.shutdown(fd, SHUT_RDWR)
+    closeLock.unlock()
+    writeLock.lock()
+    readLock.lock()
     Darwin.close(fd)
+    readLock.unlock()
+    writeLock.unlock()
   }
 
   private func readExactly(_ count: Int) -> Data? {

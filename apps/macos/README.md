@@ -28,7 +28,7 @@ The package targets macOS 14 or later and has no third-party dependencies.
 
 Coverage: **US-006**, **US-008**, **US-009**, **US-010**, **US-017**, **FR-005**, **FR-006**, **FR-007**, **FR-008**, **FR-016**, **FR-026**, **FR-028**, **SEC-T03**, **TC-004**, and **TC-005**.
 
-The SSH action opens an interactive sheet. Username defaults to the macOS user and port to 22; both are editable before explicit connection. The sheet offers two explicit authentication methods before connect: the active ssh-agent (`SSH_AUTH_SOCK` with a loaded key), or a saved Keychain credential (see below).
+The SSH action opens a session window and starts its first tab using the host’s saved SSH agent or explicit Keychain credential configuration. Password-only hosts still request a password; restored additional tabs remain disconnected. Connection settings remain editable, and unknown host keys still require explicit approval before authentication. The inspector uses equal secondary styling for its connection actions. RDP starts using the mode selected in Settings and the saved host profile; missing embedded credentials or an unavailable external client leave the configuration and error guidance visible.
 
 Host-trust workflow:
 - **Strict Checking**: Host key verification is strictly enforced. Unknown or mismatched host keys reject authentication to that endpoint. For a downstream ProxyJump target, only an already verified jump host may authenticate while the target key is inspected; target credentials remain withheld until target trust is recorded.
@@ -64,6 +64,12 @@ Deleting a credential that is still referenced by a saved connection profile is 
 `./run-ssh-fixture.sh` additionally verifies against the disposable loopback server: a passphrase-protected key stored in a fixture Keychain item authenticates successfully out-of-band via the askpass helper, and an unregistered credential fails through distinct authentication failure without a successful login.
 
 External RDP hands off to Windows App without credentials and offers a copy-endpoint fallback. Launch does not mean connected; actual Windows App launch and connection remain unverified.
+
+## Native RDP desktop window (P2)
+
+Native RDP opens in a separate resizable macOS window with a toolbar for certificate trust, reconnect, disconnect, Ctrl+Alt+Delete, and native full screen. The Metal viewer receives helper frames, aspect-fits the remote image, and maps pointer positions to remote pixels; window resizing sends a debounced display-resolution update. It reports connection and first-frame states separately, and clears the displayed frame and callbacks when the session closes. Basic keyboard, pointer-button, and wheel input is forwarded only while connected.
+
+Coverage: **US-021**, **FR-021**, **R-06**, and **SP-04**. A fake helper exercises frame delivery into Metal texture upload, while geometry, pointer mapping, input flags, and malformed frame bounds have unit coverage. Native RDP remains P2: no disposable Windows/NLA fixture or live keyboard, resize, or full-screen session was available during this validation; the UI has not been manually compared with Windows App.
 
 ## Managed local SSH tunnels (P1)
 
@@ -107,3 +113,105 @@ Coverage: **US-003**, **US-004**, **US-007**, **US-015**, **FR-003**, **FR-013**
 - **Accessibility & VoiceOver (US-015 / FR-015 / TC-013)**:
   - Keyboard shortcuts (`⌘1`–`⌘4`, `⌘K`, `⌘,`, `⌘N`, `⌘E`, `⌘T`) validated for uniqueness and conflict avoidance.
   - Meaningful VoiceOver labels and empty-state descriptions for all primary navigation destinations.
+
+### RDP keyboard shortcuts (US-021, FR-021, TC-013)
+
+While the embedded RDP canvas has keyboard focus, Command+C/X/V/A/Z/F/W
+send Ctrl+C/X/V/A/Z/F/W to Windows (copy, cut, paste, select all, undo,
+find, close), matching Windows App for macOS. Shift is preserved, including
+Command+Shift+Z for redo. These shortcuts take precedence over local menus
+only while the canvas is focused. Other Command combinations use the Windows
+key; Command alone opens Start on release. Right Option remains AltGr.
+Held remote keys are released on focus loss. Clipboard sharing still follows
+the existing session clipboard policy.
+
+Reference: https://learn.microsoft.com/en-us/windows-app/input-keyboard-mouse-touch-pen
+Keyboard mapping has automated coverage in `RdpKeyboardInputTests`; actual
+Windows-host behavior and non-US keyboard layouts require manual verification.
+
+### RDP file copy/paste (US-021, FR-021, TC-013; SEC-T04/SEC-T05 safety patterns)
+
+Embedded sessions support `FileGroupDescriptorW` and streamed `cliprdr` file
+contents in both directions, including directories and Unicode names:
+
+- Mac → Windows: copy files in Finder with Command+C, focus the RDP canvas,
+  then paste in Windows Explorer with Ctrl+V or Command+V.
+- Windows → Mac: copy files in Windows Explorer, wait for “Files ready”,
+  then paste into the destination in Finder with Command+V. The download may
+  finish after switching to Finder. Files must be pasted before disconnecting.
+- The session displays progress/errors and offers **Cancel Transfer**. Recopy
+  the selection after cancellation; reconnect after a clipboard-format timeout.
+
+Only the focused RDP canvas starts new clipboard exchanges. Files from Windows
+are downloaded on copy into a private per-session temporary directory, then
+published as file URLs only after the whole selection completes. Finder handles
+conflicts at the final paste destination. The transfer always copies: it never
+moves/deletes source files, opens them, or executes their contents. Drive and
+folder redirection remain disabled.
+
+Limits: 256 entries (including directories), 1 GiB total per selection, 64 KiB
+stream chunks, 30-second response timeout. Symbolic links, special files, unsafe
+or colliding names, and remote files without declared sizes are rejected. File
+contents/names and directory structure are copied; permissions, extended
+attributes and resource forks are not preserved. Staging is removed on clipboard
+replacement, cancellation, disconnect or helper failure. Forced termination of
+the entire app may leave private staging files in the macOS temporary directory.
+
+Automated evidence: isolated pasteboards and simulated channel callbacks cover
+format negotiation, file streaming, stale responses, clipboard replacement,
+focus gating, unsafe names, limits, partial-file isolation, errors, timeout and
+cancellation. A disposable helper process covers progress IPC and staging cleanup
+when killed. Tests never use production servers. Actual Windows interoperability,
+server clipboard policy, Finder collision dialogs and large-file throughput still
+require a disposable Windows host; these have not been validated.
+
+Protocol reference: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/
+
+#### Native clipboard channel lifecycle
+
+`FreeRdpClient` installs `drdynvc` and `cliprdr` through FreeRDP's `LoadChannels`
+callback. Loading them in `PreConnect` loses them when FreeRDP 3.10 replaces its
+channel manager before connecting. Built-in addin registration also lets drdynvc
+resolve the bundled display channel. Channel handlers run on the RDP thread so
+clipboard callbacks do not race clipboard polling. A missing/broken clipboard
+addin fails connection instead of silently omitting clipboard support.
+`RdpChannelLifecycleTests` exercises the real FreeRDP connect/reset/loader flow
+against a reserved non-listening loopback socket (no trust or authentication).
+After replacing the installed app, close/reopen it and reconnect existing RDP
+sessions: an already-running helper retains the previous code.
+
+
+## Native Liquid Glass interface
+
+Coverage: **US-015 / US-024, FR-015, TC-013**. The inventory offers a persistent
+Grid/List choice, accessible host cards, shared connection/management menus,
+and the system inspector. Cards show saved metadata rather than remote screen
+previews. Host selection remains scoped to the visible search/filter results.
+
+On macOS 26 and later, primary and secondary action buttons use native Liquid
+Glass styles; floating RDP controls and SFTP navigation use a regular glass
+surface. Tables, credential forms, terminal output and remote pixels retain
+readable content surfaces. Reduce Transparency and Increase Contrast select
+standard bordered buttons and an opaque custom control surface. Native controls
+handle system motion preferences; no custom motion is introduced. macOS 14/15
+retain the existing system control fallback and the deployment target is unchanged.
+
+Use `./build-native.sh` for the modern interface: it records the selected SDK in
+the executable's platform version. Plain `swift build` alone can link a legacy
+SDK version and show compatibility styling. The UI tests cover narrow host-card
+layout, long names and light/dark appearance. Complete VoiceOver navigation,
+accessibility system settings, and every OS version still require manual QA.
+
+## Localization (T1)
+
+UI keys live in `Sources/MacRemoteWorkspace/Resources/en.lproj/Localizable.strings` and
+`Sources/MacRemoteWorkspace/Resources/vi.lproj/Localizable.strings`; English is
+the source and missing or unsupported translations fall back to English.
+General Settings lets users choose System default, Tiếng Việt, or English. The
+choice is stored as `appLanguage` in this app's `UserDefaults`; changes apply
+live to SwiftUI and AppCore localization without changing macOS language
+preferences or interrupting sessions. `AppLocalization.string(_:locale:)` uses
+that choice by default and accepts an explicit `Locale` for previews and tests.
+SwiftPM processes these `.strings` resources into
+`MacRemoteWorkspace_MacRemoteWorkspace.bundle`; `bundle-app.sh` copies that
+bundle into `Contents/Resources` alongside the existing AppCore bundle.

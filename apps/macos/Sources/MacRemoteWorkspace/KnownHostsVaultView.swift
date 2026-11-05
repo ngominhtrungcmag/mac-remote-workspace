@@ -10,7 +10,7 @@ public struct KnownHostsVaultView: View {
   public var body: some View {
     VStack(spacing: 0) {
       if viewModel.isLoading && viewModel.entries.isEmpty {
-        ProgressView("Reading known_hosts…")
+        ProgressView(AppLocalization.string("Reading known_hosts…"))
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if viewModel.entries.isEmpty {
         emptyStateView
@@ -18,18 +18,18 @@ public struct KnownHostsVaultView: View {
         contentList
       }
     }
-    .navigationTitle("Known Hosts")
+    .navigationTitle(AppLocalization.string("Known Hosts"))
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
         Button {
           viewModel.loadEntries()
         } label: {
-          Label("Refresh", systemImage: "arrow.clockwise")
+          Label(AppLocalization.string("Refresh"), systemImage: "arrow.clockwise")
         }
-        .help("Reload known_hosts file")
+        .help(AppLocalization.string("Reload known_hosts file"))
       }
     }
-    .searchable(text: $viewModel.searchQuery, prompt: "Search host, algorithm, or fingerprint")
+    .searchable(text: $viewModel.searchQuery, prompt: AppLocalization.string("Search host, algorithm, or fingerprint"))
     .onAppear {
       viewModel.loadEntries()
     }
@@ -37,7 +37,7 @@ public struct KnownHostsVaultView: View {
       RandomartSheet(entry: entry)
     }
     .confirmationDialog(
-      "Remove host key?",
+      AppLocalization.string("Remove host key?"),
       isPresented: Binding(
         get: { viewModel.entryPendingDeletion != nil },
         set: { if !$0 { viewModel.entryPendingDeletion = nil } }
@@ -45,67 +45,59 @@ public struct KnownHostsVaultView: View {
       titleVisibility: .visible
     ) {
       if let target = viewModel.entryPendingDeletion {
-        Button("Remove Key", role: .destructive) {
+        Button(AppLocalization.string("Remove Key"), role: .destructive) {
           viewModel.removeEntry(target)
         }
       }
-      Button("Cancel", role: .cancel) {
+      Button(AppLocalization.string("Cancel"), role: .cancel) {
         viewModel.entryPendingDeletion = nil
       }
     } message: {
       if let target = viewModel.entryPendingDeletion {
-        Text("Remove host key for '\(target.hostPattern)'?\n\nFuture connections will treat this host as unknown and require verifying its fingerprint. This also allows resolving host key mismatches after a server key rotation.")
+        Text(AppLocalization.format("Remove host key for '%1$@'?\n\nFuture connections will treat this host as unknown and require verifying its fingerprint. This also allows resolving host key mismatches after a server key rotation.", String(describing: target.hostPattern)))
       }
     }
-    .alert("Known Hosts Error", isPresented: Binding(
+    .alert(AppLocalization.string("Known Hosts Error"), isPresented: Binding(
       get: { viewModel.errorMessage != nil },
       set: { if !$0 { viewModel.errorMessage = nil } }
     )) {
-      Button("OK", role: .cancel) {
+      Button(AppLocalization.string("OK"), role: .cancel) {
         viewModel.errorMessage = nil
       }
     } message: {
-      Text(viewModel.errorMessage ?? "An error occurred.")
+      Text(viewModel.errorMessage ?? AppLocalization.string("An error occurred."))
     }
   }
 
   // MARK: - Subviews
 
   private var emptyStateView: some View {
-    VStack(spacing: 12) {
-      Image(systemName: "checkmark.shield")
-        .font(.system(size: 40))
-        .foregroundStyle(.secondary)
-        .accessibilityHidden(true)
-
-      Text("No trusted host keys yet")
-        .font(.title2.weight(.semibold))
-        .accessibilityAddTraits(.isHeader)
-
-      Text("When you connect to an SSH host and verify its identity, its public key will be saved here. You can inspect fingerprints and rotate trusted keys at any time.")
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-        .frame(maxWidth: 440)
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    ContentUnavailableView(AppLocalization.string("No trusted host keys yet"), systemImage: "checkmark.shield",
+      description: Text(AppLocalization.string("Connect to an SSH host and verify its fingerprint to save its public key on this Mac.")))
   }
 
   private var contentList: some View {
-    List(selection: $viewModel.selectedEntry) {
-      ForEach(viewModel.filteredEntries) { entry in
-        KnownHostRow(
-          entry: entry,
-          onShowRandomart: {
-            viewModel.showRandomartForEntry = entry
-          },
-          onRemove: {
-            viewModel.confirmRemoval(for: entry)
+    Group {
+      if viewModel.filteredEntries.isEmpty {
+        ContentUnavailableView.search
+      } else {
+        List(selection: $viewModel.selectedEntry) {
+          ForEach(viewModel.filteredEntries) { entry in
+            KnownHostRow(
+              entry: entry,
+              onShowRandomart: {
+                viewModel.showRandomartForEntry = entry
+              },
+              onRemove: {
+                viewModel.confirmRemoval(for: entry)
+              }
+            )
+            .tag(entry)
           }
-        )
-        .tag(entry)
+        }
+        .listStyle(.inset(alternatesRowBackgrounds: true))
       }
     }
-    .listStyle(.inset(alternatesRowBackgrounds: true))
   }
 }
 
@@ -121,7 +113,7 @@ private struct KnownHostRow: View {
           .foregroundStyle(.tint)
           .accessibilityHidden(true)
 
-        Text(entry.isHashed ? "Hashed Host (OpenSSH)" : entry.hostPattern)
+        Text(entry.isHashed ? AppLocalization.string("Hashed Host (OpenSSH)") : entry.hostPattern)
           .font(.headline)
           .lineLimit(1)
 
@@ -145,18 +137,18 @@ private struct KnownHostRow: View {
           .clipShape(RoundedRectangle(cornerRadius: 4))
 
         Button(action: onShowRandomart) {
-          Label("Visual Art", systemImage: "sparkles")
+          Label(AppLocalization.string("Visual Art"), systemImage: "sparkles")
             .labelStyle(.iconOnly)
         }
         .buttonStyle(.borderless)
-        .help("View visual randomart")
+        .help(AppLocalization.string("View visual randomart"))
 
         Button(role: .destructive, action: onRemove) {
-          Label("Remove", systemImage: "trash")
+          Label(AppLocalization.string("Remove"), systemImage: "trash")
             .labelStyle(.iconOnly)
         }
         .buttonStyle(.borderless)
-        .help("Remove trusted host key")
+        .help(AppLocalization.string("Remove trusted host key"))
       }
 
       HStack(spacing: 8) {
@@ -174,7 +166,8 @@ private struct KnownHostRow: View {
             .font(.caption)
         }
         .buttonStyle(.borderless)
-        .help("Copy fingerprint")
+        .help(AppLocalization.string("Copy fingerprint"))
+        .accessibilityLabel(AppLocalization.string("Copy fingerprint"))
 
         if let comment = entry.keyRecord.comment, !comment.isEmpty {
           Spacer()
@@ -205,14 +198,14 @@ private struct RandomartSheet: View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
         VStack(alignment: .leading, spacing: 2) {
-          Text("Host Key Visual Randomart")
+          Text(AppLocalization.string("Host Key Visual Randomart"))
             .font(.headline)
-          Text(entry.isHashed ? "Hashed host entry" : entry.hostPattern)
+          Text(entry.isHashed ? AppLocalization.string("Hashed host entry") : entry.hostPattern)
             .font(.subheadline)
             .foregroundStyle(.secondary)
         }
         Spacer()
-        Button("Done") {
+        Button(AppLocalization.string("Done")) {
           dismiss()
         }
         .keyboardShortcut(.cancelAction)
@@ -221,16 +214,20 @@ private struct RandomartSheet: View {
       Divider()
 
       VStack(alignment: .leading, spacing: 6) {
-        Text("Algorithm: \(entry.keyRecord.algorithm) (\(entry.keyRecord.bitLength.map { "\($0) bits" } ?? "unknown"))")
+        Text(AppLocalization.format(
+          "Algorithm: %1$@ (%2$@)",
+          entry.keyRecord.algorithm,
+          entry.keyRecord.bitLength.map { AppLocalization.format("%1$@ bits", String($0)) } ?? AppLocalization.string("unknown")
+        ))
           .font(.caption)
-        Text("Fingerprint: \(entry.keyRecord.fingerprintSHA256)")
+        Text(AppLocalization.format("Fingerprint: %1$@", String(describing: entry.keyRecord.fingerprintSHA256)))
           .font(.caption.monospaced())
           .textSelection(.enabled)
       }
 
       if let art = entry.keyRecord.visualArt, !art.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
-          Text("Visual Art (Out-of-band verification)")
+          Text(AppLocalization.string("Visual Art (Out-of-band verification)"))
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
 
@@ -246,7 +243,7 @@ private struct RandomartSheet: View {
             )
         }
       } else {
-        Text("No visual randomart available for this key format.")
+        Text(AppLocalization.string("No visual randomart available for this key format."))
           .font(.caption)
           .foregroundStyle(.secondary)
       }

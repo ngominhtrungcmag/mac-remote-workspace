@@ -17,6 +17,7 @@ struct NativeInventoryView: View {
   @State private var tagFilter: String?
   @State private var protocolFilter: String?
   @State private var isInspectorPresented: Bool = true
+  @AppStorage("inventoryGridView") private var showsGrid = true
 
   private var selectedWorkspace: WorkspaceRecord? {
     switch selectedScope {
@@ -67,22 +68,25 @@ struct NativeInventoryView: View {
   private var scopeTitle: String {
     switch selectedScope {
     case .all:
-      return "All Hosts"
+      return AppLocalization.string("inventory.scope.all_hosts")
     case .workspace(let id):
-      return store.workspaces.first(where: { $0.id == id })?.name ?? "Workspace"
+      return store.workspaces.first(where: { $0.id == id })?.name ?? AppLocalization.string("Workspace")
     case .group(let id):
-      return store.groups.first(where: { $0.id == id })?.name ?? "Group"
+      return store.groups.first(where: { $0.id == id })?.name ?? AppLocalization.string("Group")
     }
   }
 
   private var scopeSubtitle: String {
     let count = visibleHosts.count
-    let countStr = "\(count) host\(count == 1 ? "" : "s")"
+    let countString = AppLocalization.format(
+      count == 1 ? "%1$@ host" : "%1$@ hosts",
+      String(count)
+    )
     let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmed.isEmpty {
-      return "\(countStr) matching \"\(trimmed)\""
+      return AppLocalization.format("%1$@ matching “%2$@”", countString, trimmed)
     }
-    return countStr
+    return countString
   }
 
   var body: some View {
@@ -90,25 +94,28 @@ struct NativeInventoryView: View {
       if let storageError = store.storageError {
         unavailableState(storageError)
       } else {
-        HSplitView {
-          inventoryMainContent
-            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
-
-          if isInspectorPresented, let host = selectedHost {
-            HostDetailInspectorView(
-              host: host,
-              workspaces: store.workspaces,
-              groups: store.groups,
-              onConnectSSH: { activeSheet = .connectSsh($0) },
-              onLaunchRDP: { activeSheet = .launchRdp($0) },
-              onBrowseSFTP: { activeSheet = .browseSftp($0) },
-              onShowMetrics: { activeSheet = .hostMetrics($0) },
-              onEdit: { activeSheet = .editHost($0) },
-              onMove: { move($0, to: $1, groupID: $2) },
-              onDelete: { deleteTarget = .host($0) }
-            )
+        inventoryMainContent
+          .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+          .inspector(isPresented: Binding(
+            get: { isInspectorPresented && selectedHost != nil },
+            set: { isInspectorPresented = $0 }
+          )) {
+            if let host = selectedHost {
+              HostDetailInspectorView(
+                host: host,
+                workspaces: store.workspaces,
+                groups: store.groups,
+                onConnectSSH: { activeSheet = .connectSsh($0) },
+                onLaunchRDP: { activeSheet = .launchRdp($0) },
+                onBrowseSFTP: { activeSheet = .browseSftp($0) },
+                onShowMetrics: { activeSheet = .hostMetrics($0) },
+                onEdit: { activeSheet = .editHost($0) },
+                onMove: { move($0, to: $1, groupID: $2) },
+                onDelete: { deleteTarget = .host($0) }
+              )
+              .inspectorColumnWidth(min: 260, ideal: 300, max: 380)
+            }
           }
-        }
       }
     }
     .navigationTitle(scopeTitle)
@@ -116,33 +123,43 @@ struct NativeInventoryView: View {
     .searchable(
       text: $searchText,
       placement: .toolbar,
-      prompt: "Search Hosts"
+      prompt: AppLocalization.string("Search Hosts")
     )
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
         Button(action: addHost) {
-          Label("Add Host", systemImage: "plus")
+          Label(AppLocalization.string("Add Host"), systemImage: "plus")
         }
+        .buttonStyle(WorkspacePrimaryButtonStyle())
+        .help(AppLocalization.string("Add a saved host"))
         .disabled(store.storageError != nil)
       }
       ToolbarItem {
         Menu {
-          Picker("Protocol", selection: $protocolFilter) {
-            Text("Any Protocol").tag(String?.none)
+          Picker(AppLocalization.string("Protocol"), selection: $protocolFilter) {
+            Text(AppLocalization.string("Any Protocol")).tag(String?.none)
             Text("SSH").tag(String?.some("ssh"))
             Text("RDP").tag(String?.some("rdp"))
           }
-          Picker("Tag", selection: $tagFilter) {
-            Text("Any Tag").tag(String?.none)
+          Picker(AppLocalization.string("Tag"), selection: $tagFilter) {
+            Text(AppLocalization.string("Any Tag")).tag(String?.none)
             ForEach(availableTags, id: \.self) { Text($0).tag(String?.some($0)) }
           }
         } label: {
           Label(
-            "Filter",
+            AppLocalization.string("Filter"),
             systemImage: (tagFilter ?? protocolFilter) == nil
               ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
         }
-        .help("Filter hosts by protocol or tag")
+        .help(AppLocalization.string("Filter hosts by protocol or tag"))
+      }
+      ToolbarItem {
+        Picker(AppLocalization.string("Host view"), selection: $showsGrid) {
+          Label(AppLocalization.string("Grid"), systemImage: "square.grid.2x2").tag(true)
+          Label(AppLocalization.string("List"), systemImage: "list.bullet").tag(false)
+        }
+        .pickerStyle(.segmented)
+        .help(AppLocalization.string("Switch between host grid and list"))
       }
       ToolbarItem {
         organizationMenu
@@ -151,7 +168,7 @@ struct NativeInventoryView: View {
         Button {
           activeSheet = .serialConsole
         } label: {
-          Label("Serial Console", systemImage: "cable.connector")
+          Label(AppLocalization.string("Serial Console"), systemImage: "cable.connector")
         }
       }
       ToolbarItem {
@@ -159,30 +176,35 @@ struct NativeInventoryView: View {
           Button {
             activeSheet = .importExport(.importTab)
           } label: {
-            Label("Import Inventory…", systemImage: "tray.and.arrow.down")
+            Label(AppLocalization.string("Import Inventory…"), systemImage: "tray.and.arrow.down")
           }
           Button {
             activeSheet = .importExport(.export)
           } label: {
-            Label("Export Inventory…", systemImage: "square.and.arrow.up")
+            Label(AppLocalization.string("Export Inventory…"), systemImage: "square.and.arrow.up")
           }
         } label: {
-          Label("Import or Export Inventory", systemImage: "arrow.up.arrow.down")
+          Label(AppLocalization.string("Import or Export Inventory"), systemImage: "arrow.up.arrow.down")
         }
-        .accessibilityLabel("Import or Export Inventory")
+        .accessibilityLabel(AppLocalization.string("Import or Export Inventory"))
       }
       ToolbarItem {
         Button {
           isInspectorPresented.toggle()
         } label: {
-          Label(isInspectorPresented ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.right")
+          Label(
+            selectedHost != nil && isInspectorPresented ? AppLocalization.string("Hide Inspector") : AppLocalization.string("Show Inspector"),
+            systemImage: "sidebar.right")
         }
-        .help("Toggle host inspector")
-        .disabled(selectedHost == nil && isInspectorPresented)
+        .help(AppLocalization.string("Toggle host inspector"))
+        .disabled(selectedHost == nil)
       }
     }
     .onChange(of: visibleHosts.map(\.id)) { _, _ in
       clearStaleSelection()
+    }
+    .onChange(of: selectedHostID) { _, hostID in
+      if hostID != nil { isInspectorPresented = true }
     }
     .onAppear {
       clearStaleSelection()
@@ -205,72 +227,55 @@ struct NativeInventoryView: View {
         emptyScopeState
       } else if visibleHosts.isEmpty {
         noSearchResultsState
+      } else if showsGrid {
+        ScrollView {
+          LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 20)], alignment: .leading, spacing: 20) {
+            ForEach(visibleHosts) { host in
+              HostCardView(
+                host: host,
+      workspaceName: store.workspaces.first(where: { $0.id == host.workspaceID })?.name ?? AppLocalization.string("Unknown"),
+                isSelected: selectedHostID == host.id,
+                onSelect: { selectedHostID = host.id; isInspectorPresented = true }
+              ) {
+                hostActions(for: host)
+              }
+            }
+          }
+          .padding(24)
+        }
       } else {
         hostTable
       }
     }
+    .background(Color(nsColor: .windowBackgroundColor))
   }
 
   private var hostTable: some View {
     Table(visibleHosts, selection: $selectedHostID) {
-      TableColumn("Host") { host in
+      TableColumn(AppLocalization.string("Host")) { host in
         VStack(alignment: .leading, spacing: 3) {
           Text(host.displayName).font(.headline).lineLimit(1).truncationMode(.middle)
           Text(host.address).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
         }
         .padding(.vertical, 4)
       }
-      TableColumn("Workspace") { host in
-        Text(store.workspaces.first(where: { $0.id == host.workspaceID })?.name ?? "Unknown")
+      TableColumn(AppLocalization.string("Workspace")) { host in
+        Text(store.workspaces.first(where: { $0.id == host.workspaceID })?.name ?? AppLocalization.string("Unknown"))
           .lineLimit(1).truncationMode(.middle)
       }
-      TableColumn("Group") { host in
-        Text(host.groupID.flatMap { id in store.groups.first(where: { $0.id == id })?.name } ?? "Ungrouped")
+      TableColumn(AppLocalization.string("Group")) { host in
+        Text(host.groupID.flatMap { id in store.groups.first(where: { $0.id == id })?.name } ?? AppLocalization.string("Ungrouped"))
           .foregroundStyle(.secondary)
           .lineLimit(1).truncationMode(.middle)
       }
-      TableColumn("Environment") { host in
+      TableColumn(AppLocalization.string("Environment")) { host in
         EnvironmentBadge(environment: host.environment)
       }
     }
     .tableStyle(.inset(alternatesRowBackgrounds: false))
     .contextMenu(forSelectionType: HostRecord.ID.self) { selection in
       if let hostID = selection.first, let host = visibleHosts.first(where: { $0.id == hostID }) {
-        Button {
-          activeSheet = .connectSsh(host)
-        } label: {
-          Label("Connect SSH", systemImage: "terminal")
-        }
-
-        Button {
-          activeSheet = .launchRdp(host)
-        } label: {
-          Label("Remote Desktop (RDP)…", systemImage: "display")
-        }
-
-        Button {
-          activeSheet = .browseSftp(host)
-        } label: {
-          Label("Browse Files (SFTP)", systemImage: "folder")
-        }
-
-        Divider()
-
-        Button {
-          activeSheet = .editHost(host)
-        } label: {
-          Label("Edit…", systemImage: "pencil")
-        }
-
-        moveContextMenu(for: host)
-
-        Divider()
-
-        Button(role: .destructive) {
-          deleteTarget = .host(host)
-        } label: {
-          Label("Delete…", systemImage: "trash")
-        }
+        hostActions(for: host)
       }
     } primaryAction: { selection in
       if let hostID = selection.first, let host = visibleHosts.first(where: { $0.id == hostID }) {
@@ -279,106 +284,117 @@ struct NativeInventoryView: View {
     }
   }
 
-  private var emptyAllHostsState: some View {
-    VStack(spacing: 12) {
-      Image(systemName: "server.rack")
-        .font(.system(size: 40))
-        .foregroundStyle(.secondary)
-        .accessibilityHidden(true)
-      Text("No saved hosts")
-        .font(.title2.weight(.semibold))
-        .accessibilityAddTraits(.isHeader)
-      Text("Add a host to keep its address and environment on this Mac.")
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-      Button("Add Host", action: addHost)
-        .buttonStyle(.borderedProminent)
+  @ViewBuilder
+  private func hostActions(for host: HostRecord) -> some View {
+    Button {
+      activeSheet = .connectSsh(host)
+    } label: {
+      Label(AppLocalization.string("Connect SSH"), systemImage: "terminal")
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+    Button {
+      activeSheet = .launchRdp(host)
+    } label: {
+      Label(AppLocalization.string("Remote Desktop (RDP)…"), systemImage: "display")
+    }
+
+    Button {
+      activeSheet = .browseSftp(host)
+    } label: {
+      Label(AppLocalization.string("Browse Files (SFTP)"), systemImage: "folder")
+    }
+
+    Divider()
+
+    Button {
+      activeSheet = .editHost(host)
+    } label: {
+      Label(AppLocalization.string("Edit…"), systemImage: "pencil")
+    }
+
+    moveContextMenu(for: host)
+
+    Divider()
+
+    Button(role: .destructive) {
+      deleteTarget = .host(host)
+    } label: {
+      Label(AppLocalization.string("Delete…"), systemImage: "trash")
+    }
+  }
+
+  private var emptyAllHostsState: some View {
+    ContentUnavailableView {
+      Label(AppLocalization.string("No saved hosts"), systemImage: "server.rack")
+    } description: {
+      Text(AppLocalization.string("Add a host to keep its address and environment on this Mac."))
+    } actions: {
+      Button(AppLocalization.string("Add Host"), action: addHost).buttonStyle(WorkspacePrimaryButtonStyle())
+    }
   }
 
   private var emptyScopeState: some View {
-    VStack(spacing: 12) {
-      Image(systemName: "folder")
-        .font(.system(size: 40))
-        .foregroundStyle(.secondary)
-        .accessibilityHidden(true)
-      Text("No hosts in \(scopeTitle)")
-        .font(.title2.weight(.semibold))
-        .accessibilityAddTraits(.isHeader)
-      Text("Move hosts into this \(selectedGroup != nil ? "group" : "workspace") or create a new host.")
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-      Button("Add Host", action: addHost)
-        .buttonStyle(.borderedProminent)
+    ContentUnavailableView {
+      Label(AppLocalization.format("No hosts in %1$@", String(describing: scopeTitle)), systemImage: "folder")
+    } description: {
+      Text(AppLocalization.string("Move hosts here or create a new host."))
+    } actions: {
+      Button(AppLocalization.string("Add Host"), action: addHost).buttonStyle(WorkspacePrimaryButtonStyle())
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
   private var noSearchResultsState: some View {
-    VStack(spacing: 12) {
-      Image(systemName: "magnifyingglass")
-        .font(.system(size: 40))
-        .foregroundStyle(.secondary)
-        .accessibilityHidden(true)
-      Text("No matching hosts")
-        .font(.title2.weight(.semibold))
-        .accessibilityAddTraits(.isHeader)
-      Text("No hosts in \(scopeTitle) match \"\(searchText)\". Check the spelling or clear the filter.")
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-      Button("Clear Search") {
+    ContentUnavailableView {
+      Label(AppLocalization.string("No matching hosts"), systemImage: "magnifyingglass")
+    } description: {
+      Text(AppLocalization.format("No hosts in %1$@ match the current search and filters.", String(describing: scopeTitle)))
+    } actions: {
+      Button(AppLocalization.string("Clear Filters")) {
         searchText = ""
+        tagFilter = nil
+        protocolFilter = nil
       }
-      .buttonStyle(.bordered)
+      .buttonStyle(WorkspaceSecondaryButtonStyle())
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
   private func unavailableState(_ message: String) -> some View {
-    VStack(spacing: 12) {
-      Image(systemName: "externaldrive.badge.xmark")
-        .font(.system(size: 36))
-        .foregroundStyle(.secondary)
-        .accessibilityHidden(true)
-      Text("Workspace inventory is unavailable")
-        .font(.title2.weight(.semibold))
-        .accessibilityAddTraits(.isHeader)
+    ContentUnavailableView {
+      Label(AppLocalization.string("Workspace inventory is unavailable"), systemImage: "externaldrive.badge.xmark")
+    } description: {
       Text(message)
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-      Button("Try Again", action: store.retry)
+    } actions: {
+      Button(AppLocalization.string("Try Again"), action: store.retry).buttonStyle(WorkspaceSecondaryButtonStyle())
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .navigationTitle(AppDestination.hosts.title)
+    .navigationTitle(AppDestination.hosts.localizedTitle)
   }
 
   private var organizationMenu: some View {
     Menu {
-      Button("New Workspace") { activeSheet = .organization(.createWorkspace) }
+      Button(AppLocalization.string("New Workspace")) { activeSheet = .organization(.createWorkspace) }
       if let workspace = selectedWorkspace {
         Divider()
-        Button("New Group in \(workspace.name)") { activeSheet = .organization(.createGroup(workspace)) }
-        Button("Rename Workspace…") { activeSheet = .organization(.renameWorkspace(workspace)) }
-        Button("Delete Workspace…", role: .destructive) { requestWorkspaceDeletion(workspace) }
+        Button(AppLocalization.format("New Group in %1$@", String(describing: workspace.name))) { activeSheet = .organization(.createGroup(workspace)) }
+        Button(AppLocalization.string("Rename Workspace…")) { activeSheet = .organization(.renameWorkspace(workspace)) }
+        Button(AppLocalization.string("Delete Workspace…"), role: .destructive) { requestWorkspaceDeletion(workspace) }
       }
       if let group = selectedGroup {
         Divider()
-        Button("Rename Group…") { activeSheet = .organization(.renameGroup(group)) }
-        Button("Delete Group…", role: .destructive) { requestGroupDeletion(group) }
+        Button(AppLocalization.string("Rename Group…")) { activeSheet = .organization(.renameGroup(group)) }
+        Button(AppLocalization.string("Delete Group…"), role: .destructive) { requestGroupDeletion(group) }
       }
     } label: {
-      Label("Manage Organization", systemImage: "folder.badge.gearshape")
+      Label(AppLocalization.string("Manage Organization"), systemImage: "folder.badge.gearshape")
     }
     .disabled(store.storageError != nil)
-    .accessibilityLabel("Manage workspaces and groups")
+    .accessibilityLabel(AppLocalization.string("Manage workspaces and groups"))
   }
 
   private func moveContextMenu(for host: HostRecord) -> some View {
     Menu {
       ForEach(store.workspaces) { workspace in
         Menu(workspace.name) {
-          Button("Ungrouped") {
+          Button(AppLocalization.string("Ungrouped")) {
             move(host, to: workspace, groupID: nil)
           }
           .disabled(host.workspaceID == workspace.id && host.groupID == nil)
@@ -394,7 +410,7 @@ struct NativeInventoryView: View {
         }
       }
     } label: {
-      Label("Move…", systemImage: "folder")
+      Label(AppLocalization.string("Move…"), systemImage: "folder")
     }
     .disabled(store.workspaces.isEmpty)
   }

@@ -45,6 +45,12 @@ final class RdpMetalRendererTests: XCTestCase {
       bytesPerRow: 400,
       dataByteCount: 30000
     ))
+
+    XCTAssertThrowsError(try RdpMetalRenderer.validateGeometry(
+      width: 1, height: 2, bytesPerRow: Int.max, dataByteCount: Int.max))
+    XCTAssertThrowsError(try RdpMetalRenderer.validateGeometry(
+      width: Int(RdpDisplayResolution.maximumDimension) + 1,
+      height: 1, bytesPerRow: Int.max, dataByteCount: Int.max))
   }
 
   func testTextureUploadWhenDeviceAvailable() throws {

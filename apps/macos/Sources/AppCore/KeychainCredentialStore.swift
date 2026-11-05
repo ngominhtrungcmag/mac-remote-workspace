@@ -90,7 +90,7 @@ extension ProtectedSecret: Equatable {
   }
 }
 
-public enum CredentialStoreError: Error, Equatable, LocalizedError {
+public enum CredentialStoreError: Error, Equatable, AppCoreLocalizedError {
   /// macOS could not address the Keychain at all (unavailable environment).
   case unavailable(OSStatus)
   /// Access denied, user rejected, Keychain locked, or interaction refused.
@@ -104,29 +104,29 @@ public enum CredentialStoreError: Error, Equatable, LocalizedError {
   case invalidSecret
   case unexpected(OSStatus)
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .unavailable:
-      return "The macOS Keychain is unavailable in this environment."
+      return AppCoreLocalization.string("The macOS Keychain is unavailable in this environment.", locale: locale)
     case .deniedOrLocked(let status):
       switch status {
       case errSecUserCanceled:
-        return "Keychain access was cancelled. No credential was used."
+        return AppCoreLocalization.string("Keychain access was cancelled. No credential was used.", locale: locale)
       case errSecInteractionNotAllowed:
-        return "The Keychain is locked or cannot prompt right now. Unlock it and retry."
+        return AppCoreLocalization.string("The Keychain is locked or cannot prompt right now. Unlock it and retry.", locale: locale)
       default:
-        return "Access to the saved credential was denied. Allow access in the Keychain prompt and retry."
+        return AppCoreLocalization.string("Access to the saved credential was denied. Allow access in the Keychain prompt and retry.", locale: locale)
       }
     case .notFound:
-      return "The referenced credential no longer exists in the Keychain."
+      return AppCoreLocalization.string("The referenced credential no longer exists in the Keychain.", locale: locale)
     case .duplicate:
-      return "A credential with this reference already exists."
+      return AppCoreLocalization.string("A credential with this reference already exists.", locale: locale)
     case .invalidReference:
-      return "The credential reference is invalid."
+      return AppCoreLocalization.string("The credential reference is invalid.", locale: locale)
     case .invalidSecret:
-      return "The credential value is empty or too large to store."
+      return AppCoreLocalization.string("The credential value is empty or too large to store.", locale: locale)
     case .unexpected(let status):
-      return "Keychain operation failed (OSStatus \(status))."
+      return AppCoreLocalization.format("Keychain operation failed (OSStatus %1$@).", String(status), locale: locale)
     }
   }
 }

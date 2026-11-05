@@ -45,14 +45,21 @@ final class AppLifecycle {
     guard transfers || !live.isEmpty || !rdp.isEmpty else { return .terminateNow }
 
     var parts: [String] = []
-    if transfers { parts.append("active SFTP transfers") }
-    if !live.isEmpty { parts.append("\(live.count) live SSH session(s)") }
-    if !rdp.isEmpty { parts.append("\(rdp.count) live RDP session(s)") }
+    if transfers { parts.append(AppLocalization.string("active SFTP transfers")) }
+    if !live.isEmpty {
+      parts.append(AppLocalization.format(live.count == 1 ? "%1$@ live SSH session" : "%1$@ live SSH sessions", String(live.count)))
+    }
+    if !rdp.isEmpty {
+      parts.append(AppLocalization.format(rdp.count == 1 ? "%1$@ live RDP session" : "%1$@ live RDP sessions", String(rdp.count)))
+    }
     let alert = NSAlert()
-    alert.messageText = "Quit Mac Remote Workspace?"
-    alert.informativeText = "Quitting will cancel \(parts.joined(separator: " and ")). Unfinished transfers are discarded."
-    alert.addButton(withTitle: "Cancel and Quit")
-    alert.addButton(withTitle: "Keep Running")
+    alert.messageText = AppLocalization.string("Quit Mac Remote Workspace?")
+    alert.informativeText = AppLocalization.format(
+      "Quitting will cancel %1$@. Unfinished transfers are discarded.",
+      parts.joined(separator: AppLocalization.string(" and "))
+    )
+    alert.addButton(withTitle: AppLocalization.string("Cancel and Quit"))
+    alert.addButton(withTitle: AppLocalization.string("Keep Running"))
     let confirm = UserDefaults.standard.object(forKey: "confirmQuit") as? Bool ?? true
     guard !confirm || alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
 

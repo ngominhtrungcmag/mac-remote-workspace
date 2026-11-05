@@ -152,7 +152,7 @@ public struct InventoryImportPreview: Sendable, Equatable {
   }
 }
 
-public enum InventoryImportExportError: LocalizedError, Equatable {
+public enum InventoryImportExportError: AppCoreLocalizedError, Equatable {
   case unsupportedSchemaVersion(Int)
   case invalidJSON
   case duplicateIdentifier(String)
@@ -160,14 +160,20 @@ public enum InventoryImportExportError: LocalizedError, Equatable {
   case secretsDetectedInExport
   case emptyDocument
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
-    case .unsupportedSchemaVersion(let v): "Unsupported schema version \(v). This app supports version 1."
-    case .invalidJSON: "The import file is not valid JSON."
-    case .duplicateIdentifier(let kind): "The import file contains duplicate \(kind) identifiers."
-    case .invalidCSV(let detail): "The import CSV file is invalid: \(detail)"
-    case .secretsDetectedInExport: "Export aborted: secrets or credentials detected in output."
-    case .emptyDocument: "The file contains no host records to import."
+    case .unsupportedSchemaVersion(let version):
+      AppCoreLocalization.format("Unsupported schema version %1$@. This app supports version 1.", String(version), locale: locale)
+    case .invalidJSON:
+      AppCoreLocalization.string("The import file is not valid JSON.", locale: locale)
+    case .duplicateIdentifier(let kind):
+      AppCoreLocalization.format("The import file contains duplicate %1$@ identifiers.", AppCoreLocalization.string(kind, locale: locale), locale: locale)
+    case .invalidCSV(let detail):
+      AppCoreLocalization.format("The import CSV file is invalid: %1$@", AppCoreLocalization.string(detail, locale: locale), locale: locale)
+    case .secretsDetectedInExport:
+      AppCoreLocalization.string("Export aborted: secrets or credentials detected in output.", locale: locale)
+    case .emptyDocument:
+      AppCoreLocalization.string("The file contains no host records to import.", locale: locale)
     }
   }
 }

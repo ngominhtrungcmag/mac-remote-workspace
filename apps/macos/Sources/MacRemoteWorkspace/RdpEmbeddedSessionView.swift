@@ -12,12 +12,12 @@ public struct RdpEmbeddedSessionView: View {
   /// Creates a fresh session for the host; a finished session cannot be reused. When nil, no Reconnect action is offered.
   let onReconnect: (() -> Void)?
 
-  @State private var currentState: NativeRdpSessionState = .idle
+  @StateObject private var model: RdpEmbeddedSessionModel
 
-  private var isConnected: Bool { currentState == .connected }
+  private var isConnected: Bool { model.state == .connected }
   private var canReconnect: Bool {
     guard onReconnect != nil else { return false }
-    switch currentState {
+    switch model.state {
     case .failed, .disconnected: return true
     default: return false
     }
@@ -33,6 +33,7 @@ public struct RdpEmbeddedSessionView: View {
     self.session = session
     self.renderer = renderer
     self.onReconnect = onReconnect
+    _model = StateObject(wrappedValue: RdpEmbeddedSessionModel(session: session, renderer: renderer))
   }
 
   public var body: some View {
@@ -42,8 +43,9 @@ public struct RdpEmbeddedSessionView: View {
       // Metal Rendering View
       RdpMetalView(
         renderer: renderer,
+        frameRevision: model.frameRevision,
         onResize: { resolution in
-          session.updateResolution(resolution)
+          model.updateResolution(resolution)
         },
         // The AppKit view stays first responder, so input must be gated here, not only by hit testing.
         onKeyEvent: { event in
@@ -53,7 +55,8 @@ public struct RdpEmbeddedSessionView: View {
         onPointerEvent: { x, y, flags in
           guard session.state == .connected else { return }
           session.sendPointerEvent(x: x, y: y, buttonFlags: flags)
-        }
+        },
+        onClipboardFocus: { session.setClipboardFocused($0) }
       )
       .ignoresSafeArea()
       .allowsHitTesting(isConnected)
@@ -62,17 +65,30 @@ public struct RdpEmbeddedSessionView: View {
         Color.black.opacity(0.55).ignoresSafeArea()
       }
 
+      if let error = model.renderError {
+        rendererFailureOverlay(error)
+      }
+
       // Floating Session Toolbar
       VStack {
-        floatingToolbar
-          .padding(.top, 12)
+        ScrollView(.horizontal) {
+          floatingToolbar
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.top, 12)
         Spacer()
+        if let message = model.clipboardStatus, isConnected {
+          RdpClipboardStatusView(message: message, busy: model.clipboardBusy) {
+            session.cancelClipboardFiles()
+          }
+          .padding(16)
+        }
       }
 
       // State Overlays
-      switch currentState {
+      switch model.state {
       case .idle, .resolving, .connecting, .authenticating:
-        connectingOverlay
+        if model.renderError == nil { connectingOverlay }
 
       case .verifyingCertificate(let challenge):
         certificateTrustSheet(challenge: challenge)
@@ -90,36 +106,19 @@ public struct RdpEmbeddedSessionView: View {
         errorOverlay(error: error)
 
       case .interrupted:
-        statusOverlay("Connection interrupted. Trying to recover…")
+        statusOverlay(AppLocalization.string("Connection interrupted. Trying to recover…"))
 
       case .disconnecting:
-        statusOverlay("Disconnecting…")
+        statusOverlay(AppLocalization.string("Disconnecting…"))
 
       case .connected:
-        EmptyView()
+        if !model.hasReceivedFrame { firstFrameOverlay }
       }
     }
     .frame(minWidth: 800, minHeight: 600)
-    .onAppear {
-      session.onStateChange = { newState in
-        Task { @MainActor in
-          self.currentState = newState
-        }
-      }
-      Task {
-        do {
-          try await session.connect()
-        } catch let error as RdpSessionError {
-          currentState = .failed(error: error)
-        } catch {
-          currentState = .failed(error: .protocolViolation(error.localizedDescription))
-        }
-      }
-    }
-    .onDisappear {
-      session.onStateChange = nil
-      Task { await session.disconnect() }
-    }
+    .navigationTitle(AppLocalization.format("Remote Desktop — %1$@", String(describing: host.displayName)))
+    .onAppear { model.start() }
+    .onDisappear { model.stop() }
   }
 
   // MARK: - Floating Toolbar
@@ -140,40 +139,45 @@ public struct RdpEmbeddedSessionView: View {
           session.sendKeyEvent(event)
         }
       } label: {
-        Label("Send Ctrl+Alt+Del", systemImage: "keyboard")
+        Label(AppLocalization.string("Send Ctrl+Alt+Del"), systemImage: "keyboard")
       }
-      .buttonStyle(.bordered)
+      .buttonStyle(.borderless)
       .disabled(!isConnected)
-      .accessibilityLabel("Send Ctrl+Alt+Del")
+      .accessibilityLabel(AppLocalization.string("Send Ctrl+Alt+Del"))
+
+      Button {
+        NSApp.keyWindow?.toggleFullScreen(nil)
+      } label: {
+        Label(AppLocalization.string("Full Screen"), systemImage: "arrow.up.left.and.arrow.down.right")
+      }
+      .buttonStyle(.borderless)
+      .accessibilityLabel(AppLocalization.string("Toggle Full Screen"))
 
       if onReconnect != nil {
         Button {
           onReconnect?()
         } label: {
-          Label("Reconnect", systemImage: "arrow.clockwise")
+          Label(AppLocalization.string("Reconnect"), systemImage: "arrow.clockwise")
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.borderless)
         .disabled(!canReconnect)
-        .accessibilityLabel("Reconnect with a new session")
+        .accessibilityLabel(AppLocalization.string("Reconnect with a new session"))
       }
 
       Button(role: .destructive) {
-        Task {
-          await session.disconnect()
-          dismiss()
-        }
+        dismiss()
       } label: {
-        Label("Disconnect", systemImage: "xmark.circle")
+        Label(AppLocalization.string("Disconnect"), systemImage: "xmark.circle")
       }
-      .buttonStyle(.borderedProminent)
+      .buttonStyle(.borderless)
       .tint(.red)
-      .accessibilityLabel("Disconnect and close")
+      .accessibilityLabel(AppLocalization.string("Disconnect and close"))
     }
     .padding(.horizontal, 16)
     .padding(.vertical, 8)
-    .background(.ultraThinMaterial)
-    .clipShape(Capsule())
-    .shadow(radius: 8)
+    .buttonStyle(.borderless)
+    .modifier(WorkspaceChrome())
+    .padding(.horizontal, 16)
   }
 
   // MARK: - State Overlays
@@ -190,6 +194,44 @@ public struct RdpEmbeddedSessionView: View {
     .clipShape(RoundedRectangle(cornerRadius: 16))
   }
 
+  private var firstFrameOverlay: some View {
+    VStack(spacing: 14) {
+      if !model.firstFrameTimedOut { ProgressView().controlSize(.large) }
+      Text(model.firstFrameTimedOut ? AppLocalization.string("Connected, but no desktop frame has arrived.") : AppLocalization.string("Connected. Waiting for the desktop frame…"))
+        .font(.headline)
+      if model.firstFrameTimedOut, onReconnect != nil {
+        Button(AppLocalization.string("Reconnect")) { onReconnect?() }.buttonStyle(WorkspacePrimaryButtonStyle())
+      }
+      Text(AppLocalization.string("The session remains open while the server starts its desktop."))
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+    .padding(28)
+    .background(.regularMaterial)
+    .clipShape(RoundedRectangle(cornerRadius: 16))
+    .accessibilityElement(children: .contain)
+  }
+
+  private func rendererFailureOverlay(_ message: String) -> some View {
+    VStack(spacing: 16) {
+      Image(systemName: "display.trianglebadge.exclamationmark")
+        .font(.system(size: 40))
+        .foregroundStyle(.red)
+      Text(AppLocalization.string("Remote Desktop Display Failed")).font(.title2.bold())
+      Text(message).multilineTextAlignment(.center).font(.subheadline)
+      HStack {
+        Button(AppLocalization.string("Close")) { dismiss() }
+        if onReconnect != nil {
+          Button(AppLocalization.string("Reconnect")) { onReconnect?() }.buttonStyle(WorkspacePrimaryButtonStyle())
+        }
+      }
+    }
+    .padding(28)
+    .frame(maxWidth: 480)
+    .background(.regularMaterial)
+    .clipShape(RoundedRectangle(cornerRadius: 16))
+  }
+
   private func statusOverlay(_ text: String) -> some View {
     VStack(spacing: 16) {
       ProgressView().controlSize(.large)
@@ -202,11 +244,11 @@ public struct RdpEmbeddedSessionView: View {
   }
 
   private var connectingStatusText: String {
-    switch currentState {
-    case .resolving: return "Resolving host…"
-    case .connecting: return "Connecting to Windows desktop…"
-    case .authenticating: return "Signing in…"
-    default: return "Connecting…"
+    switch model.state {
+    case .resolving: return AppLocalization.string("Resolving host…")
+    case .connecting: return AppLocalization.string("Connecting to Windows desktop…")
+    case .authenticating: return AppLocalization.string("Signing in…")
+    default: return AppLocalization.string("Connecting…")
     }
   }
 
@@ -217,26 +259,26 @@ public struct RdpEmbeddedSessionView: View {
           .font(.system(size: 32))
           .foregroundStyle(.yellow)
         VStack(alignment: .leading, spacing: 4) {
-          Text("Verify Windows Server Identity")
+          Text(AppLocalization.string("Verify Windows Server Identity"))
             .font(.title2.bold())
-          Text("First connection to this server. Compare the fingerprint with your administrator before trusting.")
+          Text(AppLocalization.string("First connection to this server. Compare the fingerprint with your administrator before trusting."))
             .font(.subheadline)
             .foregroundStyle(.secondary)
         }
       }
 
       VStack(alignment: .leading, spacing: 12) {
-        LabeledContent("Target Host", value: "\(challenge.host):\(challenge.port)")
-        LabeledContent("Common Name (CN)", value: challenge.presentedCertificate.subjectCN)
-        LabeledContent("Issuer", value: challenge.presentedCertificate.issuerCN)
+        LabeledContent(AppLocalization.string("Target Host"), value: "\(challenge.host):\(challenge.port)")
+        LabeledContent(AppLocalization.string("Common Name (CN)"), value: challenge.presentedCertificate.subjectCN)
+        LabeledContent(AppLocalization.string("Issuer"), value: challenge.presentedCertificate.issuerCN)
 
         VStack(alignment: .leading, spacing: 6) {
-          Text("SHA-256 fingerprint")
+          Text(AppLocalization.string("SHA-256 fingerprint"))
             .font(.caption.bold())
             .foregroundStyle(.secondary)
           Text(groupedFingerprint(challenge.presentedCertificate.formattedFingerprint))
             .font(.system(.body, design: .monospaced))
-            .accessibilityLabel("SHA-256 fingerprint \(challenge.presentedCertificate.formattedFingerprint.replacingOccurrences(of: ":", with: " "))")
+            .accessibilityLabel(AppLocalization.format("SHA-256 fingerprint %1$@", String(describing: challenge.presentedCertificate.formattedFingerprint.replacingOccurrences(of: ":", with: " "))))
             .textSelection(.enabled)
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -250,24 +292,24 @@ public struct RdpEmbeddedSessionView: View {
 
       HStack(spacing: 16) {
         // Reject is the safe default (Esc); trusting needs an explicit click, never Return.
-        Button("Reject & Disconnect", role: .cancel) {
+        Button(AppLocalization.string("Reject & Disconnect"), role: .cancel) {
           session.rejectCertificate()
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(WorkspacePrimaryButtonStyle())
         .keyboardShortcut(.cancelAction)
 
-        Button("Trust & Connect") {
+        Button(AppLocalization.string("Trust & Connect")) {
           Task {
             do {
               try await session.confirmTrustAndAuthenticate()
             } catch let error as RdpSessionError {
-              currentState = .failed(error: error)
+              model.fail(error)
             } catch {
-              currentState = .failed(error: .protocolViolation(error.localizedDescription))
+              model.fail(.protocolViolation(error.localizedDescription))
             }
           }
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(WorkspaceSecondaryButtonStyle())
       }
     }
     .padding(24)
@@ -290,20 +332,20 @@ public struct RdpEmbeddedSessionView: View {
       Image(systemName: "exclamationmark.triangle.fill")
         .font(.system(size: 40))
         .foregroundStyle(.orange)
-      Text("Remote Desktop Stopped")
+      Text(AppLocalization.string("Remote Desktop Stopped"))
         .font(.title2.bold())
-      Text("The remote desktop engine stopped unexpectedly. Your app is fine — reconnect to continue.")
+      Text(AppLocalization.string("The remote desktop engine stopped unexpectedly. Your app is fine — reconnect to continue."))
         .multilineTextAlignment(.center)
         .font(.subheadline)
         .foregroundStyle(.secondary)
 
       HStack(spacing: 12) {
-        Button("Close") {
+        Button(AppLocalization.string("Close")) {
           dismiss()
         }
         if onReconnect != nil {
-          Button("Reconnect") { onReconnect?() }
-            .buttonStyle(.borderedProminent)
+          Button(AppLocalization.string("Reconnect")) { onReconnect?() }
+            .buttonStyle(WorkspacePrimaryButtonStyle())
         }
       }
     }
@@ -319,17 +361,17 @@ public struct RdpEmbeddedSessionView: View {
       Image(systemName: "xmark.shield.fill")
         .font(.system(size: 40))
         .foregroundStyle(.red)
-      Text("Connection Cancelled")
+      Text(AppLocalization.string("Connection Cancelled"))
         .font(.title2.bold())
-      Text("You rejected the server's certificate, so no credentials were sent.")
+      Text(AppLocalization.string("You rejected the server's certificate, so no credentials were sent."))
         .multilineTextAlignment(.center)
         .font(.subheadline)
         .foregroundStyle(.secondary)
 
-      Button("Close") {
+      Button(AppLocalization.string("Close")) {
         dismiss()
       }
-      .buttonStyle(.borderedProminent)
+      .buttonStyle(WorkspacePrimaryButtonStyle())
     }
     .padding(28)
     .frame(maxWidth: 440)
@@ -342,12 +384,12 @@ public struct RdpEmbeddedSessionView: View {
       Image(systemName: "power")
         .font(.system(size: 36))
         .foregroundStyle(.secondary)
-      Text("Session Disconnected")
+      Text(AppLocalization.string("Session Disconnected"))
         .font(.title2.bold())
-      Button("Close") {
+      Button(AppLocalization.string("Close")) {
         dismiss()
       }
-      .buttonStyle(.borderedProminent)
+      .buttonStyle(WorkspacePrimaryButtonStyle())
     }
     .padding(24)
     .background(.regularMaterial)
@@ -359,7 +401,7 @@ public struct RdpEmbeddedSessionView: View {
       Image(systemName: "xmark.circle.fill")
         .font(.system(size: 40))
         .foregroundStyle(.red)
-      Text("Connection Failed")
+      Text(AppLocalization.string("Connection Failed"))
         .font(.title2.bold())
       Text(error.localizedDescription)
         .multilineTextAlignment(.center)
@@ -367,12 +409,12 @@ public struct RdpEmbeddedSessionView: View {
         .foregroundStyle(.secondary)
 
       HStack(spacing: 12) {
-        Button("Close") {
+        Button(AppLocalization.string("Close")) {
           dismiss()
         }
         if onReconnect != nil {
-          Button("Retry") { onReconnect?() }
-            .buttonStyle(.borderedProminent)
+          Button(AppLocalization.string("Retry")) { onReconnect?() }
+            .buttonStyle(WorkspacePrimaryButtonStyle())
         }
       }
     }
@@ -380,5 +422,159 @@ public struct RdpEmbeddedSessionView: View {
     .frame(maxWidth: 460)
     .background(.regularMaterial)
     .clipShape(RoundedRectangle(cornerRadius: 16))
+  }
+}
+
+@MainActor
+private final class RdpEmbeddedSessionModel: ObservableObject {
+  @Published private(set) var state: NativeRdpSessionState = .idle
+  @Published private(set) var hasReceivedFrame = false
+  @Published private(set) var firstFrameTimedOut = false
+  @Published private(set) var renderError: String?
+  @Published private(set) var clipboardStatus: String?
+  @Published private(set) var clipboardBusy = false
+  @Published private(set) var frameRevision: UInt64 = 0
+
+  private let session: NativeRdpSession
+  private let renderer: RdpMetalRenderer
+  private let uploader: RdpFrameUploader
+  private var started = false
+  private var stopped = false
+  private var firstFrameTimeout: Task<Void, Never>?
+  private var requestedResolution: RdpDisplayResolution?
+
+  init(session: NativeRdpSession, renderer: RdpMetalRenderer) {
+    self.session = session
+    self.renderer = renderer
+    self.uploader = RdpFrameUploader(renderer: renderer)
+  }
+
+  func start() {
+    guard !started else { return }
+    started = true
+    if let error = renderer.availabilityError {
+      renderError = error.localizedDescription
+      return
+    }
+
+    session.onClipboardStatus = { [weak self] message, busy in
+      Task { @MainActor [weak self] in
+        guard let self, !self.stopped else { return }
+        self.clipboardStatus = message
+        self.clipboardBusy = busy
+      }
+    }
+    session.onStateChange = { [weak self] state in
+      Task { @MainActor [weak self] in self?.update(state) }
+    }
+    let uploader = uploader
+    let onFrameUploaded: @Sendable (String?) -> Void = { [weak model = self] error in
+      Task { @MainActor [weak model] in model?.frameUploaded(error: error) }
+    }
+    session.onFrameReady = { [uploader, onFrameUploaded] frame in
+      uploader.upload(frame, onUpdate: onFrameUploaded)
+    }
+    Task {
+      do {
+        try await session.connect()
+      } catch let error as RdpSessionError {
+        fail(error)
+      } catch {
+        fail(.protocolViolation(error.localizedDescription))
+      }
+    }
+  }
+
+  func stop() {
+    guard !stopped else { return }
+    stopped = true
+    firstFrameTimeout?.cancel()
+    session.onStateChange = nil
+    session.onFrameReady = nil
+    session.onClipboardStatus = nil
+    session.setClipboardFocused(false)
+    uploader.clear()
+    Task { await session.disconnect() }
+  }
+
+  func fail(_ error: RdpSessionError) {
+    guard !stopped else { return }
+    state = .failed(error: error)
+  }
+
+  func updateResolution(_ resolution: RdpDisplayResolution) {
+    requestedResolution = resolution
+    if state == .connected { session.updateResolution(resolution) }
+  }
+
+  private func update(_ state: NativeRdpSessionState) {
+    guard !stopped else { return }
+    self.state = state
+    if state == .connected, let requestedResolution {
+      session.updateResolution(requestedResolution)
+    }
+    guard state == .connected, !hasReceivedFrame else {
+      firstFrameTimeout?.cancel()
+      firstFrameTimedOut = false
+      return
+    }
+    firstFrameTimeout?.cancel()
+    firstFrameTimeout = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 15_000_000_000)
+      guard !Task.isCancelled, let self, !self.stopped,
+        self.state == .connected, !self.hasReceivedFrame
+      else { return }
+      self.firstFrameTimedOut = true
+    }
+  }
+
+  private func frameUploaded(error: String?) {
+    guard !stopped else { return }
+    if let error {
+      renderError = error
+    } else {
+      hasReceivedFrame = true
+      firstFrameTimedOut = false
+      firstFrameTimeout?.cancel()
+      frameRevision &+= 1
+      renderError = nil
+    }
+  }
+}
+
+private final class RdpFrameUploader: @unchecked Sendable {
+  private let renderer: RdpMetalRenderer
+  private let lock = NSLock()
+  private var active = true
+  private var notificationPending = false
+
+  init(renderer: RdpMetalRenderer) { self.renderer = renderer }
+
+  func upload(_ frame: RdpFramebuffer, onUpdate: @escaping @Sendable (String?) -> Void) {
+    let update = lock.withLock { () -> (Bool, String?) in
+      guard active else { return (false, nil) }
+      var failure: String?
+      do {
+        try renderer.uploadFrame(frame)
+      } catch {
+        failure = error.localizedDescription
+      }
+      guard !notificationPending else { return (false, nil) }
+      notificationPending = true
+      return (true, failure)
+    }
+    guard update.0 else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.lock.withLock { self.notificationPending = false }
+      onUpdate(update.1)
+    }
+  }
+
+  func clear() {
+    lock.withLock {
+      active = false
+      renderer.clear()
+    }
   }
 }

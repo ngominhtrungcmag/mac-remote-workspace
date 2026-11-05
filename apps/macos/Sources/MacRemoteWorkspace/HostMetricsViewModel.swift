@@ -10,7 +10,20 @@ public enum HostMetricsPollInterval: Int, CaseIterable, Identifiable, Sendable {
   case seconds60 = 60
 
   public var id: Int { rawValue }
-  public var label: String { self == .off ? "Manual" : "Every \(rawValue)s" }
+  public var label: String {
+    self == .off
+      ? AppLocalization.string("Manual")
+      : AppLocalization.format("Every %1$@ seconds", String(rawValue))
+  }
+}
+
+/// Authentication method for host metrics polling.
+public enum HostMetricsAuthMethod: String, CaseIterable, Identifiable, Sendable {
+  case agent = "SSH Agent"
+  case keychain = "Keychain Credential"
+
+  public var id: Self { self }
+  public var localizedTitle: String { AppLocalization.string(rawValue) }
 }
 
 @MainActor
@@ -19,7 +32,7 @@ public final class HostMetricsViewModel: ObservableObject {
 
   @Published public var username = NSUserName()
   @Published public var portString = "22"
-  @Published public var authMethod: SFTPAuthMethod = .agent
+  @Published public var authMethod: HostMetricsAuthMethod = .agent
   @Published public var selectedCredentialID: String?
   @Published public private(set) var availableCredentials: [CredentialRefRecord] = []
   @Published public var pollInterval: HostMetricsPollInterval = .off {
@@ -91,7 +104,7 @@ public final class HostMetricsViewModel: ObservableObject {
       trustChallenge = nil
       refresh()
     } catch {
-      errorMessage = "Failed to trust host key: \(error.localizedDescription)"
+      errorMessage = AppLocalization.format("Failed to trust host key: %1$@", error.localizedDescription)
     }
   }
 
@@ -104,7 +117,7 @@ public final class HostMetricsViewModel: ObservableObject {
       mismatchBlocked = nil
       refresh()
     } catch {
-      errorMessage = "Failed to rotate host key: \(error.localizedDescription)"
+      errorMessage = AppLocalization.format("Failed to rotate host key: %1$@", error.localizedDescription)
     }
   }
 
@@ -160,7 +173,7 @@ public final class HostMetricsViewModel: ObservableObject {
       guard let sock = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !sock.isEmpty,
         FileManager.default.fileExists(atPath: sock)
       else {
-        throw NativeSSHError.missingAgentSocket("No active SSH agent found (SSH_AUTH_SOCK missing or invalid).")
+        throw NativeSSHError.missingAgentSocket(AppLocalization.string("No active SSH agent found (SSH_AUTH_SOCK missing or invalid)."))
       }
       return .agent(socketURL: URL(fileURLWithPath: sock))
     case .keychain:

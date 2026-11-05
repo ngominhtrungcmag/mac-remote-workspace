@@ -53,6 +53,9 @@ final class RdpScancodeMapperTests: XCTestCase {
     let ctrlEvent = RdpScancodeMapper.mapMacKeyCode(0x3B)
     XCTAssertEqual(ctrlEvent?.scancode, 0x1D)
     XCTAssertEqual(ctrlEvent?.isExtended, false)
+
+    let cmdUp = RdpScancodeMapper.mapMacKeyCode(0x37, isKeyUp: true)
+    XCTAssertEqual(cmdUp, RdpKeyboardEvent(scancode: 0x5B, isExtended: true, isKeyUp: true))
   }
 
   func testCtrlAltDelSequence() {

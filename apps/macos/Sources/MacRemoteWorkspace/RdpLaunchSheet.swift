@@ -10,15 +10,16 @@ enum RdpLaunchMode: String, CaseIterable, Identifiable {
   case embedded = "Embedded (Native)"
   case external = "External Windows App"
   var id: String { rawValue }
+  var localizedTitle: String { AppLocalization.string(rawValue) }
 }
 
 struct RdpLaunchSheet: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.openWindow) private var openWindow
   let host: HostRecord
   let launcher: RdpClientLaunching
 
   @AppStorage("rdpLaunchMode") private var launchMode: RdpLaunchMode = .external
-  @State private var activeEmbeddedSession: NativeRdpSession?
   @State private var portString: String = "3389"
   @State private var launchState: RdpLaunchState = .idle
   @State private var copiedNotice: Bool = false
@@ -26,6 +27,7 @@ struct RdpLaunchSheet: View {
   @State private var credentialRefs: [CredentialRefRecord] = []
   @State private var selectedCredentialID: String?
   @State private var embeddedError: String?
+  @State private var didPrepareConnection = false
 
   init(host: HostRecord, launcher: RdpClientLaunching = RdpLauncher()) {
     self.host = host
@@ -41,7 +43,7 @@ struct RdpLaunchSheet: View {
 
   private var portValidationError: String? {
     if parsedPort == nil {
-      return "Port must be an integer between 1 and 65535."
+      return AppLocalization.string("Port must be an integer between 1 and 65535.")
     }
     return nil
   }
@@ -56,49 +58,45 @@ struct RdpLaunchSheet: View {
   }
 
   var body: some View {
-    if let session = activeEmbeddedSession {
-      RdpEmbeddedSessionView(host: host, session: session, onReconnect: startEmbeddedSession)
-        .id(ObjectIdentifier(session))  // fresh view (and disconnect of the old one) per session
-    } else {
-      NavigationStack {
+    NavigationStack {
         Form {
           Section {
             HStack { EnvironmentBadge(environment: host.environment); Spacer() }
           }
-          Section("Connection Mode") {
-            Picker("Mode", selection: $launchMode) {
+          Section(AppLocalization.string("Connection Mode")) {
+            Picker(AppLocalization.string("Mode"), selection: $launchMode) {
               ForEach(RdpLaunchMode.allCases) { mode in
-                Text(mode.rawValue).tag(mode)
+                Text(mode.localizedTitle).tag(mode)
               }
             }
             .pickerStyle(.segmented)
 
             if launchMode == .embedded {
-              Text("Embedded RDP authenticates with NLA using a saved Apple Keychain credential. Use DOMAIN\\user or user@domain for domain accounts.")
+              Text(AppLocalization.string("Embedded RDP authenticates with NLA using a saved Apple Keychain credential. Use DOMAIN\\user or user@domain for domain accounts."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
             } else {
-              Text("Delegates connection to external Microsoft Windows App via rdp:// URI scheme. Requires Windows App installed.")
+              Text(AppLocalization.string("Delegates connection to external Microsoft Windows App via rdp:// URI scheme. Requires Windows App installed."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
           }
 
-          Section("Host & Endpoint") {
-            LabeledContent("Host") {
+          Section(AppLocalization.string("Host & Endpoint")) {
+            LabeledContent(AppLocalization.string("Host")) {
               Text(host.displayName)
                 .bold()
             }
-            LabeledContent("Address") {
+            LabeledContent(AppLocalization.string("Address")) {
               Text(host.address)
                 .monospaced()
             }
             VStack(alignment: .leading, spacing: 4) {
-              TextField("Port", text: $portString)
+              TextField(AppLocalization.string("Port"), text: $portString)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 90)
                 .onSubmit { submitPrimaryAction() }
-                .accessibilityLabel("RDP Port")
+                .accessibilityLabel(AppLocalization.string("RDP Port"))
 
               if let portValidationError {
                 Text(portValidationError)
@@ -107,7 +105,7 @@ struct RdpLaunchSheet: View {
               }
             }
 
-            LabeledContent("Full Endpoint") {
+            LabeledContent(AppLocalization.string("Full Endpoint")) {
               HStack(spacing: 8) {
                 if let endpointString {
                   Text(endpointString)
@@ -118,12 +116,12 @@ struct RdpLaunchSheet: View {
                     NSPasteboard.general.setString(endpointString, forType: .string)
                     copiedNotice = true
                   } label: {
-                    Label("Copy", systemImage: copiedNotice ? "checkmark" : "doc.on.doc")
+                    Label(AppLocalization.string("Copy"), systemImage: copiedNotice ? "checkmark" : "doc.on.doc")
                   }
                   .buttonStyle(.borderless)
-                  .accessibilityLabel("Copy endpoint to clipboard")
+                  .accessibilityLabel(AppLocalization.string("Copy endpoint to clipboard"))
                 } else {
-                  Text("Invalid port")
+                  Text(AppLocalization.string("Invalid port"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 }
@@ -132,21 +130,21 @@ struct RdpLaunchSheet: View {
           }
 
           if launchMode == .embedded {
-            Section("Authentication") {
-              TextField("Username", text: $username)
-                .accessibilityLabel("RDP Username")
+            Section(AppLocalization.string("Authentication")) {
+              TextField(AppLocalization.string("Username"), text: $username)
+                .accessibilityLabel(AppLocalization.string("RDP Username"))
               if credentialRefs.isEmpty {
-                Text("No saved Keychain credentials. Add one in Security → Credentials.")
+                Text(AppLocalization.string("No saved Keychain credentials. Add one in Security → Credentials."))
                   .font(.caption)
-                Button("Open Security → Credentials") {
+                Button(AppLocalization.string("Open Security → Credentials")) {
                   dismiss()
                   NotificationCenter.default.post(name: .openCredentialsVault, object: nil)
                 }
                   .foregroundStyle(.red)
               } else {
-                Picker("Keychain Credential", selection: $selectedCredentialID) {
+                Picker(AppLocalization.string("Keychain Credential"), selection: $selectedCredentialID) {
                   ForEach(credentialRefs) { record in
-                    Text(record.label).tag(Optional(record.id))
+                    Text("\(record.label) — \(record.kind.localizedTitle)").tag(Optional(record.id))
                   }
                 }
               }
@@ -159,12 +157,12 @@ struct RdpLaunchSheet: View {
           }
 
           if launchMode == .external {
-            Section("RDP Client Status") {
+            Section(AppLocalization.string("RDP Client Status")) {
               if isClientAvailable {
                 HStack(spacing: 8) {
                   Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
-                  Text("Microsoft Windows App is available")
+                  Text(AppLocalization.string("Microsoft Windows App is available"))
                     .font(.callout)
                 }
               } else {
@@ -172,24 +170,24 @@ struct RdpLaunchSheet: View {
                   HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                       .foregroundStyle(.yellow)
-                    Text("Microsoft Windows App not found")
+                    Text(AppLocalization.string("Microsoft Windows App not found"))
                       .font(.callout.bold())
                   }
-                  Text("Windows App (or Microsoft Remote Desktop) was not found in Applications. Please install it, or copy the endpoint above to connect manually.")
+                  Text(AppLocalization.string("Windows App (or Microsoft Remote Desktop) was not found in Applications. Please install it, or copy the endpoint above to connect manually."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
               }
             }
 
-            Section("Session Lifecycle & Security") {
+            Section(AppLocalization.string("Session Lifecycle & Security")) {
               VStack(alignment: .leading, spacing: 6) {
-                Text("External Client Handoff")
+                Text(AppLocalization.string("External Client Handoff"))
                   .font(.caption.bold())
-                Text("No credentials, passwords, or arbitrary URI attributes are passed to the external client. Sign in inside Windows App.")
+                Text(AppLocalization.string("No credentials, passwords, or arbitrary URI attributes are passed to the external client. Sign in inside Windows App."))
                   .font(.caption)
                   .foregroundStyle(.secondary)
-                Text("Notice: Mac Remote Workspace can track that the client was launched, but remote connection status, authentication, and session lifetime remain strictly inside Windows App.")
+                Text(AppLocalization.string("Notice: Mac Remote Workspace can track that the client was launched, but remote connection status, authentication, and session lifetime remain strictly inside Windows App."))
                   .font(.caption)
                   .foregroundStyle(.secondary)
               }
@@ -201,7 +199,7 @@ struct RdpLaunchSheet: View {
                 HStack(spacing: 8) {
                   ProgressView()
                     .controlSize(.small)
-                  Text("Launching Windows App…")
+                  Text(AppLocalization.string("Launching Windows App…"))
                     .font(.callout)
                 }
               case .launched:
@@ -209,9 +207,9 @@ struct RdpLaunchSheet: View {
                   Image(systemName: "arrow.up.forward.app.fill")
                     .foregroundStyle(.blue)
                   VStack(alignment: .leading, spacing: 2) {
-                    Text("Windows App launched")
+                    Text(AppLocalization.string("Windows App launched"))
                       .font(.callout.bold())
-                    Text("Connection status unavailable (managed externally).")
+                    Text(AppLocalization.string("Connection status unavailable (managed externally)."))
                       .font(.caption)
                       .foregroundStyle(.secondary)
                   }
@@ -221,7 +219,7 @@ struct RdpLaunchSheet: View {
                   Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(.red)
                   VStack(alignment: .leading, spacing: 2) {
-                    Text("Launch failed")
+                    Text(AppLocalization.string("Launch failed"))
                       .font(.callout.bold())
                     Text(message)
                       .font(.caption)
@@ -233,10 +231,10 @@ struct RdpLaunchSheet: View {
           }
         }
         .formStyle(.grouped)
-        .navigationTitle(launchMode == .embedded ? "Embedded RDP Session" : "Launch External RDP")
+        .navigationTitle(launchMode == .embedded ? AppLocalization.string("Embedded RDP Session") : AppLocalization.string("Launch External RDP"))
         .toolbar {
           ToolbarItem(placement: .cancellationAction) {
-            Button("Close") {
+            Button(AppLocalization.string("Close")) {
               dismiss()
             }
           }
@@ -246,26 +244,37 @@ struct RdpLaunchSheet: View {
               Button {
                 startEmbeddedSession()
               } label: {
-                Label("Connect", systemImage: "display")
+                Label(AppLocalization.string("Connect"), systemImage: "display")
               }
               .keyboardShortcut(.defaultAction)
               .disabled(endpointString == nil || credentialRefs.isEmpty)
-              .accessibilityLabel("Connect embedded RDP")
+              .accessibilityLabel(AppLocalization.string("Connect embedded RDP"))
             } else {
               Button {
                 performLaunch()
               } label: {
-                Label("Launch Windows App", systemImage: "arrow.up.forward.app")
+                Label(AppLocalization.string("Launch Windows App"), systemImage: "arrow.up.forward.app")
               }
               .keyboardShortcut(.defaultAction)
               .disabled(!isClientAvailable || endpointString == nil || launchState == .launching)
-              .accessibilityLabel("Launch Windows App")
+              .accessibilityLabel(AppLocalization.string("Launch Windows App"))
             }
           }
         }
         .frame(minWidth: 480, minHeight: 520)
-        .task { loadCredentialRefs() }
-      }
+        .task {
+          guard !didPrepareConnection else { return }
+          didPrepareConnection = true
+          loadCredentialRefs()
+          if launchMode == .external {
+            submitPrimaryAction()
+          } else if let defaults = try? SQLiteHostRepository.openApplicationRepository().rdpProfileDefaults(hostID: host.id),
+                    let ref = defaults.credentialRefID,
+                    credentialRefs.contains(where: { $0.id == ref }),
+                    !defaults.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            startEmbeddedSession()
+          }
+        }
     }
   }
 
@@ -279,9 +288,16 @@ struct RdpLaunchSheet: View {
   }
 
   private func loadCredentialRefs() {
-    credentialRefs = (try? SQLiteHostRepository.openApplicationRepository().listCredentialRefs()) ?? []
+    let loaded = (try? SQLiteHostRepository.openApplicationRepository().listCredentialRefs()) ?? []
+    credentialRefs = loaded.sorted { a, b in
+      if (a.kind == .rdpPassword) != (b.kind == .rdpPassword) {
+        return a.kind == .rdpPassword
+      }
+      return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
+    }
     if selectedCredentialID == nil { selectedCredentialID = credentialRefs.first?.id }
     if let d = try? SQLiteHostRepository.openApplicationRepository().rdpProfileDefaults(hostID: host.id) {
+      portString = String(d.port)
       if username.isEmpty { username = d.username }
       if let ref = d.credentialRefID, credentialRefs.contains(where: { $0.id == ref }) {
         selectedCredentialID = ref
@@ -308,24 +324,24 @@ struct RdpLaunchSheet: View {
       ?? NativeRdpCertificateTrustService(repository: InMemoryRdpHostTrustRepository())
     let refs = credentialRefs
     let resolver = RdpCredentialResolver(credentialLookup: { id in refs.first { $0.id == id } })
-    let config = RdpSessionConfiguration(
-      host: host.address,
-      port: Int(port),
-      username: user,
-      credentialRefID: refID
-    )
-    let session = NativeRdpSession(
-      configuration: config,
-      certificateVerifier: verifier,
-      credentialResolver: resolver
-    )
-    AppLifecycle.shared.register(session)
-    activeEmbeddedSession = session
+    let address = host.address
+    let makeSession = {
+      NativeRdpSession(
+        configuration: RdpSessionConfiguration(
+          host: address, port: Int(port), username: user, credentialRefID: refID),
+        certificateVerifier: verifier,
+        credentialResolver: resolver
+      )
+    }
+    let windowID = UUID().uuidString
+    RdpSessionWindowRegistry.shared.open(windowID: windowID, host: host, makeSession: makeSession)
+    openWindow(id: "rdp-session", value: windowID)
+    dismiss()
   }
 
   private func performLaunch() {
     guard let endpoint = endpointString else {
-      launchState = .failed("Please enter a valid port between 1 and 65535.")
+      launchState = .failed(AppLocalization.string("Please enter a valid port between 1 and 65535."))
       return
     }
     launchState = .launching
@@ -333,6 +349,7 @@ struct RdpLaunchSheet: View {
       do {
         try await launcher.launch(endpoint: endpoint)
         launchState = .launched
+        dismiss()
       } catch {
         launchState = .failed(error.localizedDescription)
       }

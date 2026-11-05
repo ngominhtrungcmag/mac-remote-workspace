@@ -45,16 +45,16 @@ public struct HostGroupRecord: Equatable, Identifiable, Sendable {
   }
 }
 
-public enum OrganizationNameValidationError: Error, Equatable, LocalizedError {
+public enum OrganizationNameValidationError: Error, Equatable, AppCoreLocalizedError {
   case emptyName
   case nameTooLong
   case invalidName
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
-    case .emptyName: "Enter a name."
-    case .nameTooLong: "Names must be 80 characters or fewer."
-    case .invalidName: "Names cannot contain control characters."
+    case .emptyName: AppCoreLocalization.string("Enter a name.", locale: locale)
+    case .nameTooLong: AppCoreLocalization.string("Names must be 80 characters or fewer.", locale: locale)
+    case .invalidName: AppCoreLocalization.string("Names cannot contain control characters.", locale: locale)
     }
   }
 }
@@ -264,11 +264,13 @@ public struct ImportExecutionResult: Sendable, Equatable {
 public enum CredentialKind: String, CaseIterable, Sendable, Equatable {
   case password
   case keyPassphrase = "key_passphrase"
+  case rdpPassword = "rdp_password"
 
   public var title: String {
     switch self {
     case .password: "SSH password"
     case .keyPassphrase: "Key passphrase"
+    case .rdpPassword: "Windows / RDP password"
     }
   }
 }
@@ -290,16 +292,16 @@ public struct CredentialRefRecord: Equatable, Identifiable, Sendable {
   }
 }
 
-public enum CredentialRefValidationError: Error, Equatable, LocalizedError {
+public enum CredentialRefValidationError: Error, Equatable, AppCoreLocalizedError {
   case emptyLabel
   case labelTooLong
   case invalidLabel
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
-    case .emptyLabel: "Enter a credential label."
-    case .labelTooLong: "Credential labels must be 120 characters or fewer."
-    case .invalidLabel: "Credential labels cannot contain control characters."
+    case .emptyLabel: AppCoreLocalization.string("Enter a credential label.", locale: locale)
+    case .labelTooLong: AppCoreLocalization.string("Credential labels must be 120 characters or fewer.", locale: locale)
+    case .invalidLabel: AppCoreLocalization.string("Credential labels cannot contain control characters.", locale: locale)
     }
   }
 }
@@ -316,23 +318,23 @@ public protocol CredentialRefRepository: AnyObject {
 }
 
 
-public enum HostValidationError: Error, Equatable, LocalizedError {
+public enum HostValidationError: Error, Equatable, AppCoreLocalizedError {
   case emptyDisplayName
   case displayNameTooLong
   case invalidDisplayName
   case invalidAddress
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
-    case .emptyDisplayName: "Enter a host name."
-    case .displayNameTooLong: "Host names must be 120 characters or fewer."
-    case .invalidDisplayName: "Host names cannot contain control characters."
-    case .invalidAddress: "Enter a host name or IP address using supported characters."
+    case .emptyDisplayName: AppCoreLocalization.string("Enter a host name.", locale: locale)
+    case .displayNameTooLong: AppCoreLocalization.string("Host names must be 120 characters or fewer.", locale: locale)
+    case .invalidDisplayName: AppCoreLocalization.string("Host names cannot contain control characters.", locale: locale)
+    case .invalidAddress: AppCoreLocalization.string("Enter a host name or IP address using supported characters.", locale: locale)
     }
   }
 }
 
-public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
+public enum SQLiteRepositoryError: Error, Equatable, AppCoreLocalizedError {
   case sqlite(code: Int32, message: String)
   case unsupportedSchemaVersion(Int32)
   case missingMigration(String)
@@ -360,60 +362,60 @@ public enum SQLiteRepositoryError: Error, Equatable, LocalizedError {
   case invalidStoredCredentialRef
   case closed
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .sqlite:
-      "The local host database could not complete the operation."
+      AppCoreLocalization.string("The local host database could not complete the operation.", locale: locale)
     case .unsupportedSchemaVersion:
-      "The local host database was created by a newer app version."
+      AppCoreLocalization.string("The local host database was created by a newer app version.", locale: locale)
     case .missingMigration:
-      "A required local database migration is missing."
+      AppCoreLocalization.string("A required local database migration is missing.", locale: locale)
     case .foreignKeyViolation:
-      "The database migration would break existing references."
+      AppCoreLocalization.string("The database migration would break existing references.", locale: locale)
     case .localPermissionDenied:
-      "The app could not secure the local host database file."
+      AppCoreLocalization.string("The app could not secure the local host database file.", locale: locale)
     case .invalidStoredEnvironment:
-      "The database contains an unsupported host environment."
+      AppCoreLocalization.string("The database contains an unsupported host environment.", locale: locale)
     case .workspaceNotFound:
-      "The selected workspace no longer exists."
+      AppCoreLocalization.string("The selected workspace no longer exists.", locale: locale)
     case .workspaceRequired:
-      "Select a workspace before adding a host."
+      AppCoreLocalization.string("Select a workspace before adding a host.", locale: locale)
     case .workspaceChanged:
-      "This workspace changed in another window. Reopen it before saving."
+      AppCoreLocalization.string("This workspace changed in another window. Reopen it before saving.", locale: locale)
     case .workspaceInUse:
-      "Close active sessions or transfers in this workspace before deleting it."
+      AppCoreLocalization.string("Close active sessions or transfers in this workspace before deleting it.", locale: locale)
     case .groupNotFound:
-      "The selected group no longer exists."
+      AppCoreLocalization.string("The selected group no longer exists.", locale: locale)
     case .groupChanged:
-      "This group changed in another window. Reopen it before saving."
+      AppCoreLocalization.string("This group changed in another window. Reopen it before saving.", locale: locale)
     case .groupNameAlreadyExists:
-      "A group with this name already exists in the workspace."
+      AppCoreLocalization.string("A group with this name already exists in the workspace.", locale: locale)
     case .groupWorkspaceMismatch:
-      "Choose a group that belongs to the selected workspace."
+      AppCoreLocalization.string("Choose a group that belongs to the selected workspace.", locale: locale)
     case .hostNotFound:
-      "The host no longer exists."
+      AppCoreLocalization.string("The host no longer exists.", locale: locale)
     case .hostChanged:
-      "This host changed in another window. Reopen it before saving."
+      AppCoreLocalization.string("This host changed in another window. Reopen it before saving.", locale: locale)
     case .hostInUse:
-      "Close the host's active session or transfer before deleting it."
+      AppCoreLocalization.string("Close the host's active session or transfer before deleting it.", locale: locale)
     case .commandSnippetNotFound:
-      "The command snippet no longer exists."
+      AppCoreLocalization.string("The command snippet no longer exists.", locale: locale)
     case .commandSnippetChanged:
-      "This command snippet changed in another window. Reopen it before saving."
+      AppCoreLocalization.string("This command snippet changed in another window. Reopen it before saving.", locale: locale)
     case .commandSnippetOwnerNotFound:
-      "The host or group for this command snippet no longer exists."
+      AppCoreLocalization.string("The host or group for this command snippet no longer exists.", locale: locale)
     case .invalidStoredCommandSnippet:
-      "The local database contains an invalid command snippet."
+      AppCoreLocalization.string("The local database contains an invalid command snippet.", locale: locale)
     case .credentialRefNotFound:
-      "The credential reference no longer exists."
+      AppCoreLocalization.string("The credential reference no longer exists.", locale: locale)
     case .credentialRefChanged:
-      "This credential changed in another window. Reload it before saving."
+      AppCoreLocalization.string("This credential changed in another window. Reload it before saving.", locale: locale)
     case .credentialRefInUse:
-      "This credential is still referenced by a saved connection profile. Unlink it first."
+      AppCoreLocalization.string("This credential is still referenced by a saved connection profile. Unlink it first.", locale: locale)
     case .invalidStoredCredentialRef:
-      "The local database contains an invalid credential reference."
+      AppCoreLocalization.string("The local database contains an invalid credential reference.", locale: locale)
     case .closed:
-      "The local host database is closed."
+      AppCoreLocalization.string("The local host database is closed.", locale: locale)
     }
   }
 }
@@ -929,17 +931,17 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
   }
 
   /// Most recently updated RDP profile for a host: (username, credentialRefID), used to prefill launch UI.
-  public func rdpProfileDefaults(hostID: String) throws -> (username: String, credentialRefID: String?)? {
+  public func rdpProfileDefaults(hostID: String) throws -> (port: Int, username: String, credentialRefID: String?)? {
     let statement = try prepare(
-      "SELECT username, credential_ref_id FROM connection_profiles "
+      "SELECT port, username, credential_ref_id FROM connection_profiles "
         + "WHERE host_id = ? AND protocol = 'rdp' ORDER BY updated_at DESC, rowid DESC LIMIT 1")
     defer { sqlite3_finalize(statement) }
     try bind([hostID], to: statement)
     let status = sqlite3_step(statement)
     if status == SQLITE_DONE { return nil }
     guard status == SQLITE_ROW else { throw lastError() }
-    let ref = sqlite3_column_type(statement, 1) == SQLITE_NULL ? nil : columnText(statement, 1)
-    return (columnText(statement, 0), ref)
+    let ref = sqlite3_column_type(statement, 2) == SQLITE_NULL ? nil : columnText(statement, 2)
+    return (Int(sqlite3_column_int(statement, 0)), columnText(statement, 1), ref)
   }
 
   /// Upserts the single RDP profile for a host (username + credential reference only, never secrets).
@@ -1251,11 +1253,12 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     let migrations: [(Int32, String)] = [
       (1, "0001_initial.sql"), (2, "0002_rdp_profiles.sql"), (3, "0003_command_snippets.sql"),
       (4, "0004_rdp_embedded_and_host_trust.sql"),
+      (5, "0005_rdp_credential_kind.sql"),
     ]
-    guard (0...4).contains(currentVersion) else {
+    guard (0...5).contains(currentVersion) else {
       throw SQLiteRepositoryError.unsupportedSchemaVersion(currentVersion)
     }
-    guard currentVersion < 4 else { return }
+    guard currentVersion < 5 else { return }
 
     if backUpExistingDatabase { try makePreMigrationBackup(version: currentVersion) }
     for (version, filename) in migrations where version > currentVersion {
@@ -1264,8 +1267,8 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
         throw SQLiteRepositoryError.missingMigration(filename)
       }
       let sql = try String(contentsOf: migrationURL, encoding: .utf8)
-      let rebuildsProfileTable = version == 2 || version == 4
-      if rebuildsProfileTable { try executeBatch("PRAGMA foreign_keys = OFF;") }
+      let rebuildsReferencedTable = version == 2 || version == 4 || version == 5
+      if rebuildsReferencedTable { try executeBatch("PRAGMA foreign_keys = OFF;") }
       do {
         try executeBatch("BEGIN IMMEDIATE;")
         try executeBatch(sql)
@@ -1274,10 +1277,10 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
         try executeBatch("COMMIT;")
       } catch {
         try? executeBatch("ROLLBACK;")
-        if rebuildsProfileTable { try? executeBatch("PRAGMA foreign_keys = ON;") }
+        if rebuildsReferencedTable { try? executeBatch("PRAGMA foreign_keys = ON;") }
         throw error
       }
-      if rebuildsProfileTable { try executeBatch("PRAGMA foreign_keys = ON;") }
+      if rebuildsReferencedTable { try executeBatch("PRAGMA foreign_keys = ON;") }
     }
   }
 
@@ -1623,12 +1626,14 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
       return result
     } catch {
       RedactedLogger.shared.error("import", "inventory import failed")
+      let errorCode = error is InventoryImportExportError || error is HostValidationError
+        || error is OrganizationNameValidationError ? "validation_failed" : "import_failed"
       _ = try? recordAuditEvent(
         action: "inventory.import",
         entityType: "inventory",
         entityID: nil,
         outcome: .failure,
-        errorCode: error.localizedDescription
+        errorCode: errorCode
       )
       throw error
     }

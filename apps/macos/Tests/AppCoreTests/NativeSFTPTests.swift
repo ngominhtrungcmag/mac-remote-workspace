@@ -557,4 +557,36 @@ final class NativeSFTPTests: XCTestCase {
     XCTAssertFalse(queue.hasActiveTransfers)
     XCTAssertEqual(try client.listDirectory(at: dir).map(\.name), [], "no target or .mrw-part file may remain")
   }
+
+  // MARK: - Keychain Askpass Configuration Validation
+
+  func testSFTPClientAcceptsKeychainAskpassConfiguration() throws {
+    let dummyKnownHosts = tempDir.appendingPathComponent("known_hosts")
+    FileManager.default.createFile(atPath: dummyKnownHosts.path, contents: nil)
+
+    let config = NativeSSHConfiguration(
+      host: "example.com",
+      port: 22,
+      username: "deploy",
+      knownHostsFileURL: dummyKnownHosts,
+      authentication: .keychainAskpass(service: "com.macremoteworkspace.credentials", account: "test-acc", identityFile: nil)
+    )
+
+    XCTAssertNoThrow(try NativeSFTPClient(configuration: config))
+  }
+
+  func testSFTPClientRejectsInvalidConfigurationWithEmptyUsername() throws {
+    let dummyKnownHosts = tempDir.appendingPathComponent("known_hosts")
+    FileManager.default.createFile(atPath: dummyKnownHosts.path, contents: nil)
+
+    let config = NativeSSHConfiguration(
+      host: "example.com",
+      port: 22,
+      username: "",
+      knownHostsFileURL: dummyKnownHosts,
+      authentication: .keychainAskpass(service: "com.macremoteworkspace.credentials", account: "test-acc", identityFile: nil)
+    )
+
+    XCTAssertThrowsError(try NativeSFTPClient(configuration: config))
+  }
 }

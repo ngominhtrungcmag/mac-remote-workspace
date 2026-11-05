@@ -29,6 +29,56 @@ public struct RdpDisplayResolution: Sendable, Equatable {
   }
 }
 
+public struct RdpDisplayRect: Sendable, Equatable {
+  public let x: Double
+  public let y: Double
+  public let width: Double
+  public let height: Double
+}
+
+public struct RdpRemotePixel: Sendable, Equatable {
+  public let x: UInt16
+  public let y: UInt16
+}
+
+/// Shared aspect-fit geometry for the Metal viewport and remote pointer mapping.
+public enum RdpDisplayGeometry {
+  public static func aspectFit(
+    remoteWidth: Int, remoteHeight: Int, viewWidth: Double, viewHeight: Double
+  ) -> RdpDisplayRect? {
+    guard remoteWidth > 0, remoteHeight > 0,
+      viewWidth.isFinite, viewHeight.isFinite, viewWidth > 0, viewHeight > 0
+    else { return nil }
+    let scale = min(viewWidth / Double(remoteWidth), viewHeight / Double(remoteHeight))
+    let width = Double(remoteWidth) * scale
+    let height = Double(remoteHeight) * scale
+    return RdpDisplayRect(x: (viewWidth - width) / 2, y: (viewHeight - height) / 2, width: width, height: height)
+  }
+
+  /// Maps AppKit points (bottom-left origin) to FreeRDP pixels (top-left origin).
+  public static func remotePixel(
+    atX x: Double, y: Double, remoteWidth: Int, remoteHeight: Int,
+    viewWidth: Double, viewHeight: Double, clampToImage: Bool = false
+  ) -> RdpRemotePixel? {
+    guard remoteWidth > 0, remoteHeight > 0,
+      remoteWidth <= Int(UInt16.max), remoteHeight <= Int(UInt16.max),
+      let rect = aspectFit(
+        remoteWidth: remoteWidth, remoteHeight: remoteHeight,
+        viewWidth: viewWidth, viewHeight: viewHeight)
+    else { return nil }
+
+    let maxX = rect.x + rect.width
+    let maxY = rect.y + rect.height
+    guard clampToImage || (x >= rect.x && x <= maxX && y >= rect.y && y <= maxY) else { return nil }
+    let imageX = min(max(x, rect.x), maxX) - rect.x
+    let imageY = maxY - min(max(y, rect.y), maxY)
+    return RdpRemotePixel(
+      x: UInt16(min(remoteWidth - 1, Int(imageX / rect.width * Double(remoteWidth)))),
+      y: UInt16(min(remoteHeight - 1, Int(imageY / rect.height * Double(remoteHeight))))
+    )
+  }
+}
+
 /// Dynamic resolution debouncer implementing the 150ms debounce requirement for RDPEDISP.
 public final class RdpDisplayDebouncer: @unchecked Sendable {
   public static let debounceInterval: TimeInterval = 0.150 // 150ms

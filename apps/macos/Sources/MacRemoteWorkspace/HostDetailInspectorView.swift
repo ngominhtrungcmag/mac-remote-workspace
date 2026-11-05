@@ -34,17 +34,18 @@ struct HostDetailInspectorView: View {
               .foregroundStyle(.secondary)
 
             Text(host.displayName)
-              .font(.title2.weight(.bold))
-              .lineLimit(2)
+              .font(.title2).bold()
+              .fixedSize(horizontal: false, vertical: true)
+              .accessibilityAddTraits(.isHeader)
           }
 
-          HStack(spacing: 8) {
+          VStack(alignment: .leading, spacing: 8) {
             Text(host.address)
               .font(.callout.monospaced())
               .foregroundStyle(.secondary)
               .textSelection(.enabled)
 
-            environmentBadge(host.environment)
+            EnvironmentBadge(environment: host.environment)
           }
         }
         .padding(.bottom, 4)
@@ -56,77 +57,78 @@ struct HostDetailInspectorView: View {
           Button {
             onConnectSSH(host)
           } label: {
-            Label("Connect SSH", systemImage: "terminal")
+            Label(AppLocalization.string("Connect SSH"), systemImage: "terminal")
               .frame(maxWidth: .infinity)
           }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.large)
-          .accessibilityLabel("Connect SSH to \(host.displayName)")
+          .buttonStyle(.bordered)
+          .controlSize(.regular)
+          .accessibilityLabel(AppLocalization.format("Connect SSH to %1$@", String(describing: host.displayName)))
 
           Button {
             onLaunchRDP(host)
           } label: {
-            Label("Remote Desktop (RDP)…", systemImage: "display")
+            Label(AppLocalization.string("Remote Desktop (RDP)"), systemImage: "display")
               .frame(maxWidth: .infinity)
           }
           .buttonStyle(.bordered)
           .controlSize(.regular)
-          .accessibilityLabel("Remote Desktop (RDP) to \(host.displayName)")
+          .accessibilityLabel(AppLocalization.format("Remote Desktop (RDP) to %1$@", String(describing: host.displayName)))
 
           Button {
             onBrowseSFTP(host)
           } label: {
-            Label("Browse Files (SFTP)", systemImage: "folder")
+            Label(AppLocalization.string("Browse Files (SFTP)"), systemImage: "folder")
               .frame(maxWidth: .infinity)
           }
           .buttonStyle(.bordered)
           .controlSize(.regular)
-          .accessibilityLabel("Browse SFTP files on \(host.displayName)")
+          .accessibilityLabel(AppLocalization.format("Browse SFTP files on %1$@", String(describing: host.displayName)))
 
           Button {
             onShowMetrics(host)
           } label: {
-            Label("Host Metrics", systemImage: "gauge.with.dots.needle.33percent")
+            Label(AppLocalization.string("Host Metrics"), systemImage: "gauge.with.dots.needle.33percent")
               .frame(maxWidth: .infinity)
           }
           .buttonStyle(.bordered)
           .controlSize(.regular)
-          .accessibilityLabel("Show metrics for \(host.displayName)")
+          .accessibilityLabel(AppLocalization.format("Show metrics for %1$@", String(describing: host.displayName)))
         }
 
         Divider()
 
         // Host Information
         VStack(alignment: .leading, spacing: 12) {
-          Text("Host Details")
+          Text(AppLocalization.string("Host Details"))
+            .accessibilityAddTraits(.isHeader)
             .font(.headline)
             .foregroundStyle(.primary)
 
           Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
             GridRow {
-              Text("Workspace")
+              Text(AppLocalization.string("Workspace"))
                 .foregroundStyle(.secondary)
-              Text(hostWorkspace?.name ?? "Unknown")
+              Text(hostWorkspace?.name ?? AppLocalization.string("Unknown"))
                 .fontWeight(.medium)
             }
 
             GridRow {
-              Text("Group")
+              Text(AppLocalization.string("Group"))
                 .foregroundStyle(.secondary)
-              Text(hostGroup?.name ?? "Ungrouped")
+              Text(hostGroup?.name ?? AppLocalization.string("Ungrouped"))
                 .foregroundStyle(hostGroup == nil ? .secondary : .primary)
             }
 
             GridRow {
-              Text("Environment")
+              Text(AppLocalization.string("Environment"))
                 .foregroundStyle(.secondary)
-              Text(host.environment.title)
+              Text(host.environment.localizedTitle)
                 .fontWeight(.medium)
                 .foregroundStyle(host.environment == .production ? .red : .primary)
             }
 
             GridRow {
-              Text("Address")
+              Text(AppLocalization.string("Address"))
                 .foregroundStyle(.secondary)
               Text(host.address)
                 .font(.body.monospaced())
@@ -139,7 +141,8 @@ struct HostDetailInspectorView: View {
 
         // Management Actions
         VStack(alignment: .leading, spacing: 10) {
-          Text("Manage")
+          Text(AppLocalization.string("Manage"))
+            .accessibilityAddTraits(.isHeader)
             .font(.headline)
             .foregroundStyle(.primary)
 
@@ -147,11 +150,11 @@ struct HostDetailInspectorView: View {
             Button {
               onEdit(host)
             } label: {
-              Label("Edit…", systemImage: "pencil")
+              Label(AppLocalization.string("Edit…"), systemImage: "pencil")
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .accessibilityLabel("Edit host \(host.displayName)")
+            .accessibilityLabel(AppLocalization.format("Edit host %1$@", String(describing: host.displayName)))
 
             moveMenu
               .frame(maxWidth: .infinity)
@@ -160,27 +163,27 @@ struct HostDetailInspectorView: View {
           Button(role: .destructive) {
             onDelete(host)
           } label: {
-            Label("Delete Host…", systemImage: "trash")
+            Label(AppLocalization.string("Delete Host…"), systemImage: "trash")
               .frame(maxWidth: .infinity)
           }
           .buttonStyle(.bordered)
           .tint(.red)
-          .accessibilityLabel("Delete host \(host.displayName)")
+          .accessibilityLabel(AppLocalization.format("Delete host %1$@", String(describing: host.displayName)))
         }
 
         Spacer(minLength: 20)
       }
-      .padding(16)
+      .padding(24)
     }
     .background(.background)
-    .frame(minWidth: 260, idealWidth: 290, maxWidth: 340)
+    .frame(minWidth: 260, idealWidth: 300, maxWidth: .infinity)
   }
 
   private var moveMenu: some View {
     Menu {
       ForEach(workspaces) { workspace in
         Menu(workspace.name) {
-          Button("Ungrouped") {
+          Button(AppLocalization.string("Ungrouped")) {
             onMove(host, workspace, nil)
           }
           .disabled(host.workspaceID == workspace.id && host.groupID == nil)
@@ -196,24 +199,12 @@ struct HostDetailInspectorView: View {
         }
       }
     } label: {
-      Label("Move…", systemImage: "folder")
+      Label(AppLocalization.string("Move…"), systemImage: "folder")
         .frame(maxWidth: .infinity)
     }
     .buttonStyle(.bordered)
     .disabled(workspaces.isEmpty)
-    .accessibilityLabel("Move \(host.displayName) to workspace or group")
+    .accessibilityLabel(AppLocalization.format("Move %1$@ to workspace or group", String(describing: host.displayName)))
   }
 
-  @ViewBuilder
-  private func environmentBadge(_ environment: HostEnvironment) -> some View {
-    Text(environment.title)
-      .font(.caption2.weight(.semibold))
-      .padding(.horizontal, 6)
-      .padding(.vertical, 2)
-      .background(
-        Capsule()
-          .fill(environment == .production ? Color.red.opacity(0.18) : Color.primary.opacity(0.08))
-      )
-      .foregroundStyle(environment == .production ? .red : .secondary)
-  }
 }

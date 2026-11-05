@@ -38,28 +38,28 @@ struct CommandSnippetsSheet: View {
         previewPane
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
-      .navigationTitle("Command Snippets — \(model.host.displayName)")
+      .navigationTitle(AppLocalization.format("Command Snippets — %1$@", String(describing: model.host.displayName)))
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button("Close") { dismiss() }
+          Button(AppLocalization.string("Close")) { dismiss() }
         }
       }
       .frame(minWidth: 760, minHeight: 520)
       .sheet(item: $activeSheet, onDismiss: model.cancelReview, content: sheetContent)
       .confirmationDialog(
-        "Delete \(deleteTarget?.title ?? "snippet")?",
+        AppLocalization.format("Delete %1$@?", deleteTarget?.title ?? AppLocalization.string("snippet")),
         isPresented: deleteConfirmationPresented,
         titleVisibility: .visible
       ) {
-        Button("Delete Snippet", role: .destructive, action: deleteSelectedSnippet)
-        Button("Cancel", role: .cancel) { deleteTarget = nil }
+        Button(AppLocalization.string("Delete Snippet"), role: .destructive, action: deleteSelectedSnippet)
+        Button(AppLocalization.string("Cancel"), role: .cancel) { deleteTarget = nil }
       } message: {
-        Text("This removes the saved command text. It does not affect any active SSH session.")
+        Text(AppLocalization.string("This removes the saved command text. It does not affect any active SSH session."))
       }
-      .alert("Snippet error", isPresented: errorAlertPresented) {
-        Button("OK", role: .cancel) { operationError = nil }
+      .alert(AppLocalization.string("Snippet error"), isPresented: errorAlertPresented) {
+        Button(AppLocalization.string("OK"), role: .cancel) { operationError = nil }
       } message: {
-        Text(operationError ?? "The snippet operation could not be completed.")
+        Text(operationError ?? AppLocalization.string("The snippet operation could not be completed."))
       }
       .onAppear(perform: model.reload)
     }
@@ -68,7 +68,7 @@ struct CommandSnippetsSheet: View {
   private var snippetList: some View {
     VStack(spacing: 0) {
       HStack {
-        Text("Saved snippets")
+        Text(AppLocalization.string("Saved snippets"))
           .font(.headline)
         Spacer()
         Button {
@@ -76,26 +76,26 @@ struct CommandSnippetsSheet: View {
         } label: {
           Image(systemName: "plus")
         }
-        .help("Create a snippet for this host or its group")
-        .accessibilityLabel("New command snippet")
+        .help(AppLocalization.string("Create a snippet for this host or its group"))
+        .accessibilityLabel(AppLocalization.string("New command snippet"))
       }
       .padding(12)
 
       if let error = model.errorMessage {
         ContentUnavailableView {
-          Label("Snippets unavailable", systemImage: "exclamationmark.triangle")
+          Label(AppLocalization.string("Snippets unavailable"), systemImage: "exclamationmark.triangle")
         } description: {
           Text(error)
         } actions: {
-          Button("Retry") { model.reload() }
+          Button(AppLocalization.string("Retry")) { model.reload() }
         }
       } else if model.snippets.isEmpty {
         ContentUnavailableView {
-          Label("No command snippets", systemImage: "terminal")
+          Label(AppLocalization.string("No command snippets"), systemImage: "terminal")
         } description: {
-          Text("Create a snippet scoped to this host or its group. It will never run automatically.")
+          Text(AppLocalization.string("Create a snippet scoped to this host or its group. It will never run automatically."))
         } actions: {
-          Button("Create Snippet") { activeSheet = .editor(id: UUID(), snippet: nil) }
+          Button(AppLocalization.string("Create Snippet")) { activeSheet = .editor(id: UUID(), snippet: nil) }
         }
       } else {
         List(selection: $model.selectedSnippetID) {
@@ -117,19 +117,19 @@ struct CommandSnippetsSheet: View {
 
       Divider()
       HStack(spacing: 8) {
-        Button("Edit…") {
+        Button(AppLocalization.string("Edit…")) {
           if let snippet = model.selectedSnippet {
             activeSheet = .editor(id: UUID(), snippet: snippet)
           }
         }
         .disabled(model.selectedSnippet == nil)
 
-        Button("Delete…", role: .destructive) {
+        Button(AppLocalization.string("Delete…"), role: .destructive) {
           deleteTarget = model.selectedSnippet
         }
         .disabled(model.selectedSnippet == nil)
       }
-      .buttonStyle(.bordered)
+      .buttonStyle(WorkspaceSecondaryButtonStyle())
       .padding(10)
     }
     .background(.background)
@@ -148,7 +148,7 @@ struct CommandSnippetsSheet: View {
         }
 
         if model.host.environment == .production {
-          Label("Production session: review every line before sending.", systemImage: "exclamationmark.triangle.fill")
+          Label(AppLocalization.string("Production session: review every line before sending."), systemImage: "exclamationmark.triangle.fill")
             .font(.callout.weight(.semibold))
             .foregroundStyle(.red)
             .padding(10)
@@ -157,7 +157,7 @@ struct CommandSnippetsSheet: View {
         }
 
         VStack(alignment: .leading, spacing: 8) {
-          Text("Preview — nothing has been sent")
+          Text(AppLocalization.string("Preview — nothing has been sent"))
             .font(.headline)
           ScrollView([.vertical, .horizontal]) {
             Text(snippet.commandText)
@@ -174,23 +174,23 @@ struct CommandSnippetsSheet: View {
 
         HStack {
           if model.canSend {
-            Label("Connected to \(model.host.displayName)", systemImage: "checkmark.circle.fill")
+            Label(AppLocalization.format("Connected to %1$@", String(describing: model.host.displayName)), systemImage: "checkmark.circle.fill")
               .font(.caption)
               .foregroundStyle(.secondary)
           } else {
-            Label("Connect to this host to send a snippet.", systemImage: "bolt.slash")
+            Label(AppLocalization.string("Connect to this host to send a snippet."), systemImage: "bolt.slash")
               .font(.caption)
               .foregroundStyle(.secondary)
           }
           Spacer()
-          Button("Review & Send…") {
+          Button(AppLocalization.string("Review & Send…")) {
             do {
               activeSheet = .review(try model.prepareReview(for: snippet))
             } catch {
               operationError = error.localizedDescription
             }
           }
-          .buttonStyle(.borderedProminent)
+          .buttonStyle(WorkspacePrimaryButtonStyle())
           .disabled(!model.canSend)
           .accessibilityIdentifier("commandSnippetReviewAndSend")
         }
@@ -198,9 +198,9 @@ struct CommandSnippetsSheet: View {
       .padding(20)
     } else {
       ContentUnavailableView(
-        "Select a snippet",
+        AppLocalization.string("Select a snippet"),
         systemImage: "text.alignleft",
-        description: Text("The full command preview appears here. Selecting a snippet never sends it.")
+        description: Text(AppLocalization.string("The full command preview appears here. Selecting a snippet never sends it."))
       )
     }
   }
@@ -233,9 +233,9 @@ struct CommandSnippetsSheet: View {
   private func scopeTitle(for snippet: CommandSnippetRecord) -> String {
     switch snippet.scope {
     case .host:
-      "This host"
+      AppLocalization.string("This host")
     case .group:
-      "Group: \(model.group?.name ?? "current group")"
+      AppLocalization.format("Group: %1$@", model.group?.name ?? AppLocalization.string("current group"))
     }
   }
 
@@ -308,31 +308,33 @@ private struct CommandSnippetEditorSheet: View {
   var body: some View {
     NavigationStack {
       Form {
-        TextField("Name", text: $title)
+        TextField(AppLocalization.string("Name"), text: $title)
           .accessibilityIdentifier("commandSnippetTitle")
 
-        Picker("Scope", selection: $scopeChoice) {
-          Text("Host: \(host.displayName)").tag(SnippetScopeChoice.host)
+        Picker(AppLocalization.string("Scope"), selection: $scopeChoice) {
+          Text(AppLocalization.format("Host: %1$@", String(describing: host.displayName))).tag(SnippetScopeChoice.host)
           if host.groupID != nil {
-            Text("Group: \(group?.name ?? "current group")").tag(SnippetScopeChoice.group)
+            Text(AppLocalization.format("Group: %1$@", group?.name ?? AppLocalization.string("current group"))).tag(SnippetScopeChoice.group)
           }
         }
         .accessibilityIdentifier("commandSnippetScope")
 
         VStack(alignment: .leading, spacing: 8) {
-          Text("Command text")
+          Text(AppLocalization.string("Command text"))
             .font(.headline)
           TextEditor(text: $commandText)
             .font(.system(.body, design: .monospaced))
             .frame(minHeight: 220)
+            .accessibilityLabel(AppLocalization.string("Command text"))
+            .accessibilityHint(AppLocalization.string("Sending submits this text to the interactive shell. Multiple lines may run multiple commands."))
             .accessibilityIdentifier("commandSnippetCommand")
-          Text("Sending submits this text to the interactive shell. Multiple lines may run multiple commands.")
+          Text(AppLocalization.string("Sending submits this text to the interactive shell. Multiple lines may run multiple commands."))
             .font(.caption)
             .foregroundStyle(.secondary)
         }
 
         Label(
-          "Stored locally. Do not include passwords, access tokens, passphrases, or private keys.",
+          AppLocalization.string("Stored locally. Do not include passwords, access tokens, passphrases, or private keys."),
           systemImage: "lock.shield"
         )
         .font(.caption)
@@ -346,13 +348,15 @@ private struct CommandSnippetEditorSheet: View {
       }
       .formStyle(.grouped)
       .padding(12)
-      .navigationTitle(snippet == nil ? "New Snippet" : "Edit Snippet")
+      .navigationTitle(snippet == nil ? AppLocalization.string("New Snippet") : AppLocalization.string("Edit Snippet"))
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel") { dismiss() }
+          Button(AppLocalization.string("Cancel")) { dismiss() }
+            .keyboardShortcut(.cancelAction)
         }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Save", action: save)
+          Button(AppLocalization.string("Save"), action: save)
+            .buttonStyle(WorkspacePrimaryButtonStyle())
             .keyboardShortcut(.defaultAction)
             .accessibilityIdentifier("commandSnippetSave")
         }
@@ -367,7 +371,7 @@ private struct CommandSnippetEditorSheet: View {
     case .host: scope = .host(host.id)
     case .group:
       guard let groupID = host.groupID else {
-        errorMessage = "This host is no longer in a group. Choose host scope and try again."
+        errorMessage = AppLocalization.string("This host is no longer in a group. Choose host scope and try again.")
         return
       }
       scope = .group(groupID)
@@ -411,21 +415,26 @@ private struct CommandSnippetReviewSheet: View {
           .font(.title2)
           .foregroundStyle(review.target.environment == .production ? .red : .accentColor)
         VStack(alignment: .leading, spacing: 3) {
-          Text("Review before sending")
+          Text(AppLocalization.string("Review before sending"))
             .font(.title2.weight(.semibold))
           Text(review.snippet.title)
             .foregroundStyle(.secondary)
         }
       }
 
-      LabeledContent("Active target") {
-        Text(review.target.displayLabel)
+      LabeledContent(AppLocalization.string("Active target")) {
+        Text(AppLocalization.format(
+          "%1$@ (%2$@) — %3$@",
+          review.target.displayName,
+          review.target.address,
+          review.target.environment.localizedTitle
+        ))
           .font(.system(.body, design: .monospaced))
           .multilineTextAlignment(.trailing)
           .textSelection(.enabled)
       }
 
-      Text("The exact text below will be sent to the interactive SSH terminal followed by Return. It can change the remote system.")
+      Text(AppLocalization.string("The exact text below will be sent to the interactive SSH terminal followed by Return. It can change the remote system."))
         .font(.callout)
         .foregroundStyle(review.target.environment == .production ? .red : .secondary)
 
@@ -448,17 +457,17 @@ private struct CommandSnippetReviewSheet: View {
       }
 
       HStack {
-        Button("Cancel") {
+        Button(AppLocalization.string("Cancel")) {
           onCancel()
           dismiss()
         }
         Spacer()
         Button(
-          review.target.environment == .production ? "Send to Production Session" : "Confirm & Send",
+          review.target.environment == .production ? AppLocalization.string("Send to Production Session") : AppLocalization.string("Confirm & Send"),
           role: .destructive,
           action: confirm
         )
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(WorkspacePrimaryButtonStyle())
         .disabled(!isSessionActive())
         .accessibilityIdentifier("commandSnippetConfirmSend")
       }

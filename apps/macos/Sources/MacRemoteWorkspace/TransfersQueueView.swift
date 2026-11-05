@@ -1,6 +1,20 @@
 import AppCore
 import SwiftUI
 
+private extension SFTPTransferStatus {
+  var localizedLabel: String {
+    switch self {
+    case .queued: AppLocalization.string("Queued")
+    case .running(let progress):
+      AppLocalization.format("%1$@%%", String(Int(progress * 100)))
+    case .completed: AppLocalization.string("Completed")
+    case .failed(let error):
+      AppLocalization.format("Failed: %1$@", error)
+    case .cancelled: AppLocalization.string("Cancelled")
+    }
+  }
+}
+
 public struct TransfersQueueView: View {
   @ObservedObject var queue: SFTPTransferQueue
   @State private var filter: TransferFilter = .all
@@ -11,6 +25,7 @@ public struct TransfersQueueView: View {
     case finished = "Finished"
 
     var id: Self { self }
+    var localizedTitle: String { AppLocalization.string(rawValue) }
   }
 
   public init(queue: SFTPTransferQueue) {
@@ -25,10 +40,10 @@ public struct TransfersQueueView: View {
         contentList
       }
     }
-    .navigationTitle("Transfers")
+    .navigationTitle(AppLocalization.string("Transfers"))
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
-        Button("Clear Finished") {
+        Button(AppLocalization.string("Clear Finished")) {
           queue.clearFinished()
         }
         .disabled(!hasFinishedItems)
@@ -67,30 +82,16 @@ public struct TransfersQueueView: View {
   }
 
   private var emptyStateView: some View {
-    VStack(spacing: 12) {
-      Image(systemName: "arrow.left.arrow.right")
-        .font(.system(size: 40))
-        .foregroundStyle(.secondary)
-        .accessibilityHidden(true)
-
-      Text("No file transfers yet")
-        .font(.title2.weight(.semibold))
-        .accessibilityAddTraits(.isHeader)
-
-      Text("File uploads and downloads initiated during SFTP sessions will appear here with live progress and status.")
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-        .frame(maxWidth: 440)
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    ContentUnavailableView(AppLocalization.string("No file transfers yet"), systemImage: "arrow.left.arrow.right",
+      description: Text(AppLocalization.string("Uploads and downloads from SFTP sessions appear here with progress and status.")))
   }
 
   private var contentList: some View {
     VStack(spacing: 0) {
       HStack {
-        Picker("Filter", selection: $filter) {
+        Picker(AppLocalization.string("Filter"), selection: $filter) {
           ForEach(TransferFilter.allCases) { f in
-            Text(f.rawValue).tag(f)
+            Text(f.localizedTitle).tag(f)
           }
         }
         .pickerStyle(.segmented)
@@ -98,7 +99,7 @@ public struct TransfersQueueView: View {
 
         Spacer()
 
-        Text("\(queue.items.count) total transfers")
+        Text(AppLocalization.format("%1$@ total transfers", String(describing: queue.items.count)))
           .font(.caption)
           .foregroundStyle(.secondary)
       }
@@ -109,9 +110,9 @@ public struct TransfersQueueView: View {
 
       if filteredItems.isEmpty {
         ContentUnavailableView(
-          filter == .active ? "No active transfers" : "No finished transfers",
+          filter == .active ? AppLocalization.string("No active transfers") : AppLocalization.string("No finished transfers"),
           systemImage: "tray",
-          description: Text("Switch the filter to All to see every transfer.")
+          description: Text(AppLocalization.string("Switch the filter to All to see every transfer."))
         )
         .frame(maxHeight: .infinity)
       } else {
@@ -147,8 +148,9 @@ private struct TransferRow: View {
               .help(item.sourceDescription)
 
             Image(systemName: "arrow.right")
-              .font(.caption2)
+              .font(.caption)
               .foregroundStyle(.tertiary)
+              .accessibilityHidden(true)
 
             Text(item.destinationDescription)
               .font(.caption)
@@ -178,18 +180,18 @@ private struct TransferRow: View {
         Spacer()
 
         if isRunningOrQueued {
-          Button("Cancel", role: .destructive, action: onCancel)
-            .buttonStyle(.bordered)
+          Button(AppLocalization.string("Cancel"), role: .destructive, action: onCancel)
+            .buttonStyle(WorkspaceSecondaryButtonStyle())
             .controlSize(.small)
-            .accessibilityLabel("Cancel \(item.sourceDescription)")
+            .accessibilityLabel(AppLocalization.format("Cancel %1$@", String(describing: item.sourceDescription)))
         }
       }
 
       if case .running(let progress) = item.status {
         ProgressView(value: progress)
           .progressViewStyle(.linear)
-          .accessibilityLabel("Transfer progress")
-          .accessibilityValue("\(Int((progress * 100).rounded())) percent")
+          .accessibilityLabel(AppLocalization.string("Transfer progress"))
+          .accessibilityValue(AppLocalization.format("%1$@ percent", String(describing: Int((progress * 100).rounded()))))
           .padding(.top, 2)
       }
     }
@@ -204,7 +206,7 @@ private struct TransferRow: View {
   }
 
   private var statusDescription: String {
-    item.status.label
+    item.status.localizedLabel
   }
 
   private var statusColor: Color {

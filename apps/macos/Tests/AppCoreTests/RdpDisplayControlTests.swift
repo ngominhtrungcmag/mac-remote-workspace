@@ -35,6 +35,32 @@ final class RdpDisplayControlTests: XCTestCase {
     XCTAssertEqual(retina.height, 1600)
   }
 
+  func testAspectFitAndPointerMappingUseRemotePixels() throws {
+    let rect = try XCTUnwrap(RdpDisplayGeometry.aspectFit(
+      remoteWidth: 1920, remoteHeight: 1080, viewWidth: 1000, viewHeight: 1000))
+    XCTAssertEqual(rect.x, 0, accuracy: 0.001)
+    XCTAssertEqual(rect.y, 218.75, accuracy: 0.001)
+    XCTAssertEqual(rect.width, 1000, accuracy: 0.001)
+    XCTAssertEqual(rect.height, 562.5, accuracy: 0.001)
+
+    let center = RdpDisplayGeometry.remotePixel(
+      atX: 500, y: 500, remoteWidth: 1920, remoteHeight: 1080,
+      viewWidth: 1000, viewHeight: 1000)
+    XCTAssertEqual(center?.x, 960)
+    XCTAssertEqual(center?.y, 540)
+    XCTAssertNil(RdpDisplayGeometry.remotePixel(
+      atX: 500, y: 100, remoteWidth: 1920, remoteHeight: 1080,
+      viewWidth: 1000, viewHeight: 1000))
+  }
+
+  func testPointerMappingCanClampReleaseOutsideImage() {
+    let release = RdpDisplayGeometry.remotePixel(
+      atX: 1200, y: 900, remoteWidth: 1920, remoteHeight: 1080,
+      viewWidth: 1000, viewHeight: 1000, clampToImage: true)
+    XCTAssertEqual(release?.x, 1919)
+    XCTAssertEqual(release?.y, 0)
+  }
+
   func testDebouncerSchedulesSettledUpdate() async {
     let debouncer = RdpDisplayDebouncer()
     let expectation = expectation(description: "Debounced layout settles")

@@ -22,18 +22,22 @@ public struct RemoteHostMetrics: Sendable, Equatable {
   }
 }
 
-public enum RemoteHostMetricsError: Error, Equatable, LocalizedError {
+public enum RemoteHostMetricsError: Error, Equatable, AppCoreLocalizedError {
   case unsupportedOperatingSystem(String)
   case malformedOutput(String)
   case commandFailed(String)
   case cancelled
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
-    case .unsupportedOperatingSystem(let os): "Metrics are supported on Linux and macOS hosts only (found '\(os)')."
-    case .malformedOutput(let what): "Unexpected metrics output: \(what)."
-    case .commandFailed(let details): "Metrics command failed: \(details)"
-    case .cancelled: "Metrics request cancelled."
+    case .unsupportedOperatingSystem(let os):
+      AppCoreLocalization.format("Metrics are supported on Linux and macOS hosts only (found '%1$@').", os, locale: locale)
+    case .malformedOutput(let what):
+      AppCoreLocalization.format("Unexpected metrics output: %1$@.", what, locale: locale)
+    case .commandFailed(let details):
+      AppCoreLocalization.format("Metrics command failed: %1$@", details, locale: locale)
+    case .cancelled:
+      AppCoreLocalization.string("Metrics request cancelled.", locale: locale)
     }
   }
 }

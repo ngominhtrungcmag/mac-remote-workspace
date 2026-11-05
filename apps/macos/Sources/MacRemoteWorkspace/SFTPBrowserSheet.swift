@@ -20,19 +20,20 @@ public struct SFTPBrowserSheet: View {
   }
 
   public var body: some View {
-    VStack(spacing: 0) {
-      headerBar
-      Divider()
-
+    Group {
       if !viewModel.isConnected {
-        connectionSetupView
+        connectionDialog
       } else {
-        browserContentView
+        VStack(spacing: 0) {
+          headerBar
+          Divider()
+          browserContentView
+        }
+        .frame(minWidth: 850, minHeight: 550)
       }
     }
-    .frame(minWidth: 850, minHeight: 550)
     .confirmationDialog(
-      "Delete remote item?",
+      AppLocalization.string("Delete remote item?"),
       isPresented: Binding(
         get: { viewModel.entryPendingDeletion != nil },
         set: { if !$0 { viewModel.entryPendingDeletion = nil } }
@@ -40,11 +41,11 @@ public struct SFTPBrowserSheet: View {
       titleVisibility: .visible
     ) {
       if let target = viewModel.entryPendingDeletion {
-        Button("Delete", role: .destructive) {
+        Button(AppLocalization.string("Delete"), role: .destructive) {
           viewModel.deleteEntry(target)
         }
       }
-      Button("Cancel", role: .cancel) {
+      Button(AppLocalization.string("Cancel"), role: .cancel) {
         viewModel.entryPendingDeletion = nil
       }
     } message: {
@@ -58,15 +59,26 @@ public struct SFTPBrowserSheet: View {
     .sheet(isPresented: $showingNewFolderDialog) {
       newFolderSheet
     }
-    .alert("SFTP Error", isPresented: Binding(
+    .onDisappear {
+      viewModel.disconnect()
+    }
+    .onChange(of: viewModel.authMethod) { _, newMethod in
+      if newMethod == .keychain && viewModel.availableCredentials.isEmpty {
+        viewModel.loadCredentials()
+      }
+    }
+    .task {
+      viewModel.loadCredentials()
+    }
+    .alert(AppLocalization.string("SFTP Error"), isPresented: Binding(
       get: { viewModel.errorMessage != nil },
       set: { if !$0 { viewModel.errorMessage = nil } }
     )) {
-      Button("OK", role: .cancel) {
+      Button(AppLocalization.string("OK"), role: .cancel) {
         viewModel.errorMessage = nil
       }
     } message: {
-      Text(viewModel.errorMessage ?? "An unexpected error occurred.")
+      Text(viewModel.errorMessage ?? AppLocalization.string("An unexpected error occurred."))
     }
   }
 
@@ -79,7 +91,7 @@ public struct SFTPBrowserSheet: View {
         .foregroundStyle(.tint)
 
       VStack(alignment: .leading, spacing: 2) {
-        Text("SFTP: \(host.displayName)")
+        Text(AppLocalization.format("SFTP: %1$@", String(describing: host.displayName)))
           .font(.headline)
         Text("\(host.address):\(viewModel.port)")
           .font(.caption.monospaced())
@@ -90,7 +102,14 @@ public struct SFTPBrowserSheet: View {
 
       EnvironmentBadge(environment: host.environment)
 
-      Button("Close") {
+      if viewModel.isConnected {
+        Button(AppLocalization.string("Disconnect")) {
+          viewModel.disconnect()
+        }
+        .buttonStyle(WorkspaceSecondaryButtonStyle())
+      }
+
+      Button(AppLocalization.string("Close")) {
         dismiss()
       }
       .keyboardShortcut(.cancelAction)
@@ -98,86 +117,170 @@ public struct SFTPBrowserSheet: View {
     .padding(14)
   }
 
-  // MARK: - Connection Setup
+  // MARK: - Connection Dialog
 
-  private var connectionSetupView: some View {
-    VStack(spacing: 20) {
-      Spacer()
+  private var connectionDialog: some View {
+    NavigationStack {
+      Form {
+        Section {
+          HStack {
+            EnvironmentBadge(environment: host.environment)
+            Spacer()
+            Text("\(host.address):\(viewModel.port)")
+              .font(.caption.monospaced())
+              .foregroundStyle(.secondary)
+          }
+        }
 
-      if let challenge = viewModel.trustChallenge {
-        trustChallengeBanner(challenge)
-      } else if let mismatch = viewModel.mismatchBlocked {
-        mismatchBlockedBanner(mismatch)
-      } else {
-        VStack(spacing: 16) {
-          Text("Connect to SFTP")
-            .font(.title2.weight(.semibold))
+        if let challenge = viewModel.trustChallenge {
+          Section(AppLocalization.string("Host Key Verification")) {
+            trustChallengeBanner(challenge)
+          }
+        } else if let mismatch = viewModel.mismatchBlocked {
+          Section(AppLocalization.string("Connection Blocked")) {
+            mismatchBlockedBanner(mismatch)
+          }
+        } else {
+          Section(AppLocalization.string("Connection")) {
+            TextField(AppLocalization.string("User"), text: $viewModel.username)
+              .disabled(viewModel.isConnecting)
+              .accessibilityLabel(AppLocalization.string("SFTP Username"))
 
-          Form {
-            TextField("User", text: $viewModel.username)
-              .frame(width: 260)
-            TextField("Port", text: $viewModel.portString)
-              .frame(width: 100)
+            TextField(AppLocalization.string("Port"), text: $viewModel.portString)
+              .disabled(viewModel.isConnecting)
+              .accessibilityLabel(AppLocalization.string("SFTP Port"))
+          }
 
-            Picker("Authentication", selection: $viewModel.authMethod) {
-              ForEach(SFTPAuthMethod.allCases) { method in
-                Text(method.rawValue).tag(method)
-              }
+          Section(AppLocalization.string("Authentication")) {
+            Picker(AppLocalization.string("Method"), selection: $viewModel.authMethod) {
+              Text(AppLocalization.string("Password")).tag(SFTPAuthMethod.password)
+              Text(AppLocalization.string("Keychain Credential")).tag(SFTPAuthMethod.keychain)
+              Text(AppLocalization.string("SSH Agent")).tag(SFTPAuthMethod.agent)
             }
-            .pickerStyle(.radioGroup)
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(viewModel.isConnecting)
 
-            if viewModel.authMethod == .keychain {
+            switch viewModel.authMethod {
+            case .password:
+              SecureField(AppLocalization.string("Password"), text: $viewModel.password)
+                .disabled(viewModel.isConnecting)
+                .privacySensitive()
+                .accessibilityLabel(AppLocalization.string("SFTP Password"))
+
+              Toggle(AppLocalization.string("Save to Keychain"), isOn: $viewModel.savePasswordToKeychain)
+                .toggleStyle(.checkbox)
+                .disabled(viewModel.isConnecting)
+
+              if viewModel.savePasswordToKeychain {
+                TextField(AppLocalization.string("Keychain Label (optional)"), text: $viewModel.passwordCredentialLabel)
+                  .disabled(viewModel.isConnecting)
+              }
+
+              Text(AppLocalization.string("Stored via Keychain askpass; never in plaintext or logs."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            case .keychain:
               if viewModel.availableCredentials.isEmpty {
-                Text("No credentials saved. Add one in Security → Credentials.")
+                Text(AppLocalization.string("No credentials saved. Add one in Security → Credentials."))
                   .font(.caption)
                   .foregroundStyle(.secondary)
               } else {
-                Picker("Credential", selection: $viewModel.selectedCredentialID) {
+                Picker(AppLocalization.string("Saved Credential"), selection: $viewModel.selectedCredentialID) {
+                  Text(AppLocalization.string("Choose…")).tag(String?.none)
                   ForEach(viewModel.availableCredentials) { cred in
-                    Text(cred.label).tag(String?.some(cred.id))
+                    Text("\(cred.label) — \(cred.kind.localizedTitle)").tag(String?.some(cred.id))
                   }
                 }
               }
+
+              TextField(AppLocalization.string("Key File (optional)"), text: $viewModel.keyFilePath, prompt: Text("~/.ssh/id_ed25519"))
+                .disabled(viewModel.isConnecting)
+
+            case .agent:
+              Label(AppLocalization.string("Using active agent from SSH_AUTH_SOCK"), systemImage: "key.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
           }
-          .padding()
 
+          if let validation = viewModel.validationError {
+            Section {
+              HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                  .foregroundStyle(.red)
+                Text(validation)
+                  .font(.caption)
+                  .foregroundStyle(.red)
+              }
+            }
+          }
+
+          Section {
+            Button(viewModel.isDiagnosing ? AppLocalization.string("Diagnosing…") : AppLocalization.string("Diagnose Connection")) {
+              viewModel.performDiagnostics()
+            }
+            .disabled(viewModel.isConnecting || viewModel.isDiagnosing)
+
+            if viewModel.isDiagnosing || viewModel.diagnosticsReport != nil {
+              SSHConnectionDiagnosticsPanel(
+                isRunning: viewModel.isDiagnosing,
+                report: viewModel.diagnosticsReport
+              )
+            }
+          }
+        }
+      }
+      .formStyle(.grouped)
+      .navigationTitle(AppLocalization.string("Connect to SFTP"))
+      .navigationSubtitle(host.displayName)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button(AppLocalization.string("Cancel")) {
+            dismiss()
+          }
+          .keyboardShortcut(.cancelAction)
+        }
+
+        ToolbarItem(placement: .confirmationAction) {
           Button {
             viewModel.connect()
           } label: {
             if viewModel.isConnecting {
-              ProgressView()
-                .controlSize(.small)
-                .padding(.horizontal, 10)
+              HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(AppLocalization.string("Connecting…"))
+              }
             } else {
-              Text("Connect SFTP")
-                .frame(minWidth: 120)
+              Text(AppLocalization.string("Connect"))
             }
           }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.large)
+          .keyboardShortcut(.defaultAction)
           .disabled(viewModel.isConnecting)
         }
-        .frame(maxWidth: 420)
       }
-
-      Spacer()
+      .frame(minWidth: 460, idealWidth: 480, maxWidth: 520, minHeight: 440, idealHeight: 520)
     }
   }
 
   private func trustChallengeBanner(_ challenge: SSHHostTrustChallenge) -> some View {
     VStack(alignment: .leading, spacing: 12) {
-      Label("Unknown Host Key Verification", systemImage: "shield.lefthalf.filled")
+      Label(AppLocalization.string("Unknown Host Key Verification"), systemImage: "shield.lefthalf.filled")
         .font(.headline)
         .foregroundStyle(.orange)
 
-      Text("The authenticity of host '\(challenge.host):\(challenge.port)' cannot be established.")
+      Text(AppLocalization.format("The authenticity of host '%1$@:%2$@' cannot be established.", String(describing: challenge.host), String(describing: challenge.port)))
         .font(.subheadline)
 
       VStack(alignment: .leading, spacing: 4) {
-        Text("Algorithm: \(challenge.presentedKey.algorithm) (\(challenge.presentedKey.bitLength.map { "\($0) bits" } ?? "unknown"))")
+        Text(AppLocalization.format(
+          "Algorithm: %1$@ (%2$@)",
+          challenge.presentedKey.algorithm,
+          challenge.presentedKey.bitLength.map { AppLocalization.format("%1$@ bits", String($0)) } ?? AppLocalization.string("unknown")
+        ))
           .font(.caption)
-        Text("Fingerprint: \(challenge.presentedKey.fingerprintSHA256)")
+        Text(AppLocalization.format("Fingerprint: %1$@", String(describing: challenge.presentedKey.fingerprintSHA256)))
           .font(.caption.monospaced())
           .textSelection(.enabled)
       }
@@ -191,15 +294,15 @@ public struct SFTPBrowserSheet: View {
       }
 
       HStack(spacing: 12) {
-        Button("Trust & Connect") {
+        Button(AppLocalization.string("Trust & Connect")) {
           viewModel.approveTrustChallengeAndConnect()
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(WorkspacePrimaryButtonStyle())
 
-        Button("Cancel") {
+        Button(AppLocalization.string("Cancel")) {
           viewModel.cancelTrust()
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(WorkspaceSecondaryButtonStyle())
       }
     }
     .padding(20)
@@ -210,46 +313,46 @@ public struct SFTPBrowserSheet: View {
 
   private func mismatchBlockedBanner(_ mismatch: (recorded: [SSHHostKeyRecord], presented: SSHHostKeyRecord)) -> some View {
     VStack(alignment: .leading, spacing: 12) {
-      Label("Host Key Mismatch — Connection Blocked", systemImage: "xmark.shield.fill")
+      Label(AppLocalization.string("Host Key Mismatch — Connection Blocked"), systemImage: "xmark.shield.fill")
         .font(.headline)
         .foregroundStyle(.red)
 
-      Text("The host key presented by the server differs from the key saved in your known_hosts file. This could indicate a server re-installation or an active Man-in-the-Middle attack.")
+      Text(AppLocalization.string("The host key presented by the server differs from the key saved in your known_hosts file. This could indicate a server re-installation or an active Man-in-the-Middle attack."))
         .font(.subheadline)
 
       VStack(alignment: .leading, spacing: 4) {
-        Text("Presented: \(mismatch.presented.fingerprintSHA256)")
+        Text(AppLocalization.format("Presented: %1$@", String(describing: mismatch.presented.fingerprintSHA256)))
           .font(.caption.monospaced())
           .foregroundStyle(.red)
         if let firstRec = mismatch.recorded.first {
-          Text("Recorded: \(firstRec.fingerprintSHA256)")
+          Text(AppLocalization.format("Recorded: %1$@", String(describing: firstRec.fingerprintSHA256)))
             .font(.caption.monospaced())
             .foregroundStyle(.secondary)
         }
       }
 
-      Text("To connect, you must verify the key with your server administrator and remove or rotate the old key in Security → Known Hosts.")
+      Text(AppLocalization.string("To connect, you must verify the key with your server administrator and remove or rotate the old key in Security → Known Hosts."))
         .font(.caption)
         .foregroundStyle(.secondary)
 
       HStack {
-        Button("Close") {
+        Button(AppLocalization.string("Close")) {
           dismiss()
         }
-        .buttonStyle(.bordered)
-        Button("Replace Trusted Key…", role: .destructive) {
+        .buttonStyle(WorkspaceSecondaryButtonStyle())
+        Button(AppLocalization.string("Replace Trusted Key…"), role: .destructive) {
           confirmingRotation = true
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(WorkspaceSecondaryButtonStyle())
       }
       .confirmationDialog(
-        "Replace the trusted key for this host?", isPresented: $confirmingRotation, titleVisibility: .visible
+        AppLocalization.string("Replace the trusted key for this host?"), isPresented: $confirmingRotation, titleVisibility: .visible
       ) {
-        Button("Replace Key (verified with administrator)", role: .destructive) {
+        Button(AppLocalization.string("Replace Key (verified with administrator)"), role: .destructive) {
           viewModel.rotateTrustAndConnect()
         }
       } message: {
-        Text("New fingerprint: \(mismatch.presented.fingerprintSHA256). Only continue if it matches what the server administrator gave you. This is recorded in the audit log.")
+        Text(AppLocalization.format("New fingerprint: %1$@. Only continue if it matches what the server administrator gave you. This is recorded in the audit log.", String(describing: mismatch.presented.fingerprintSHA256)))
       }
     }
     .padding(20)
@@ -266,16 +369,11 @@ public struct SFTPBrowserSheet: View {
       Divider()
 
       if viewModel.isLoadingDirectory && viewModel.entries.isEmpty {
-        ProgressView("Loading remote directory…")
+        ProgressView(AppLocalization.string("Loading remote directory…"))
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if viewModel.entries.isEmpty {
-        VStack(spacing: 10) {
-          Image(systemName: "folder")
-            .font(.system(size: 36))
-            .foregroundStyle(.secondary)
-          Text("This directory is empty.")
-            .foregroundStyle(.secondary)
-        }
+        ContentUnavailableView(AppLocalization.string("This directory is empty"), systemImage: "folder",
+          description: Text(AppLocalization.string("Upload files or create a folder to get started.")))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         fileTable
@@ -285,60 +383,58 @@ public struct SFTPBrowserSheet: View {
 
   private var navigationToolbar: some View {
     HStack(spacing: 8) {
-      Button(action: { viewModel.navigateBack() }) {
-        Image(systemName: "chevron.left")
-      }
+      Button(AppLocalization.string("Back"), systemImage: "chevron.left") { viewModel.navigateBack() }
+      .labelStyle(.iconOnly)
       .disabled(!viewModel.canNavigateBack)
-      .help("Back")
+      .help(AppLocalization.string("Back"))
 
-      Button(action: { viewModel.navigateForward() }) {
-        Image(systemName: "chevron.right")
-      }
+      Button(AppLocalization.string("Forward"), systemImage: "chevron.right") { viewModel.navigateForward() }
+      .labelStyle(.iconOnly)
       .disabled(!viewModel.canNavigateForward)
-      .help("Forward")
+      .help(AppLocalization.string("Forward"))
 
-      Button(action: { viewModel.navigateUp() }) {
-        Image(systemName: "arrow.up")
-      }
+      Button(AppLocalization.string("Enclosing Folder"), systemImage: "arrow.up") { viewModel.navigateUp() }
+      .labelStyle(.iconOnly)
       .disabled(!viewModel.canNavigateUp)
-      .help("Enclosing Folder")
+      .help(AppLocalization.string("Enclosing Folder"))
 
       // Breadcrumb path display
       breadcrumbBar
 
       Spacer()
 
-      TextField("Filter", text: $viewModel.searchQuery)
+      TextField(AppLocalization.string("Filter"), text: $viewModel.searchQuery)
         .frame(width: 140)
         .textFieldStyle(.roundedBorder)
 
       Button {
         showingNewFolderDialog = true
       } label: {
-        Label("New Folder", systemImage: "folder.badge.plus")
+        Label(AppLocalization.string("New Folder"), systemImage: "folder.badge.plus")
       }
-      .help("Create new folder")
+      .help(AppLocalization.string("Create new folder"))
 
       Button {
         pickAndUploadFile()
       } label: {
-        Label("Upload", systemImage: "arrow.up.doc")
+        Label(AppLocalization.string("Upload"), systemImage: "arrow.up.doc")
       }
-      .help("Upload file to current folder")
+      .help(AppLocalization.string("Upload file to current folder"))
 
-      Button {
+      Button(AppLocalization.string("Refresh directory"), systemImage: "arrow.clockwise") {
         viewModel.loadDirectory(path: viewModel.currentPath)
-      } label: {
-        Image(systemName: "arrow.clockwise")
       }
-      .help("Refresh directory")
+      .labelStyle(.iconOnly)
+      .help(AppLocalization.string("Refresh directory"))
     }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 8)
+    .buttonStyle(.borderless)
+    .padding(12)
+    .modifier(WorkspaceChrome())
+    .padding(12)
   }
 
   private var breadcrumbBar: some View {
-    ScrollView(.horizontal, showsIndicators: false) {
+    ScrollView(.horizontal) {
       HStack(spacing: 4) {
         Button("/") {
           viewModel.loadDirectory(path: "/")
@@ -363,7 +459,7 @@ public struct SFTPBrowserSheet: View {
 
   private var fileTable: some View {
     Table(viewModel.filteredEntries, selection: $viewModel.selectedEntryID) {
-      TableColumn("Name") { entry in
+      TableColumn(AppLocalization.string("Name")) { entry in
         HStack(spacing: 6) {
           Image(systemName: iconName(for: entry))
             .foregroundStyle(iconColor(for: entry))
@@ -373,7 +469,7 @@ public struct SFTPBrowserSheet: View {
 
           if entry.isSymlink, let target = entry.symlinkTarget {
             Image(systemName: "arrow.right")
-              .font(.caption2)
+              .font(.caption)
               .foregroundStyle(.tertiary)
             Text(target)
               .font(.caption)
@@ -387,39 +483,45 @@ public struct SFTPBrowserSheet: View {
             viewModel.navigateTo(entry: entry)
           }
         }
+        .accessibilityActions {
+          if entry.isDirectory {
+            Button(AppLocalization.string("Open Folder")) { viewModel.navigateTo(entry: entry) }
+          }
+        }
+        .accessibilityAddTraits(entry.isDirectory ? .isButton : [])
         .contextMenu {
           if !entry.isDirectory {
-            Button("Download…") {
+            Button(AppLocalization.string("Download…")) {
               pickAndDownloadFile(entry: entry)
             }
           }
-          Button("Rename…") {
+          Button(AppLocalization.string("Rename…")) {
             renameText = entry.name
             viewModel.entryPendingRename = entry
             showingRenameDialog = true
           }
-          Button("Delete", role: .destructive) {
+          Button(AppLocalization.string("Delete"), role: .destructive) {
             viewModel.entryPendingDeletion = entry
           }
         }
       }
       .width(min: 240, ideal: 320)
 
-      TableColumn("Size") { entry in
+      TableColumn(AppLocalization.string("Size")) { entry in
         Text(entry.isDirectory ? "--" : formatByteSize(entry.size))
           .font(.caption.monospacedDigit())
           .foregroundStyle(.secondary)
       }
       .width(ideal: 90)
 
-      TableColumn("Permissions") { entry in
+      TableColumn(AppLocalization.string("Permissions")) { entry in
         Text(entry.permissions)
           .font(.caption.monospaced())
           .foregroundStyle(.secondary)
       }
       .width(ideal: 110)
 
-      TableColumn("Modified") { entry in
+      TableColumn(AppLocalization.string("Modified")) { entry in
         Text(entry.modificationDateString ?? "--")
           .font(.caption)
           .foregroundStyle(.secondary)
@@ -446,7 +548,7 @@ public struct SFTPBrowserSheet: View {
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
     panel.canCreateDirectories = true
-    panel.prompt = "Download Here"
+    panel.prompt = AppLocalization.string("Download Here")
     if panel.runModal() == .OK, let dirURL = panel.url {
       viewModel.download(entry: entry, localDirectoryURL: dirURL, queue: transferQueue)
     }
@@ -456,21 +558,21 @@ public struct SFTPBrowserSheet: View {
 
   private var renameSheet: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("Rename Item")
+      Text(AppLocalization.string("Rename Item"))
         .font(.headline)
 
-      TextField("New name", text: $renameText)
+      TextField(AppLocalization.string("New name"), text: $renameText)
         .textFieldStyle(.roundedBorder)
 
       HStack {
         Spacer()
-        Button("Cancel") {
+        Button(AppLocalization.string("Cancel")) {
           showingRenameDialog = false
           viewModel.entryPendingRename = nil
         }
         .keyboardShortcut(.cancelAction)
 
-        Button("Rename") {
+        Button(AppLocalization.string("Rename")) {
           if let target = viewModel.entryPendingRename {
             viewModel.renameEntry(target, to: renameText)
           }
@@ -486,21 +588,21 @@ public struct SFTPBrowserSheet: View {
 
   private var newFolderSheet: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("New Remote Folder")
+      Text(AppLocalization.string("New Remote Folder"))
         .font(.headline)
 
-      TextField("Folder name", text: $newFolderName)
+      TextField(AppLocalization.string("Folder name"), text: $newFolderName)
         .textFieldStyle(.roundedBorder)
 
       HStack {
         Spacer()
-        Button("Cancel") {
+        Button(AppLocalization.string("Cancel")) {
           showingNewFolderDialog = false
           newFolderName = ""
         }
         .keyboardShortcut(.cancelAction)
 
-        Button("Create") {
+        Button(AppLocalization.string("Create")) {
           viewModel.createFolder(name: newFolderName)
           newFolderName = ""
           showingNewFolderDialog = false

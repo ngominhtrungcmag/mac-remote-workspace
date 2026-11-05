@@ -33,7 +33,7 @@ final class SerialConsoleViewModel: ObservableObject {
         },
         onClose: { [weak self] in
           Task { @MainActor in
-            self?.errorMessage = "Port disconnected."
+            self?.errorMessage = AppLocalization.string("Port disconnected.")
             self?.close()
           }
         })
@@ -71,30 +71,31 @@ struct SerialConsoleSheet: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Text("Serial Console").font(.headline)
+      Label(AppLocalization.string("Serial Console"), systemImage: "cable.connector").font(.title2).bold()
+        .accessibilityAddTraits(.isHeader)
       HStack {
-        Picker("Port", selection: $model.config.path) {
-          if model.ports.isEmpty { Text("No /dev/cu.* ports").tag("") }
+        Picker(AppLocalization.string("Port"), selection: $model.config.path) {
+          if model.ports.isEmpty { Text(AppLocalization.string("No /dev/cu.* ports")).tag("") }
           ForEach(model.ports, id: \.self) { Text($0).tag($0) }
         }
-        Button("Refresh") { model.refresh() }.disabled(model.isOpen)
+        Button(AppLocalization.string("Refresh")) { model.refresh() }.disabled(model.isOpen)
       }
-      HStack {
-        Picker("Baud", selection: $model.config.baudRate) {
+      LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), alignment: .leading)], alignment: .leading, spacing: 12) {
+        Picker(AppLocalization.string("Baud"), selection: $model.config.baudRate) {
           ForEach(SerialConfig.standardBaudRates, id: \.self) { Text(String($0)).tag($0) }
         }
-        Picker("Data", selection: $model.config.dataBits) {
+        Picker(AppLocalization.string("Data"), selection: $model.config.dataBits) {
           ForEach(5...8, id: \.self) { Text(String($0)).tag($0) }
-        }.frame(width: 100)
-        Picker("Parity", selection: $model.config.parity) {
-          ForEach(SerialParity.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }.frame(width: 140)
-        Picker("Stop", selection: $model.config.stopBits) {
+        }
+        Picker(AppLocalization.string("Parity"), selection: $model.config.parity) {
+          ForEach(SerialParity.allCases, id: \.self) { Text($0.localizedTitle).tag($0) }
+        }
+        Picker(AppLocalization.string("Stop"), selection: $model.config.stopBits) {
           ForEach(1...2, id: \.self) { Text(String($0)).tag($0) }
-        }.frame(width: 100)
-        Picker("Flow", selection: $model.config.flowControl) {
-          ForEach(SerialFlowControl.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }.frame(width: 160)
+        }
+        Picker(AppLocalization.string("Flow"), selection: $model.config.flowControl) {
+          ForEach(SerialFlowControl.allCases, id: \.self) { Text($0.localizedTitle).tag($0) }
+        }
       }
       .disabled(model.isOpen)
 
@@ -103,7 +104,7 @@ struct SerialConsoleSheet: View {
       }
 
       ScrollView {
-        Text(model.output.isEmpty ? "No output yet." : model.output)
+        Text(model.output.isEmpty ? AppLocalization.string("No output yet.") : model.output)
           .font(.system(.body, design: .monospaced))
           .textSelection(.enabled)
           .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -113,26 +114,46 @@ struct SerialConsoleSheet: View {
       .frame(minHeight: 220)
 
       HStack {
-        TextField("Send (CR appended)…", text: $model.input)
+        TextField(AppLocalization.string("Send (CR appended)…"), text: $model.input)
           .font(.system(.body, design: .monospaced))
           .disabled(!model.isOpen)
           .onSubmit { model.send() }
-          .accessibilityLabel("Serial input")
-        Button("Send") { model.send() }.disabled(!model.isOpen || model.input.isEmpty)
+          .accessibilityLabel(AppLocalization.string("Serial input"))
+        Button(AppLocalization.string("Send")) { model.send() }.buttonStyle(WorkspacePrimaryButtonStyle()).disabled(!model.isOpen || model.input.isEmpty)
       }
       HStack {
         if model.isOpen {
-          Button("Disconnect") { model.close() }
+          Button(AppLocalization.string("Disconnect")) { model.close() }
         } else {
-          Button("Connect") { model.open() }.disabled(model.config.path.isEmpty)
+          Button(AppLocalization.string("Connect")) { model.open() }.buttonStyle(WorkspacePrimaryButtonStyle()).disabled(model.config.path.isEmpty)
         }
         Spacer()
-        Button("Close") { model.close(); dismiss() }.keyboardShortcut(.cancelAction)
+        Button(AppLocalization.string("Close")) { model.close(); dismiss() }.keyboardShortcut(.cancelAction)
       }
     }
     .padding()
-    .frame(width: 720, height: 520)
+    .frame(minWidth: 560, idealWidth: 720, minHeight: 520)
     .onAppear { model.refresh() }
     .onDisappear { model.close() }
+  }
+}
+
+private extension SerialParity {
+  var localizedTitle: String {
+    switch self {
+    case .none: AppLocalization.string("None")
+    case .even: AppLocalization.string("Even")
+    case .odd: AppLocalization.string("Odd")
+    }
+  }
+}
+
+private extension SerialFlowControl {
+  var localizedTitle: String {
+    switch self {
+    case .none: AppLocalization.string("None")
+    case .rtsCts: AppLocalization.string("RTS/CTS")
+    case .xonXoff: AppLocalization.string("XON/XOFF")
+    }
   }
 }

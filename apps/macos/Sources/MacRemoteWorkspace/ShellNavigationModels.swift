@@ -97,28 +97,35 @@ enum DeleteTarget {
 
   var title: String {
     switch self {
-    case .workspace(let workspace, _): "Delete \(workspace.name)?"
-    case .group(let group, _): "Delete \(group.name)?"
-    case .host(let host): "Delete \(host.displayName)?"
+    case .workspace(let workspace, _): AppLocalization.format("Delete %1$@?", workspace.name)
+    case .group(let group, _): AppLocalization.format("Delete %1$@?", group.name)
+    case .host(let host): AppLocalization.format("Delete %1$@?", host.displayName)
     }
   }
 
   var buttonTitle: String {
     switch self {
-    case .workspace: "Delete Workspace"
-    case .group: "Delete Group"
-    case .host: "Delete Host"
+    case .workspace: AppLocalization.string("Delete Workspace")
+    case .group: AppLocalization.string("Delete Group")
+    case .host: AppLocalization.string("Delete Host")
     }
   }
 
   var message: String {
     switch self {
     case .workspace(_, let count):
-      "This removes \(count) host(s), groups, profiles, and history from this Mac. Saved credentials are kept. Active sessions or transfers block deletion."
+      AppLocalization.format(
+        "This removes %1$@ %2$@, groups, profiles, and history from this Mac. Saved credentials are kept. Active sessions or transfers block deletion.",
+        String(count),
+        AppLocalization.string(count == 1 ? "host" : "hosts")
+      )
     case .group(_, let count):
-      "\(count) host(s) stay in this workspace and become ungrouped."
+      AppLocalization.format(
+        count == 1 ? "%1$@ host stays in this workspace and becomes ungrouped." : "%1$@ hosts stay in this workspace and become ungrouped.",
+        String(count)
+      )
     case .host:
-      "Its connection profiles and history will be removed. Saved credentials are kept."
+      AppLocalization.string("Its connection profiles and history will be removed. Saved credentials are kept.")
     }
   }
 }

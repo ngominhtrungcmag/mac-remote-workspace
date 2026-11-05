@@ -7,13 +7,19 @@ import Foundation
 public enum RdpHelperMain {
   public static func run() -> Never {
     signal(SIGPIPE, SIG_IGN)
+    if getenv("HOME") == nil {
+      setenv("HOME", NSHomeDirectory(), 1)
+    }
+    if getenv("TMPDIR") == nil {
+      setenv("TMPDIR", NSTemporaryDirectory(), 1)
+    }
     let ctrl = dup(0)
     let null = open("/dev/null", O_RDWR)
     if null >= 0 { for fd in [0, 1, 2] as [Int32] { dup2(null, fd) } }
     guard ctrl >= 0 else { exit(2) }
     let channel = RdpHelperChannel(fd: ctrl)
 
-    guard case .start(let host, let port, let w, let h, let scale)? = try? channel.receive() else { exit(2) }
+    guard case .start(let host, let port, let w, let h, let scale, let clipboardDirectory)? = try? channel.receive() else { exit(2) }
 
     let decisionLock = NSLock()
     let decisionReady = DispatchSemaphore(value: 0)
@@ -21,6 +27,7 @@ public enum RdpHelperMain {
 
     let client = FreeRdpClient(
       host: host, port: port, resolution: RdpDisplayResolution(width: w, height: h, scaleFactor: scale),
+      clipboardDirectory: clipboardDirectory.map { URL(fileURLWithPath: $0) },
       callbacks: .init(
         verifyCertificate: { cert, changed in
           channel.send(
@@ -40,7 +47,8 @@ public enum RdpHelperMain {
         onEnded: { code, message, connected in
           channel.send(.ended(code: code, message: message, connected: connected))
           exit(0)
-        }))
+        },
+        onClipboardStatus: { message, busy in channel.send(.clipboardStatus(message: message, busy: busy)) }))
     client.start()
 
     while true {
@@ -60,6 +68,8 @@ public enum RdpHelperMain {
         client.sendPointer(x: x, y: y, buttonFlags: flags)
       case .resize(let w, let h, let s):
         client.resize(RdpDisplayResolution(width: w, height: h, scaleFactor: s))
+      case .cancelClipboardFiles:
+        client.cancelClipboardFiles()
       case .clipboardActive(let active):
         client.setClipboardActive(active)
       case .abort:

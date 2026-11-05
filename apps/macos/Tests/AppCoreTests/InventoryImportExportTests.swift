@@ -381,6 +381,7 @@ final class InventoryImportExportTests: XCTestCase {
 
     // Check that audit event recorded failure
     let audits = try repository.listAuditEvents(limit: 5)
-    XCTAssertTrue(audits.contains { $0.action == "inventory.import" && $0.outcome == .failure })
+    let failure = try XCTUnwrap(audits.first { $0.action == "inventory.import" && $0.outcome == .failure })
+    XCTAssertEqual(failure.errorCode, "validation_failed")
   }
 }

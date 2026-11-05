@@ -14,6 +14,9 @@ struct HostEditorSheet: View {
   @State private var portString: String
   @State private var credentialRefs: [CredentialRefRecord] = []
   @State private var password = ""
+  @State private var rdpPort = "3389"
+  @State private var rdpUsername = ""
+  @State private var rdpCredentialID: String?
 
   let host: HostRecord?
   let workspaces: [WorkspaceRecord]
@@ -53,26 +56,28 @@ struct HostEditorSheet: View {
   var body: some View {
     NavigationStack {
       Form {
-        Section("Host") {
-          TextField("Name", text: $displayName)
+        Section(AppLocalization.string("Host")) {
+          TextField(AppLocalization.string("Name"), text: $displayName)
             .focused($nameFocused)
-            .accessibilityLabel("Host name")
-          TextField("Address", text: $address)
-            .accessibilityLabel("Host address")
-          Picker("Environment", selection: $environment) {
+            .accessibilityLabel(AppLocalization.string("Host name"))
+          TextField(AppLocalization.string("Address"), text: $address)
+            .accessibilityLabel(AppLocalization.string("Host address"))
+          Picker(AppLocalization.string("Environment"), selection: $environment) {
             ForEach(HostEnvironment.allCases) { value in
-              Text(value.title).tag(value)
+              Text(value.localizedTitle).tag(value)
             }
           }
         }
 
         sshSection
 
-        Section("Workspace") {
+        rdpSection
+
+        Section(AppLocalization.string("Workspace")) {
           if let host {
-            Text(workspaces.first(where: { $0.id == host.workspaceID })?.name ?? "Unknown workspace")
+            Text(workspaces.first(where: { $0.id == host.workspaceID })?.name ?? AppLocalization.string("Unknown workspace"))
           } else if workspaces.count > 1 {
-            Picker("Workspace", selection: $workspaceID) {
+            Picker(AppLocalization.string("Workspace"), selection: $workspaceID) {
               ForEach(workspaces) { workspace in
                 Text(workspace.name).tag(workspace.id)
               }
@@ -80,22 +85,22 @@ struct HostEditorSheet: View {
           } else if let workspace = workspaces.first {
             Text(workspace.name)
           } else {
-            Text("A Local workspace will be created when you save this host.")
+            Text(AppLocalization.string("A Local workspace will be created when you save this host."))
               .foregroundStyle(.secondary)
           }
         }
 
         if let host {
-          Section("Group") {
-            Text(host.groupID.flatMap { id in groups.first(where: { $0.id == id })?.name } ?? "Ungrouped")
-            Text("Use Move To in the host row to change its workspace or group.")
+          Section(AppLocalization.string("Group")) {
+            Text(host.groupID.flatMap { id in groups.first(where: { $0.id == id })?.name } ?? AppLocalization.string("Ungrouped"))
+            Text(AppLocalization.string("Use Move To in the host row to change its workspace or group."))
               .font(.caption)
               .foregroundStyle(.secondary)
           }
         } else if !selectedWorkspaceGroups.isEmpty {
-          Section("Group") {
-            Picker("Group", selection: $groupID) {
-              Text("Ungrouped").tag("")
+          Section(AppLocalization.string("Group")) {
+            Picker(AppLocalization.string("Group"), selection: $groupID) {
+              Text(AppLocalization.string("Ungrouped")).tag("")
               ForEach(selectedWorkspaceGroups) { group in
                 Text(group.name).tag(group.id)
               }
@@ -115,13 +120,15 @@ struct HostEditorSheet: View {
         }
       }
       .formStyle(.grouped)
-      .navigationTitle(host == nil ? "Add Host" : "Edit Host")
+      .navigationTitle(host == nil ? AppLocalization.string("Add Host") : AppLocalization.string("Edit Host"))
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel") { dismiss() }
+          Button(AppLocalization.string("Cancel")) { dismiss() }
+            .keyboardShortcut(.cancelAction)
         }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Save", action: save)
+          Button(AppLocalization.string("Save"), action: save)
+            .buttonStyle(WorkspacePrimaryButtonStyle())
             .keyboardShortcut(.defaultAction)
         }
       }
@@ -133,30 +140,51 @@ struct HostEditorSheet: View {
 
   private var sshSection: some View {
     Section {
-      TextField("Username", text: $preset.username)
-      TextField("Port", text: $portString)
-      Picker("Authentication", selection: $preset.auth) {
-        Text("Password").tag(SSHConnectionPreset.Auth.password)
-        Text("Saved Keychain credential").tag(SSHConnectionPreset.Auth.keychainCredential)
-        Text("SSH agent").tag(SSHConnectionPreset.Auth.sshAgent)
+      TextField(AppLocalization.string("Username"), text: $preset.username)
+      TextField(AppLocalization.string("Port"), text: $portString)
+      Picker(AppLocalization.string("Authentication"), selection: $preset.auth) {
+        Text(AppLocalization.string("Password")).tag(SSHConnectionPreset.Auth.password)
+        Text(AppLocalization.string("Saved Keychain credential")).tag(SSHConnectionPreset.Auth.keychainCredential)
+        Text(AppLocalization.string("SSH agent")).tag(SSHConnectionPreset.Auth.sshAgent)
       }
       if preset.auth == .password {
-        SecureField("Password", text: $password, prompt: Text("Leave empty to ask on connect"))
-          .accessibilityLabel("SSH password, saved to Keychain")
+        SecureField(AppLocalization.string("Password"), text: $password, prompt: Text(AppLocalization.string("Leave empty to ask on connect")))
+          .accessibilityLabel(AppLocalization.string("SSH password, saved to Keychain"))
       }
       if preset.auth == .keychainCredential {
-        Picker("Credential", selection: $preset.credentialID) {
-          Text("Choose…").tag(String?.none)
+        Picker(AppLocalization.string("Credential"), selection: $preset.credentialID) {
+          Text(AppLocalization.string("Choose…")).tag(String?.none)
           ForEach(credentialRefs) { record in
-            Text("\(record.label) — \(record.kind.title)").tag(String?.some(record.id))
+            Text("\(record.label) — \(record.kind.localizedTitle)").tag(String?.some(record.id))
           }
         }
-        TextField("Key file (optional)", text: $preset.keyFilePath, prompt: Text("~/.ssh/id_ed25519"))
+        TextField(AppLocalization.string("Key file (optional)"), text: $preset.keyFilePath, prompt: Text("~/.ssh/id_ed25519"))
       }
     } header: {
-      Text("SSH Connection")
+      Text(AppLocalization.string("SSH Connection"))
     } footer: {
-      Text("Pre-fills Connect. A password entered here is stored in Keychain, never in plaintext.")
+      Text(AppLocalization.string("Pre-fills Connect. A password entered here is stored in Keychain, never in plaintext."))
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+  }
+
+  private var rdpSection: some View {
+    Section {
+      TextField(AppLocalization.string("Username"), text: $rdpUsername)
+        .accessibilityLabel(AppLocalization.string("RDP username"))
+      TextField(AppLocalization.string("Port"), text: $rdpPort)
+        .accessibilityLabel(AppLocalization.string("RDP port"))
+      Picker(AppLocalization.string("Keychain Credential"), selection: $rdpCredentialID) {
+        Text(AppLocalization.string("None")).tag(String?.none)
+        ForEach(credentialRefs) { record in
+          Text("\(record.label) — \(record.kind.localizedTitle)").tag(String?.some(record.id))
+        }
+      }
+    } header: {
+      Text(AppLocalization.string("Remote Desktop (RDP)"))
+    } footer: {
+      Text(AppLocalization.string("Use DOMAIN\\user or user@domain for Windows domain accounts. Manage passwords in Security → Credentials."))
         .font(.caption)
         .foregroundStyle(.secondary)
     }
@@ -165,6 +193,11 @@ struct HostEditorSheet: View {
   private func loadCredentialRefs() {
     guard let repository = try? SQLiteHostRepository.openApplicationRepository() else { return }
     credentialRefs = (try? repository.listCredentialRefs()) ?? []
+    if let host, let profile = try? repository.rdpProfileDefaults(hostID: host.id) {
+      rdpPort = String(profile.port)
+      rdpUsername = profile.username
+      rdpCredentialID = profile.credentialRefID
+    }
     try? repository.close()
   }
 
@@ -179,15 +212,29 @@ struct HostEditorSheet: View {
     )
     let username = preset.username.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let port = Int(portString), (1...65535).contains(port) else {
-      validationError = "SSH port must be between 1 and 65535."
+      validationError = AppLocalization.string("SSH port must be between 1 and 65535.")
       return
     }
     guard !username.isEmpty, !username.hasPrefix("-") else {
-      validationError = "SSH username is invalid."
+      validationError = AppLocalization.string("SSH username is invalid.")
+      return
+    }
+    guard let remotePort = Int(rdpPort), (1...65535).contains(remotePort) else {
+      validationError = AppLocalization.string("RDP port must be between 1 and 65535.")
+      return
+    }
+    let remoteUser = rdpUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !remoteUser.isEmpty || (rdpCredentialID == nil && remotePort == 3389) else {
+      validationError = AppLocalization.string("Enter an RDP username to save the RDP settings.")
       return
     }
     do {
       let saved = try onSave(draft)
+      if !remoteUser.isEmpty {
+        let repository = try SQLiteHostRepository.openApplicationRepository()
+        defer { try? repository.close() }
+        try repository.upsertRdpProfile(hostID: saved.id, port: remotePort, username: remoteUser, credentialRefID: rdpCredentialID)
+      }
       var preset = preset
       preset.username = username
       preset.port = port

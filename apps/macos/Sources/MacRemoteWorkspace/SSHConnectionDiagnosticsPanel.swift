@@ -7,17 +7,17 @@ struct SSHConnectionDiagnosticsPanel: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text("Connection Diagnostics")
+      Text(AppLocalization.string("Connection Diagnostics"))
         .font(.headline)
 
       if isRunning {
-        ProgressView("Checking DNS, TCP, and SSH negotiation…")
-          .accessibilityLabel("Connection diagnostics running")
+        ProgressView(AppLocalization.string("Checking DNS, TCP, and SSH negotiation…"))
+          .accessibilityLabel(AppLocalization.string("Connection diagnostics running"))
       } else if let report {
         stageRow("DNS", report.dnsResolution)
         stageRow("TCP", report.tcpConnection)
-        stageRow("SSH handshake", report.sshHandshake)
-        Text("This pre-authentication probe does not verify host trust, test credentials, or modify known_hosts. SSH timing includes its own TCP connection.")
+        stageRow(AppLocalization.string("SSH handshake"), report.sshHandshake)
+        Text(AppLocalization.string("This pre-authentication probe does not verify host trust, test credentials, or modify known_hosts. SSH timing includes its own TCP connection."))
           .font(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -27,7 +27,7 @@ struct SSHConnectionDiagnosticsPanel: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(Color(nsColor: .controlBackgroundColor))
     .accessibilityElement(children: .contain)
-    .accessibilityLabel("Connection diagnostics")
+    .accessibilityLabel(AppLocalization.string("Connection diagnostics"))
   }
 
   private func stageRow(_ title: String, _ stage: SSHConnectionDiagnosticStage) -> some View {
@@ -38,7 +38,7 @@ struct SSHConnectionDiagnosticsPanel: View {
         .foregroundStyle(color(for: stage.status))
       Spacer(minLength: 0)
       if let duration = stage.durationMilliseconds {
-        Text("\(duration) ms")
+        Text(AppLocalization.format("%1$@ ms", String(describing: duration)))
           .font(.system(.caption, design: .monospaced))
           .foregroundStyle(.secondary)
       }
@@ -66,17 +66,17 @@ struct SSHConnectionDiagnosticsPanel: View {
   private func statusText(for stage: SSHConnectionDiagnosticStage) -> String {
     switch stage.status {
     case .succeeded:
-      "Passed"
+      AppLocalization.string("Passed")
     case .skipped:
-      "Not run"
+      AppLocalization.string("Not run")
     case .failed(let failure):
       switch failure {
-      case .invalidEndpoint: "Invalid endpoint"
-      case .dnsResolutionFailed: "Name resolution failed"
-      case .tcpConnectionTimedOut: "Connection timed out"
-      case .tcpConnectionRefused: "Connection refused"
-      case .tcpConnectionFailed: "Connection failed"
-      case .sshHandshakeFailed: "SSH negotiation failed"
+      case .invalidEndpoint: AppLocalization.string("Invalid endpoint")
+      case .dnsResolutionFailed: AppLocalization.string("Name resolution failed")
+      case .tcpConnectionTimedOut: AppLocalization.string("Connection timed out")
+      case .tcpConnectionRefused: AppLocalization.string("Connection refused")
+      case .tcpConnectionFailed: AppLocalization.string("Connection failed")
+      case .sshHandshakeFailed: AppLocalization.string("SSH negotiation failed")
       }
     }
   }

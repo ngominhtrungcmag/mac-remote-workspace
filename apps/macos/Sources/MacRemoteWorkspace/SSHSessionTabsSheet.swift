@@ -35,7 +35,7 @@ struct SSHSessionTabsSheet: View {
         Divider()
         ZStack {
           ForEach(tabs, id: \.self) { id in
-            SSHSessionSheet(host: host, group: group, embedded: true) { isRunning in
+            SSHSessionSheet(host: host, group: group, embedded: true, connectOnOpen: id == 1) { isRunning in
               if isRunning { running.insert(id) } else { running.remove(id) }
             }
             .opacity(id == selected ? 1 : 0)
@@ -46,31 +46,37 @@ struct SSHSessionTabsSheet: View {
       }
       .background(shortcuts)
       .onChange(of: tabs) { _, new in Self.store.save(hostID: host.id, tabCount: new.count) }
-      .navigationTitle("SSH: \(host.displayName)")
+      .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
       .interactiveDismissDisabled(!running.isEmpty)  // Esc must not silently kill sessions
       .toolbar {
         ToolbarItem(placement: .principal) { EnvironmentBadge(environment: host.environment) }
         ToolbarItem(placement: .primaryAction) {
-          Button("Close") {
+          Button(AppLocalization.string("Close")) {
             if running.isEmpty { dismiss() } else { confirmCloseSheet = true }
           }
         }
       }
-      .confirmationDialog("Close and disconnect?", isPresented: $confirmCloseSheet) {
-        Button("Disconnect \(running.count) Session\(running.count == 1 ? "" : "s") and Close", role: .destructive) { dismiss() }
-        Button("Keep Sessions", role: .cancel) {}
+      .confirmationDialog(AppLocalization.string("Close and disconnect?"), isPresented: $confirmCloseSheet) {
+                Button(
+                  AppLocalization.format(
+                    running.count == 1 ? "Disconnect %1$@ Session and Close" : "Disconnect %1$@ Sessions and Close",
+                    String(running.count)
+                  ),
+                  role: .destructive
+                ) { dismiss() }
+        Button(AppLocalization.string("Keep Sessions"), role: .cancel) {}
       }
       .confirmationDialog(
-        "Close this session?",
+        AppLocalization.string("Close this session?"),
         isPresented: Binding(get: { pendingCloseTab != nil }, set: { if !$0 { pendingCloseTab = nil } })
       ) {
-        Button("Disconnect and Close Tab", role: .destructive) {
+        Button(AppLocalization.string("Disconnect and Close Tab"), role: .destructive) {
           if let id = pendingCloseTab { removeTab(id) }
           pendingCloseTab = nil
         }
-        Button("Keep Session", role: .cancel) { pendingCloseTab = nil }
+        Button(AppLocalization.string("Keep Session"), role: .cancel) { pendingCloseTab = nil }
       } message: {
-        Text("The running SSH session in this tab will end.")
+        Text(AppLocalization.string("The running SSH session in this tab will end."))
       }
     }
   }
@@ -78,10 +84,10 @@ struct SSHSessionTabsSheet: View {
   /// Hidden buttons carrying the tab shortcuts (⌘T, ⌘W, ⌘⇧[, ⌘⇧]).
   private var shortcuts: some View {
     ZStack {
-      Button("New Tab") { newTab() }.keyboardShortcut("t", modifiers: .command)
-      Button("Close Tab") { closeTab(selected) }.keyboardShortcut("w", modifiers: .command)
-      Button("Previous Tab") { switchTab(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
-      Button("Next Tab") { switchTab(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
+      Button(AppLocalization.string("New Tab")) { newTab() }.keyboardShortcut("t", modifiers: .command)
+      Button(AppLocalization.string("Close Tab")) { closeTab(selected) }.keyboardShortcut("w", modifiers: .command)
+      Button(AppLocalization.string("Previous Tab")) { switchTab(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
+      Button(AppLocalization.string("Next Tab")) { switchTab(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
     }
     .opacity(0)
     .allowsHitTesting(false)
@@ -89,6 +95,7 @@ struct SSHSessionTabsSheet: View {
   }
 
   private var tabBar: some View {
+    ScrollView(.horizontal) {
     HStack(spacing: 4) {
       ForEach(Array(tabs.enumerated()), id: \.element) { index, id in
         let isRunning = running.contains(id)
@@ -98,34 +105,41 @@ struct SSHSessionTabsSheet: View {
               Image(systemName: isRunning ? "circle.fill" : "circle")
                 .font(.system(size: 8))
                 .foregroundStyle(isRunning ? Color(nsColor: .systemGreen) : Color.secondary)
-              Text("Session \(index + 1)")
-              Text(isRunning ? "Connected" : "Not connected")
+              Text(AppLocalization.format("Session %1$@", String(describing: index + 1)))
+              Text(isRunning ? AppLocalization.string("Connected") : AppLocalization.string("Not connected"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-          .accessibilityLabel("Session \(index + 1), \(isRunning ? "connected" : "not connected")")
+                    .accessibilityLabel(AppLocalization.format(
+                      "Session %1$@, %2$@",
+                      String(index + 1),
+                      AppLocalization.string(isRunning ? "connected" : "not connected")
+                    ))
           .accessibilityAddTraits(id == selected ? .isSelected : [])
-          Button { closeTab(id) } label: { Image(systemName: "xmark").contentShape(Rectangle()) }
+          Button(AppLocalization.string("Close session"), systemImage: "xmark") { closeTab(id) }
+            .labelStyle(.iconOnly)
             .buttonStyle(.plain)
-            .help("Close session (\u{2318}W)")
-            .accessibilityLabel("Close session \(index + 1)")
+            .help(AppLocalization.string("Close session (\u{2318}W)"))
+            .accessibilityLabel(AppLocalization.format("Close session %1$@", String(describing: index + 1)))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(id == selected ? Color.accentColor.opacity(0.25) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
         .contentShape(RoundedRectangle(cornerRadius: 6))
-        .onTapGesture { selected = id }
       }
-      Button { newTab() } label: { Image(systemName: "plus") }
+      Button(AppLocalization.string("New session"), systemImage: "plus", action: newTab)
+        .labelStyle(.iconOnly)
         .disabled(tabs.count >= Self.maxTabs)
-        .help("New SSH session tab (\u{2318}T)")
-        .accessibilityLabel("New SSH session tab")
+        .help(AppLocalization.string("New SSH session tab (\u{2318}T)"))
+        .accessibilityLabel(AppLocalization.string("New SSH session tab"))
       Spacer()
     }
-    .padding(6)
+    .padding(8)
+    }
+    .fixedSize(horizontal: false, vertical: true)
     .background(.bar)
   }
 

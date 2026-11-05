@@ -29,15 +29,16 @@ struct CredentialVaultView: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .navigationTitle("Credentials")
+    .navigationTitle(AppLocalization.string("Credentials"))
     .navigationSubtitle(credentialSubtitle)
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
-        Button("Add Credential…", systemImage: "plus") {
+        Button(AppLocalization.string("Add Credential…"), systemImage: "plus") {
           isShowingCreateSheet = true
         }
-        .help("Save a new credential reference in the macOS Keychain")
-        .accessibilityLabel("Add credential")
+        .buttonStyle(WorkspacePrimaryButtonStyle())
+        .help(AppLocalization.string("Save a new credential reference in the macOS Keychain"))
+        .accessibilityLabel(AppLocalization.string("Add credential"))
       }
     }
     .task { await loadCredentialRefs() }
@@ -51,25 +52,30 @@ struct CredentialVaultView: View {
         try renameCredential(record, to: newLabel)
       }
     }
-    .alert("Remove credential?", isPresented: deleteConfirmationPresented) {
-      Button("Remove from Keychain", role: .destructive) {
+    .alert(AppLocalization.string("Remove credential?"), isPresented: deleteConfirmationPresented) {
+      Button(AppLocalization.string("Remove from Keychain"), role: .destructive) {
         deleteSelectedCredential()
       }
-      Button("Cancel", role: .cancel) { deleteTarget = nil }
+      .disabled(deleteUsageCount > 0)
+      Button(AppLocalization.string("Cancel"), role: .cancel) { deleteTarget = nil }
     } message: {
       Text(deleteConfirmationMessage)
     }
-    .alert("Credential unavailable", isPresented: blockedAlertPresented) {
-      Button("OK", role: .cancel) { deleteBlockedReason = nil }
+    .alert(AppLocalization.string("Credential unavailable"), isPresented: blockedAlertPresented) {
+      Button(AppLocalization.string("OK"), role: .cancel) { deleteBlockedReason = nil }
     } message: {
-      Text(deleteBlockedReason ?? "The credential is still referenced by a saved connection profile.")
+      Text(deleteBlockedReason ?? AppLocalization.string("The credential is still referenced by a saved connection profile."))
     }
   }
 
   // MARK: - Content
 
   private var credentialSubtitle: String {
-    credentialRefs.isEmpty ? "" : "\(credentialRefs.count) Keychain reference(s) on this Mac"
+    guard !credentialRefs.isEmpty else { return "" }
+    return AppLocalization.format(
+      credentialRefs.count == 1 ? "%1$@ Keychain reference on this Mac" : "%1$@ Keychain references on this Mac",
+      String(credentialRefs.count)
+    )
   }
 
   private var emptyView: some View {
@@ -78,10 +84,10 @@ struct CredentialVaultView: View {
         .font(.system(size: 44))
         .foregroundStyle(.secondary)
         .accessibilityHidden(true)
-      Text("No Keychain credentials yet")
+      Text(AppLocalization.string("No Keychain credentials yet"))
         .font(.title3.weight(.semibold))
         .accessibilityAddTraits(.isHeader)
-      Text("Credentials save passwords and key passphrases in the macOS Keychain. Connection metadata stores only an opaque reference — never the secret value.")
+      Text(AppLocalization.string("Credentials save passwords and key passphrases in the macOS Keychain. Connection metadata stores only an opaque reference — never the secret value."))
         .foregroundStyle(.secondary)
         .multilineTextAlignment(.center)
         .frame(maxWidth: 460)
@@ -92,42 +98,42 @@ struct CredentialVaultView: View {
 
   private var credentialTable: some View {
     Table(credentialRefs, selection: $selectedCredentialID) {
-      TableColumn("Label") { record in
+      TableColumn(AppLocalization.string("Label")) { record in
         VStack(alignment: .leading, spacing: 2) {
           Text(record.label)
           Text(record.keychainReferenceDescription)
             .font(.caption)
             .foregroundStyle(.secondary)
-            .accessibilityLabel("Keychain reference \(record.keychainReferenceDescription)")
+            .accessibilityLabel(AppLocalization.format("Keychain reference %1$@", String(describing: record.keychainReferenceDescription)))
         }
       }
-      TableColumn("Kind") { record in
-        Text(record.kind.title)
+      TableColumn(AppLocalization.string("Kind")) { record in
+        Text(record.kind.localizedTitle)
       }
-      TableColumn("Protection") { record in
-        Label("macOS Keychain", systemImage: "lock.shield")
-          .accessibilityLabel("Stored in the macOS Keychain")
+      TableColumn(AppLocalization.string("Protection")) { record in
+        Label(AppLocalization.string("macOS Keychain"), systemImage: "lock.shield")
+          .accessibilityLabel(AppLocalization.string("Stored in the macOS Keychain"))
       }
-      TableColumn("Actions") { record in
+      TableColumn(AppLocalization.string("Actions")) { record in
         HStack(spacing: 8) {
-          Button("Rename") {
+          Button(AppLocalization.string("Rename")) {
             renameTarget = record
           }
           .buttonStyle(.link)
-          .accessibilityLabel("Rename credential \(record.label)")
-          Button("Delete", role: .destructive) {
+          .accessibilityLabel(AppLocalization.format("Rename credential %1$@", String(describing: record.label)))
+          Button(AppLocalization.string("Delete"), role: .destructive) {
             requestDeletion(record)
           }
           .buttonStyle(.link)
-          .accessibilityLabel("Delete credential \(record.label)")
+          .accessibilityLabel(AppLocalization.format("Delete credential %1$@", String(describing: record.label)))
         }
       }
     }
     .contextMenu(forSelectionType: CredentialRefRecord.ID.self) { ids in
       if let record = credentialRefs.first(where: { ids.contains($0.id) }) {
-        Button("Rename…") { renameTarget = record }
+        Button(AppLocalization.string("Rename…")) { renameTarget = record }
         Divider()
-        Button("Delete…", role: .destructive) { requestDeletion(record) }
+        Button(AppLocalization.string("Delete…"), role: .destructive) { requestDeletion(record) }
       }
     }
     .onDeleteCommand {
@@ -161,7 +167,7 @@ struct CredentialVaultView: View {
       storageError = nil
     } catch {
       repository = nil
-      storageError = "Credential metadata unavailable: \(error.localizedDescription)"
+      storageError = AppLocalization.format("Credential metadata unavailable: %1$@", error.localizedDescription)
     }
   }
 
@@ -212,16 +218,25 @@ struct CredentialVaultView: View {
       let repository = try openRepository()
       deleteUsageCount = try repository.credentialRefUsageCount(id: record.id)
     } catch {
-      storageError = "Could not read credential usage: \(error.localizedDescription)"
+      storageError = AppLocalization.format("Could not read credential usage: %1$@", error.localizedDescription)
     }
   }
 
   private var deleteConfirmationMessage: String {
     guard let record = deleteTarget else { return "" }
     if deleteUsageCount > 0 {
-      return "\(record.label) is still referenced by \(deleteUsageCount) saved connection profile(s). Unlink it before deleting so they keep working."
+      return AppLocalization.format(
+        deleteUsageCount == 1
+          ? "%1$@ is still referenced by %2$@ saved connection profile. Unlink it before deleting so it keeps working."
+          : "%1$@ is still referenced by %2$@ saved connection profiles. Unlink it before deleting so they keep working.",
+        record.label,
+        String(deleteUsageCount)
+      )
     }
-    return "This removes the secret for \(record.label) from the macOS Keychain and its reference from the local metadata. Saved hosts keep working without it."
+    return AppLocalization.format(
+      "This removes the secret for %1$@ from the macOS Keychain and its reference from the local metadata. Saved hosts keep working without it.",
+      record.label
+    )
   }
 
   private var deleteConfirmationPresented: Binding<Bool> {
@@ -245,7 +260,13 @@ struct CredentialVaultView: View {
       let repository = try openRepository()
       let usageCount = try repository.credentialRefUsageCount(id: record.id)
       guard usageCount == 0 else {
-        deleteBlockedReason = "\(record.label) is still referenced by \(usageCount) saved connection profile(s). Unlink it before deleting."
+        deleteBlockedReason = AppLocalization.format(
+          usageCount == 1
+            ? "%1$@ is still referenced by %2$@ saved connection profile. Unlink it before deleting."
+            : "%1$@ is still referenced by %2$@ saved connection profiles. Unlink it before deleting.",
+          record.label,
+          String(usageCount)
+        )
         return
       }
       // Keychain first: a denied/locked delete must leave metadata intact so the user can retry.
@@ -255,9 +276,12 @@ struct CredentialVaultView: View {
       try repository.deleteCredentialRef(id: record.id)
       try loadCredentialRefsSync()
     } catch let error as SQLiteRepositoryError where error == .credentialRefInUse {
-      deleteBlockedReason = "\(record.label) is still referenced by a saved connection profile. Unlink it before deleting."
+      deleteBlockedReason = AppLocalization.format(
+        "%1$@ is still referenced by a saved connection profile. Unlink it before deleting.",
+        record.label
+      )
     } catch {
-      storageError = "Credential removal failed: \(error.localizedDescription)"
+      storageError = AppLocalization.format("Credential removal failed: %1$@", error.localizedDescription)
     }
   }
 }
@@ -266,7 +290,7 @@ extension CredentialRefRecord {
   /// Human-safe, secret-free description of the opaque Keychain reference.
   var keychainReferenceDescription: String {
     let accountSuffix = keychainItemID.suffix(8)
-    return "keychain item …\(accountSuffix)"
+    return AppLocalization.format("Keychain item …%1$@", String(accountSuffix))
   }
 }
 
@@ -283,59 +307,62 @@ struct CredentialFormSheet: View {
   @State private var operationError: String?
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text("Add Keychain Credential")
-        .font(.headline)
-        .accessibilityAddTraits(.isHeader)
-      TextField("Label (e.g. staging admin)", text: $label)
-        .accessibilityLabel("Credential label")
-      Picker("Kind", selection: $kind) {
-        ForEach(CredentialKind.allCases, id: \.self) { value in
-          Text(value.title).tag(value)
+    NavigationStack {
+      Form {
+        Section(AppLocalization.string("Credential")) {
+          TextField(AppLocalization.string("Label"), text: $label, prompt: Text(AppLocalization.string("Staging admin")))
+            .accessibilityLabel(AppLocalization.string("Credential label"))
+          Picker(AppLocalization.string("Kind"), selection: $kind) {
+            ForEach(CredentialKind.allCases, id: \.self) { value in
+              Text(value.localizedTitle).tag(value)
+            }
+          }
+        }
+        Section {
+          SecureField(AppLocalization.string("Secret"), text: $secret)
+            .accessibilityLabel(AppLocalization.string("Credential secret"))
+            .privacySensitive()
+          if kind == .keyPassphrase {
+            SecureField(AppLocalization.string("Repeat secret"), text: $confirmSecret)
+              .accessibilityLabel(AppLocalization.string("Repeat credential secret"))
+              .privacySensitive()
+          }
+        } header: {
+          Text(AppLocalization.string("Keychain"))
+        } footer: {
+          Text(AppLocalization.string("Secrets stay in macOS Keychain. Only a reference is stored in the workspace."))
+        }
+        if let error {
+          Label(error.errorDescription ?? AppLocalization.string("The credential label is invalid."), systemImage: "exclamationmark.triangle")
+            .foregroundStyle(.red)
+        }
+        if let operationError {
+          Label(operationError, systemImage: "exclamationmark.triangle")
+            .foregroundStyle(.red)
         }
       }
-      .pickerStyle(.radioGroup)
-      .accessibilityLabel("Credential kind")
-
-      SecureField("Secret", text: $secret)
-        .accessibilityLabel("Credential secret")
-        .privacySensitive()
-      SecureField("Repeat secret", text: $confirmSecret)
-        .accessibilityLabel("Repeat credential secret")
-        .privacySensitive()
-        .disabled(kind == .password)
-
-      Text("The secret is written only to the macOS Keychain. The local metadata database stores a reference with no secret bytes (FR-004, TC-003).")
-        .font(.caption2)
-        .foregroundStyle(.secondary)
-
-      if let error {
-        Text(error.errorDescription ?? "The credential label is invalid.")
-          .font(.caption)
-          .foregroundStyle(.red)
+      .formStyle(.grouped)
+      .navigationTitle(AppLocalization.string("Add Keychain Credential"))
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button(AppLocalization.string("Cancel"), role: .cancel) { dismiss() }
+            .keyboardShortcut(.cancelAction)
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(AppLocalization.string("Save to Keychain"), action: commit)
+            .buttonStyle(WorkspacePrimaryButtonStyle())
+            .keyboardShortcut(.defaultAction)
+            .disabled(!isFormPlausible)
+        }
       }
-      if let operationError {
-        Text(operationError)
-          .font(.caption)
-          .foregroundStyle(.red)
-      }
-
-      HStack {
-        Spacer()
-        Button("Cancel", role: .cancel) { dismiss() }
-        Button("Save to Keychain") { commit() }
-          .buttonStyle(.borderedProminent)
-          .disabled(!isFormPlausible)
-      }
+      .frame(minWidth: 460, idealWidth: 500, minHeight: 380)
     }
-    .padding(20)
-    .frame(width: 460)
   }
 
   private var isFormPlausible: Bool {
     !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && !secret.isEmpty
-      && (kind == .password || confirmSecret == secret)
+      && (kind != .keyPassphrase || confirmSecret == secret)
   }
 
   private func commit() {
@@ -351,8 +378,8 @@ struct CredentialFormSheet: View {
       }
       return
     }
-    guard secret == confirmSecret || kind == .password else {
-      operationError = "The repeated secret does not match."
+    guard secret == confirmSecret || kind != .keyPassphrase else {
+      operationError = AppLocalization.string("The repeated secret does not match.")
       return
     }
     let protectedSecret = ProtectedSecret(bytes: Array(secret.utf8))
@@ -405,32 +432,38 @@ struct CredentialRenameSheet: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text("Rename Credential")
-        .font(.headline)
-        .accessibilityAddTraits(.isHeader)
-      TextField("Label", text: $label)
-        .accessibilityLabel("Credential label")
-      if let error {
-        Text(error)
-          .font(.caption)
-          .foregroundStyle(.red)
-      }
-      HStack {
-        Spacer()
-        Button("Cancel", role: .cancel) { dismiss() }
-        Button("Rename") {
-          do {
-            try onCommit(label.trimmingCharacters(in: .whitespacesAndNewlines))
-            dismiss()
-          } catch {
-            self.error = error.localizedDescription
-          }
+    NavigationStack {
+      Form {
+        TextField(AppLocalization.string("Label"), text: $label)
+          .accessibilityLabel(AppLocalization.string("Credential label"))
+        if let error {
+          Label(error, systemImage: "exclamationmark.triangle")
+            .foregroundStyle(.red)
         }
-        .buttonStyle(.borderedProminent)
       }
+      .formStyle(.grouped)
+      .navigationTitle(AppLocalization.string("Rename Credential"))
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button(AppLocalization.string("Cancel"), role: .cancel) { dismiss() }
+            .keyboardShortcut(.cancelAction)
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(AppLocalization.string("Rename"), action: rename)
+            .buttonStyle(WorkspacePrimaryButtonStyle())
+            .keyboardShortcut(.defaultAction)
+        }
+      }
+      .frame(minWidth: 420, idealWidth: 460, minHeight: 200)
     }
-    .padding(20)
-    .frame(width: 420)
+  }
+
+  private func rename() {
+    do {
+      try onCommit(label.trimmingCharacters(in: .whitespacesAndNewlines))
+      dismiss()
+    } catch {
+      self.error = error.localizedDescription
+    }
   }
 }

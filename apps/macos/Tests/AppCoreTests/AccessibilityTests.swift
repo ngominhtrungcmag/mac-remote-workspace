@@ -55,11 +55,12 @@ final class AccessibilityTests: XCTestCase {
 
   func testCredentialKindsHaveDescriptiveTitles() {
     let kinds = CredentialKind.allCases
-    XCTAssertEqual(kinds.count, 2)
+    XCTAssertEqual(kinds.count, 3)
     for kind in kinds {
       XCTAssertFalse(kind.title.isEmpty)
     }
     XCTAssertEqual(CredentialKind.password.title, "SSH password")
     XCTAssertEqual(CredentialKind.keyPassphrase.title, "Key passphrase")
+    XCTAssertEqual(CredentialKind.rdpPassword.title, "Windows / RDP password")
   }
 }

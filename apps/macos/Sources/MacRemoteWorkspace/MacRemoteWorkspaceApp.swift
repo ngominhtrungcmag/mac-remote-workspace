@@ -5,11 +5,15 @@ import SwiftUI
 struct MacRemoteWorkspaceApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
   @StateObject private var store = WorkspaceStore()
+  @AppStorage(AppLanguage.preferenceKey) private var language: AppLanguage = .system
+
+  private var appLocale: Locale { language.locale ?? Locale.current }
 
   var body: some Scene {
-    WindowGroup("Mac Remote Workspace") {
+    WindowGroup(AppLocalization.string("Mac Remote Workspace")) {
       WorkspaceShellView(store: store)
         .frame(minWidth: 780, minHeight: 480)
+        .environment(\.locale, appLocale)
     }
     .defaultSize(width: 1100, height: 700)
     .commands {
@@ -18,19 +22,29 @@ struct MacRemoteWorkspaceApp: App {
     }
 
     // SSH sessions open in their own movable/resizable window instead of a sheet.
-    WindowGroup("SSH Session", for: String.self) { $hostID in
+    WindowGroup(AppLocalization.string("SSH Session"), id: "ssh-session", for: String.self) { $hostID in
       if let host = store.hosts.first(where: { $0.id == hostID }) {
         SSHSessionTabsSheet(
           host: host,
           group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
         )
-        .navigationTitle("SSH: \(host.displayName)")
+        .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
+        .environment(\.locale, appLocale)
       }
     }
     .defaultSize(width: 1000, height: 720)
 
+    WindowGroup(AppLocalization.string("Remote Desktop"), id: "rdp-session", for: String.self) { $windowID in
+      if let windowID {
+        RdpSessionWindowView(windowID: windowID)
+          .environment(\.locale, appLocale)
+      }
+    }
+    .defaultSize(width: 1280, height: 800)
+
     Settings {
       NativeSettingsView()
+        .environment(\.locale, appLocale)
     }
   }
 }
@@ -79,7 +93,7 @@ private struct WorkspaceShellView: View {
       sidebarList
         .listStyle(.sidebar)
         .labelStyle(SidebarIconLabelStyle())
-        .navigationTitle("Mac Remote Workspace")
+        .navigationTitle(AppLocalization.string("Mac Remote Workspace"))
         .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
     } detail: {
       detailContent
@@ -92,15 +106,15 @@ private struct WorkspaceShellView: View {
     .focusedSceneValue(\.activeSheet, $activeSheet)
     .sheet(isPresented: $showPalette) {
       VStack(alignment: .leading, spacing: 12) {
-        Text("Switch workspace").font(.headline)
-        TextField("Search workspaces", text: $paletteQuery)
+        Text(AppLocalization.string("Switch workspace")).font(.headline)
+        TextField(AppLocalization.string("Search workspaces"), text: $paletteQuery)
         List {
-          Button("All Hosts") { selection = .inventory(.all); showPalette = false }
+          Button(AppLocalization.string("All Hosts")) { selection = .inventory(.all); showPalette = false }
           ForEach(store.workspaces.filter { paletteQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(paletteQuery) }) { workspace in
             Button(workspace.name) { selection = .inventory(.workspace(workspace.id)); showPalette = false }
           }
         }
-        Button("Close") { showPalette = false }.keyboardShortcut(.cancelAction)
+        Button(AppLocalization.string("Close")) { showPalette = false }.keyboardShortcut(.cancelAction)
       }
       .padding()
       .frame(width: 420, height: 360)
@@ -109,19 +123,19 @@ private struct WorkspaceShellView: View {
     .sheet(item: $activeSheet, content: sheetContent)
     .onChange(of: activeSheet?.id) { _, _ in openSshWindowIfNeeded(activeSheet) }
     .confirmationDialog(
-      deleteTarget?.title ?? "Delete item?",
+      deleteTarget?.title ?? AppLocalization.string("Delete item?"),
       isPresented: deleteConfirmationPresented,
       titleVisibility: .visible
     ) {
-      Button(deleteTarget?.buttonTitle ?? "Delete", role: .destructive, action: deleteSelectedItem)
-      Button("Cancel", role: .cancel) { deleteTarget = nil }
+      Button(deleteTarget?.buttonTitle ?? AppLocalization.string("Delete"), role: .destructive, action: deleteSelectedItem)
+      Button(AppLocalization.string("Cancel"), role: .cancel) { deleteTarget = nil }
     } message: {
-      Text(deleteTarget?.message ?? "This action cannot be undone.")
+      Text(deleteTarget?.message ?? AppLocalization.string("This action cannot be undone."))
     }
-    .alert("Inventory error", isPresented: errorAlertPresented) {
-      Button("OK", role: .cancel) { operationError = nil }
+    .alert(AppLocalization.string("Inventory error"), isPresented: errorAlertPresented) {
+      Button(AppLocalization.string("OK"), role: .cancel) { operationError = nil }
     } message: {
-      Text(operationError ?? "The operation could not be completed.")
+      Text(operationError ?? AppLocalization.string("The operation could not be completed."))
     }
     .onChange(of: store.workspaces) { _, _ in
       validateSelectionAfterStoreChange()
@@ -135,20 +149,20 @@ private struct WorkspaceShellView: View {
 
   private var sidebarList: some View {
     List(selection: optionalSelection) {
-      Section("Workspace") {
+      Section(AppLocalization.string("Workspace")) {
         NavigationLink(value: ShellDestination.inventory(.all)) {
-          scopeRow("All Hosts", symbol: "server.rack", count: store.hosts.count)
+          scopeRow(AppLocalization.string("All Hosts"), symbol: "server.rack", count: store.hosts.count)
         }
-        .accessibilityLabel("All Hosts, \(store.hosts.count) hosts")
+        .accessibilityLabel(AppLocalization.format("All Hosts, %1$@ hosts", String(describing: store.hosts.count)))
 
         NavigationLink(value: ShellDestination.security(.transfers)) {
-          Label(AppDestination.transfers.title, systemImage: AppDestination.transfers.symbolName)
+        Label(AppDestination.transfers.localizedTitle, systemImage: AppDestination.transfers.symbolName)
         }
-        .accessibilityLabel(AppDestination.transfers.title)
+        .accessibilityLabel(AppDestination.transfers.localizedTitle)
       }
 
       if !store.workspaces.isEmpty {
-        Section("Workspaces") {
+        Section(AppLocalization.string("Workspaces")) {
           ForEach(store.workspaces) { workspace in
             let hostCount = store.hosts.filter { $0.workspaceID == workspace.id }.count
             NavigationLink(value: ShellDestination.inventory(.workspace(workspace.id))) {
@@ -158,11 +172,11 @@ private struct WorkspaceShellView: View {
                 count: hostCount
               )
             }
-            .accessibilityLabel("Workspace \(workspace.name), \(hostCount) hosts")
+            .accessibilityLabel(AppLocalization.format("Workspace %1$@, %2$@ hosts", String(describing: workspace.name), String(describing: hostCount)))
             .contextMenu {
-              Button("New Group") { activeSheet = .organization(.createGroup(workspace)) }
-              Button("Rename Workspace") { activeSheet = .organization(.renameWorkspace(workspace)) }
-              Button("Delete Workspace", role: .destructive) { requestWorkspaceDeletion(workspace) }
+              Button(AppLocalization.string("New Group")) { activeSheet = .organization(.createGroup(workspace)) }
+              Button(AppLocalization.string("Rename Workspace")) { activeSheet = .organization(.renameWorkspace(workspace)) }
+              Button(AppLocalization.string("Delete Workspace"), role: .destructive) { requestWorkspaceDeletion(workspace) }
             }
 
             ForEach(groups(in: workspace.id)) { group in
@@ -175,26 +189,26 @@ private struct WorkspaceShellView: View {
                 )
                 .padding(.leading, 12)
               }
-              .accessibilityLabel("Group \(group.name), \(groupHostCount) hosts")
+              .accessibilityLabel(AppLocalization.format("Group %1$@, %2$@ hosts", String(describing: group.name), String(describing: groupHostCount)))
               .contextMenu {
-                Button("Rename Group") { activeSheet = .organization(.renameGroup(group)) }
-                Button("Delete Group", role: .destructive) { requestGroupDeletion(group) }
+                Button(AppLocalization.string("Rename Group")) { activeSheet = .organization(.renameGroup(group)) }
+                Button(AppLocalization.string("Delete Group"), role: .destructive) { requestGroupDeletion(group) }
               }
             }
           }
         }
       }
 
-      Section("Security") {
+      Section(AppLocalization.string("Security")) {
         NavigationLink(value: ShellDestination.security(.credentials)) {
-          Label(AppDestination.credentials.title, systemImage: AppDestination.credentials.symbolName)
+          Label(AppDestination.credentials.localizedTitle, systemImage: AppDestination.credentials.symbolName)
         }
-        .accessibilityLabel(AppDestination.credentials.title)
+        .accessibilityLabel(AppDestination.credentials.localizedTitle)
 
         NavigationLink(value: ShellDestination.security(.knownHosts)) {
-          Label(AppDestination.knownHosts.title, systemImage: AppDestination.knownHosts.symbolName)
+          Label(AppDestination.knownHosts.localizedTitle, systemImage: AppDestination.knownHosts.symbolName)
         }
-        .accessibilityLabel(AppDestination.knownHosts.title)
+        .accessibilityLabel(AppDestination.knownHosts.localizedTitle)
       }
     }
   }
@@ -233,10 +247,10 @@ private struct WorkspaceShellView: View {
     case .security(let destination):
       if destination == .credentials {
         CredentialVaultView()
-          .navigationTitle(destination.title)
+          .navigationTitle(destination.localizedTitle)
       } else if destination == .knownHosts {
         KnownHostsVaultView()
-          .navigationTitle(destination.title)
+          .navigationTitle(destination.localizedTitle)
       } else if destination == .transfers {
         TransfersQueueView(queue: transferQueue)
       } else {
@@ -246,17 +260,17 @@ private struct WorkspaceShellView: View {
             .foregroundStyle(.secondary)
             .accessibilityHidden(true)
 
-          Text(destination.emptyState.title)
+          Text(destination.localizedEmptyStateTitle)
             .font(.title2.weight(.semibold))
             .accessibilityAddTraits(.isHeader)
 
-          Text(destination.emptyState.message)
+          Text(destination.localizedEmptyStateMessage)
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.center)
             .frame(maxWidth: 420)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle(destination.title)
+        .navigationTitle(destination.localizedTitle)
         .navigationSubtitle("")
       }
     }
@@ -356,7 +370,7 @@ private struct WorkspaceShellView: View {
   private func openSshWindowIfNeeded(_ sheet: InventorySheet?) {
     guard case .connectSsh(let host) = sheet else { return }
     activeSheet = nil
-    openWindow(value: host.id)
+    openWindow(id: "ssh-session", value: host.id)
   }
 
   @ViewBuilder
@@ -405,21 +419,21 @@ private struct WorkspaceShellView: View {
   private func organizationSheet(for kind: OrganizationSheetKind) -> some View {
     switch kind {
     case .createWorkspace:
-      OrganizationNameSheet(title: "New Workspace", fieldLabel: "Workspace name") { name in
+      OrganizationNameSheet(title: AppLocalization.string("New Workspace"), fieldLabel: AppLocalization.string("Workspace name")) { name in
         _ = try store.createWorkspace(name: name)
       }
     case .renameWorkspace(let workspace):
       OrganizationNameSheet(
-        title: "Rename Workspace", fieldLabel: "Workspace name", initialName: workspace.name
+        title: AppLocalization.string("Rename Workspace"), fieldLabel: AppLocalization.string("Workspace name"), initialName: workspace.name
       ) { name in
         _ = try store.updateWorkspace(id: workspace.id, expectedVersion: workspace.version, name: name)
       }
     case .createGroup(let workspace):
-      OrganizationNameSheet(title: "New Group", fieldLabel: "Group name") { name in
+      OrganizationNameSheet(title: AppLocalization.string("New Group"), fieldLabel: AppLocalization.string("Group name")) { name in
         _ = try store.createGroup(workspaceID: workspace.id, name: name)
       }
     case .renameGroup(let group):
-      OrganizationNameSheet(title: "Rename Group", fieldLabel: "Group name", initialName: group.name) { name in
+      OrganizationNameSheet(title: AppLocalization.string("Rename Group"), fieldLabel: AppLocalization.string("Group name"), initialName: group.name) { name in
         _ = try store.updateGroup(id: group.id, expectedVersion: group.version, name: name)
       }
     }
@@ -464,19 +478,19 @@ private struct WorkspaceCommands: Commands {
 
   var body: some Commands {
     CommandGroup(replacing: .importExport) {
-      Button("Import Inventory…") {
+      Button(AppLocalization.string("Import Inventory…")) {
         activeSheet?.wrappedValue = .importExport(.importTab)
       }
       .disabled(activeSheet == nil)
 
-      Button("Export Inventory…") {
+      Button(AppLocalization.string("Export Inventory…")) {
         activeSheet?.wrappedValue = .importExport(.export)
       }
       .disabled(activeSheet == nil)
     }
 
-    CommandMenu("Navigate") {
-      Button("Command Palette…") { commandPalette?.wrappedValue = true }
+    CommandMenu(AppLocalization.string("Navigate")) {
+      Button(AppLocalization.string("Command Palette…")) { commandPalette?.wrappedValue = true }
         .keyboardShortcut("k", modifiers: .command)
         .disabled(commandPalette == nil)
       Divider()
@@ -489,7 +503,7 @@ private struct WorkspaceCommands: Commands {
     }
 
     CommandGroup(replacing: .help) {
-      Button("Export Diagnostics Report…") {
+      Button(AppLocalization.string("Export Diagnostics Report…")) {
         exportDiagnostics()
       }
     }
@@ -499,7 +513,7 @@ private struct WorkspaceCommands: Commands {
     let report = RedactedLogger.generateDiagnosticsReport(repository: nil)
     let savePanel = NSSavePanel()
     savePanel.canCreateDirectories = true
-    savePanel.title = "Save Diagnostics Report"
+    savePanel.title = AppLocalization.string("Save Diagnostics Report")
     savePanel.nameFieldStringValue = "mrw-diagnostics-\(Date().formatted(.iso8601.year().month().day())).md"
     savePanel.allowedContentTypes = [.plainText]
     if savePanel.runModal() == .OK, let targetURL = savePanel.url {

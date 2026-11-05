@@ -37,7 +37,7 @@ public struct SFTPFileEntry: Sendable, Equatable, Identifiable, Hashable {
 }
 
 /// Errors raised during SFTP operations.
-public enum SFTPError: Error, LocalizedError, Sendable, Equatable {
+public enum SFTPError: Error, AppCoreLocalizedError, Sendable, Equatable {
   case invalidPath(String)
   case permissionDenied(String)
   case fileNotFound(String)
@@ -47,24 +47,24 @@ public enum SFTPError: Error, LocalizedError, Sendable, Equatable {
   case cancelled
   case askpassUnavailable
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .invalidPath(let path):
-      return "Invalid remote path '\(path)'."
+      return AppCoreLocalization.format("Invalid remote path '%1$@'.", path, locale: locale)
     case .permissionDenied(let path):
-      return "Permission denied accessing '\(path)'."
+      return AppCoreLocalization.format("Permission denied accessing '%1$@'.", path, locale: locale)
     case .fileNotFound(let path):
-      return "Remote path not found: '\(path)'."
+      return AppCoreLocalization.format("Remote path not found: '%1$@'.", path, locale: locale)
     case .collision(let path):
-      return "Destination file already exists: '\(path)'."
+      return AppCoreLocalization.format("Destination file already exists: '%1$@'.", path, locale: locale)
     case .remoteError(let details):
-      return "SFTP remote error: \(details)"
+      return AppCoreLocalization.format("SFTP remote error: %1$@", details, locale: locale)
     case .connectionFailed(let details):
-      return "SFTP connection failed: \(details)"
+      return AppCoreLocalization.format("SFTP connection failed: %1$@", details, locale: locale)
     case .cancelled:
-      return "Transfer was cancelled."
+      return AppCoreLocalization.string("Transfer was cancelled.", locale: locale)
     case .askpassUnavailable:
-      return "Keychain credential helper is unavailable."
+      return AppCoreLocalization.string("Keychain credential helper is unavailable.", locale: locale)
     }
   }
 }

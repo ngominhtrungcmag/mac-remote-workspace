@@ -13,6 +13,7 @@ final class RdpHelperProcess: @unchecked Sendable {
     var onEnded: @Sendable (_ lastErrorCode: UInt32, _ message: String, _ connected: Bool) -> Void
     /// Helper vanished without reporting an end (crash, kill, bad protocol).
     var onCrash: @Sendable (_ wasConnected: Bool) -> Void
+    var onClipboardStatus: (@Sendable (String, Bool) -> Void)? = nil
   }
 
   /// Helper binary lives next to the app executable (Contents/MacOS). Under `swift test` the
@@ -29,6 +30,8 @@ final class RdpHelperProcess: @unchecked Sendable {
   private let startMessage: RdpHelperMessage
   private let callbacks: Callbacks
   private let process = Process()
+  let clipboardDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("mrw-rdp-session-" + UUID().uuidString, isDirectory: true)
+  private var clipboardFocused = false
   private let finished = DispatchSemaphore(value: 0)
   private let lock = NSLock()
   private var channel: RdpHelperChannel?
@@ -45,13 +48,17 @@ final class RdpHelperProcess: @unchecked Sendable {
     self.callbacks = callbacks
     startMessage = .start(
       host: host, port: port, width: resolution.width, height: resolution.height,
-      scaleFactor: resolution.scaleFactor)
+      scaleFactor: resolution.scaleFactor, clipboardDirectory: clipboardDirectory.path)
   }
 
-  deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+  deinit {
+    observers.forEach(NotificationCenter.default.removeObserver)
+    try? FileManager.default.removeItem(at: clipboardDirectory)
+  }
 
   /// Spawns the helper. Throws if it cannot be launched.
   func start() throws {
+    guard mkdir(clipboardDirectory.path, 0o700) == 0 else { throw RdpClipboardFileError.io }
     var fds: [Int32] = [0, 0]
     guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
       throw RdpSessionError.helperProcessFailed("socketpair failed (errno \(errno))")
@@ -61,7 +68,13 @@ final class RdpHelperProcess: @unchecked Sendable {
     let childEnd = FileHandle(fileDescriptor: fds[1], closeOnDealloc: false)
     process.executableURL = helperURL
     process.arguments = []  // never secrets in argv
-    process.environment = [:]  // nor in env
+    // Pass only safe OS/runtime variables; never leak parent credentials or custom env.
+    process.environment = [
+      "HOME": NSHomeDirectory(),
+      "TMPDIR": NSTemporaryDirectory(),
+      "USER": NSUserName(),
+      "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+    ]
     process.standardInput = childEnd
     process.standardOutput = childEnd
     process.standardError = FileHandle.nullDevice
@@ -84,7 +97,14 @@ final class RdpHelperProcess: @unchecked Sendable {
   }
 
   private func readLoop(_ channel: RdpHelperChannel) {
-    defer { finished.signal() }
+    defer {
+      let urls = NSPasteboard.general.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+      if !urls.isEmpty, urls.allSatisfy({ $0.resolvingSymlinksInPath().path.hasPrefix(clipboardDirectory.resolvingSymlinksInPath().path + "/") }) {
+        NSPasteboard.general.clearContents()
+      }
+      try? FileManager.default.removeItem(at: clipboardDirectory)
+      finished.signal()
+    }
     while let message = try? channel.receive() {
       switch message {
       case .certificate(let host, let port, let sha, let subject, let issuer, let changed):
@@ -94,7 +114,10 @@ final class RdpHelperProcess: @unchecked Sendable {
       case .connected:
         lock.withLock { connected = true }
         callbacks.onConnected()
-        pushClipboardActive(NSApp?.isActive ?? false)
+        let isActive = DispatchQueue.main.sync { NSApp?.isActive ?? false }
+        pushClipboardActive(isActive)
+      case .clipboardStatus(let message, let busy):
+        callbacks.onClipboardStatus?(message, busy)
       case .frame(let w, let h, let bpr, let data):
         callbacks.onFrame(RdpFramebuffer(width: w, height: h, bytesPerRow: bpr, pixelFormat: .bgra8Unorm, data: data))
       case .ended(let code, let text, let wasConnected):
@@ -127,7 +150,16 @@ final class RdpHelperProcess: @unchecked Sendable {
     ]
   }
 
-  private func pushClipboardActive(_ active: Bool) { send(.clipboardActive(active)) }
+  private func pushClipboardActive(_ active: Bool) {
+    send(.clipboardActive(active && lock.withLock { clipboardFocused }))
+  }
+
+  func setClipboardFocused(_ focused: Bool) {
+    lock.withLock { clipboardFocused = focused }
+    DispatchQueue.main.async { [weak self] in self?.pushClipboardActive(NSApp?.isActive ?? false) }
+  }
+
+  func cancelClipboardFiles() { send(.cancelClipboardFiles) }
 
   private func send(_ message: RdpHelperMessage) {
     lock.withLock { channel }?.send(message)

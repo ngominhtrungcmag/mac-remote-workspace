@@ -4,8 +4,9 @@ import Foundation
 import SwiftUI
 
 public enum SFTPAuthMethod: String, CaseIterable, Identifiable, Sendable {
-  case agent = "SSH Agent"
+  case password = "Password"
   case keychain = "Keychain Credential"
+  case agent = "SSH Agent"
 
   public var id: Self { self }
 }
@@ -16,10 +17,17 @@ public final class SFTPBrowserViewModel: ObservableObject {
 
   @Published public var username: String
   @Published public var portString: String
-  @Published public var authMethod: SFTPAuthMethod = .agent
+  @Published public var authMethod: SFTPAuthMethod
+  @Published public var password: String = ""
+  @Published public var savePasswordToKeychain: Bool = false
+  @Published public var passwordCredentialLabel: String = ""
   @Published public var selectedCredentialID: String? = nil
   @Published public var availableCredentials: [CredentialRefRecord] = []
+  @Published public var keyFilePath: String = ""
   @Published public var privateKeyFileURL: URL? = nil
+  @Published public var validationError: String? = nil
+  @Published public var isDiagnosing: Bool = false
+  @Published public var diagnosticsReport: SSHConnectionDiagnosticReport? = nil
 
   // Connection & Trust State
   @Published public private(set) var isConnected: Bool = false
@@ -53,18 +61,83 @@ public final class SFTPBrowserViewModel: ObservableObject {
   private var sftpClient: NativeSFTPClient?
   private let trustService: NativeSSHHostTrustService
   private var credentialRepository: SQLiteHostRepository?
+  private let passwordAuthService: SSHPasswordAuthenticationServiceProtocol
+
+  private final class EphemeralHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reference: KeychainCredentialReference?
+
+    func set(_ ref: KeychainCredentialReference?) {
+      lock.lock()
+      defer { lock.unlock() }
+      reference = ref
+    }
+
+    func take() -> KeychainCredentialReference? {
+      lock.lock()
+      defer { lock.unlock() }
+      let ref = reference
+      reference = nil
+      return ref
+    }
+  }
+  private let ephemeralHolder = EphemeralHolder()
 
   public init(
     host: HostRecord,
-    trustService: NativeSSHHostTrustService = NativeSSHHostTrustService(knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL, audit: NativeSSHHostTrustService.appAuditSink),
-    credentialRepository: SQLiteHostRepository? = nil
+    trustService: NativeSSHHostTrustService = NativeSSHHostTrustService(
+      knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL,
+      audit: NativeSSHHostTrustService.appAuditSink
+    ),
+    credentialRepository: SQLiteHostRepository? = nil,
+    passwordAuthService: SSHPasswordAuthenticationServiceProtocol = SSHPasswordAuthenticationService()
   ) {
     self.host = host
     self.trustService = trustService
     self.credentialRepository = credentialRepository
-    self.username = NSUserName()
-    self.portString = "22"
+    self.passwordAuthService = passwordAuthService
+
+    let preset = SSHConnectionPreset.load(hostID: host.id)
+    if let preset {
+      self.username = preset.username
+      self.portString = String(preset.port)
+      self.keyFilePath = preset.keyFilePath
+      self.selectedCredentialID = preset.credentialID
+      self.authMethod = switch preset.auth {
+      case .password: .password
+      case .keychainCredential: .keychain
+      case .sshAgent: .agent
+      }
+    } else {
+      self.username = NSUserName()
+      self.portString = "22"
+      self.authMethod = .agent
+    }
+
     self.loadCredentials()
+    if let preset, let credID = preset.credentialID {
+      if availableCredentials.contains(where: { $0.id == credID }) {
+        self.selectedCredentialID = credID
+      }
+    }
+  }
+
+  deinit {
+    cleanupEphemeralCredential()
+  }
+
+  nonisolated private func cleanupEphemeralCredential() {
+    guard let ref = ephemeralHolder.take() else { return }
+    passwordAuthService.cleanupEphemeralCredential(ref)
+  }
+
+  public func disconnect() {
+    isConnected = false
+    isConnecting = false
+    sftpClient = nil
+    entries = []
+    currentPath = "/"
+    cleanupEphemeralCredential()
   }
 
   public func loadCredentials() {
@@ -72,8 +145,8 @@ public final class SFTPBrowserViewModel: ObservableObject {
       let repo = try credentialRepository ?? SQLiteHostRepository.openApplicationRepository()
       self.credentialRepository = repo
       self.availableCredentials = try repo.listCredentialRefs()
-      if selectedCredentialID == nil {
-        selectedCredentialID = availableCredentials.first?.id
+      if selectedCredentialID == nil || !availableCredentials.contains(where: { $0.id == selectedCredentialID }) {
+        self.selectedCredentialID = availableCredentials.first?.id
       }
     } catch {
       self.availableCredentials = []
@@ -82,6 +155,30 @@ public final class SFTPBrowserViewModel: ObservableObject {
 
   public var port: Int {
     Int(portString) ?? 22
+  }
+
+  public var resolvedKeyFileURL: URL? {
+    let trimmed = keyFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return privateKeyFileURL }
+    return URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath)
+  }
+
+  public func performDiagnostics() {
+    guard let port = Int(portString), (1...65535).contains(port) else {
+      validationError = AppLocalization.string("Port must be a valid integer between 1 and 65535.")
+      return
+    }
+    validationError = nil
+    diagnosticsReport = nil
+    isDiagnosing = true
+    let targetHost = host.address
+    Task.detached(priority: .userInitiated) {
+      let report = SSHConnectionDiagnosticProbe.run(host: targetHost, port: port)
+      await MainActor.run {
+        self.diagnosticsReport = report
+        self.isDiagnosing = false
+      }
+    }
   }
 
   public var filteredEntries: [SFTPFileEntry] {
@@ -106,13 +203,46 @@ public final class SFTPBrowserViewModel: ObservableObject {
 
   public func connect() {
     guard !isConnecting else { return }
-    isConnecting = true
+    validationError = nil
     errorMessage = nil
+    diagnosticsReport = nil
+
+    let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedUsername.isEmpty, !trimmedUsername.hasPrefix("-") else {
+      validationError = AppLocalization.string("Username is required and cannot start with '-'.")
+      return
+    }
+
+    guard let targetPort = Int(portString), (1...65535).contains(targetPort) else {
+      validationError = AppLocalization.string("Port must be an integer between 1 and 65535.")
+      return
+    }
+
+    switch authMethod {
+    case .password:
+      guard !password.isEmpty else {
+        validationError = AppLocalization.string("Password cannot be empty.")
+        return
+      }
+    case .keychain:
+      guard let selectedCredentialID,
+            availableCredentials.contains(where: { $0.id == selectedCredentialID }) else {
+        validationError = AppLocalization.string("Choose a saved Keychain credential, or manage credentials in Security → Credentials.")
+        return
+      }
+    case .agent:
+      guard let sock = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !sock.isEmpty,
+            FileManager.default.fileExists(atPath: sock) else {
+        validationError = AppLocalization.string("No active SSH agent found (SSH_AUTH_SOCK missing or invalid).")
+        return
+      }
+    }
+
+    isConnecting = true
     trustChallenge = nil
     mismatchBlocked = nil
 
     let targetHost = host.address
-    let targetPort = port
 
     Task.detached(priority: .userInitiated) { [trustService] in
       do {
@@ -152,7 +282,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
       } catch {
         await MainActor.run {
           self.isConnecting = false
-          self.errorMessage = "Failed to trust host key: \(error.localizedDescription)"
+          self.errorMessage = AppLocalization.format("Failed to trust host key: %1$@", error.localizedDescription)
         }
       }
     }
@@ -173,7 +303,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
       } catch {
         await MainActor.run {
           self.isConnecting = false
-          self.errorMessage = "Failed to rotate host key: \(error.localizedDescription)"
+          self.errorMessage = AppLocalization.format("Failed to rotate host key: %1$@", error.localizedDescription)
         }
       }
     }
@@ -190,7 +320,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
       let config = NativeSSHConfiguration(
         host: host.address,
         port: port,
-        username: username,
+        username: username.trimmingCharacters(in: .whitespacesAndNewlines),
         knownHostsFileURL: trustService.knownHostsFileURL,
         authentication: auth
       )
@@ -201,18 +331,42 @@ public final class SFTPBrowserViewModel: ObservableObject {
       loadDirectory(path: currentPath)
     } catch {
       self.isConnecting = false
+      self.cleanupEphemeralCredential()
       self.errorMessage = error.localizedDescription
     }
   }
 
   private func buildAuthentication() throws -> NativeSSHAuthentication {
     switch authMethod {
-    case .agent:
-      guard let sock = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !sock.isEmpty,
-            FileManager.default.fileExists(atPath: sock) else {
-        throw NativeSSHError.missingAgentSocket("No active SSH agent found (SSH_AUTH_SOCK missing or invalid).")
+    case .password:
+      guard !password.isEmpty else {
+        throw NativeSSHError.connectionFailed(details: AppLocalization.string("Password cannot be empty."))
       }
-      return .agent(socketURL: URL(fileURLWithPath: sock))
+      let secret = ProtectedSecret(data: Data(password.utf8))
+      let defaultLabel = "\(host.displayName) (\(username.trimmingCharacters(in: .whitespacesAndNewlines)))"
+      let trimmedLabel = passwordCredentialLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+      let prepared = try passwordAuthService.preparePasswordAuthentication(
+        secret: secret,
+        saveToKeychain: savePasswordToKeychain,
+        label: trimmedLabel.isEmpty ? nil : trimmedLabel,
+        defaultLabel: defaultLabel
+      )
+      if let ephemeral = prepared.ephemeralReference {
+        self.ephemeralHolder.set(ephemeral)
+      }
+      if let saved = prepared.savedRecord {
+        self.loadCredentials()
+        self.selectedCredentialID = saved.id
+      }
+      var preset = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
+      preset.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
+      preset.port = port
+      preset.auth = .password
+      if savePasswordToKeychain, let saved = prepared.savedRecord {
+        preset.credentialID = saved.id
+      }
+      preset.save(hostID: host.id)
+      return prepared.authentication
 
     case .keychain:
       guard let id = selectedCredentialID,
@@ -220,11 +374,33 @@ public final class SFTPBrowserViewModel: ObservableObject {
             let reference = KeychainCredentialReference.decode(cred.keychainItemID) else {
         throw NativeSSHError.invalidAskpassReference
       }
+      let identityFileURL = resolvedKeyFileURL
+
+      var preset = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
+      preset.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
+      preset.port = port
+      preset.auth = .keychainCredential
+      preset.credentialID = cred.id
+      preset.keyFilePath = keyFilePath
+      preset.save(hostID: host.id)
+
       return .keychainAskpass(
         service: reference.service,
         account: reference.account,
-        identityFile: privateKeyFileURL
+        identityFile: identityFileURL
       )
+
+    case .agent:
+      guard let sock = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !sock.isEmpty,
+            FileManager.default.fileExists(atPath: sock) else {
+        throw NativeSSHError.missingAgentSocket(AppLocalization.string("No active SSH agent found (SSH_AUTH_SOCK missing or invalid)."))
+      }
+      var preset = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
+      preset.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
+      preset.port = port
+      preset.auth = .sshAgent
+      preset.save(hostID: host.id)
+      return .agent(socketURL: URL(fileURLWithPath: sock))
     }
   }
 
@@ -248,6 +424,10 @@ public final class SFTPBrowserViewModel: ObservableObject {
         await MainActor.run {
           self.isLoadingDirectory = false
           self.errorMessage = error.localizedDescription
+          if self.entries.isEmpty && path == "/" {
+            self.disconnect()
+            self.errorMessage = error.localizedDescription
+          }
         }
       }
     }

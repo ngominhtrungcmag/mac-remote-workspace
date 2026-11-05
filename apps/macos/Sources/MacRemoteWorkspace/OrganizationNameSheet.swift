@@ -33,10 +33,12 @@ struct OrganizationNameSheet: View {
       .navigationTitle(title)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel") { dismiss() }
+          Button(AppLocalization.string("Cancel")) { dismiss() }
+            .keyboardShortcut(.cancelAction)
         }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Save", action: save)
+          Button(AppLocalization.string("Save"), action: save)
+            .buttonStyle(WorkspacePrimaryButtonStyle())
             .keyboardShortcut(.defaultAction)
         }
       }

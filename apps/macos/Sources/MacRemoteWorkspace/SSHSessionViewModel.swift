@@ -166,7 +166,10 @@ public final class SSHSessionViewModel: ObservableObject {
     guard status == .idle || isTerminalState else { return }
     let wait = reconnectBackoff.remaining()
     if wait > 0 {
-      status = .failed("Too many failed attempts. Retry in \(Int(wait.rounded(.up)))s.")
+      status = .failed(AppLocalization.format(
+        "Too many failed attempts. Retry in %1$@ seconds.",
+        String(Int(wait.rounded(.up)))
+      ))
       return
     }
 
@@ -196,7 +199,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
     if proxyJump != nil {
       guard case .sshAgent = authentication else {
-        status = .failed("ProxyJump requires SSH agent authentication.")
+        status = .failed(AppLocalization.string("ProxyJump requires SSH agent authentication."))
         return
       }
     }
@@ -208,12 +211,12 @@ public final class SSHSessionViewModel: ObservableObject {
     case .sshAgent:
       let sockPath = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] ?? ""
       guard !sockPath.isEmpty, FileManager.default.fileExists(atPath: sockPath) else {
-        status = .failed("No active SSH agent found (SSH_AUTH_SOCK is missing or invalid). Please start an agent or add your keys.")
+        status = .failed(AppLocalization.string("No active SSH agent found (SSH_AUTH_SOCK is missing or invalid). Please start an agent or add your keys."))
         return
       }
     case .keychainCredential(let record, _):
       guard KeychainCredentialReference.decode(record.keychainItemID) != nil else {
-        status = .failed("The saved credential reference is damaged. Recreate the credential in Security → Credentials.")
+        status = .failed(AppLocalization.string("The saved credential reference is damaged. Recreate the credential in Security → Credentials."))
         return
       }
     case .password:
@@ -267,7 +270,7 @@ public final class SSHSessionViewModel: ObservableObject {
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self, coordinator.isValid(sessionID) else { return }
-          self.status = .failed("Host key verification failed: \(error.localizedDescription)")
+          self.status = .failed(AppLocalization.format("Host key verification failed: %1$@", error.localizedDescription))
         }
       }
     }
@@ -318,7 +321,7 @@ public final class SSHSessionViewModel: ObservableObject {
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self, coordinator.isValid(sessionID) else { return }
-          self.status = .failed("Host key verification failed: \(error.localizedDescription)")
+          self.status = .failed(AppLocalization.format("Host key verification failed: %1$@", error.localizedDescription))
         }
       }
     }
@@ -387,7 +390,7 @@ public final class SSHSessionViewModel: ObservableObject {
       self.activeChallengeRole = nil
       self.pendingConnectionTarget = nil
       self.cleanupEphemeralCredential()
-      self.status = .failed("Host trust challenge no longer matches the active connection.")
+      self.status = .failed(AppLocalization.string("Host trust challenge no longer matches the active connection."))
       return
     }
 
@@ -434,7 +437,7 @@ public final class SSHSessionViewModel: ObservableObject {
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, coordinator.isValid(thisSessionID) else { return }
-          self.status = .failed("Failed to persist host trust: \(error.localizedDescription)")
+          self.status = .failed(AppLocalization.format("Failed to persist host trust: %1$@", error.localizedDescription))
         }
       }
     }
@@ -479,7 +482,7 @@ public final class SSHSessionViewModel: ObservableObject {
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self, coordinator.isValid(sessionID) else { return }
-          self.status = .failed("Failed to rotate host key: \(error.localizedDescription)")
+          self.status = .failed(AppLocalization.format("Failed to rotate host key: %1$@", error.localizedDescription))
         }
       }
     }
@@ -502,7 +505,7 @@ public final class SSHSessionViewModel: ObservableObject {
     pendingConnectionTarget = nil
     trustEndpointRole = nil
     cleanupEphemeralCredential()
-    status = .failed("Host trust challenge no longer matches the active connection.")
+    status = .failed(AppLocalization.string("Host trust challenge no longer matches the active connection."))
   }
 
   // MARK: - Internal Session Launch
@@ -515,13 +518,13 @@ public final class SSHSessionViewModel: ObservableObject {
     case .sshAgent:
       let sockPath = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] ?? ""
       guard !sockPath.isEmpty, FileManager.default.fileExists(atPath: sockPath) else {
-        throw NativeSSHError.connectionFailed(details: "No active SSH agent found (SSH_AUTH_SOCK is missing or invalid).")
+        throw NativeSSHError.connectionFailed(details: AppLocalization.string("No active SSH agent found (SSH_AUTH_SOCK is missing or invalid)."))
       }
       return .agent(socketURL: URL(fileURLWithPath: sockPath))
 
     case .keychainCredential(let record, let identityFileURL):
       guard let reference = KeychainCredentialReference.decode(record.keychainItemID) else {
-        throw NativeSSHError.connectionFailed(details: "The saved credential reference is damaged.")
+        throw NativeSSHError.connectionFailed(details: AppLocalization.string("The saved credential reference is damaged."))
       }
       return .keychainAskpass(
         service: reference.service,
@@ -566,7 +569,7 @@ public final class SSHSessionViewModel: ObservableObject {
       return
     } catch {
       cleanupEphemeralCredential()
-      status = .failed("Authentication setup failed: \(error.localizedDescription)")
+      status = .failed(AppLocalization.format("Authentication setup failed: %1$@", error.localizedDescription))
       return
     }
 
@@ -684,7 +687,7 @@ public final class SSHSessionViewModel: ObservableObject {
   /// Start a strictly authenticated local forward from the active SSH session.
   public func startLocalTunnel(localPort: Int, remoteHost: String, remotePort: Int) {
     guard status == .running, let session else {
-      tunnelError = "Connect to the SSH host before starting a tunnel."
+      tunnelError = AppLocalization.string("Connect to the SSH host before starting a tunnel.")
       return
     }
 
@@ -748,7 +751,7 @@ public final class SSHSessionViewModel: ObservableObject {
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, self.session === session else { return }
-          self.appendOutput("\n[I/O error: \(error.localizedDescription)]\n")
+          self.appendOutput("\n[I/O error: \(terminalDiagnostic(error))]\n")
         }
       }
     }
@@ -765,7 +768,7 @@ public final class SSHSessionViewModel: ObservableObject {
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, self.session === session else { return }
-          self.appendOutput("\n[I/O error: \(error.localizedDescription)]\n")
+          self.appendOutput("\n[I/O error: \(terminalDiagnostic(error))]\n")
         }
       }
     }
@@ -784,7 +787,7 @@ public final class SSHSessionViewModel: ObservableObject {
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, self.session === session else { return }
-          self.appendOutput("\n[I/O error: \(error.localizedDescription)]\n")
+          self.appendOutput("\n[I/O error: \(terminalDiagnostic(error))]\n")
         }
       }
     }
@@ -800,7 +803,7 @@ public final class SSHSessionViewModel: ObservableObject {
       } catch {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, self.session === session else { return }
-          self.appendOutput("\n[Resize error: \(error.localizedDescription)]\n")
+          self.appendOutput("\n[Resize error: \(terminalDiagnostic(error))]\n")
         }
       }
     }
@@ -812,6 +815,11 @@ public final class SSHSessionViewModel: ObservableObject {
       let excess = terminalOutput.count - maxTerminalCharacters
       terminalOutput.removeFirst(excess)
     }
+  }
+
+  private func terminalDiagnostic(_ error: Error) -> String {
+    (error as? AppCoreLocalizedError)?.displayDescription(locale: Locale(identifier: "en"))
+      ?? error.localizedDescription
   }
 
   private var isTerminalState: Bool {

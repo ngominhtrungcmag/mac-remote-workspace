@@ -6,7 +6,7 @@ import Foundation
 public enum SerialParity: String, CaseIterable, Sendable { case none, even, odd }
 public enum SerialFlowControl: String, CaseIterable, Sendable { case none, rtsCts, xonXoff }
 
-public enum SerialError: Error, Equatable, LocalizedError {
+public enum SerialError: Error, Equatable, AppCoreLocalizedError {
   case invalidConfig(String)
   case notFound(String)
   case busy(String)
@@ -14,15 +14,37 @@ public enum SerialError: Error, Equatable, LocalizedError {
   case system(String, Int32)
   case closed
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
-    case .invalidConfig(let m): "Invalid serial settings: \(m)"
-    case .notFound(let p): "Serial port \(p) was not found. Is the adapter plugged in?"
-    case .busy(let p): "Serial port \(p) is busy (in use by another process)."
-    case .permissionDenied(let p): "Permission denied opening \(p)."
-    case .system(let p, let e): "Could not open \(p): \(String(cString: strerror(e)))."
-    case .closed: "The serial port is closed."
+    case .invalidConfig(let message):
+      AppCoreLocalization.format(
+        "Invalid serial settings: %1$@", Self.localizedConfigMessage(message, locale: locale), locale: locale)
+    case .notFound(let path):
+      AppCoreLocalization.format("Serial port %1$@ was not found. Is the adapter plugged in?", path, locale: locale)
+    case .busy(let path):
+      AppCoreLocalization.format("Serial port %1$@ is busy (in use by another process).", path, locale: locale)
+    case .permissionDenied(let path):
+      AppCoreLocalization.format("Permission denied opening %1$@.", path, locale: locale)
+    case .system(let path, let code):
+      AppCoreLocalization.format("Could not open %1$@: %2$@.", path, String(cString: strerror(code)), locale: locale)
+    case .closed:
+      AppCoreLocalization.string("The serial port is closed.", locale: locale)
     }
+  }
+
+  private static func localizedConfigMessage(_ message: String, locale: Locale?) -> String {
+    if message == "data bits must be 5-8" {
+      return AppCoreLocalization.string("data bits must be 5-8", locale: locale)
+    }
+    if message == "stop bits must be 1 or 2" {
+      return AppCoreLocalization.string("stop bits must be 1 or 2", locale: locale)
+    }
+    let baudPrefix = "unsupported baud rate "
+    if message.hasPrefix(baudPrefix) {
+      return AppCoreLocalization.format(
+        "Unsupported serial baud rate: %1$@", String(message.dropFirst(baudPrefix.count)), locale: locale)
+    }
+    return AppCoreLocalization.string(message, locale: locale)
   }
 }
 

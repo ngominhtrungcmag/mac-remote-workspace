@@ -42,23 +42,31 @@ public struct RdpFramebuffer: Sendable {
   }
 }
 
+public struct RdpFrameSize: Sendable, Equatable {
+  public let width: Int
+  public let height: Int
+}
+
 /// Errors raised by the Metal rendering pipeline.
-public enum RdpMetalError: Error, Equatable, LocalizedError {
+public enum RdpMetalError: Error, Equatable, AppCoreLocalizedError {
   case metalDeviceUnavailable
   case invalidFramebufferGeometry(String)
   case textureAllocationFailed
   case commandQueueUnavailable
+  case renderPipelineUnavailable
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .metalDeviceUnavailable:
-      return "Metal graphics device is unavailable on this hardware."
+      return AppCoreLocalization.string("Metal graphics device is unavailable on this hardware.", locale: locale)
     case .invalidFramebufferGeometry(let reason):
-      return "Invalid RDP framebuffer geometry: \(reason)"
+      return AppCoreLocalization.format("Invalid RDP framebuffer geometry: %1$@", reason, locale: locale)
     case .textureAllocationFailed:
-      return "Failed to allocate Metal texture for RDP display."
+      return AppCoreLocalization.string("Failed to allocate Metal texture for RDP display.", locale: locale)
     case .commandQueueUnavailable:
-      return "Failed to create Metal command queue."
+      return AppCoreLocalization.string("Failed to create Metal command queue.", locale: locale)
+    case .renderPipelineUnavailable:
+      return AppCoreLocalization.string("Failed to create Metal render pipeline for the remote desktop.", locale: locale)
     }
   }
 }
@@ -68,18 +76,44 @@ public enum RdpMetalError: Error, Equatable, LocalizedError {
 public final class RdpMetalRenderer: @unchecked Sendable {
   public let device: MTLDevice?
   private let commandQueue: MTLCommandQueue?
+  private let renderPipeline: MTLRenderPipelineState?
   private let lock = NSLock()
   private var currentTexture: MTLTexture?
   private var textureWidth: Int = 0
   private var textureHeight: Int = 0
+  private var textureFormat: MTLPixelFormat?
 
   public var isHardwareAvailable: Bool {
-    device != nil && commandQueue != nil
+    availabilityError == nil
+  }
+
+  public var availabilityError: RdpMetalError? {
+    if device == nil { return .metalDeviceUnavailable }
+    if commandQueue == nil { return .commandQueueUnavailable }
+    if renderPipeline == nil { return .renderPipelineUnavailable }
+    return nil
   }
 
   public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
     self.device = device
     self.commandQueue = device?.makeCommandQueue()
+    self.renderPipeline = device.flatMap { Self.makeRenderPipeline(device: $0) }
+  }
+
+  public var currentFrameSize: RdpFrameSize? {
+    lock.withLock {
+      guard currentTexture != nil else { return nil }
+      return RdpFrameSize(width: textureWidth, height: textureHeight)
+    }
+  }
+
+  public func clear() {
+    lock.withLock {
+      currentTexture = nil
+      textureWidth = 0
+      textureHeight = 0
+      textureFormat = nil
+    }
   }
 
   // MARK: - Validation
@@ -93,6 +127,11 @@ public final class RdpMetalRenderer: @unchecked Sendable {
   ) throws {
     guard width > 0, height > 0 else {
       throw RdpMetalError.invalidFramebufferGeometry("Dimensions must be positive (got \(width)x\(height)).")
+    }
+    guard width <= Int(RdpDisplayResolution.maximumDimension), height <= Int(RdpDisplayResolution.maximumDimension),
+      width <= Int.max / pixelFormat.bytesPerPixel, bytesPerRow <= Int.max / height
+    else {
+      throw RdpMetalError.invalidFramebufferGeometry("Dimensions or row size exceed the supported bounds.")
     }
     let minimumBytesPerRow = width * pixelFormat.bytesPerPixel
     guard bytesPerRow >= minimumBytesPerRow else {
@@ -124,7 +163,9 @@ public final class RdpMetalRenderer: @unchecked Sendable {
     defer { lock.unlock() }
 
     // Recreate texture if dimensions or format changed
-    if currentTexture == nil || textureWidth != frame.width || textureHeight != frame.height {
+    if currentTexture == nil || textureWidth != frame.width || textureHeight != frame.height
+      || textureFormat != frame.pixelFormat.metalFormat
+    {
       let descriptor = MTLTextureDescriptor.texture2DDescriptor(
         pixelFormat: frame.pixelFormat.metalFormat,
         width: frame.width,
@@ -138,6 +179,7 @@ public final class RdpMetalRenderer: @unchecked Sendable {
       currentTexture = newTexture
       textureWidth = frame.width
       textureHeight = frame.height
+      textureFormat = frame.pixelFormat.metalFormat
     }
 
     guard let texture = currentTexture else {
@@ -160,7 +202,7 @@ public final class RdpMetalRenderer: @unchecked Sendable {
 
   /// Blits the latest uploaded texture to a CAMetalLayer at V-Sync.
   public func render(to layer: CAMetalLayer) -> Bool {
-    guard let commandQueue else { return false }
+    guard let commandQueue, let renderPipeline else { return false }
 
     lock.lock()
     guard let sourceTexture = currentTexture else {
@@ -178,31 +220,56 @@ public final class RdpMetalRenderer: @unchecked Sendable {
       return false
     }
 
-    guard let commandBuffer = commandQueue.makeCommandBuffer(),
-          let blitEncoder = commandBuffer.makeBlitCommandEncoder() else {
+    guard let viewport = RdpDisplayGeometry.aspectFit(
+      remoteWidth: sourceTexture.width, remoteHeight: sourceTexture.height,
+      viewWidth: Double(drawable.texture.width), viewHeight: Double(drawable.texture.height)),
+      let commandBuffer = commandQueue.makeCommandBuffer()
+    else {
       return false
     }
 
-    let minWidth = min(sourceTexture.width, drawable.texture.width)
-    let minHeight = min(sourceTexture.height, drawable.texture.height)
-
-    if minWidth > 0 && minHeight > 0 {
-      blitEncoder.copy(
-        from: sourceTexture,
-        sourceSlice: 0,
-        sourceLevel: 0,
-        sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-        sourceSize: MTLSize(width: minWidth, height: minHeight, depth: 1),
-        to: drawable.texture,
-        destinationSlice: 0,
-        destinationLevel: 0,
-        destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-      )
-    }
-
-    blitEncoder.endEncoding()
+    let pass = MTLRenderPassDescriptor()
+    let color = pass.colorAttachments[0]!
+    color.texture = drawable.texture
+    color.loadAction = .clear
+    color.storeAction = .store
+    color.clearColor = MTLClearColorMake(0, 0, 0, 1)
+    guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
+    encoder.setRenderPipelineState(renderPipeline)
+    encoder.setFragmentTexture(sourceTexture, index: 0)
+    encoder.setViewport(MTLViewport(
+      originX: viewport.x, originY: viewport.y, width: viewport.width, height: viewport.height,
+      znear: 0, zfar: 1))
+    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    encoder.endEncoding()
     commandBuffer.present(drawable)
     commandBuffer.commit()
     return true
+  }
+
+  private static func makeRenderPipeline(device: MTLDevice) -> MTLRenderPipelineState? {
+    let source = """
+      #include <metal_stdlib>
+      using namespace metal;
+      struct VertexOut { float4 position [[position]]; float2 texCoord; };
+      vertex VertexOut vertex_main(uint id [[vertex_id]]) {
+        constexpr float2 positions[4] = { float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,1) };
+        constexpr float2 coords[4] = { float2(0,1), float2(1,1), float2(0,0), float2(1,0) };
+        VertexOut out; out.position = float4(positions[id], 0, 1); out.texCoord = coords[id]; return out;
+      }
+      fragment half4 fragment_main(VertexOut in [[stage_in]], texture2d<half> image [[texture(0)]]) {
+        constexpr sampler samplerState(coord::normalized, address::clamp_to_edge, filter::linear);
+        return image.sample(samplerState, in.texCoord);
+      }
+      """
+    guard let library = try? device.makeLibrary(source: source, options: nil),
+      let vertex = library.makeFunction(name: "vertex_main"),
+      let fragment = library.makeFunction(name: "fragment_main")
+    else { return nil }
+    let descriptor = MTLRenderPipelineDescriptor()
+    descriptor.vertexFunction = vertex
+    descriptor.fragmentFunction = fragment
+    descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+    return try? device.makeRenderPipelineState(descriptor: descriptor)
   }
 }

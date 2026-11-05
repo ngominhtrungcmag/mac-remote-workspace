@@ -113,7 +113,7 @@ public protocol CommandSnippetRepository: AnyObject {
   func deleteCommandSnippet(id: String, expectedVersion: Int64) throws
 }
 
-public enum CommandSnippetValidationError: Error, Equatable, LocalizedError {
+public enum CommandSnippetValidationError: Error, Equatable, AppCoreLocalizedError {
   case emptyTitle
   case titleTooLong
   case invalidTitle
@@ -123,16 +123,16 @@ public enum CommandSnippetValidationError: Error, Equatable, LocalizedError {
   case possibleSecret
   case invalidScope
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
-    case .emptyTitle: "Enter a snippet name."
-    case .titleTooLong: "Snippet names must be 80 characters or fewer."
-    case .invalidTitle: "Snippet names cannot contain control characters."
-    case .emptyCommand: "Enter command text."
-    case .commandTooLong: "Snippet commands must be 8 KB or smaller."
-    case .invalidCommand: "Command text contains an unsupported control character."
-    case .possibleSecret: "Remove password, token, or key material before saving this snippet."
-    case .invalidScope: "Choose a valid host or group scope."
+    case .emptyTitle: AppCoreLocalization.string("Enter a snippet name.", locale: locale)
+    case .titleTooLong: AppCoreLocalization.string("Snippet names must be 80 characters or fewer.", locale: locale)
+    case .invalidTitle: AppCoreLocalization.string("Snippet names cannot contain control characters.", locale: locale)
+    case .emptyCommand: AppCoreLocalization.string("Enter command text.", locale: locale)
+    case .commandTooLong: AppCoreLocalization.string("Snippet commands must be 8 KB or smaller.", locale: locale)
+    case .invalidCommand: AppCoreLocalization.string("Command text contains an unsupported control character.", locale: locale)
+    case .possibleSecret: AppCoreLocalization.string("Remove password, token, or key material before saving this snippet.", locale: locale)
+    case .invalidScope: AppCoreLocalization.string("Choose a valid host or group scope.", locale: locale)
     }
   }
 }
@@ -156,7 +156,12 @@ public struct CommandSnippetExecutionTarget: Equatable, Sendable {
   }
 
   public var displayLabel: String {
-    "\(displayName) (\(address)) — \(environment.title)"
+    displayLabel(locale: nil)
+  }
+
+  public func displayLabel(locale: Locale?) -> String {
+    AppCoreLocalization.format(
+      "%1$@ (%2$@) — %3$@", displayName, address, environment.localizedTitle(locale: locale), locale: locale)
   }
 }
 
@@ -174,7 +179,7 @@ public struct CommandSnippetReview: Equatable, Identifiable, Sendable {
   }
 }
 
-public enum CommandSnippetSendError: Error, Equatable, LocalizedError {
+public enum CommandSnippetSendError: Error, Equatable, AppCoreLocalizedError {
   case scopeDoesNotMatchTarget
   case noPendingReview
   case reviewIsStale
@@ -182,14 +187,14 @@ public enum CommandSnippetSendError: Error, Equatable, LocalizedError {
   case sessionNotActive
   case invalidSnippet
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
-    case .scopeDoesNotMatchTarget: "This snippet is not scoped to the selected host or group."
-    case .noPendingReview: "Review the snippet before sending it."
-    case .reviewIsStale: "The snippet changed after it was reviewed. Review it again before sending."
-    case .targetChanged: "The active host changed after review. Review the snippet again."
-    case .sessionNotActive: "Connect to the reviewed host before sending this snippet."
-    case .invalidSnippet: "This snippet contains invalid text and cannot be sent."
+    case .scopeDoesNotMatchTarget: AppCoreLocalization.string("This snippet is not scoped to the selected host or group.", locale: locale)
+    case .noPendingReview: AppCoreLocalization.string("Review the snippet before sending it.", locale: locale)
+    case .reviewIsStale: AppCoreLocalization.string("The snippet changed after it was reviewed. Review it again before sending.", locale: locale)
+    case .targetChanged: AppCoreLocalization.string("The active host changed after review. Review the snippet again.", locale: locale)
+    case .sessionNotActive: AppCoreLocalization.string("Connect to the reviewed host before sending this snippet.", locale: locale)
+    case .invalidSnippet: AppCoreLocalization.string("This snippet contains invalid text and cannot be sent.", locale: locale)
     }
   }
 }

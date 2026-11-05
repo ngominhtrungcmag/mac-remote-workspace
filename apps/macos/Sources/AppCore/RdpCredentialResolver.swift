@@ -24,7 +24,7 @@ public struct RdpResolvedCredentials: Sendable, CustomStringConvertible, CustomD
 }
 
 /// Errors raised during RDP credential resolution.
-public enum RdpCredentialError: Error, Equatable, LocalizedError {
+public enum RdpCredentialError: Error, Equatable, AppCoreLocalizedError {
   case missingCredentialReference
   case invalidCredentialReference(String)
   case credentialNotFoundInKeychain
@@ -32,20 +32,20 @@ public enum RdpCredentialError: Error, Equatable, LocalizedError {
   case emptyUsername
   case keychainAccessFailed(String)
 
-  public var errorDescription: String? {
+  public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .missingCredentialReference:
-      return "An Apple Keychain credential reference is required for embedded RDP authentication."
+      return AppCoreLocalization.string("An Apple Keychain credential reference is required for embedded RDP authentication.", locale: locale)
     case .invalidCredentialReference(let ref):
-      return "Invalid Keychain credential reference locator: '\(ref)'."
+      return AppCoreLocalization.format("Invalid Keychain credential reference locator: '%1$@'.", ref, locale: locale)
     case .credentialNotFoundInKeychain:
-      return "The referenced credential was not found in Apple Keychain."
+      return AppCoreLocalization.string("The referenced credential was not found in Apple Keychain.", locale: locale)
     case .emptyPassword:
-      return "The resolved RDP password from Keychain is empty."
+      return AppCoreLocalization.string("The resolved RDP password from Keychain is empty.", locale: locale)
     case .emptyUsername:
-      return "The RDP username cannot be empty."
+      return AppCoreLocalization.string("The RDP username cannot be empty.", locale: locale)
     case .keychainAccessFailed(let reason):
-      return "Apple Keychain credential access failed: \(reason)"
+      return AppCoreLocalization.format("Apple Keychain credential access failed: %1$@", reason, locale: locale)
     }
   }
 }

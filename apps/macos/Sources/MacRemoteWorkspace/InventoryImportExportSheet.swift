@@ -8,6 +8,7 @@ public enum ImportExportTab: String, CaseIterable, Identifiable {
   case importTab = "Import"
 
   public var id: Self { self }
+  public var localizedTitle: String { AppLocalization.string(rawValue) }
 }
 
 public struct InventoryImportExportSheet: View {
@@ -34,6 +35,7 @@ public struct InventoryImportExportSheet: View {
     case csv = "Comma-Separated Values (.csv)"
 
     public var id: Self { self }
+    public var localizedTitle: String { AppLocalization.string(rawValue) }
   }
 
   public init(store: WorkspaceStore, initialTab: ImportExportTab = .export) {
@@ -45,10 +47,10 @@ public struct InventoryImportExportSheet: View {
     VStack(spacing: 0) {
       // Header
       HStack {
-        Text("Inventory Management")
+        Text(AppLocalization.string("Inventory Management"))
           .font(.headline)
         Spacer()
-        Button("Done") {
+        Button(AppLocalization.string("Done")) {
           dismiss()
         }
         .keyboardShortcut(.cancelAction)
@@ -57,9 +59,9 @@ public struct InventoryImportExportSheet: View {
 
       Divider()
 
-      Picker("Action", selection: $selectedTab) {
+      Picker(AppLocalization.string("Action"), selection: $selectedTab) {
         ForEach(ImportExportTab.allCases) { tab in
-          Text(tab.rawValue).tag(tab)
+          Text(tab.localizedTitle).tag(tab)
         }
       }
       .pickerStyle(.segmented)
@@ -82,40 +84,40 @@ public struct InventoryImportExportSheet: View {
 
   private var exportPane: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Text("Export Workspace & Host Inventory")
+      Text(AppLocalization.string("Export Workspace & Host Inventory"))
         .font(.title3.bold())
 
-      Text("Export your workspaces, host groups, and host configurations to a portable file for backup or sharing. All credentials, passwords, private keys, passphrases, and SSH trust decisions are strictly excluded.")
+      Text(AppLocalization.string("Export your workspaces, host groups, and host configurations to a portable file for backup or sharing. All credentials, passwords, private keys, passphrases, and SSH trust decisions are strictly excluded."))
         .font(.subheadline)
-        .foregroundColor(.secondary)
+        .foregroundStyle(.secondary)
 
       GroupBox {
         VStack(alignment: .leading, spacing: 8) {
           HStack {
-            Label("Workspaces to export:", systemImage: "folder")
+            Label(AppLocalization.string("Workspaces to export:"), systemImage: "folder")
             Spacer()
-            Text("\(store.workspaces.count)").bold()
+            Text(String(store.workspaces.count)).bold()
           }
           HStack {
-            Label("Host groups to export:", systemImage: "folder.badge.gearshape")
+            Label(AppLocalization.string("Host groups to export:"), systemImage: "folder.badge.gearshape")
             Spacer()
-            Text("\(store.groups.count)").bold()
+            Text(String(store.groups.count)).bold()
           }
           HStack {
-            Label("Configured hosts:", systemImage: "desktopcomputer")
+            Label(AppLocalization.string("Configured hosts:"), systemImage: "desktopcomputer")
             Spacer()
-            Text("\(store.hosts.count)").bold()
+            Text(String(store.hosts.count)).bold()
           }
         }
         .padding(4)
       }
 
       VStack(alignment: .leading, spacing: 6) {
-        Text("Export Format")
+        Text(AppLocalization.string("Export Format"))
           .font(.subheadline.bold())
-        Picker("Format", selection: $exportFormat) {
+        Picker(AppLocalization.string("Format"), selection: $exportFormat) {
           ForEach(ExportFormat.allCases) { fmt in
-            Text(fmt.rawValue).tag(fmt)
+            Text(fmt.localizedTitle).tag(fmt)
           }
         }
         .pickerStyle(.radioGroup)
@@ -123,13 +125,13 @@ public struct InventoryImportExportSheet: View {
 
       if let status = exportStatusMessage {
         Label(status, systemImage: "checkmark.circle.fill")
-          .foregroundColor(.green)
+          .foregroundStyle(.green)
           .font(.subheadline)
       }
 
       if let err = exportErrorMessage {
         Label(err, systemImage: "exclamationmark.triangle.fill")
-          .foregroundColor(.red)
+          .foregroundStyle(.red)
           .font(.subheadline)
       }
 
@@ -140,9 +142,9 @@ public struct InventoryImportExportSheet: View {
         Button {
           performExport()
         } label: {
-          Label("Export to File...", systemImage: "square.and.arrow.up")
+          Label(AppLocalization.string("Export to File..."), systemImage: "square.and.arrow.up")
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(WorkspacePrimaryButtonStyle())
         .controlSize(.large)
         .disabled(store.hosts.isEmpty && store.workspaces.isEmpty)
       }
@@ -152,120 +154,122 @@ public struct InventoryImportExportSheet: View {
   // MARK: - Import View
 
   private var importPane: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      Text("Import Inventory (FR-014 / TC-012)")
-        .font(.title3.bold())
+    ScrollView {
+      VStack(alignment: .leading, spacing: 14) {
+        Text(AppLocalization.string("Import Inventory (FR-014 / TC-012)"))
+          .font(.title3.bold())
 
-      Text("Import hosts and workspaces from a JSON or CSV export file. A safe dry-run preview is generated first to check for duplicate hosts before making changes.")
-        .font(.subheadline)
-        .foregroundColor(.secondary)
+        Text(AppLocalization.string("Import hosts and workspaces from a JSON or CSV export file. A safe dry-run preview is generated first to check for duplicate hosts before making changes."))
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
 
-      HStack {
-        Button {
-          selectImportFile()
-        } label: {
-          Label(selectedImportURL == nil ? "Choose File (JSON or CSV)..." : "Change File...", systemImage: "doc.badge.plus")
+        HStack {
+          Button {
+            selectImportFile()
+          } label: {
+            Label(selectedImportURL == nil ? AppLocalization.string("Choose File (JSON or CSV)...") : AppLocalization.string("Change File..."), systemImage: "doc.badge.plus")
+          }
+
+          if let url = selectedImportURL {
+            Text(url.lastPathComponent)
+              .font(.subheadline.bold())
+              .lineLimit(1)
+          }
         }
 
-        if let url = selectedImportURL {
-          Text(url.lastPathComponent)
-            .font(.subheadline.bold())
-            .lineLimit(1)
-        }
-      }
-
-      if isAnalyzing {
-        ProgressView("Analyzing import file...")
-          .padding()
-      } else if let preview = importPreview {
-        GroupBox("Dry-Run Validation Summary") {
-          VStack(alignment: .leading, spacing: 6) {
-            HStack {
-              Text("Hosts found in file:")
-              Spacer()
-              Text("\(preview.totalHostsInFile)").bold()
-            }
-            HStack {
-              Text("Valid hosts to import:")
-              Spacer()
-              Text("\(preview.hosts.count)").foregroundColor(.green).bold()
-            }
-            HStack {
-              Text("Workspaces to create:")
-              Spacer()
-              Text("\(preview.workspaces.count)")
-            }
-            if !preview.conflicts.isEmpty {
+        if isAnalyzing {
+          ProgressView(AppLocalization.string("Analyzing import file..."))
+            .padding()
+        } else if let preview = importPreview {
+          GroupBox(AppLocalization.string("Dry-Run Validation Summary")) {
+            VStack(alignment: .leading, spacing: 6) {
               HStack {
-                Text("Conflicts with existing hosts:")
+                Text(AppLocalization.string("Hosts found in file:"))
                 Spacer()
-                Text("\(preview.conflicts.count)")
-                  .foregroundColor(.orange)
-                  .bold()
+                Text(String(preview.totalHostsInFile)).bold()
               }
-            }
-            if !preview.validationErrors.isEmpty {
-              VStack(alignment: .leading, spacing: 2) {
-                Text("Validation Errors:")
-                  .foregroundColor(.red)
-                  .bold()
-                ForEach(preview.validationErrors, id: \.self) { err in
-                  Text("• \(err)").font(.caption).foregroundColor(.red)
+              HStack {
+                Text(AppLocalization.string("Valid hosts to import:"))
+                Spacer()
+                Text(String(preview.hosts.count)).foregroundStyle(.green).bold()
+              }
+              HStack {
+                Text(AppLocalization.string("Workspaces to create:"))
+                Spacer()
+                Text(String(preview.workspaces.count))
+              }
+              if !preview.conflicts.isEmpty {
+                HStack {
+                  Text(AppLocalization.string("Conflicts with existing hosts:"))
+                  Spacer()
+                  Text(String(preview.conflicts.count))
+                    .foregroundStyle(.orange)
+                    .bold()
+                }
+              }
+              if !preview.validationErrors.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(AppLocalization.string("Validation Errors:"))
+                    .foregroundStyle(.red)
+                    .bold()
+                  ForEach(preview.validationErrors, id: \.self) { err in
+                    Text("• \(err)").font(.caption).foregroundStyle(.red)
+                  }
                 }
               }
             }
+            .padding(4)
           }
-          .padding(4)
-        }
 
-        if !preview.conflicts.isEmpty {
-          VStack(alignment: .leading, spacing: 6) {
-            Text("Conflict Resolution Policy")
-              .font(.subheadline.bold())
-            Picker("Policy", selection: $conflictPolicy) {
-              ForEach(ImportConflictPolicy.allCases) { policy in
-                Text(policy.rawValue).tag(policy)
+          if !preview.conflicts.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+              Text(AppLocalization.string("Conflict Resolution Policy"))
+                .font(.subheadline.bold())
+              Picker(AppLocalization.string("Policy"), selection: $conflictPolicy) {
+                ForEach(ImportConflictPolicy.allCases) { policy in
+                  Text(AppLocalization.string(policy.rawValue)).tag(policy)
+                }
               }
+              .pickerStyle(.radioGroup)
             }
-            .pickerStyle(.radioGroup)
           }
         }
-      }
 
-      if let res = importSuccessResult {
-        GroupBox {
-          VStack(alignment: .leading, spacing: 4) {
-            Label("Import completed successfully!", systemImage: "checkmark.circle.fill")
-              .foregroundColor(.green)
-              .bold()
-            Text("Added: \(res.addedHostsCount), Updated: \(res.updatedHostsCount), Skipped: \(res.skippedHostsCount)")
-              .font(.subheadline)
-            Text("Workspaces created: \(res.createdWorkspacesCount), Groups created: \(res.createdGroupsCount)")
-              .font(.caption)
-              .foregroundColor(.secondary)
+        if let res = importSuccessResult {
+          GroupBox {
+            VStack(alignment: .leading, spacing: 4) {
+              Label(AppLocalization.string("Import completed successfully!"), systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .bold()
+              Text(AppLocalization.format("Added: %1$@, Updated: %2$@, Skipped: %3$@", String(describing: res.addedHostsCount), String(describing: res.updatedHostsCount), String(describing: res.skippedHostsCount)))
+                .font(.subheadline)
+              Text(AppLocalization.format("Workspaces created: %1$@, Groups created: %2$@", String(describing: res.createdWorkspacesCount), String(describing: res.createdGroupsCount)))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            .padding(4)
           }
-          .padding(4)
         }
-      }
 
-      if let err = importErrorMessage {
-        Label(err, systemImage: "exclamationmark.triangle.fill")
-          .foregroundColor(.red)
-          .font(.subheadline)
-      }
+        if let err = importErrorMessage {
+          Label(err, systemImage: "exclamationmark.triangle.fill")
+            .foregroundStyle(.red)
+            .font(.subheadline)
+        }
 
-      Spacer()
-
-      HStack {
         Spacer()
-        Button {
-          performImport()
-        } label: {
-          Label("Complete Import", systemImage: "tray.and.arrow.down")
+
+        HStack {
+          Spacer()
+          Button {
+            performImport()
+          } label: {
+            Label(AppLocalization.string("Complete Import"), systemImage: "tray.and.arrow.down")
+          }
+          .buttonStyle(WorkspacePrimaryButtonStyle())
+          .controlSize(.large)
+          .disabled(importPreview == nil || importPreview?.canImport == false)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
-        .disabled(importPreview == nil || importPreview?.canImport == false)
       }
     }
   }
@@ -279,7 +283,7 @@ public struct InventoryImportExportSheet: View {
 
     let savePanel = NSSavePanel()
     savePanel.canCreateDirectories = true
-    savePanel.title = "Export Workspace Inventory"
+    savePanel.title = AppLocalization.string("Export Workspace Inventory")
 
     switch exportFormat {
     case .json:
@@ -301,9 +305,9 @@ public struct InventoryImportExportSheet: View {
         let csvString = try InventoryImportExportService.exportToCSV(repository: repo)
         try csvString.write(to: targetURL, atomically: true, encoding: .utf8)
       }
-      exportStatusMessage = "Successfully exported to \(targetURL.lastPathComponent)"
+      exportStatusMessage = AppLocalization.format("Successfully exported to %1$@", targetURL.lastPathComponent)
     } catch {
-      exportErrorMessage = "Export failed: \(error.localizedDescription)"
+      exportErrorMessage = AppLocalization.format("Export failed: %1$@", error.localizedDescription)
     }
   }
 
@@ -313,7 +317,7 @@ public struct InventoryImportExportSheet: View {
     openPanel.canChooseDirectories = false
     openPanel.allowsMultipleSelection = false
     openPanel.allowedContentTypes = [UTType.json, UTType.commaSeparatedText, UTType.text, UTType.data]
-    openPanel.title = "Select Inventory File to Import"
+    openPanel.title = AppLocalization.string("Select Inventory File to Import")
 
     guard openPanel.runModal() == .OK, let fileURL = openPanel.url else { return }
     selectedImportURL = fileURL
@@ -349,7 +353,7 @@ public struct InventoryImportExportSheet: View {
         }
       } catch {
         await MainActor.run {
-          self.importErrorMessage = "Dry-run failed: \(error.localizedDescription)"
+          self.importErrorMessage = AppLocalization.format("Dry-run failed: %1$@", error.localizedDescription)
           self.isAnalyzing = false
         }
       }
@@ -370,7 +374,7 @@ public struct InventoryImportExportSheet: View {
       self.importSuccessResult = result
       self.importPreview = nil
     } catch {
-      self.importErrorMessage = "Import failed: \(error.localizedDescription)"
+      self.importErrorMessage = AppLocalization.format("Import failed: %1$@", error.localizedDescription)
     }
   }
 }

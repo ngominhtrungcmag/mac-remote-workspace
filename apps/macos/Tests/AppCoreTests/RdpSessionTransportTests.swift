@@ -1,9 +1,15 @@
 import Foundation
+import CFreeRDP
 import XCTest
 
 @testable import AppCore
 
 final class RdpSessionTransportTests: XCTestCase {
+  func testHostnameMismatchIsNotAChangedCertificate() {
+    XCTAssertFalse(FreeRdpClient.isChangedCertificate(flags: UInt32(VERIFY_CERT_FLAG_MISMATCH)))
+    XCTAssertTrue(FreeRdpClient.isChangedCertificate(flags: UInt32(VERIFY_CERT_FLAG_CHANGED)))
+    XCTAssertTrue(FreeRdpClient.isChangedCertificate(flags: UInt32(VERIFY_CERT_FLAG_CHANGED | VERIFY_CERT_FLAG_MISMATCH)))
+  }
   func testInvalidEndpointFailsBeforeAnyNetworkOrSecretAccess() async throws {
     let session = NativeRdpSession(
       configuration: RdpSessionConfiguration(host: "", username: "Administrator", credentialRefID: "credential"),
@@ -80,7 +86,13 @@ final class RdpSessionTransportTests: XCTestCase {
     XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x02), 0x1000)
     XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x04), 0xA000)
     XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x08), 0x2000)
+    XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x09), 0xC000)
+    XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x0A), 0x4000)
     XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x00), 0x0800)
+    XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x10), 0x0278)
+    XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x20), 0x0378)
+    XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x40), 0x0478)
+    XCTAssertEqual(RdpPointerFlags.rdpFlags(forButtonFlags: 0x80), 0x0578)
     XCTAssertEqual(mapFreeRdpError(code: 0x0002_0015, message: "m").1, .authenticationFailed)
     XCTAssertEqual(mapFreeRdpError(code: 0x0002_0004, message: "m").0, .dnsResolutionFailed("m"))
   }
@@ -103,8 +115,10 @@ final class RdpSessionTransportTests: XCTestCase {
       credentialResolver: resolver
     )
 
+    session.onFrameReady = { _ in XCTFail("Closed session must not forward stale frames") }
     await session.disconnect()
     XCTAssertEqual(session.state, .disconnected(reason: .userInitiated))
+    XCTAssertNil(session.onFrameReady)
   }
 }
 

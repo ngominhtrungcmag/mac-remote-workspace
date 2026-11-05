@@ -46,6 +46,12 @@ public enum RdpPointerFlags {
     case 0x02: return 0x1000  // left up
     case 0x04: return 0x8000 | 0x2000  // right down
     case 0x08: return 0x2000  // right up
+    case 0x09: return 0x8000 | 0x4000  // middle down
+    case 0x0A: return 0x4000  // middle up
+    case 0x10: return 0x0200 | 0x0078  // wheel up
+    case 0x20: return 0x0200 | 0x0100 | 0x0078  // wheel down
+    case 0x40: return 0x0400 | 0x0078  // horizontal wheel right
+    case 0x80: return 0x0400 | 0x0100 | 0x0078  // horizontal wheel left
     default: return 0x0800  // move
     }
   }
@@ -80,6 +86,9 @@ struct RdpTrustDecision {
 
 /// FreeRDP client running on a dedicated thread; only instantiated inside `RdpSessionHelper`.
 final class FreeRdpClient: @unchecked Sendable {
+  static func isChangedCertificate(flags: UInt32) -> Bool {
+    flags & UInt32(VERIFY_CERT_FLAG_CHANGED) != 0
+  }
   struct Callbacks {
     /// Called on the RDP thread; blocks until trust is decided. nil = reject.
     var verifyCertificate: @Sendable (RdpCertificateRecord, _ changed: Bool) -> RdpTrustDecision?
@@ -87,6 +96,7 @@ final class FreeRdpClient: @unchecked Sendable {
     var onFrame: @Sendable (RdpFramebuffer) -> Void
     /// Always called exactly once when the thread ends (error nil = clean end).
     var onEnded: @Sendable (_ lastErrorCode: UInt32, _ message: String, _ connected: Bool) -> Void
+    var onClipboardStatus: (@Sendable (String, Bool) -> Void)? = nil
   }
 
   private static let registryLock = NSLock()
@@ -113,11 +123,12 @@ final class FreeRdpClient: @unchecked Sendable {
   /// Touched only on the RDP thread (except its own thread-safe focus flag).
   private let clipboard = RdpClipboardBridge()
 
-  init(host: String, port: Int, resolution: RdpDisplayResolution, callbacks: Callbacks) {
+  init(host: String, port: Int, resolution: RdpDisplayResolution, clipboardDirectory: URL? = nil, callbacks: Callbacks) {
     self.host = host
     self.port = port
     self.resolution = resolution
     self.callbacks = callbacks
+    clipboard.configureFiles(directory: clipboardDirectory, onStatus: callbacks.onClipboardStatus)
   }
 
   func start() {
@@ -144,6 +155,8 @@ final class FreeRdpClient: @unchecked Sendable {
     }
     return false
   }
+
+  func cancelClipboardFiles() { clipboard.cancelFileTransfer() }
 
   func setClipboardActive(_ active: Bool) { clipboard.setActive(active) }
 
@@ -179,6 +192,12 @@ final class FreeRdpClient: @unchecked Sendable {
 
   private func run() {
     defer { finished.signal() }
+    if getenv("HOME") == nil {
+      setenv("HOME", NSHomeDirectory(), 1)
+    }
+    if getenv("TMPDIR") == nil {
+      setenv("TMPDIR", NSTemporaryDirectory(), 1)
+    }
     guard let inst = freerdp_new() else {
       callbacks.onEnded(0, "freerdp_new failed", false)
       return
@@ -193,10 +212,7 @@ final class FreeRdpClient: @unchecked Sendable {
       Self.registryLock.unlock()
     }
 
-    inst.pointee.PreConnect = { i in
-      guard let i, let c = FreeRdpClient.client(for: i) else { return ObjCBool(false) }
-      return ObjCBool(c.preConnect(i))
-    }
+    Self.installChannelLoader(on: inst)
     inst.pointee.PostConnect = { i in
       guard let i, let c = FreeRdpClient.client(for: i) else { return ObjCBool(false) }
       return ObjCBool(c.postConnect(i))
@@ -280,7 +296,7 @@ final class FreeRdpClient: @unchecked Sendable {
     for name in ["rdpdr", "rdpsnd", "drive", "printer", "smartcard"] {
       _ = freerdp_client_del_static_channel(s, name)
     }
-    // Text clipboard only (cliprdr loaded manually in preConnect; no file transfer).
+    // Text and file clipboard use cliprdr; drive/device redirection stays disabled.
     ok = freerdp_settings_set_bool(s, FreeRDP_RedirectClipboard, true) && ok
     // Display control channel for dynamic resize. No GFX/H.264 yet.
     ok = freerdp_settings_set_bool(s, FreeRDP_SupportGraphicsPipeline, false) && ok
@@ -318,8 +334,21 @@ final class FreeRdpClient: @unchecked Sendable {
 
   // MARK: FreeRDP callbacks (RDP thread)
 
-  private func preConnect(_ inst: UnsafeMutablePointer<freerdp>) -> Bool {
-    guard let context = inst.pointee.context else { return false }
+  static func installChannelLoader(on instance: UnsafeMutablePointer<freerdp>) {
+    // FreeRDP 3.10 replaces the channel manager after PreConnect, including on redirection.
+    instance.pointee.LoadChannels = { instance in
+      guard let instance else { return ObjCBool(false) }
+      return ObjCBool(FreeRdpClient.loadChannels(instance))
+    }
+  }
+
+  private static func loadChannels(_ inst: UnsafeMutablePointer<freerdp>) -> Bool {
+    guard let context = inst.pointee.context, let settings = context.pointee.settings else { return false }
+    guard freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0) == 0,
+      freerdp_settings_set_uint32(settings, FreeRDP_ThreadingFlags,
+        freerdp_settings_get_uint32(settings, FreeRDP_ThreadingFlags) | UInt32(THREADING_FLAGS_DISABLE_THREADS))
+    else { return false }
+    // Channel callbacks and clipboard polling share this RDP thread.
     // freerdp_client_load_addins would dlopen non-built addins (rdpdr); load only drdynvc,
     // which resolves the "disp" dynamic channel from the static table.
     guard let entry = freerdp_channels_load_static_addin_entry(
@@ -331,11 +360,10 @@ final class FreeRdpClient: @unchecked Sendable {
     guard rc == 0 else { return false }
     guard let clipEntry = freerdp_channels_load_static_addin_entry(
       "cliprdr", nil, nil, UInt32(FREERDP_ADDIN_CHANNEL_STATIC | FREERDP_ADDIN_CHANNEL_ENTRYEX))
-    else { return true }  // clipboard is optional; session works without it
-    _ = freerdp_channels_client_load_ex(
+    else { return false }
+    return freerdp_channels_client_load_ex(
       context.pointee.channels, context.pointee.settings,
-      unsafeBitCast(clipEntry, to: PVIRTUALCHANNELENTRYEX.self), context.pointee.settings)
-    return true
+      unsafeBitCast(clipEntry, to: PVIRTUALCHANNELENTRYEX.self), context.pointee.settings) == 0
   }
 
   // FREERDP_PIXEL_FORMAT(32, TYPE_BGRA=4, 8, 8, 8, 8)
@@ -357,7 +385,12 @@ final class FreeRdpClient: @unchecked Sendable {
     guard let gdi = context.pointee.gdi, let buffer = gdi.pointee.primary_buffer else { return }
     let width = Int(gdi.pointee.width), height = Int(gdi.pointee.height)
     let stride = Int(gdi.pointee.stride)
-    guard width > 0, height > 0, stride >= width * 4 else { return }
+    guard width > 0, height > 0,
+      width <= Int(RdpDisplayResolution.maximumDimension),
+      height <= Int(RdpDisplayResolution.maximumDimension),
+      stride >= width * 4, stride <= Int.max / height,
+      stride * height <= RdpHelperMessage.maxBodyBytes - 13
+    else { return }
     // ponytail: full-frame copy per EndPaint; switch to dirty-rect/IOSurface in Phase 3.
     let data = Data(bytes: buffer, count: stride * height)
     callbacks.onFrame(
@@ -379,7 +412,7 @@ final class FreeRdpClient: @unchecked Sendable {
       host: host, port: port, sha256Fingerprint: hex,
       subjectCN: commonName.map { String(cString: $0) } ?? subj,
       issuerCN: issuer.map { String(cString: $0) } ?? "")
-    let changed = flags & DWORD(VERIFY_CERT_FLAG_CHANGED | VERIFY_CERT_FLAG_MISMATCH) != 0
+    let changed = Self.isChangedCertificate(flags: flags)
     guard let decision = callbacks.verifyCertificate(record, changed),
       let s = inst.pointee.context?.pointee.settings
     else { return 0 }
