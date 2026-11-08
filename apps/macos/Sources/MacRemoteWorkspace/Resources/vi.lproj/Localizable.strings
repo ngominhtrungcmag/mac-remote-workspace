@@ -722,3 +722,5 @@
 "Closing may interrupt transfers." = "Việc đóng cửa sổ có thể làm gián đoạn truyền tệp.";
 "Keep Window Open" = "Giữ cửa sổ mở";
 "Close Window" = "Đóng cửa sổ";
+
+"Folder uploads are not supported yet." = "Chưa hỗ trợ tải thư mục lên.";
