@@ -447,6 +447,16 @@ private struct WorkspaceShellView: View {
 
 // MARK: - Focus & Commands
 
+extension HostRecord {
+  func supportsProtocol(_ name: String) -> Bool {
+    protocols.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+  }
+
+  var defaultConnectionProtocol: String? {
+    protocols.map { $0.lowercased() }.first { $0 == "ssh" || $0 == "rdp" }
+  }
+}
+
 struct SelectedHostActions {
   let host: HostRecord
   let connect: () -> Void
@@ -456,7 +466,7 @@ struct SelectedHostActions {
   let delete: () -> Void
 
   func supports(_ name: String) -> Bool {
-    host.protocols.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+    host.supportsProtocol(name)
   }
 }
 

@@ -220,7 +220,8 @@ struct NativeInventoryView: View {
                 host: host,
       workspaceName: store.workspaces.first(where: { $0.id == host.workspaceID })?.name ?? AppLocalization.string("Unknown"),
                 isSelected: selectedHostID == host.id,
-                onSelect: { selectedHostID = host.id; isInspectorPresented = true }
+                onSelect: { selectedHostID = host.id; isInspectorPresented = true },
+                onConnect: { connectDefault(host) }
               ) {
                 hostActions(for: host)
               }
@@ -265,29 +266,44 @@ struct NativeInventoryView: View {
       }
     } primaryAction: { selection in
       if let hostID = selection.first, let host = visibleHosts.first(where: { $0.id == hostID }) {
-        openWindow(id: "ssh-session", value: host.id)
+        connectDefault(host)
       }
+    }
+  }
+
+  private func connectDefault(_ host: HostRecord) {
+    switch host.defaultConnectionProtocol {
+    case "ssh": openWindow(id: "ssh-session", value: host.id)
+    case "rdp": activeSheet = .launchRdp(host)
+    default: break
     }
   }
 
   @ViewBuilder
   private func hostActions(for host: HostRecord) -> some View {
-    Button {
-      openWindow(id: "ssh-session", value: host.id)
-    } label: {
-      Label(AppLocalization.string("Connect SSH"), systemImage: "terminal")
+    if host.supportsProtocol("ssh") {
+      Button {
+        openWindow(id: "ssh-session", value: host.id)
+      } label: {
+        Label(AppLocalization.string("Connect SSH"), systemImage: "terminal")
     }
 
-    Button {
-      activeSheet = .launchRdp(host)
-    } label: {
-      Label(AppLocalization.string("Remote Desktop (RDP)…"), systemImage: "display")
+    }
+    if host.supportsProtocol("rdp") {
+      Button {
+        activeSheet = .launchRdp(host)
+      } label: {
+        Label(AppLocalization.string("Remote Desktop (RDP)…"), systemImage: "display")
     }
 
-    Button {
-      activeSheet = .browseSftp(host)
-    } label: {
-      Label(AppLocalization.string("Browse Files (SFTP)"), systemImage: "folder")
+    }
+    if host.supportsProtocol("ssh") {
+      Button {
+        activeSheet = .browseSftp(host)
+      } label: {
+        Label(AppLocalization.string("Browse Files (SFTP)"), systemImage: "folder")
+    }
+
     }
 
     Divider()

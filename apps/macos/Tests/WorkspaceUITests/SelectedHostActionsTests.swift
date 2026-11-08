@@ -10,3 +10,11 @@ final class SelectedHostActionsTests: XCTestCase {
     XCTAssertFalse(actions.supports("rdp"))
   }
 }
+
+extension SelectedHostActionsTests {
+  func testDefaultProtocolUsesFirstSupportedProtocol() {
+    let host = HostRecord(id: "2", workspaceID: "w", displayName: "Host", address: "example.com", environment: .development, version: 1, protocols: ["other", "RDP", "ssh"])
+    XCTAssertEqual(host.defaultConnectionProtocol, "rdp")
+    XCTAssertTrue(host.supportsProtocol("SSH"))
+  }
+}

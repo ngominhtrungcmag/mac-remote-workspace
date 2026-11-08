@@ -54,31 +54,36 @@ struct HostDetailInspectorView: View {
 
         // Primary Connection Actions
         VStack(spacing: 10) {
-          Button {
-            onConnectSSH(host)
-          } label: {
-            Label(AppLocalization.string("Connect SSH"), systemImage: "terminal")
-              .frame(maxWidth: .infinity)
+          if host.supportsProtocol("ssh") {
+            Button {
+              onConnectSSH(host)
+            } label: {
+              Label(AppLocalization.string("Connect SSH"), systemImage: "terminal")
+                .frame(maxWidth: .infinity)
           }
           .buttonStyle(.bordered)
           .controlSize(.regular)
           .accessibilityLabel(AppLocalization.format("Connect SSH to %1$@", String(describing: host.displayName)))
 
-          Button {
-            onLaunchRDP(host)
-          } label: {
-            Label(AppLocalization.string("Remote Desktop (RDP)"), systemImage: "display")
-              .frame(maxWidth: .infinity)
+          }
+          if host.supportsProtocol("rdp") {
+            Button {
+              onLaunchRDP(host)
+            } label: {
+              Label(AppLocalization.string("Remote Desktop (RDP)"), systemImage: "display")
+                .frame(maxWidth: .infinity)
           }
           .buttonStyle(.bordered)
           .controlSize(.regular)
           .accessibilityLabel(AppLocalization.format("Remote Desktop (RDP) to %1$@", String(describing: host.displayName)))
 
-          Button {
-            onBrowseSFTP(host)
-          } label: {
-            Label(AppLocalization.string("Browse Files (SFTP)"), systemImage: "folder")
-              .frame(maxWidth: .infinity)
+          }
+          if host.supportsProtocol("ssh") {
+            Button {
+              onBrowseSFTP(host)
+            } label: {
+              Label(AppLocalization.string("Browse Files (SFTP)"), systemImage: "folder")
+                .frame(maxWidth: .infinity)
           }
           .buttonStyle(.bordered)
           .controlSize(.regular)
@@ -93,6 +98,7 @@ struct HostDetailInspectorView: View {
           .buttonStyle(.bordered)
           .controlSize(.regular)
           .accessibilityLabel(AppLocalization.format("Show metrics for %1$@", String(describing: host.displayName)))
+          }
         }
 
         Divider()

@@ -11,6 +11,7 @@ struct SSHSessionTabsSheet: View {
   @State private var selected = 1
   @State private var nextID = 2
   @State private var running: Set<Int> = []
+  @State private var usernames: [Int: String] = [:]
   @State private var pendingCloseTab: Int?
 
   private static let maxTabs = 8
@@ -34,7 +35,7 @@ struct SSHSessionTabsSheet: View {
         Divider()
         ZStack {
           ForEach(tabs, id: \.self) { id in
-            SSHSessionSheet(host: host, group: group, embedded: true, connectOnOpen: id == 1) { isRunning in
+            SSHSessionSheet(host: host, group: group, embedded: true, connectOnOpen: id == 1, onUsernameChange: { usernames[id] = $0 }) { isRunning in
               if isRunning { running.insert(id) } else { running.remove(id) }
             }
             .opacity(id == selected ? 1 : 0)
@@ -100,7 +101,7 @@ struct SSHSessionTabsSheet: View {
               Image(systemName: isRunning ? "circle.fill" : "circle")
                 .font(.system(size: 8))
                 .foregroundStyle(isRunning ? Color(nsColor: .systemGreen) : Color.secondary)
-              Text(AppLocalization.format("Session %1$@", String(describing: index + 1)))
+              Text("\(usernames[id] ?? NSUserName())@\(host.address)")
               Text(isRunning ? AppLocalization.string("Connected") : AppLocalization.string("Not connected"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -159,6 +160,7 @@ struct SSHSessionTabsSheet: View {
     guard let i = tabs.firstIndex(of: id) else { return }
     tabs.remove(at: i)  // removal triggers onDisappear -> disconnect
     running.remove(id)
+    usernames.removeValue(forKey: id)
     if selected == id { selected = tabs[min(i, tabs.count - 1)] }
   }
 }

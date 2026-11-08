@@ -6,6 +6,7 @@ struct HostCardView<Actions: View>: View {
   let workspaceName: String
   let isSelected: Bool
   let onSelect: () -> Void
+  var onConnect: () -> Void = {}
   @ViewBuilder let actions: () -> Actions
   @Environment(\.colorSchemeContrast) private var contrast
 
@@ -36,6 +37,7 @@ struct HostCardView<Actions: View>: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
+      .simultaneousGesture(TapGesture(count: 2).onEnded { onConnect() })
       .accessibilityLabel(AppLocalization.format(
         "Host %1$@, address %2$@, workspace %3$@, environment %4$@",
         String(describing: host.displayName),
