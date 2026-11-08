@@ -58,10 +58,16 @@ public final class HostMetricsViewModel: ObservableObject {
   ) {
     self.host = host
     self.trustService = trustService
+    if let preset = SSHConnectionPreset.load(hostID: host.id) {
+      username = preset.username
+      portString = String(preset.port)
+      authMethod = preset.auth == .keychainCredential ? .keychain : .agent
+      selectedCredentialID = preset.credentialID
+    }
     if let repo = try? SQLiteHostRepository.openApplicationRepository() {
       credentialRepository = repo
       availableCredentials = (try? repo.listCredentialRefs()) ?? []
-      selectedCredentialID = availableCredentials.first?.id
+      if selectedCredentialID == nil { selectedCredentialID = availableCredentials.first?.id }
     }
   }
 
