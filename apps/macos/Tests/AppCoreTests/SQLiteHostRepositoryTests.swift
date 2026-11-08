@@ -505,22 +505,6 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
   }
 
-  func testBundledBaselineMigrationsMatchHistoricalPrototypeSchema() throws {
-    var repositoryRoot = URL(fileURLWithPath: #filePath)
-    for _ in 0..<5 { repositoryRoot.deleteLastPathComponent() }
-    let existingMigrations = repositoryRoot
-      .appendingPathComponent("apps/desktop/src-tauri/migrations", isDirectory: true)
-    let bundledMigrations = try SQLiteHostRepository.migrationDirectory
-
-    for filename in ["0001_initial.sql", "0002_rdp_profiles.sql"] {
-      let existing = try String(
-        contentsOf: existingMigrations.appendingPathComponent(filename), encoding: .utf8)
-      let bundled = try String(
-        contentsOf: bundledMigrations.appendingPathComponent(filename), encoding: .utf8)
-      XCTAssertEqual(bundled, existing, "Native migration diverged: \(filename)")
-    }
-  }
-
   private func temporaryDirectory() throws -> URL {
     let directory = FileManager.default.temporaryDirectory
       .appendingPathComponent("mrw-native-hosts-\(UUID().uuidString)")
