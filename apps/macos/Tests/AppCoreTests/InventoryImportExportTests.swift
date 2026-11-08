@@ -50,7 +50,7 @@ final class InventoryImportExportTests: XCTestCase {
 
     // Decode and verify JSON structure
     let decoded = try JSONDecoder().decode(InventoryExportDocument.self, from: jsonData)
-    XCTAssertEqual(decoded.schemaVersion, 1)
+    XCTAssertEqual(decoded.schemaVersion, 2)
     XCTAssertFalse(decoded.secretsIncluded)
     XCTAssertEqual(decoded.workspaces.count, 1)
     XCTAssertEqual(decoded.groups.count, 1)
@@ -90,6 +90,45 @@ final class InventoryImportExportTests: XCTestCase {
     XCTAssertTrue(audits.contains { $0.action == "inventory.import" && $0.outcome == .success })
 
     try newRepo.close()
+  }
+
+  func testV2RoundTripPreservesMetadataWithoutCredentialSecrets() throws {
+    let settings = SSHConnectionSettings(username: "alice", port: 2222, auth: .keychainCredential,
+      credentialID: "reference-id", keyFilePath: "~/.ssh/id_ed25519", proxyJump: "jump@bastion:2200")
+    let profiles = [ExportedProfile(protocolName: "ssh", port: 2222, username: "alice", authMethod: "ssh_agent"),
+      ExportedProfile(protocolName: "rdp", port: 3389, username: "alice", authMethod: "password")]
+    let snippets = [ExportedSnippet(title: "Status", command: "uptime")]
+    let groupSnippets = [ExportedSnippet(title: "Disk", command: "df -h")]
+    let hosts = [ImportedHostDraft(workspaceName: "Local", groupName: "Ops", displayName: "server",
+      address: "server.test", environment: .production, tags: ["prod", "web"], profiles: profiles,
+      sshSettings: settings, snippets: snippets)]
+    _ = try repository.importInventory(workspaces: [ImportedWorkspaceDraft(name: "Local")],
+      groups: [ImportedGroupDraft(workspaceName: "Local", name: "Ops", snippets: groupSnippets)], hosts: hosts, conflictPolicy: .skip)
+    let json = try InventoryImportExportService.exportToJSON(repository: repository)
+    let decoded = try JSONDecoder().decode(InventoryExportDocument.self, from: json)
+    XCTAssertEqual(decoded.schemaVersion, 2)
+    XCTAssertEqual(decoded.hosts.first?.sshSettings, settings)
+    let second = try SQLiteHostRepository(databaseURL: tempDir.appendingPathComponent("second.sqlite"))
+    defer { try? second.close() }
+    let preview = try InventoryImportExportService.previewJSON(data: json, repository: second)
+    _ = try second.importInventory(workspaces: preview.workspaces, groups: preview.groups, hosts: preview.hosts, conflictPolicy: .skip)
+    let host = try XCTUnwrap(second.listHosts().first)
+    XCTAssertEqual(Set(host.tags), Set(["prod", "web"]))
+    XCTAssertEqual(Set(host.protocols), Set(["ssh", "rdp"]))
+    XCTAssertEqual(try second.sshConnectionSettings(hostID: host.id), settings)
+    XCTAssertEqual(try second.exportedProfiles(hostID: host.id), profiles)
+    XCTAssertEqual(try second.exportedSnippets(hostID: host.id, groupID: nil), snippets)
+    XCTAssertEqual(try second.exportedSnippets(hostID: nil, groupID: host.groupID), groupSnippets)
+  }
+
+  func testV1JSONStillImports() throws {
+    let data = Data("""
+      {"schema_version":1,"generated_at":"now","workspaces":[{"id":"w","name":"Local"}],"groups":[],
+       "hosts":[{"id":"h","workspace_id":"w","display_name":"host","address":"example.test","environment":"development"}],"secrets_included":false}
+      """.utf8)
+    let preview = try InventoryImportExportService.previewJSON(data: data, repository: repository)
+    _ = try repository.importInventory(workspaces: preview.workspaces, groups: preview.groups, hosts: preview.hosts, conflictPolicy: .skip)
+    XCTAssertEqual(try repository.listHosts().first?.displayName, "host")
   }
 
   // MARK: - CSV Export & Import Round-Trip (FR-014 / TC-012)

@@ -12,21 +12,46 @@ public struct ExportedWorkspace: Codable, Sendable, Equatable {
   }
 }
 
+public struct ExportedSnippet: Codable, Sendable, Equatable {
+  public let title: String
+  public let command: String
+  public init(title: String, command: String) { self.title = title; self.command = command }
+}
+
+public struct ExportedProfile: Codable, Sendable, Equatable {
+  public let protocolName: String
+  public let port: Int
+  public let username: String
+  public let authMethod: String
+  public let keyPath: String?
+  enum CodingKeys: String, CodingKey {
+    case protocolName = "protocol", port, username
+    case authMethod = "auth_method", keyPath = "key_path"
+  }
+  public init(protocolName: String, port: Int, username: String, authMethod: String, keyPath: String? = nil) {
+    self.protocolName = protocolName; self.port = port; self.username = username
+    self.authMethod = authMethod; self.keyPath = keyPath
+  }
+}
+
 public struct ExportedGroup: Codable, Sendable, Equatable {
   public let id: String
   public let workspaceId: String
   public let name: String
+  public let snippets: [ExportedSnippet]?
 
   enum CodingKeys: String, CodingKey {
+    case snippets
     case id
     case workspaceId = "workspace_id"
     case name
   }
 
-  public init(id: String, workspaceId: String, name: String) {
+  public init(id: String, workspaceId: String, name: String, snippets: [ExportedSnippet]? = nil) {
     self.id = id
     self.workspaceId = workspaceId
     self.name = name
+    self.snippets = snippets
   }
 }
 
@@ -37,6 +62,10 @@ public struct ExportedHost: Codable, Sendable, Equatable {
   public let displayName: String
   public let address: String
   public let environment: String
+  public let tags: [String]?
+  public let profiles: [ExportedProfile]?
+  public let sshSettings: SSHConnectionSettings?
+  public let snippets: [ExportedSnippet]?
 
   enum CodingKeys: String, CodingKey {
     case id
@@ -44,7 +73,8 @@ public struct ExportedHost: Codable, Sendable, Equatable {
     case groupId = "group_id"
     case displayName = "display_name"
     case address
-    case environment
+    case environment, tags, profiles, snippets
+    case sshSettings = "ssh_settings"
   }
 
   public init(
@@ -53,7 +83,8 @@ public struct ExportedHost: Codable, Sendable, Equatable {
     groupId: String?,
     displayName: String,
     address: String,
-    environment: String
+    environment: String, tags: [String]? = nil, profiles: [ExportedProfile]? = nil,
+    sshSettings: SSHConnectionSettings? = nil, snippets: [ExportedSnippet]? = nil
   ) {
     self.id = id
     self.workspaceId = workspaceId
@@ -61,6 +92,7 @@ public struct ExportedHost: Codable, Sendable, Equatable {
     self.displayName = displayName
     self.address = address
     self.environment = environment
+    self.tags = tags; self.profiles = profiles; self.sshSettings = sshSettings; self.snippets = snippets
   }
 }
 
@@ -163,7 +195,7 @@ public enum InventoryImportExportError: AppCoreLocalizedError, Equatable {
   public func displayDescription(locale: Locale?) -> String? {
     switch self {
     case .unsupportedSchemaVersion(let version):
-      AppCoreLocalization.format("Unsupported schema version %1$@. This app supports version 1.", String(version), locale: locale)
+      AppCoreLocalization.format("Unsupported schema version %1$@. This app supports versions 1 and 2.", String(version), locale: locale)
     case .invalidJSON:
       AppCoreLocalization.string("The import file is not valid JSON.", locale: locale)
     case .duplicateIdentifier(let kind):
@@ -204,11 +236,34 @@ public enum InventoryImportExportService {
     }
     for (key, allowed) in [
       ("workspaces", Set(["id", "name"])),
-      ("groups", Set(["id", "workspace_id", "name"])),
-      ("hosts", Set(["id", "workspace_id", "group_id", "display_name", "address", "environment"]))
+      ("groups", Set(["id", "workspace_id", "name", "snippets"])),
+      ("hosts", Set(["id", "workspace_id", "group_id", "display_name", "address", "environment", "tags", "profiles", "ssh_settings", "snippets"]))
     ] {
       guard let records = root[key] as? [[String: Any]], records.allSatisfy({ Set($0.keys).isSubset(of: allowed) }) else {
         throw InventoryImportExportError.secretsDetectedInExport
+      }
+    }
+    for key in ["groups", "hosts"] {
+      for record in (root[key] as? [[String: Any]] ?? []) {
+        if let value = record["snippets"] {
+          guard let snippets = value as? [[String: Any]],
+            snippets.allSatisfy({ Set($0.keys).isSubset(of: ["title", "command"]) }) else {
+            throw InventoryImportExportError.secretsDetectedInExport
+          }
+        }
+        if let value = record["profiles"] {
+          guard let profiles = value as? [[String: Any]],
+            profiles.allSatisfy({ Set($0.keys).isSubset(of: ["protocol", "port", "username", "auth_method", "key_path"]) }) else {
+            throw InventoryImportExportError.secretsDetectedInExport
+          }
+        }
+        if let value = record["ssh_settings"] {
+          guard let settings = value as? [String: Any],
+            Set(settings.keys).isSubset(of: ["username", "port", "auth", "credentialID", "keyFilePath", "proxyJump"]) else {
+            throw InventoryImportExportError.secretsDetectedInExport
+          }
+        }
+        if let tags = record["tags"], !(tags is [String]) { throw InventoryImportExportError.secretsDetectedInExport }
       }
     }
   }
@@ -247,20 +302,27 @@ public enum InventoryImportExportService {
     let rawHosts = try repository.listHosts()
 
     let expWorkspaces = rawWorkspaces.map { ExportedWorkspace(id: $0.id, name: $0.name) }
-    let expGroups = rawGroups.map { ExportedGroup(id: $0.id, workspaceId: $0.workspaceID, name: $0.name) }
-    let expHosts = rawHosts.map {
+    let sqlite = repository as? SQLiteHostRepository
+    let expGroups = try rawGroups.map { group in
+      ExportedGroup(id: group.id, workspaceId: group.workspaceID, name: group.name,
+        snippets: try sqlite?.exportedSnippets(hostID: nil, groupID: group.id))
+    }
+    let expHosts = try rawHosts.map {
       ExportedHost(
         id: $0.id,
         workspaceId: $0.workspaceID,
         groupId: $0.groupID,
         displayName: $0.displayName,
         address: $0.address,
-        environment: $0.environment.rawValue
+        environment: $0.environment.rawValue, tags: $0.tags,
+        profiles: try sqlite?.exportedProfiles(hostID: $0.id),
+        sshSettings: try sqlite?.sshConnectionSettings(hostID: $0.id),
+        snippets: try sqlite?.exportedSnippets(hostID: $0.id, groupID: nil)
       )
     }
 
     return InventoryExportDocument(
-      schemaVersion: 1,
+      schemaVersion: 2,
       workspaces: expWorkspaces,
       groups: expGroups,
       hosts: expHosts,
@@ -277,10 +339,14 @@ public enum InventoryImportExportService {
       throw InventoryImportExportError.invalidJSON
     }
 
-    guard doc.schemaVersion == 1 else {
+    guard (1...2).contains(doc.schemaVersion) else {
       throw InventoryImportExportError.unsupportedSchemaVersion(doc.schemaVersion)
     }
 
+    guard !doc.secretsIncluded else { throw InventoryImportExportError.secretsDetectedInExport }
+    guard Set(doc.hosts.map(\.id)).count == doc.hosts.count else {
+      throw InventoryImportExportError.duplicateIdentifier("host")
+    }
     var wsMap: [String: String] = [:]
     for workspace in doc.workspaces {
       guard wsMap.updateValue(workspace.name, forKey: workspace.id) == nil else {
@@ -297,7 +363,7 @@ public enum InventoryImportExportService {
     let wsDrafts: [ImportedWorkspaceDraft] = doc.workspaces.map { ImportedWorkspaceDraft(name: $0.name) }
     let grpDrafts: [ImportedGroupDraft] = doc.groups.compactMap { grp in
       guard let wsName = wsMap[grp.workspaceId] else { return nil }
-      return ImportedGroupDraft(workspaceName: wsName, name: grp.name)
+      return ImportedGroupDraft(workspaceName: wsName, name: grp.name, snippets: grp.snippets)
     }
 
     var hostDrafts: [ImportedHostDraft] = []
@@ -316,7 +382,7 @@ public enum InventoryImportExportService {
         groupName: grpName,
         displayName: host.displayName,
         address: host.address,
-        environment: env
+        environment: env, tags: host.tags, profiles: host.profiles, sshSettings: host.sshSettings, snippets: host.snippets
       ))
     }
 
@@ -425,7 +491,7 @@ public enum InventoryImportExportService {
         // Look for conflict in this workspace
         if let existing = existingHosts.first(where: {
           $0.workspaceID == ws.id && (
-            $0.address.caseInsensitiveCompare(host.address) == .orderedSame ||
+            (!host.matchAliasOnly && $0.address.caseInsensitiveCompare(host.address) == .orderedSame) ||
             $0.displayName.caseInsensitiveCompare(host.displayName) == .orderedSame
           )
         }) {
