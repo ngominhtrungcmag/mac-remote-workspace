@@ -7,6 +7,14 @@ enum ShellDestination: Hashable, Identifiable {
   case inventory(InventoryScope)
   case security(AppDestination)
 
+  init?(storedID: String) {
+    if storedID == "inventory-all" { self = .inventory(.all) }
+    else if storedID.hasPrefix("inventory-workspace-") { self = .inventory(.workspace(String(storedID.dropFirst("inventory-workspace-".count)))) }
+    else if storedID.hasPrefix("inventory-group-") { self = .inventory(.group(String(storedID.dropFirst("inventory-group-".count)))) }
+    else if storedID.hasPrefix("security-"), let destination = AppDestination(rawValue: String(storedID.dropFirst("security-".count))), destination != .hosts { self = .security(destination) }
+    else { return nil }
+  }
+
   var id: String {
     switch self {
     case .inventory(let scope):

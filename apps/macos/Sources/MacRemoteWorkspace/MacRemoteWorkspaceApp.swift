@@ -67,12 +67,22 @@ struct UnavailableSessionView: View {
   }
 }
 
+private struct PaletteResult: Identifiable {
+  let id: String
+  let title: String
+}
+
 private struct WorkspaceShellView: View {
   @ObservedObject var store: WorkspaceStore
   @ObservedObject private var transferQueue = AppLifecycle.shared.transferQueue
   @State private var selection: ShellDestination = .inventory(.all)
+  @SceneStorage("sidebarSelection") private var savedSelection = "inventory-all"
+  @Environment(\.openWindow) private var openWindow
   @State private var showPalette = false
   @State private var paletteQuery = ""
+  @State private var paletteIndex = 0
+  @State private var pendingPaletteRdpHost: HostRecord?
+  @FocusState private var paletteFocused: Bool
 
   // Sheets and alerts managed at shell level
   @State private var activeSheet: InventorySheet?
@@ -121,22 +131,32 @@ private struct WorkspaceShellView: View {
     }
     .focusedSceneValue(\.commandPalette, $showPalette)
     .focusedSceneValue(\.activeSheet, $activeSheet)
-    .sheet(isPresented: $showPalette) {
+    .sheet(isPresented: $showPalette, onDismiss: {
+      if let host = pendingPaletteRdpHost { activeSheet = .launchRdp(host); pendingPaletteRdpHost = nil }
+    }) {
       VStack(alignment: .leading, spacing: 12) {
-        Text(AppLocalization.string("Switch workspace")).font(.headline)
-        TextField(AppLocalization.string("Search workspaces"), text: $paletteQuery)
-        List {
-          Button(AppLocalization.string("All Hosts")) { selection = .inventory(.all); showPalette = false }
-          ForEach(store.workspaces.filter { paletteQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(paletteQuery) }) { workspace in
-            Button(workspace.name) { selection = .inventory(.workspace(workspace.id)); showPalette = false }
-          }
+        Text(AppLocalization.string("Search hosts and workspaces")).font(.headline)
+        TextField(AppLocalization.string("Search hosts and workspaces"), text: $paletteQuery)
+          .focused($paletteFocused)
+          .onSubmit { openPaletteResult() }
+          .onKeyPress(.downArrow) { movePaletteSelection(1); return .handled }
+          .onKeyPress(.upArrow) { movePaletteSelection(-1); return .handled }
+        List(Array(paletteResults.enumerated()), id: \.element.id) { index, result in
+          Button(result.title) { paletteIndex = index; openPaletteResult() }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .listRowBackground(index == paletteIndex ? Color.accentColor.opacity(0.2) : Color.clear)
         }
         Button(AppLocalization.string("Close")) { showPalette = false }.keyboardShortcut(.cancelAction)
       }
       .padding()
       .frame(width: 420, height: 360)
+      .onAppear { paletteIndex = 0; paletteFocused = true }
+      .onChange(of: paletteQuery) { _, _ in paletteIndex = 0 }
       .onDisappear { paletteQuery = "" }
     }
+    .onAppear { restoreSidebarSelection() }
+    .onChange(of: selection) { _, value in savedSelection = value.id }
     .sheet(item: $activeSheet, content: sheetContent)
     .confirmationDialog(
       deleteTarget?.title ?? AppLocalization.string("Delete item?"),
@@ -159,6 +179,45 @@ private struct WorkspaceShellView: View {
     .onChange(of: store.groups) { _, _ in
       validateSelectionAfterStoreChange()
     }
+  }
+
+  private var paletteResults: [PaletteResult] {
+    let workspaceNames = Dictionary(store.workspaces.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+    let groupNames = Dictionary(store.groups.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+    let hosts = HostSearch.filter(store.hosts, query: paletteQuery, workspaceNames: workspaceNames, groupNames: groupNames)
+      .map { PaletteResult(id: "host:" + $0.id, title: $0.displayName) }
+    let workspaces = store.workspaces.filter { paletteQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(paletteQuery) }
+      .map { PaletteResult(id: "workspace:" + $0.id, title: $0.name) }
+    if paletteQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return [PaletteResult(id: "all", title: AppLocalization.string("All Hosts"))] + workspaces + hosts
+    }
+    return hosts + workspaces
+  }
+
+  private func movePaletteSelection(_ offset: Int) {
+    guard !paletteResults.isEmpty else { return }
+    paletteIndex = min(max(0, paletteIndex + offset), paletteResults.count - 1)
+  }
+
+  private func openPaletteResult() {
+    guard paletteResults.indices.contains(paletteIndex) else { return }
+    let id = paletteResults[paletteIndex].id
+    if id == "all" { selection = .inventory(.all) }
+    else if id.hasPrefix("workspace:") { selection = .inventory(.workspace(String(id.dropFirst(10)))) }
+    else if id.hasPrefix("host:"), let host = store.hosts.first(where: { $0.id == String(id.dropFirst(5)) }) {
+      switch host.defaultConnectionProtocol {
+      case "ssh": openWindow(id: "ssh-session", value: host.id)
+      case "rdp": pendingPaletteRdpHost = host
+      default: return
+      }
+    }
+    showPalette = false
+  }
+
+  private func restoreSidebarSelection() {
+    guard let restored = ShellDestination(storedID: savedSelection) else { return }
+    selection = restored
+    validateSelectionAfterStoreChange()
   }
 
   // MARK: - Sidebar
