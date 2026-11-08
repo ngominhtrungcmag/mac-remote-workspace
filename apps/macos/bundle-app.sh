@@ -9,7 +9,13 @@ version=${version#v}
 build_number=$(git -C "$repo_root" rev-list --count HEAD)
 
 echo "==> Building native MacRemoteWorkspace (Release)..."
-"$package_dir/build-native.sh" -c release
+# Universal by default; MRW_ARCHS="arm64" builds a single architecture.
+arch_flags=""
+for a in ${MRW_ARCHS:-arm64 x86_64}; do arch_flags="$arch_flags --arch $a"; done
+# shellcheck disable=SC2086
+"$package_dir/build-native.sh" -c release $arch_flags
+# shellcheck disable=SC2086
+bin_dir=$(swift build --package-path "$package_dir" -c release $arch_flags --show-bin-path)
 
 target_app_dir="$package_dir/.build/NativeApp"
 mkdir -p "$target_app_dir"
@@ -19,10 +25,10 @@ rm -rf "$app_bundle"
 mkdir -p "$app_bundle/Contents/MacOS"
 mkdir -p "$app_bundle/Contents/Resources"
 
-cp "$package_dir/.build/release/MacRemoteWorkspace" "$app_bundle/Contents/MacOS/MacRemoteWorkspace"
-cp "$package_dir/.build/release/RdpSessionHelper" "$app_bundle/Contents/MacOS/RdpSessionHelper"
-cp -R "$package_dir/.build/release/MacRemoteWorkspace_AppCore.bundle" "$app_bundle/Contents/Resources/"
-cp -R "$package_dir/.build/release/MacRemoteWorkspace_MacRemoteWorkspace.bundle" "$app_bundle/Contents/Resources/"
+cp "$bin_dir/MacRemoteWorkspace" "$app_bundle/Contents/MacOS/MacRemoteWorkspace"
+cp "$bin_dir/RdpSessionHelper" "$app_bundle/Contents/MacOS/RdpSessionHelper"
+cp -R "$bin_dir/MacRemoteWorkspace_AppCore.bundle" "$app_bundle/Contents/Resources/"
+cp -R "$bin_dir/MacRemoteWorkspace_MacRemoteWorkspace.bundle" "$app_bundle/Contents/Resources/"
 
 cp "$repo_root/LICENSE" "$repo_root/THIRD_PARTY_NOTICES.md" "$app_bundle/Contents/Resources/"
 

@@ -49,7 +49,7 @@ for ARCH in "${ARCHS[@]}"; do
     PREFIX="${BUILD_DIR}/install-${ARCH}"
     OSSL_PREFIX="/usr/local/mrw-openssl"
     OSSL_STAGE="${BUILD_DIR}/stage-${ARCH}${OSSL_PREFIX}"
-    [ -f "${PREFIX}/.done-openssl-staged" ] && continue
+    [ -f "${PREFIX}/.done-neutral-paths" ] && continue
     rm -rf "${PREFIX}" "${BUILD_DIR}/stage-${ARCH}" "${BUILD_DIR}/ossl-${ARCH}" "${BUILD_DIR}/build-${ARCH}"
     mkdir -p "${PREFIX}" "${BUILD_DIR}/ossl-${ARCH}"
 
@@ -62,7 +62,7 @@ for ARCH in "${ARCHS[@]}"; do
     cmake -G Ninja -B "${BUILD_DIR}/build-${ARCH}" -S "${FRDP_SRC}" \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_OSX_SYSROOT="${SDK}" -DCMAKE_OSX_DEPLOYMENT_TARGET="${MIN_MACOS}" \
-        -DCMAKE_OSX_ARCHITECTURES="${ARCH}" -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+        -DCMAKE_OSX_ARCHITECTURES="${ARCH}" -DCMAKE_INSTALL_PREFIX=/usr/local/mrw-freerdp \
         -DCMAKE_PREFIX_PATH="${PREFIX}" -DOPENSSL_ROOT_DIR="${OSSL_STAGE}" -DOPENSSL_USE_STATIC_LIBS=ON \
         -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
         -DWITH_CLIENT=ON -DWITH_CLIENT_COMMON=ON -DWITH_CLIENT_SDL=OFF -DWITH_CLIENT_MAC=OFF -DWITH_CLIENT_CHANNELS=ON \
@@ -80,8 +80,11 @@ for ARCH in "${ARCHS[@]}"; do
         -DCHANNEL_ENCOMSP=OFF -DCHANNEL_SSHAGENT=OFF -DCHANNEL_RDPDR=OFF -DCHANNEL_RDP2TCP=OFF \
         -DCHANNEL_DISP=ON -DCHANNEL_CLIPRDR=ON -DCHANNEL_RDPGFX=ON -DCHANNEL_DRDYNVC=ON
     cmake --build "${BUILD_DIR}/build-${ARCH}" --parallel "${JOBS}"
-    cmake --install "${BUILD_DIR}/build-${ARCH}"
-    touch "${PREFIX}/.done-openssl-staged"
+    # Install via a staging DESTDIR so no build-machine path is baked into the binary.
+    rm -rf "${BUILD_DIR}/fstage-${ARCH}"
+    DESTDIR="${BUILD_DIR}/fstage-${ARCH}" cmake --install "${BUILD_DIR}/build-${ARCH}"
+    cp -R "${BUILD_DIR}/fstage-${ARCH}/usr/local/mrw-freerdp/." "${PREFIX}/"
+    touch "${PREFIX}/.done-neutral-paths"
 done
 
 # --- merge static libs per arch, lipo, xcframework ----------------------------
