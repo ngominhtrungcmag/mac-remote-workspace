@@ -4,6 +4,10 @@ set -eu
 package_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH= cd -- "$package_dir/../.." && pwd)
 
+version=${MRW_VERSION:-$(git -C "$repo_root" describe --tags --abbrev=0 2>/dev/null || printf 1.0.0)}
+version=${version#v}
+build_number=$(git -C "$repo_root" rev-list --count HEAD)
+
 echo "==> Building native MacRemoteWorkspace (Release)..."
 "$package_dir/build-native.sh" -c release
 
@@ -20,10 +24,12 @@ cp "$package_dir/.build/release/RdpSessionHelper" "$app_bundle/Contents/MacOS/Rd
 cp -R "$package_dir/.build/release/MacRemoteWorkspace_AppCore.bundle" "$app_bundle/Contents/Resources/"
 cp -R "$package_dir/.build/release/MacRemoteWorkspace_MacRemoteWorkspace.bundle" "$app_bundle/Contents/Resources/"
 
+cp "$repo_root/LICENSE" "$repo_root/THIRD_PARTY_NOTICES.md" "$app_bundle/Contents/Resources/"
+
 # Regenerate with: swift scripts/make-app-icon.swift <dir>/AppIcon.iconset && iconutil -c icns ...
 cp "$package_dir/Resources/AppIcon.icns" "$app_bundle/Contents/Resources/icon.icns"
 
-cat << 'EOF' > "$app_bundle/Contents/Info.plist"
+cat << EOF > "$app_bundle/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -43,9 +49,13 @@ cat << 'EOF' > "$app_bundle/Contents/Info.plist"
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>$version</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$build_number</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array><string>en</string><string>vi</string></array>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -56,7 +66,8 @@ cat << 'EOF' > "$app_bundle/Contents/Info.plist"
 </plist>
 EOF
 
-codesign --force --deep -s - "$app_bundle"
+codesign --force -s - "$app_bundle/Contents/MacOS/RdpSessionHelper"
+codesign --force -s - "$app_bundle"
 echo "==> Application bundle successfully built at: $app_bundle"
 
 if [ "${1:-}" = "--install" ] || [ "${1:-}" = "-i" ]; then
@@ -68,6 +79,5 @@ if [ "${1:-}" = "--install" ] || [ "${1:-}" = "-i" ]; then
   fi
   echo "==> Installing to $dest..."
   cp -R "$app_bundle" "$dest"
-  codesign --force --deep -s - "$dest"
   echo "==> Installed successfully to $dest"
 fi

@@ -37,4 +37,4 @@ The D01–D16 working documents below preserve the original requirement IDs and 
 - [Task 01 — Native Keychain credentials and SSH authentication](implementation/TASK-01-NATIVE-CREDENTIALS.md)
 - [Historical Task 00 — Tauri kickoff](implementation/TASK-00-KICKOFF.md)
 
-The repository includes reconstructed baseline artifacts `specs/schema.sql`, `specs/ipc.types.ts`, and `checklists/requirements-traceability.csv`; they are not recovered originals. `specs/ipc.types.ts` describes only the superseded Tauri prototype. The referenced release-gates annex was not supplied. No separate diagram files were supplied.
+The superseded prototype and historical records are preserved on the `archive/pre-oss-cleanup` branch.

@@ -12,12 +12,12 @@ Build a macOS-first, local-first SSH/SFTP workspace as a native Swift applicatio
 4. Read `docs/10-test-plan.md`, `docs/11-build-release-runbook.md`, `docs/12-roadmap-backlog.md`, `docs/13-adr-risks.md`, and `docs/16-implementation-blueprint.md`.
 5. Read `docs/implementation/IMPLEMENTATION_PLAYBOOK.md`, the active task under `docs/implementation/`, and `apps/macos/README.md` before implementation. `TASK-00-KICKOFF.md` records a superseded Tauri bootstrap and is historical only.
 
-The original Design Kit and Tauri implementation records remain in `docs/reference/` and `docs/implementation/evidence/` for provenance. Current implementation decisions in ADR-010 and these instructions take precedence.
+The original prototype and historical records are preserved on the `archive/pre-oss-cleanup` branch. Current implementation decisions in ADR-010 and these instructions take precedence.
 
 ## Implementation boundary
 
 - Change product code only under `apps/macos/**`, unless the user explicitly requests historical prototype maintenance or a migration of another path.
-- Do not add product features to `apps/desktop/**`, `packages/**`, Rust crates, Tauri configuration, or TypeScript IPC contracts. Those paths are retained as the superseded prototype.
+- Do not add product features to the superseded prototype preserved on the archive branch.
 - Use typed Swift service protocols between SwiftUI and `AppCore`; views do not access SQLite, Keychain, SSH, or SFTP directly.
 - Validate input at service boundaries. Use versioned, transactional SQLite migrations and enable foreign keys on every connection.
 - Run blocking process and network work away from the main actor. Bound buffers, support cancellation, and clean up subprocesses and file descriptors.

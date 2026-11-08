@@ -1,29 +1,40 @@
 # Mac Remote Workspace
 
-A macOS-first, local-first desktop SSH/SFTP manager. The active application is the native Swift package in `apps/macos/`.
+A native, local-first macOS workspace for SSH, SFTP and remote desktops.
 
-## Start here
+## Features
 
-- [Project instructions](AGENTS.md)
-- [Design document index](docs/README.md)
-- [Implementation playbook](docs/implementation/IMPLEMENTATION_PLAYBOOK.md)
-- [Active native implementation task](docs/implementation/TASK-01-NATIVE-CREDENTIALS.md)
-- [Original design source files](docs/reference/)
+- SSH terminal tabs powered by SwiftTerm, strict host-key verification and Keychain credentials
+- SFTP browsing and transfers, ProxyJump and local SSH tunnels
+- Embedded RDP using FreeRDP, serial console and command snippets
+- Host inventory with metadata import/export; English and Vietnamese interfaces
 
-## Active implementation target
+Requires macOS 14 or later on Apple Silicon or Intel.
 
-The sole product implementation target is the native Swift app in [`apps/macos/`](apps/macos/README.md): SwiftUI/AppKit, Swift `AppCore`, SQLite, Apple Keychain, and macOS system services. The React/Tauri/Rust tree under `apps/desktop/` is a superseded prototype kept for historical evidence; do not use it for new product work. See [ADR-010](docs/13-adr-risks.md) and the [implementation playbook](docs/implementation/IMPLEMENTATION_PLAYBOOK.md).
+## Install and update
 
-The repository contains reconstructed baseline files `specs/schema.sql`, `specs/ipc.types.ts`, and `checklists/requirements-traceability.csv`; they are not recovered originals, and the TypeScript IPC contract is only for the superseded prototype. The referenced `checklists/release-gates.md` annex was not supplied. Mermaid diagrams remain embedded in the design sources.
+Download the app from [GitHub Releases](../../releases). To update, download and install the new release manually; version 1.0 has no automatic updater.
 
-## Build and test the native app
+## Build from source
 
-From `apps/macos/`:
+Install Xcode and its command line tools, then run:
 
 ```sh
+./scripts/build-freerdp-macos.sh
+cd apps/macos
 swift build
 swift test
-./build-native.sh
+./bundle-app.sh
 ```
 
-Use `./run-ssh-fixture.sh` for local SSH trust/session work. Root pnpm, Cargo, and Tauri scripts belong to the superseded prototype, not the active app.
+The app is produced in `apps/macos/.build/NativeApp/`. The FreeRDP build defaults to both architectures; set `ARCHS=arm64` or `ARCHS=x86_64` for a single architecture.
+
+## Security
+
+Host keys must be explicitly trusted before authentication; mismatches block the connection. Credentials are stored in macOS Keychain and exports exclude secrets. macOS may ask you to allow Keychain access. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+
+## Screenshots
+
+TODO: add current screenshots in `apps/macos/evidence/`.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and [LICENSE](LICENSE) for the MIT license.

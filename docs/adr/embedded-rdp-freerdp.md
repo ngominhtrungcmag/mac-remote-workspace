@@ -6,7 +6,7 @@
 
 ## Context
 
-In V1 (P1), Mac Remote Workspace delegated Windows remote desktop access to the external Microsoft Windows App (`com.microsoft.rdc.macos`) using the `rdp://` URI scheme ([ADR-005](file:///Users/ngominhtrung/sources/github/mac-remote-workspace/docs/13-adr-risks.md#L11), [`RdpLauncher.swift`](file:///Users/ngominhtrung/sources/github/mac-remote-workspace/apps/macos/Sources/AppCore/RdpLauncher.swift)). While safe and credential-free, this approach forces users to install a third-party application, disrupts multi-session context switching, and breaks the native workspace vision.
+In V1 (P1), Mac Remote Workspace delegated Windows remote desktop access to the external Microsoft Windows App (`com.microsoft.rdc.macos`) using the `rdp://` URI scheme ([ADR-005](file://<home>/sources/github/mac-remote-workspace/docs/13-adr-risks.md#L11), [`RdpLauncher.swift`](file://<home>/sources/github/mac-remote-workspace/apps/macos/Sources/AppCore/RdpLauncher.swift)). While safe and credential-free, this approach forces users to install a third-party application, disrupts multi-session context switching, and breaks the native workspace vision.
 
 To deliver an integrated, local-first remote workspace experience, the application requires an **Embedded Native RDP Session** (FR-021, US-021, SP-04) that renders directly within an AppKit/SwiftUI workspace tab on macOS without external application dependencies.
 
@@ -45,4 +45,4 @@ Adopt **FreeRDP v3** as the native protocol engine, integrated into `apps/macos/
 
 ## Validation & Feasibility Gate (SP-04)
 
-Implementation must follow the phased roadmap defined in [`.squad/plans/native-embedded-rdp.md`](file:///Users/ngominhtrung/sources/github/mac-remote-workspace/.squad/plans/native-embedded-rdp.md). Phase 0 (Spike SP-04) must prove headless NLA connection and basic Metal frame blitting before interactive UI features are integrated.
+Phase 0 (Spike SP-04) must prove headless NLA connection and basic Metal frame blitting before interactive UI features are integrated.
