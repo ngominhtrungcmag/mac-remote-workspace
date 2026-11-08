@@ -112,6 +112,7 @@ struct CommandSnippetsSheet: View {
             .accessibilityElement(children: .combine)
           }
         }
+        .onDeleteCommand { deleteTarget = model.selectedSnippet }
         .listStyle(.sidebar)
       }
 

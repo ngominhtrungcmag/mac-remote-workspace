@@ -76,7 +76,7 @@ struct RdpLaunchSheet: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             } else {
-              Text(AppLocalization.string("Delegates connection to external Microsoft Windows App via rdp:// URI scheme. Requires Windows App installed."))
+              Text(AppLocalization.string("Opens the connection in Microsoft Windows App, which must be installed."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }

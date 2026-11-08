@@ -58,7 +58,7 @@
 "Ask when SSH/RDP sessions or SFTP transfers are still active." = "Ask when SSH/RDP sessions or SFTP transfers are still active.";
 "Auth:" = "Auth:";
 "Authentication" = "Authentication";
-"Authentication failed: remote host rejected credentials (exit code: 255). Check username and password, then retry." = "Authentication failed: remote host rejected credentials (exit code: 255). Check username and password, then retry.";
+"Authentication failed. Check your username and password, then try again." = "Authentication failed. Check your username and password, then try again.";
 "Authentication method" = "Authentication method";
 "Authentication setup failed: %1$@" = "Authentication setup failed: %1$@";
 "Back" = "Back";
@@ -166,7 +166,7 @@
 "Default launch mode" = "Default launch mode";
 "Default port" = "Default port";
 "Default username" = "Default username";
-"Delegates connection to external Microsoft Windows App via rdp:// URI scheme. Requires Windows App installed." = "Delegates connection to external Microsoft Windows App via rdp:// URI scheme. Requires Windows App installed.";
+"Opens the connection in Microsoft Windows App, which must be installed." = "Opens the connection in Microsoft Windows App, which must be installed.";
 "Delete" = "Delete";
 "Delete %1$@?" = "Delete %1$@?";
 "Delete Group" = "Delete Group";
@@ -276,12 +276,12 @@
 "Hosts" = "Hosts";
 "Hosts found in file:" = "Hosts found in file:";
 "Import" = "Import";
-"Import Inventory (FR-014 / TC-012)" = "Import Inventory (FR-014 / TC-012)";
+"Import Inventory" = "Import Inventory";
 "Import Inventory…" = "Import Inventory…";
 "Import as copy" = "Import as copy";
 "Import completed successfully!" = "Import completed successfully!";
 "Import failed: %1$@" = "Import failed: %1$@";
-"Import hosts and workspaces from a JSON or CSV export file. A safe dry-run preview is generated first to check for duplicate hosts before making changes." = "Import hosts and workspaces from a JSON or CSV export file. A safe dry-run preview is generated first to check for duplicate hosts before making changes.";
+"Import hosts and workspaces from a JSON or CSV file. Preview duplicates before making changes." = "Import hosts and workspaces from a JSON or CSV file. Preview duplicates before making changes.";
 "Import or Export Inventory" = "Import or Export Inventory";
 "Invalid endpoint" = "Invalid endpoint";
 "Invalid port" = "Invalid port";
@@ -320,7 +320,7 @@
 "Launch Windows App" = "Launch Windows App";
 "Launch failed" = "Launch failed";
 "Launching Windows App…" = "Launching Windows App…";
-"Launching strict OpenSSH session through verified hops…" = "Launching strict OpenSSH session through verified hops…";
+"Connecting through verified hosts…" = "Connecting through verified hosts…";
 "Leave empty to ask on connect" = "Leave empty to ask on connect";
 "Light" = "Light";
 "List" = "List";
@@ -512,7 +512,6 @@
 "SSH password, saved to Keychain" = "SSH password, saved to Keychain";
 "SSH port" = "SSH port";
 "SSH port must be between 1 and 65535." = "SSH port must be between 1 and 65535.";
-"SSH process running (interactive PTY active)" = "SSH process running (interactive PTY active)";
 "SSH terminal for %1$@" = "SSH terminal for %1$@";
 "SSH username" = "SSH username";
 "SSH username is invalid." = "SSH username is invalid.";
@@ -569,7 +568,7 @@
 "Stopped" = "Stopped";
 "Stored in the macOS Keychain" = "Stored in the macOS Keychain";
 "Stored locally. Do not include passwords, access tokens, passphrases, or private keys." = "Stored locally. Do not include passwords, access tokens, passphrases, or private keys.";
-"Stored via Keychain askpass; never in plaintext or logs." = "Stored via Keychain askpass; never in plaintext or logs.";
+"Stored securely in Keychain." = "Stored securely in Keychain.";
 "Successfully exported to %1$@" = "Successfully exported to %1$@";
 "Switch between host grid and list" = "Switch between host grid and list";
 "Switch the filter to All to see every transfer." = "Switch the filter to All to see every transfer.";
@@ -656,7 +655,7 @@
 "Validation Errors:" = "Validation Errors:";
 "Verify Windows Server Identity" = "Verify Windows Server Identity";
 "Verify this SHA256 fingerprint out-of-band with your system administrator or infrastructure records before trusting this endpoint." = "Verify this SHA256 fingerprint out-of-band with your system administrator or infrastructure records before trusting this endpoint.";
-"Verifying %1$@ key out-of-band for %2$@:%3$@…" = "Verifying %1$@ key out-of-band for %2$@:%3$@…";
+"Checking the %1$@ key for %2$@:%3$@…" = "Checking the %1$@ key for %2$@:%3$@…";
 "View Key Randomart" = "View Key Randomart";
 "View visual randomart" = "View visual randomart";
 "Visual Art" = "Visual Art";
@@ -707,3 +706,8 @@
 "System default" = "System default";
 "Tiếng Việt" = "Tiếng Việt";
 "English" = "English";
+"Quit" = "Quit";
+"New Host" = "New Host";
+"SSH session unavailable" = "SSH session unavailable";
+
+"Disconnected" = "Disconnected";

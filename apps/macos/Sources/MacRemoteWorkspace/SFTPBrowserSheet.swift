@@ -112,7 +112,6 @@ public struct SFTPBrowserSheet: View {
       Button(AppLocalization.string("Close")) {
         dismiss()
       }
-      .keyboardShortcut(.cancelAction)
     }
     .padding(14)
   }
@@ -177,7 +176,7 @@ public struct SFTPBrowserSheet: View {
                   .disabled(viewModel.isConnecting)
               }
 
-              Text(AppLocalization.string("Stored via Keychain askpass; never in plaintext or logs."))
+              Text(AppLocalization.string("Stored securely in Keychain."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

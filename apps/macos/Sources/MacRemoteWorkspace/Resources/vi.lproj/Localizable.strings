@@ -58,7 +58,7 @@
 "Ask when SSH/RDP sessions or SFTP transfers are still active." = "Hỏi trước khi thoát nếu phiên SSH/RDP hoặc lượt truyền SFTP vẫn đang hoạt động.";
 "Auth:" = "Xác thực:";
 "Authentication" = "Xác thực";
-"Authentication failed: remote host rejected credentials (exit code: 255). Check username and password, then retry." = "Xác thực thất bại: máy chủ từ xa từ chối thông tin đăng nhập (mã thoát: 255). Hãy kiểm tra tên người dùng và mật khẩu rồi thử lại.";
+"Authentication failed. Check your username and password, then try again." = "Xác thực thất bại. Hãy kiểm tra tên người dùng và mật khẩu rồi thử lại.";
 "Authentication method" = "Phương thức xác thực";
 "Authentication setup failed: %1$@" = "Không thể thiết lập xác thực: %1$@";
 "Back" = "Quay lại";
@@ -166,7 +166,7 @@
 "Default launch mode" = "Chế độ khởi chạy mặc định";
 "Default port" = "Cổng mặc định";
 "Default username" = "Tên người dùng mặc định";
-"Delegates connection to external Microsoft Windows App via rdp:// URI scheme. Requires Windows App installed." = "Chuyển kết nối cho ứng dụng Microsoft Windows App bên ngoài qua lược đồ URI rdp://. Cần cài đặt Windows App.";
+"Opens the connection in Microsoft Windows App, which must be installed." = "Mở kết nối trong Microsoft Windows App; ứng dụng này phải được cài đặt.";
 "Delete" = "Xóa";
 "Delete %1$@?" = "Xóa %1$@?";
 "Delete Group" = "Xóa nhóm";
@@ -276,12 +276,12 @@
 "Hosts" = "Máy chủ";
 "Hosts found in file:" = "Tìm thấy máy chủ trong tệp:";
 "Import" = "Nhập";
-"Import Inventory (FR-014 / TC-012)" = "Nhập danh sách máy chủ (FR-014 / TC-012)";
+"Import Inventory" = "Nhập danh sách máy chủ";
 "Import Inventory…" = "Nhập danh sách máy chủ…";
 "Import as copy" = "Nhập dưới dạng bản sao";
 "Import completed successfully!" = "Đã nhập thành công!";
 "Import failed: %1$@" = "Nhập thất bại: %1$@";
-"Import hosts and workspaces from a JSON or CSV export file. A safe dry-run preview is generated first to check for duplicate hosts before making changes." = "Nhập máy chủ và không gian làm việc từ tệp JSON hoặc CSV đã xuất. Trước tiên sẽ tạo bản xem trước chạy thử an toàn để kiểm tra máy chủ trùng lặp trước khi thay đổi dữ liệu.";
+"Import hosts and workspaces from a JSON or CSV file. Preview duplicates before making changes." = "Nhập máy chủ và không gian làm việc từ tệp JSON hoặc CSV. Xem trước các mục trùng lặp trước khi thay đổi.";
 "Import or Export Inventory" = "Nhập hoặc xuất danh sách máy chủ";
 "Invalid endpoint" = "Điểm cuối không hợp lệ";
 "Invalid port" = "Cổng không hợp lệ";
@@ -320,7 +320,7 @@
 "Launch Windows App" = "Khởi chạy Windows App";
 "Launch failed" = "Khởi chạy thất bại";
 "Launching Windows App…" = "Đang khởi chạy Windows App…";
-"Launching strict OpenSSH session through verified hops…" = "Đang khởi chạy phiên OpenSSH nghiêm ngặt qua các chặng đã xác minh…";
+"Connecting through verified hosts…" = "Đang kết nối qua các máy chủ đã xác minh…";
 "Leave empty to ask on connect" = "Để trống để được hỏi khi kết nối";
 "Light" = "Sáng";
 "List" = "Danh sách";
@@ -512,7 +512,6 @@
 "SSH password, saved to Keychain" = "Mật khẩu SSH, đã lưu trong Keychain";
 "SSH port" = "Cổng SSH";
 "SSH port must be between 1 and 65535." = "Cổng SSH phải nằm trong khoảng từ 1 đến 65535.";
-"SSH process running (interactive PTY active)" = "Tiến trình SSH đang chạy (PTY tương tác đang hoạt động)";
 "SSH terminal for %1$@" = "Terminal SSH của %1$@";
 "SSH username" = "Tên người dùng SSH";
 "SSH username is invalid." = "Tên người dùng SSH không hợp lệ.";
@@ -569,7 +568,7 @@
 "Stopped" = "Đã dừng";
 "Stored in the macOS Keychain" = "Được lưu trong Keychain của macOS";
 "Stored locally. Do not include passwords, access tokens, passphrases, or private keys." = "Được lưu cục bộ. Không đưa mật khẩu, mã truy cập, cụm mật khẩu hoặc khóa riêng tư vào đây.";
-"Stored via Keychain askpass; never in plaintext or logs." = "Được lưu qua Keychain askpass; không bao giờ ở dạng văn bản thuần hoặc trong nhật ký.";
+"Stored securely in Keychain." = "Được lưu an toàn trong Keychain.";
 "Successfully exported to %1$@" = "Đã xuất thành công tới %1$@";
 "Switch between host grid and list" = "Chuyển giữa chế độ lưới và danh sách máy chủ";
 "Switch the filter to All to see every transfer." = "Chuyển bộ lọc sang Tất cả để xem mọi lượt truyền.";
@@ -656,7 +655,7 @@
 "Validation Errors:" = "Lỗi xác thực:";
 "Verify Windows Server Identity" = "Xác minh danh tính máy chủ Windows";
 "Verify this SHA256 fingerprint out-of-band with your system administrator or infrastructure records before trusting this endpoint." = "Hãy xác minh dấu vân tay SHA256 này qua kênh riêng với quản trị viên hệ thống hoặc hồ sơ hạ tầng trước khi tin cậy điểm cuối.";
-"Verifying %1$@ key out-of-band for %2$@:%3$@…" = "Đang xác minh khóa %1$@ qua kênh riêng cho %2$@:%3$@…";
+"Checking the %1$@ key for %2$@:%3$@…" = "Đang kiểm tra khóa %1$@ cho %2$@:%3$@…";
 "View Key Randomart" = "Xem ảnh randomart của khóa";
 "View visual randomart" = "Xem ảnh randomart";
 "Visual Art" = "Ảnh trực quan";
@@ -706,3 +705,8 @@
 "System default" = "Mặc định hệ thống";
 "Tiếng Việt" = "Tiếng Việt";
 "English" = "English";
+"Quit" = "Thoát";
+"New Host" = "Máy chủ mới";
+"SSH session unavailable" = "Phiên SSH không khả dụng";
+
+"Disconnected" = "Đã ngắt kết nối";

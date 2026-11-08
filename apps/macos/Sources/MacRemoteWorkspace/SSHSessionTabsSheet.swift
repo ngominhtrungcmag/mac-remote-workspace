@@ -12,7 +12,6 @@ struct SSHSessionTabsSheet: View {
   @State private var nextID = 2
   @State private var running: Set<Int> = []
   @State private var pendingCloseTab: Int?
-  @State private var confirmCloseSheet = false
 
   private static let maxTabs = 8
 
@@ -50,22 +49,18 @@ struct SSHSessionTabsSheet: View {
       .interactiveDismissDisabled(!running.isEmpty)  // Esc must not silently kill sessions
       .toolbar {
         ToolbarItem(placement: .principal) { EnvironmentBadge(environment: host.environment) }
-        ToolbarItem(placement: .primaryAction) {
-          Button(AppLocalization.string("Close")) {
-            if running.isEmpty { dismiss() } else { confirmCloseSheet = true }
-          }
-        }
       }
-      .confirmationDialog(AppLocalization.string("Close and disconnect?"), isPresented: $confirmCloseSheet) {
-                Button(
-                  AppLocalization.format(
-                    running.count == 1 ? "Disconnect %1$@ Session and Close" : "Disconnect %1$@ Sessions and Close",
-                    String(running.count)
-                  ),
-                  role: .destructive
-                ) { dismiss() }
-        Button(AppLocalization.string("Keep Sessions"), role: .cancel) {}
-      }
+      .background(WindowCloseGuard {
+        guard !running.isEmpty else { return true }
+        let alert = NSAlert()
+        alert.messageText = AppLocalization.string("Close and disconnect?")
+        alert.addButton(withTitle: AppLocalization.string("Keep Sessions"))
+        alert.addButton(withTitle: AppLocalization.format(
+          running.count == 1 ? "Disconnect %1$@ Session and Close" : "Disconnect %1$@ Sessions and Close",
+          String(running.count)
+        ))
+        return alert.runModal() == .alertSecondButtonReturn
+      })
       .confirmationDialog(
         AppLocalization.string("Close this session?"),
         isPresented: Binding(get: { pendingCloseTab != nil }, set: { if !$0 { pendingCloseTab = nil } })

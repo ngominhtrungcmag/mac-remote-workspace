@@ -13,15 +13,6 @@ struct HostCardView<Actions: View>: View {
     VStack(alignment: .leading, spacing: 0) {
       Button(action: onSelect) {
         VStack(alignment: .leading, spacing: 16) {
-          HStack {
-            Label(AppLocalization.string("Saved Host"), systemImage: "desktopcomputer")
-              .font(.callout)
-            Spacer(minLength: 8)
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-              .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-          }
-          .foregroundStyle(.secondary)
-
           Image(systemName: "server.rack")
             .font(.largeTitle)
             .foregroundStyle(.tint)

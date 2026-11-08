@@ -115,6 +115,17 @@ public struct RdpEmbeddedSessionView: View {
         if !model.hasReceivedFrame { firstFrameOverlay }
       }
     }
+    .background(WindowCloseGuard {
+      switch model.state {
+      case .idle, .disconnected, .failed: return true
+      default:
+        let alert = NSAlert()
+        alert.messageText = AppLocalization.string("Close and disconnect?")
+        alert.addButton(withTitle: AppLocalization.string("Keep Session"))
+        alert.addButton(withTitle: AppLocalization.string("Disconnect and Close"))
+        return alert.runModal() == .alertSecondButtonReturn
+      }
+    })
     .frame(minWidth: 800, minHeight: 600)
     .navigationTitle(AppLocalization.format("Remote Desktop — %1$@", String(describing: host.displayName)))
     .onAppear { model.start() }

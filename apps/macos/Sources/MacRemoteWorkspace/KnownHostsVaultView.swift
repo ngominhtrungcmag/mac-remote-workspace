@@ -95,6 +95,7 @@ public struct KnownHostsVaultView: View {
             .tag(entry)
           }
         }
+        .onDeleteCommand { if let entry = viewModel.selectedEntry { viewModel.confirmRemoval(for: entry) } }
         .listStyle(.inset(alternatesRowBackgrounds: true))
       }
     }

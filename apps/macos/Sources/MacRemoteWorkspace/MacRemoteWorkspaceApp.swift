@@ -12,6 +12,7 @@ struct MacRemoteWorkspaceApp: App {
   var body: some Scene {
     WindowGroup(AppLocalization.string("Mac Remote Workspace")) {
       WorkspaceShellView(store: store)
+        .id(language)
         .frame(minWidth: 780, minHeight: 480)
         .environment(\.locale, appLocale)
     }
@@ -30,6 +31,8 @@ struct MacRemoteWorkspaceApp: App {
         )
         .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
         .environment(\.locale, appLocale)
+      } else {
+        UnavailableSessionView(title: AppLocalization.string("SSH session unavailable"), symbol: "terminal")
       }
     }
     .defaultSize(width: 1000, height: 720)
@@ -49,13 +52,27 @@ struct MacRemoteWorkspaceApp: App {
   }
 }
 
+
+struct UnavailableSessionView: View {
+  @Environment(\.dismiss) private var dismiss
+  let title: String
+  let symbol: String
+
+  var body: some View {
+    ContentUnavailableView {
+      Label(title, systemImage: symbol)
+    } actions: {
+      Button(AppLocalization.string("Close")) { dismiss() }
+    }
+  }
+}
+
 private struct WorkspaceShellView: View {
   @ObservedObject var store: WorkspaceStore
   @ObservedObject private var transferQueue = AppLifecycle.shared.transferQueue
   @State private var selection: ShellDestination = .inventory(.all)
   @State private var showPalette = false
   @State private var paletteQuery = ""
-  @Environment(\.openWindow) private var openWindow
 
   // Sheets and alerts managed at shell level
   @State private var activeSheet: InventorySheet?
@@ -121,7 +138,6 @@ private struct WorkspaceShellView: View {
       .onDisappear { paletteQuery = "" }
     }
     .sheet(item: $activeSheet, content: sheetContent)
-    .onChange(of: activeSheet?.id) { _, _ in openSshWindowIfNeeded(activeSheet) }
     .confirmationDialog(
       deleteTarget?.title ?? AppLocalization.string("Delete item?"),
       isPresented: deleteConfirmationPresented,
@@ -367,20 +383,9 @@ private struct WorkspaceShellView: View {
 
   // MARK: - Sheets
 
-  private func openSshWindowIfNeeded(_ sheet: InventorySheet?) {
-    guard case .connectSsh(let host) = sheet else { return }
-    activeSheet = nil
-    openWindow(id: "ssh-session", value: host.id)
-  }
-
   @ViewBuilder
   private func sheetContent(for sheet: InventorySheet) -> some View {
     switch sheet {
-    case .connectSsh(let host):
-      SSHSessionTabsSheet(
-        host: host,
-        group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
-      )
     case .launchRdp(let host):
       RdpLaunchSheet(host: host)
     case .serialConsole:
@@ -477,6 +482,16 @@ private struct WorkspaceCommands: Commands {
   @FocusedValue(\.activeSheet) private var activeSheet: Binding<InventorySheet?>?
 
   var body: some Commands {
+    CommandGroup(replacing: .newItem) {
+      Button(AppLocalization.string("New Host")) {
+        activeSheet?.wrappedValue = .addHost(workspaceID: nil, groupID: nil)
+      }
+      .keyboardShortcut("n", modifiers: .command)
+      .disabled(activeSheet == nil)
+      Button(AppLocalization.string("Serial Console")) { activeSheet?.wrappedValue = .serialConsole }
+        .disabled(activeSheet == nil)
+    }
+
     CommandGroup(replacing: .importExport) {
       Button(AppLocalization.string("Import Inventory…")) {
         activeSheet?.wrappedValue = .importExport(.importTab)
@@ -495,14 +510,14 @@ private struct WorkspaceCommands: Commands {
         .disabled(commandPalette == nil)
       Divider()
       ForEach(AppDestination.allCases) { item in
-        Button(item.title) {
+        Button(item.localizedTitle) {
           destination?.wrappedValue = item
         }
         .keyboardShortcut(KeyEquivalent(item.keyboardShortcut), modifiers: .command)
       }
     }
 
-    CommandGroup(replacing: .help) {
+    CommandGroup(after: .help) {
       Button(AppLocalization.string("Export Diagnostics Report…")) {
         exportDiagnostics()
       }
@@ -517,7 +532,11 @@ private struct WorkspaceCommands: Commands {
     savePanel.nameFieldStringValue = "mrw-diagnostics-\(Date().formatted(.iso8601.year().month().day())).md"
     savePanel.allowedContentTypes = [.plainText]
     if savePanel.runModal() == .OK, let targetURL = savePanel.url {
-      try? report.write(to: targetURL, atomically: true, encoding: .utf8)
+      do {
+        try report.write(to: targetURL, atomically: true, encoding: .utf8)
+      } catch {
+        NSAlert(error: error).runModal()
+      }
     }
   }
 }

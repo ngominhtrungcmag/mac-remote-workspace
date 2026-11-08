@@ -58,10 +58,10 @@ final class AppLifecycle {
       "Quitting will cancel %1$@. Unfinished transfers are discarded.",
       parts.joined(separator: AppLocalization.string(" and "))
     )
-    alert.addButton(withTitle: AppLocalization.string("Cancel and Quit"))
     alert.addButton(withTitle: AppLocalization.string("Keep Running"))
+    alert.addButton(withTitle: AppLocalization.string("Quit"))
     let confirm = UserDefaults.standard.object(forKey: "confirmQuit") as? Bool ?? true
-    guard !confirm || alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+    guard !confirm || alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
 
     Task { @MainActor in
       await transferQueue.cancelAllAndWait()

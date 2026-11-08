@@ -5,6 +5,7 @@ import SwiftUI
 /// Contains the searchable, selectable table and the collapsible host detail inspector.
 /// Scope and destination are owned by the shell sidebar.
 struct NativeInventoryView: View {
+  @Environment(\.openWindow) private var openWindow
   @ObservedObject var store: WorkspaceStore
   let selectedScope: InventoryScope
 
@@ -17,7 +18,7 @@ struct NativeInventoryView: View {
   @State private var tagFilter: String?
   @State private var protocolFilter: String?
   @State private var isInspectorPresented: Bool = true
-  @AppStorage("inventoryGridView") private var showsGrid = true
+  @AppStorage("inventoryGridView") private var showsGrid = false
 
   private var selectedWorkspace: WorkspaceRecord? {
     switch selectedScope {
@@ -105,7 +106,7 @@ struct NativeInventoryView: View {
                 host: host,
                 workspaces: store.workspaces,
                 groups: store.groups,
-                onConnectSSH: { activeSheet = .connectSsh($0) },
+                onConnectSSH: { openWindow(id: "ssh-session", value: $0.id) },
                 onLaunchRDP: { activeSheet = .launchRdp($0) },
                 onBrowseSFTP: { activeSheet = .browseSftp($0) },
                 onShowMetrics: { activeSheet = .hostMetrics($0) },
@@ -163,30 +164,6 @@ struct NativeInventoryView: View {
       }
       ToolbarItem {
         organizationMenu
-      }
-      ToolbarItem {
-        Button {
-          activeSheet = .serialConsole
-        } label: {
-          Label(AppLocalization.string("Serial Console"), systemImage: "cable.connector")
-        }
-      }
-      ToolbarItem {
-        Menu {
-          Button {
-            activeSheet = .importExport(.importTab)
-          } label: {
-            Label(AppLocalization.string("Import Inventory…"), systemImage: "tray.and.arrow.down")
-          }
-          Button {
-            activeSheet = .importExport(.export)
-          } label: {
-            Label(AppLocalization.string("Export Inventory…"), systemImage: "square.and.arrow.up")
-          }
-        } label: {
-          Label(AppLocalization.string("Import or Export Inventory"), systemImage: "arrow.up.arrow.down")
-        }
-        .accessibilityLabel(AppLocalization.string("Import or Export Inventory"))
       }
       ToolbarItem {
         Button {
@@ -272,6 +249,7 @@ struct NativeInventoryView: View {
         EnvironmentBadge(environment: host.environment)
       }
     }
+    .onDeleteCommand { if let host = selectedHost { deleteTarget = .host(host) } }
     .tableStyle(.inset(alternatesRowBackgrounds: false))
     .contextMenu(forSelectionType: HostRecord.ID.self) { selection in
       if let hostID = selection.first, let host = visibleHosts.first(where: { $0.id == hostID }) {
@@ -279,7 +257,7 @@ struct NativeInventoryView: View {
       }
     } primaryAction: { selection in
       if let hostID = selection.first, let host = visibleHosts.first(where: { $0.id == hostID }) {
-        activeSheet = .connectSsh(host)
+        openWindow(id: "ssh-session", value: host.id)
       }
     }
   }
@@ -287,7 +265,7 @@ struct NativeInventoryView: View {
   @ViewBuilder
   private func hostActions(for host: HostRecord) -> some View {
     Button {
-      activeSheet = .connectSsh(host)
+      openWindow(id: "ssh-session", value: host.id)
     } label: {
       Label(AppLocalization.string("Connect SSH"), systemImage: "terminal")
     }
