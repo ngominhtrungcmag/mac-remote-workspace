@@ -512,8 +512,9 @@ extension HostRecord {
     protocols.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
   }
 
+  /// SSH wins over RDP; protocol order from storage is not meaningful.
   var defaultConnectionProtocol: String? {
-    protocols.map { $0.lowercased() }.first { $0 == "ssh" || $0 == "rdp" }
+    supportsProtocol("ssh") ? "ssh" : supportsProtocol("rdp") ? "rdp" : nil
   }
 }
 
