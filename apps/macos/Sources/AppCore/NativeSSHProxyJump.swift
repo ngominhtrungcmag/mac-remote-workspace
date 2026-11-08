@@ -250,7 +250,7 @@ public enum NativeSSHProxyJumpProbe {
         environment["SSH_AUTH_SOCK"] = ""
       case .keychainAskpass:
         environment["SSH_AUTH_SOCK"] = ""
-        askpassHelper = try KeychainAskpassHelper.install()
+        askpassHelper = try KeychainAskpassHelper.install(for: configuration, isCancelled: isCancelled)
         environment.merge(askpassHelper!.childEnvironment(for: configuration.authentication)) { _, new in new }
       }
     } catch {

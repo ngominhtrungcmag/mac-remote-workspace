@@ -86,56 +86,58 @@ final class NativeSSHKeychainAskpassTests: XCTestCase {
     }
   }
 
-  func testHelperChildEnvironmentCarriesMetadataOnly() throws {
-    let helper = try KeychainAskpassHelper.install()
+  func testHelperDeliversSecretOnceThroughPrivateFIFO() throws {
+    let secret = "askpass-canary"
+    let helper = try KeychainAskpassHelper.install(secret: ProtectedSecret(bytes: Array(secret.utf8)))
     defer { helper.cleanup() }
-
-    let environment = helper.childEnvironment(
-      for: .keychainAskpass(
-        service: "com.macremoteworkspace.tests.credentials",
-        account: "70ED860A-6D32-4326-9D42-B6E5B2E9411C",
-        identityFile: nil))
-
-    XCTAssertEqual(
-      environment[KeychainAskpassHelper.serviceEnvironmentKey],
-      "com.macremoteworkspace.tests.credentials")
-    XCTAssertEqual(
-      environment[KeychainAskpassHelper.accountEnvironmentKey],
-      "70ED860A-6D32-4326-9D42-B6E5B2E9411C")
-    XCTAssertEqual(environment["SSH_ASKPASS_REQUIRE"], "force")
-    XCTAssertFalse(environment["SSH_ASKPASS"]?.isEmpty ?? true)
-  }
-
-  func testHelperScriptHasNoSecretPlaceholderAndStrictPermissions() throws {
-    let helper = try KeychainAskpassHelper.install()
-    defer { helper.cleanup() }
-
-    let script = KeychainAskpassHelper.scriptContents
-    XCTAssertTrue(script.contains("#!/bin/sh"))
-    XCTAssertTrue(script.contains("/usr/bin/security find-generic-password"))
-    XCTAssertTrue(script.contains("$MRW_KEYCHAIN_SERVICE"))
-    XCTAssertTrue(script.contains("$MRW_KEYCHAIN_ACCOUNT"))
-    XCTAssertFalse(script.contains("password=\""), "The helper must not embed any literal secret.")
-
-    let permissions = try FileManager.default
-      .attributesOfItem(atPath: helperScriptPath(helper: helper))[.posixPermissions] as? NSNumber
-    XCTAssertEqual(permissions?.uint32Value, 0o700)
-  }
-
-  func testHelperCleanupRemovesTheFolderAndIsIdempotent() throws {
-    let helper = try KeychainAskpassHelper.install()
+    let environment = helper.childEnvironment(for: .keychainAskpass(service: "svc", account: "a", identityFile: nil))
+    let script = try XCTUnwrap(environment["SSH_ASKPASS"])
+    let fifo = try XCTUnwrap(environment["MRW_ASKPASS_FIFO"])
+    XCTAssertFalse(environment.values.contains { $0.contains(secret) })
+    XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: fifo)[.posixPermissions] as? NSNumber)?.uint32Value, 0o600)
+    XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: script)[.posixPermissions] as? NSNumber)?.uint32Value, 0o700)
+    XCTAssertEqual(KeychainAskpassHelper.scriptContents, "#!/bin/sh\nexec /bin/cat \"$MRW_ASKPASS_FIFO\"")
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: script)
+    process.environment = environment
+    let output = Pipe()
+    process.standardOutput = output
+    try process.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    XCTAssertEqual(String(data: data, encoding: .utf8), secret)
+    XCTAssertEqual(process.terminationStatus, 0)
     helper.cleanup()
-    XCTAssertFalse(
-      FileManager.default.fileExists(atPath: helperScriptPath(helper: helper)),
-      "The askpass helper must not survive the session.")
-    helper.cleanup() // idempotent
+    XCTAssertFalse(FileManager.default.fileExists(atPath: script))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: fifo))
   }
 
-  private func helperScriptPath(helper: KeychainAskpassHelper) -> String {
-    let environment = helper.childEnvironment(for: .keychainAskpass(
-      service: "svc", account: "a", identityFile: nil
-    ))
-    return environment["SSH_ASKPASS"] ?? ""
+  func testSecretIsNotReadWithoutAnAskpassReader() throws {
+    final class ReadCounter: @unchecked Sendable {
+      let lock = NSLock()
+      var value = 0
+      func increment() { lock.lock(); value += 1; lock.unlock() }
+      func count() -> Int { lock.lock(); defer { lock.unlock() }; return value }
+    }
+    let counter = ReadCounter()
+    let helper = try KeychainAskpassHelper.install(readSecret: {
+      counter.increment()
+      return ProtectedSecret(bytes: [1])
+    })
+    helper.cleanup()
+    XCTAssertEqual(counter.count(), 0)
+  }
+
+  func testCancelledBeforeTrustDoesNotInstallAskpass() {
+    XCTAssertThrowsError(try KeychainAskpassHelper.install(for: askpassConfiguration(), isCancelled: { true }))
+  }
+
+  func testHelperCleanupWithoutReaderIsIdempotent() throws {
+    let helper = try KeychainAskpassHelper.install(secret: ProtectedSecret(bytes: [1]))
+    let env = helper.childEnvironment(for: .keychainAskpass(service: "svc", account: "a", identityFile: nil))
+    helper.cleanup()
+    helper.cleanup()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(env["MRW_ASKPASS_FIFO"])))
   }
 
   func testProxyJumpRejectsCredentialAuthAndKeepsAgentStrict() throws {
@@ -271,13 +273,10 @@ final class NativeSSHKeychainAskpassTests: XCTestCase {
     let disconnectExpectation = expectation(description: "Session disconnects for unknown credential")
     let session = NativeSSHSession(configuration: config)
     session.onStateChange = { state in
-      if case .disconnected(let code) = state, code != nil {
-        disconnectExpectation.fulfill()
-      }
+      if case .disconnected(let code) = state, code != nil { disconnectExpectation.fulfill() }
     }
     try session.start()
     wait(for: [disconnectExpectation], timeout: 12)
-    // ssh exits 255 for authentication failure; the server never accepted the credential.
     XCTAssertEqual(session.state, .disconnected(exitCode: 255))
     session.close()
   }

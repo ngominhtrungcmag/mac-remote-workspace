@@ -204,7 +204,7 @@ public final class NativeSSHMetricsClient: Sendable {
       env["SSH_AUTH_SOCK"] = ""
     case .keychainAskpass:
       env["SSH_AUTH_SOCK"] = ""
-      guard let installed = try? KeychainAskpassHelper.install() else { throw NativeSSHError.askpassUnavailable }
+      guard let installed = try? KeychainAskpassHelper.install(for: configuration, isCancelled: isCancelled) else { throw NativeSSHError.askpassUnavailable }
       helper = installed
       env.merge(installed.childEnvironment(for: configuration.authentication)) { _, new in new }
     }

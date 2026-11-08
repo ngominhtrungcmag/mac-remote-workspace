@@ -163,6 +163,9 @@ public final class NativeSFTPClient: Sendable {
 
   public init(configuration: NativeSSHConfiguration) throws {
     try NativeSSHSession.validate(configuration: configuration)
+    guard configuration.proxyJump == nil else {
+      throw SFTPError.connectionFailed(AppCoreLocalization.string("ProxyJump is not supported for SFTP."))
+    }
     self.configuration = configuration
   }
 
@@ -231,8 +234,12 @@ public final class NativeSFTPClient: Sendable {
       "-P", String(configuration.port),
     ]
 
-    var env = ProcessInfo.processInfo.environment
+    var env: [String: String] = [
+      "PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": NSHomeDirectory(),
+      "TERM": configuration.termEnvironment,
+    ]
     var askpassHelper: KeychainAskpassHelper?
+    defer { askpassHelper?.cleanup() }
 
     switch configuration.authentication {
     case .agent(let socketURL):
@@ -254,7 +261,7 @@ public final class NativeSFTPClient: Sendable {
 
     case .keychainAskpass(_, _, let identityFile):
       do {
-        let helper = try KeychainAskpassHelper.install()
+        let helper = try KeychainAskpassHelper.install(for: configuration, isCancelled: isCancelled)
         askpassHelper = helper
         env.merge(helper.childEnvironment(for: configuration.authentication)) { _, new in new }
         env["SSH_ASKPASS_REQUIRE"] = "force"

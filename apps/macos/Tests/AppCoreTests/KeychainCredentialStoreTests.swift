@@ -132,14 +132,13 @@ final class KeychainFailureHandlingTests: XCTestCase {
     XCTAssertTrue(msgs[1].contains("locked"))
   }
 
-  func testMissingItemThroughAskpassScriptExitsNonZeroWithEmptyStdout() throws {
+  func testMissingFIFOThroughAskpassScriptExitsNonZeroWithEmptyStdout() throws {
     // Same command the askpass helper execs; ssh treats non-zero as aborted prompt (no empty password).
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/bin/sh")
     p.arguments = ["-c", KeychainAskpassHelper.scriptContents]
     p.environment = [
-      KeychainAskpassHelper.serviceEnvironmentKey: "com.macremoteworkspace.tests.missing",
-      KeychainAskpassHelper.accountEnvironmentKey: "missing-\(UUID().uuidString)",
+      "MRW_ASKPASS_FIFO": "/tmp/mrw-missing-\(UUID().uuidString)",
     ]
     let out = Pipe()
     p.standardOutput = out

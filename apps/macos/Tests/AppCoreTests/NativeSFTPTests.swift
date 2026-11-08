@@ -20,6 +20,20 @@ final class NativeSFTPTests: XCTestCase {
     try super.tearDownWithError()
   }
 
+  func testProxyJumpIsRejectedInsteadOfConnectingDirectly() throws {
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    let agent = tempDir.appendingPathComponent("agent.sock")
+    try Data().write(to: knownHosts)
+    try Data().write(to: agent)
+    let config = NativeSSHConfiguration(
+      host: "target.example", username: "user", knownHostsFileURL: knownHosts,
+      authentication: .agent(socketURL: agent),
+      proxyJump: NativeSSHProxyJumpEndpoint(host: "jump.example", username: "user"))
+    XCTAssertThrowsError(try NativeSFTPClient(configuration: config)) { error in
+      guard case SFTPError.connectionFailed = error else { return XCTFail("Unexpected error: \(error)") }
+    }
+  }
+
   // MARK: - Path Sanitization Tests (TC-008 / FR-009)
 
   func testSanitizeRemotePathNormalizesAndRejectsControlCharacters() throws {
