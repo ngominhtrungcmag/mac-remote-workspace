@@ -724,3 +724,14 @@
 "Close Window" = "Đóng cửa sổ";
 
 "Folder uploads are not supported yet." = "Chưa hỗ trợ tải thư mục lên.";
+"Tags (comma-separated)" = "Nhãn (phân cách bằng dấu phẩy)";
+"Enter a valid host name (up to 120 characters)." = "Nhập tên máy hợp lệ (tối đa 120 ký tự).";
+"Enter a valid host address." = "Nhập địa chỉ máy hợp lệ.";
+"Tags must be 80 characters or fewer and contain no control characters." = "Nhãn phải có tối đa 80 ký tự và không chứa ký tự điều khiển.";
+"Enter a valid ProxyJump endpoint." = "Nhập điểm cuối ProxyJump hợp lệ.";
+"Import from ~/.ssh/config" = "Nhập từ ~/.ssh/config";
+"Import file…" = "Nhập tệp…";
+"Reading SSH configuration…" = "Đang đọc cấu hình SSH…";
+"Some SSH configuration entries are invalid." = "Một số mục cấu hình SSH không hợp lệ.";
+"No hosts found in SSH configuration." = "Không tìm thấy máy nào trong cấu hình SSH.";
+"Already in inventory" = "Đã có trong danh sách";
