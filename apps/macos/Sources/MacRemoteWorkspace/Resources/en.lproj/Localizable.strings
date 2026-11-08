@@ -715,3 +715,11 @@
 "Reveal in Finder" = "Reveal in Finder";
 "Default protocol" = "Default protocol";
 "Used when opening a host that supports both SSH and RDP." = "Used when opening a host that supports both SSH and RDP.";
+
+"SFTP Session" = "SFTP Session";
+"SFTP — %1$@" = "SFTP — %1$@";
+"SFTP session unavailable" = "SFTP session unavailable";
+"Close SFTP window with active transfers?" = "Close SFTP window with active transfers?";
+"Closing may interrupt transfers." = "Closing may interrupt transfers.";
+"Keep Window Open" = "Keep Window Open";
+"Close Window" = "Close Window";

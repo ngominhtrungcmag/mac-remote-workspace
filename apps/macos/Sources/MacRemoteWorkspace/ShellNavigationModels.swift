@@ -56,7 +56,6 @@ enum InventoryScope: Hashable, Identifiable {
 /// Active modal sheet in the shell/inventory
 enum InventorySheet: Identifiable {
   case launchRdp(HostRecord)
-  case browseSftp(HostRecord)
   case hostMetrics(HostRecord)
   case addHost(workspaceID: String?, groupID: String?)
   case editHost(HostRecord)
@@ -67,7 +66,6 @@ enum InventorySheet: Identifiable {
   var id: String {
     switch self {
     case .launchRdp(let host): "launch-rdp-\(host.id)"
-    case .browseSftp(let host): "browse-sftp-\(host.id)"
     case .hostMetrics(let host): "host-metrics-\(host.id)"
     case .addHost: "add-host"
     case .editHost(let host): "edit-host-\(host.id)"

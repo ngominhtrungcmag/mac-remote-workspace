@@ -108,7 +108,7 @@ struct NativeInventoryView: View {
                 groups: store.groups,
                 onConnectSSH: { openWindow(id: "ssh-session", value: $0.id) },
                 onLaunchRDP: { activeSheet = .launchRdp($0) },
-                onBrowseSFTP: { activeSheet = .browseSftp($0) },
+                onBrowseSFTP: { openWindow(id: "sftp-session", value: $0.id) },
                 onShowMetrics: { activeSheet = .hostMetrics($0) },
                 onEdit: { activeSheet = .editHost($0) },
                 onMove: { move($0, to: $1, groupID: $2) },
@@ -122,7 +122,7 @@ struct NativeInventoryView: View {
     .focusedSceneValue(\.selectedHostActions, selectedHost.map { host in
       SelectedHostActions(host: host,
         connect: { openWindow(id: "ssh-session", value: host.id) },
-        sftp: { activeSheet = .browseSftp(host) },
+        sftp: { openWindow(id: "sftp-session", value: host.id) },
         rdp: { activeSheet = .launchRdp(host) },
         edit: { activeSheet = .editHost(host) },
         delete: { deleteTarget = .host(host) })
@@ -299,7 +299,7 @@ struct NativeInventoryView: View {
     }
     if host.supportsProtocol("ssh") {
       Button {
-        activeSheet = .browseSftp(host)
+        openWindow(id: "sftp-session", value: host.id)
       } label: {
         Label(AppLocalization.string("Browse Files (SFTP)"), systemImage: "folder")
     }
