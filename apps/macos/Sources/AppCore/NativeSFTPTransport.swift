@@ -76,7 +76,7 @@ public enum SFTPTransferKind: String, Sendable, Equatable, CaseIterable {
 
 public enum SFTPTransferStatus: Sendable, Equatable {
   case queued
-  case running(progress: Double)
+  case running(progress: Double?)
   case completed
   case failed(String)
   case cancelled
@@ -84,7 +84,7 @@ public enum SFTPTransferStatus: Sendable, Equatable {
   public var label: String {
     switch self {
     case .queued: "Queued"
-    case .running(let progress): "\(Int(progress * 100))%"
+    case .running(let progress): progress.map { "\(Int($0 * 100))%" } ?? "Running"
     case .completed: "Completed"
     case .failed(let err): "Failed: \(err)"
     case .cancelled: "Cancelled"
@@ -155,6 +155,24 @@ final class SFTPOutputCollector: @unchecked Sendable {
   }
 }
 
+struct SFTPIdleTracker {
+  private(set) var lastSize: Int64 = 0
+  private var lastChange: UInt64
+
+  init(now: UInt64) { lastChange = now }
+
+  mutating func observe(size: Int64, now: UInt64) -> Bool {
+    guard size > lastSize else { return false }
+    lastSize = size
+    lastChange = now
+    return true
+  }
+
+  func hasTimedOut(now: UInt64, seconds: TimeInterval) -> Bool {
+    now - lastChange >= UInt64(seconds * 1_000_000_000)
+  }
+}
+
 // MARK: - Native SFTP Client
 
 /// Thread-safe client performing native SFTP operations over OpenSSH's `/usr/bin/sftp` in batch mode.
@@ -191,7 +209,7 @@ public final class NativeSFTPClient: Sendable {
     return cleaned
   }
 
-  /// Quotes a path for sftp batch mode syntax.
+  /// Quotes a path for sftp batch mode, where quotes also suppress glob expansion.
   private static func quoteForBatch(_ path: String) -> String {
     let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
       .replacingOccurrences(of: "\"", with: "\\\"")
@@ -221,7 +239,9 @@ public final class NativeSFTPClient: Sendable {
 
   private func executeBatchCommands(
     _ commands: [String],
-    timeoutSeconds: TimeInterval = 30,
+    timeoutSeconds: TimeInterval? = 30,
+    progressFile: URL? = nil,
+    onProgress: @escaping @Sendable (Int64) -> Void = { _ in },
     isCancelled: @escaping @Sendable () -> Bool = { false }
   ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
     guard !isCancelled() else { throw SFTPError.cancelled }
@@ -333,8 +353,13 @@ public final class NativeSFTPClient: Sendable {
     }
 
     // Monitor cancellation or timeout
-    let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutSeconds * 1_000_000_000)
+    var idle = SFTPIdleTracker(now: DispatchTime.now().uptimeNanoseconds)
     while process.isRunning {
+      if let progressFile,
+        let size = (try? FileManager.default.attributesOfItem(atPath: progressFile.path)[.size] as? NSNumber)?.int64Value,
+        idle.observe(size: size, now: DispatchTime.now().uptimeNanoseconds) {
+        onProgress(size)
+      }
       if outCollector.didExceedLimit || errCollector.didExceedLimit {
         process.terminate()
         _ = kill(process.processIdentifier, SIGKILL)
@@ -349,7 +374,7 @@ public final class NativeSFTPClient: Sendable {
         _ = askpassHelper // keep alive until process terminates
         throw SFTPError.cancelled
       }
-      if DispatchTime.now().uptimeNanoseconds >= deadline {
+      if let timeoutSeconds, idle.hasTimedOut(now: DispatchTime.now().uptimeNanoseconds, seconds: timeoutSeconds) {
         process.terminate()
         _ = kill(process.processIdentifier, SIGKILL)
         group.wait()
@@ -401,11 +426,19 @@ public final class NativeSFTPClient: Sendable {
       }
     }
 
-    return Self.parseListingOutput(res.stdout, inDirectory: cleanPath)
+    guard let entries = Self.parseListing(res.stdout, inDirectory: cleanPath) else {
+      throw SFTPError.remoteError(AppCoreLocalization.string("SFTP listing contains an invalid or unsupported filename."))
+    }
+    return entries
   }
 
   /// Parses `ls -la` output lines into structured SFTPFileEntry objects.
   public static func parseListingOutput(_ output: String, inDirectory: String) -> [SFTPFileEntry] {
+    parseListing(output, inDirectory: inDirectory) ?? []
+  }
+
+  // shortcut: crafted newlines can imitate listing rows, switch to structured SFTP enumeration.
+  private static func parseListing(_ output: String, inDirectory: String) -> [SFTPFileEntry]? {
     var entries: [SFTPFileEntry] = []
     let lines = output.components(separatedBy: .newlines)
 
@@ -418,18 +451,18 @@ public final class NativeSFTPClient: Sendable {
       // Standard Unix ls -l format:
       // [perms] [links] [owner] [group] [size] [month] [day] [time/year] [name]
       let tokens = line.split(whereSeparator: { $0.isWhitespace })
-      guard tokens.count >= 9 else { continue }
+      guard tokens.count >= 9 else { return nil }
 
       let perms = String(tokens[0])
       // Verify permissions start with d, l, c, b, or -
-      guard let firstChar = perms.first, "dlcb-".contains(firstChar) else { continue }
+      guard let firstChar = perms.first, "dlcb-ps".contains(firstChar) else { return nil }
 
-      guard let size = Int64(tokens[4]) else { continue }
+      guard let size = Int64(tokens[4]) else { return nil }
       let dateString = String(line[tokens[5].startIndex..<tokens[7].endIndex])
 
       // Name is everything after the 8th token (tokens[7])
       let suffix = line[tokens[7].endIndex...]
-      guard let separator = suffix.first, separator.isWhitespace else { continue }
+      guard let separator = suffix.first, separator.isWhitespace else { return nil }
       let rawName = String(suffix.dropFirst())
       guard !rawName.isEmpty, rawName != ".", rawName != ".." else { continue }
 
@@ -440,8 +473,9 @@ public final class NativeSFTPClient: Sendable {
       let symlinkTarget: String?
       if isSymlink && rawName.contains(" -> ") {
         let parts = rawName.components(separatedBy: " -> ")
+        guard parts.count == 2 else { continue }
         fileName = parts[0]
-        symlinkTarget = parts.count > 1 ? parts[1] : nil
+        symlinkTarget = parts[1]
       } else {
         fileName = rawName
         symlinkTarget = nil
@@ -572,7 +606,6 @@ public final class NativeSFTPClient: Sendable {
     guard FileManager.default.fileExists(atPath: localURL.path) else {
       throw SFTPError.fileNotFound(localURL.path)
     }
-    let localSize = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? Int64) ?? 0
 
     let cleanRemote = try Self.sanitizeRemotePath(remotePath)
     let parentDir = (cleanRemote as NSString).deletingLastPathComponent
@@ -591,11 +624,10 @@ public final class NativeSFTPClient: Sendable {
     let quotedStaging = Self.quoteForBatch(stagingPath)
     let quotedTarget = Self.quoteForBatch(cleanRemote)
 
-    onProgress(0, localSize)
-
+    onProgress(0, 0)
     do {
       let res = try executeBatchCommands(["put \(quotedLocal) \(quotedStaging)"],
-        timeoutSeconds: 300, isCancelled: isCancelled)
+        timeoutSeconds: nil, isCancelled: isCancelled)
       if res.exitCode != 0 {
         let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         throw SFTPError.remoteError(err.isEmpty ? "Upload failed." : err)
@@ -612,7 +644,6 @@ public final class NativeSFTPClient: Sendable {
           : "Upload could not safely create the destination; it may already exist or the server may not support hard links. \(err)")
       }
       if !overwrite { _ = try? executeBatchCommands(["-rm \(quotedStaging)"]) }
-      onProgress(localSize, localSize)
     } catch {
       // Clean up staging file on cancellation or failure
       _ = try? executeBatchCommands(["-rm \(quotedStaging)"])
@@ -652,7 +683,8 @@ public final class NativeSFTPClient: Sendable {
     do {
       let res = try executeBatchCommands([
         "get \(quotedRemote) \(quotedTempLocal)"
-      ], timeoutSeconds: 300, isCancelled: isCancelled)
+      ], timeoutSeconds: 300, progressFile: tempLocalURL,
+        onProgress: { onProgress($0, 0) }, isCancelled: isCancelled)
 
       if res.exitCode != 0 {
         try? FileManager.default.removeItem(at: tempLocalURL)

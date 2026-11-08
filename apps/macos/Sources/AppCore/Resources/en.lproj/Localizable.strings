@@ -204,3 +204,5 @@
 "Clipboard file transfer failed. Check file permissions and free disk space." = "Clipboard file transfer failed. Check file permissions and free disk space.";
 
 "ProxyJump is not supported for SFTP." = "ProxyJump is not supported for SFTP.";
+
+"SFTP listing contains an invalid or unsupported filename." = "SFTP listing contains an invalid or unsupported filename.";

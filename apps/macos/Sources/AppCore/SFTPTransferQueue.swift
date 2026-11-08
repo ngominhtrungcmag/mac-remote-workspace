@@ -178,7 +178,7 @@ public final class SFTPTransferQueue: ObservableObject {
     pendingOrder.removeFirst()
     activeCount += 1
     activeTransfers.insert(id)
-    updateStatus(id: id, status: .running(progress: 0))
+    updateStatus(id: id, status: .running(progress: nil))
 
     Task {
       await work()
@@ -254,7 +254,8 @@ public final class SFTPTransferQueue: ObservableObject {
           let idx = items.firstIndex(where: { $0.id == id }),
           case .running = items[idx].status else { return }
     items[idx].transferredBytes = transferred
-    items[idx].status = .running(progress: total > 0 ? Double(transferred) / Double(total) : 1.0)
+    let knownTotal = total > 0 ? total : (items[idx].kind == .download ? items[idx].totalBytes : 0)
+    items[idx].status = .running(progress: knownTotal > 0 ? min(1, Double(transferred) / Double(knownTotal)) : nil)
   }
 
   func finishTransfer(id: UUID, result: Result<Void, Error>) {

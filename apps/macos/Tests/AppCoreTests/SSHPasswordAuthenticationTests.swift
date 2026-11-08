@@ -67,6 +67,24 @@ final class SSHPasswordAuthenticationTests: XCTestCase {
     }
   }
 
+  func testPurgeRemovesOnlyCredentialsInSelectedService() throws {
+    let store = KeychainCredentialStore()
+    let service = "com.macremoteworkspace.test.purge.\(UUID().uuidString)"
+    let other = "\(service).other"
+    let first = KeychainCredentialReference(service: service, account: "one")
+    let second = KeychainCredentialReference(service: service, account: "two")
+    let retained = KeychainCredentialReference(service: other, account: "one")
+    defer { try? store.delete(first); try? store.delete(second); try? store.delete(retained) }
+    try store.create(reference: first, secret: makeCanary())
+    try store.create(reference: second, secret: makeCanary())
+    try store.create(reference: retained, secret: makeCanary())
+    try SSHPasswordAuthenticationService.purgeCredentials(service: service)
+    XCTAssertFalse(store.contains(first))
+    XCTAssertFalse(store.contains(second))
+    XCTAssertTrue(store.contains(retained))
+    try SSHPasswordAuthenticationService.purgeCredentials(service: service)
+  }
+
   // MARK: - Permanent Password Storage (US-005, FR-004)
 
   func testPermanentPasswordAuthenticationPersistsToKeychainAndSQLite() throws {

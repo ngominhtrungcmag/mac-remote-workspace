@@ -77,6 +77,7 @@ final class AppLifecycle {
 final class AppDelegate: NSObject, NSApplicationDelegate {
   @MainActor
   func applicationDidFinishLaunching(_ notification: Notification) {
+    try? SSHPasswordAuthenticationService.purgeEphemeralCredentials()
     (UserDefaults.standard.string(forKey: "appearance").flatMap(AppAppearance.init) ?? .system).apply()
   }
 
