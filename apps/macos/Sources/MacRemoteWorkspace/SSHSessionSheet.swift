@@ -10,6 +10,7 @@ struct SSHSessionSheet: View {
   private let connectOnOpen: Bool
   @State private var didPrepareConnection = false
   private let onRunningChange: ((Bool) -> Void)?
+  private let onLiveChange: ((Bool) -> Void)?
   private let onUsernameChange: ((String) -> Void)?
 
   @State private var username: String = NSUserName()
@@ -48,11 +49,12 @@ struct SSHSessionSheet: View {
   @State private var showConnectionSettings = false
   @State private var confirmClose = false
 
-  init(host: HostRecord, group: HostGroupRecord? = nil, embedded: Bool = false, connectOnOpen: Bool = false, onUsernameChange: ((String) -> Void)? = nil, onRunningChange: ((Bool) -> Void)? = nil) {
+  init(host: HostRecord, group: HostGroupRecord? = nil, embedded: Bool = false, connectOnOpen: Bool = false, onUsernameChange: ((String) -> Void)? = nil, onLiveChange: ((Bool) -> Void)? = nil, onRunningChange: ((Bool) -> Void)? = nil) {
     self.embedded = embedded
     self.connectOnOpen = connectOnOpen
     self.onRunningChange = onRunningChange
     self.onUsernameChange = onUsernameChange
+    self.onLiveChange = onLiveChange
     self.group = group?.id == host.groupID ? group : nil
     _viewModel = StateObject(wrappedValue: SSHSessionViewModel(host: host))
   }
@@ -167,7 +169,8 @@ struct SSHSessionSheet: View {
       .onChange(of: viewModel.status) { _, _ in
         let running = isRunning
         if !running { showConnectionSettings = false }
-        onRunningChange?(viewModel.hasLiveSession)
+        onRunningChange?(running)
+        onLiveChange?(viewModel.hasLiveSession)
       }
       .onChange(of: viewModel.newlySavedCredential) { _, newRecord in
         if let newRecord {
@@ -781,7 +784,7 @@ struct SSHSessionSheet: View {
       VStack(alignment: .leading, spacing: 16) {
         HStack(spacing: 12) {
           Image(systemName: "questionmark.key.filled")
-            .font(.system(size: 32))
+            .font(.largeTitle)
             .foregroundStyle(.orange)
           VStack(alignment: .leading, spacing: 4) {
             Text(viewModel.trustEndpointRole == .jumpHost ? AppLocalization.string("Unknown Jump Host Key") : AppLocalization.string("Unknown Host Key"))
@@ -866,7 +869,7 @@ struct SSHSessionSheet: View {
       VStack(alignment: .leading, spacing: 16) {
         HStack(spacing: 12) {
           Image(systemName: "exclamationmark.shield.fill")
-            .font(.system(size: 32))
+            .font(.largeTitle)
             .foregroundStyle(.red)
           VStack(alignment: .leading, spacing: 4) {
             Text(AppLocalization.string("WARNING: Remote Host Identification Has Changed!"))
@@ -1079,7 +1082,7 @@ struct SSHSessionSheet: View {
   }
 
   private var trustReviewInstructions: String {
-    let verification = AppLocalization.string("Verify this SHA256 fingerprint out-of-band with your system administrator or infrastructure records before trusting this endpoint.")
+    let verification = AppLocalization.string("Check this fingerprint with your system administrator or trusted records before trusting this host.")
     if viewModel.trustEndpointRole == .jumpHost {
       return AppLocalization.format(
         "This is the jump host. %1$@ The app authenticates to it only after approval, then checks the target key before sending target credentials.",

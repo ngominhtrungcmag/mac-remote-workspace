@@ -228,7 +228,7 @@ private struct RandomartSheet: View {
 
       if let art = entry.keyRecord.visualArt, !art.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
-          Text(AppLocalization.string("Visual Art (Out-of-band verification)"))
+          Text(AppLocalization.string("Visual fingerprint"))
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
 

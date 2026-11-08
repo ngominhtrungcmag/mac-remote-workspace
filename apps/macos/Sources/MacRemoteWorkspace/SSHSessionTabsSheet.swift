@@ -11,6 +11,7 @@ struct SSHSessionTabsSheet: View {
   @State private var selected = 1
   @State private var nextID = 2
   @State private var running: Set<Int> = []
+  @State private var live: Set<Int> = []
   @State private var usernames: [Int: String] = [:]
   @State private var pendingCloseTab: Int?
 
@@ -35,7 +36,9 @@ struct SSHSessionTabsSheet: View {
         Divider()
         ZStack {
           ForEach(tabs, id: \.self) { id in
-            SSHSessionSheet(host: host, group: group, embedded: true, connectOnOpen: id == 1, onUsernameChange: { usernames[id] = $0 }) { isRunning in
+            SSHSessionSheet(host: host, group: group, embedded: true, connectOnOpen: id == 1, onUsernameChange: { usernames[id] = $0 }, onLiveChange: { isLive in
+              if isLive { live.insert(id) } else { live.remove(id) }
+            }) { isRunning in
               if isRunning { running.insert(id) } else { running.remove(id) }
             }
             .opacity(id == selected ? 1 : 0)
@@ -47,18 +50,18 @@ struct SSHSessionTabsSheet: View {
       .background(shortcuts)
       .onChange(of: tabs) { _, new in Self.store.save(hostID: host.id, tabCount: new.count) }
       .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
-      .interactiveDismissDisabled(!running.isEmpty)  // Esc must not silently kill sessions
+      .interactiveDismissDisabled(!live.isEmpty)  // Esc must not silently kill sessions
       .toolbar {
         ToolbarItem(placement: .principal) { EnvironmentBadge(environment: host.environment) }
       }
       .background(WindowCloseGuard {
-        guard !running.isEmpty else { return true }
+        guard !live.isEmpty else { return true }
         let alert = NSAlert()
         alert.messageText = AppLocalization.string("Close and disconnect?")
         alert.addButton(withTitle: AppLocalization.string("Keep Sessions"))
         alert.addButton(withTitle: AppLocalization.format(
-          running.count == 1 ? "Disconnect %1$@ Session and Close" : "Disconnect %1$@ Sessions and Close",
-          String(running.count)
+          live.count == 1 ? "Disconnect %1$@ Session and Close" : "Disconnect %1$@ Sessions and Close",
+          String(live.count)
         ))
         return alert.runModal() == .alertSecondButtonReturn
       })
@@ -99,7 +102,7 @@ struct SSHSessionTabsSheet: View {
           Button { selected = id } label: {
             HStack(spacing: 6) {
               Image(systemName: isRunning ? "circle.fill" : "circle")
-                .font(.system(size: 8))
+                .font(.caption2)
                 .foregroundStyle(isRunning ? Color(nsColor: .systemGreen) : Color.secondary)
               Text("\(usernames[id] ?? NSUserName())@\(host.address)")
               Text(isRunning ? AppLocalization.string("Connected") : AppLocalization.string("Not connected"))
@@ -152,7 +155,7 @@ struct SSHSessionTabsSheet: View {
   }
 
   private func closeTab(_ id: Int) {
-    if running.contains(id) { pendingCloseTab = id } else { removeTab(id) }
+    if live.contains(id) { pendingCloseTab = id } else { removeTab(id) }
   }
 
   private func removeTab(_ id: Int) {
@@ -160,6 +163,7 @@ struct SSHSessionTabsSheet: View {
     guard let i = tabs.firstIndex(of: id) else { return }
     tabs.remove(at: i)  // removal triggers onDisappear -> disconnect
     running.remove(id)
+    live.remove(id)
     usernames.removeValue(forKey: id)
     if selected == id { selected = tabs[min(i, tabs.count - 1)] }
   }

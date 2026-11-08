@@ -233,6 +233,7 @@ private struct WorkspaceShellView: View {
         NavigationLink(value: ShellDestination.security(.transfers)) {
         Label(AppDestination.transfers.localizedTitle, systemImage: AppDestination.transfers.symbolName)
         }
+        .badge(transferQueue.items.filter(\.isActiveTransfer).count)
         .accessibilityLabel(AppDestination.transfers.localizedTitle)
       }
 
@@ -331,7 +332,7 @@ private struct WorkspaceShellView: View {
       } else {
         VStack(spacing: 12) {
           Image(systemName: destination.symbolName)
-            .font(.system(size: 40))
+            .font(.largeTitle)
             .foregroundStyle(.secondary)
             .accessibilityHidden(true)
 

@@ -181,7 +181,7 @@ public struct InventoryImportExportSheet: View {
           ProgressView(AppLocalization.string("Analyzing import file..."))
             .padding()
         } else if let preview = importPreview {
-          GroupBox(AppLocalization.string("Dry-Run Validation Summary")) {
+          GroupBox(AppLocalization.string("Import Preview")) {
             VStack(alignment: .leading, spacing: 6) {
               HStack {
                 Text(AppLocalization.string("Hosts found in file:"))
@@ -353,7 +353,7 @@ public struct InventoryImportExportSheet: View {
         }
       } catch {
         await MainActor.run {
-          self.importErrorMessage = AppLocalization.format("Dry-run failed: %1$@", error.localizedDescription)
+          self.importErrorMessage = AppLocalization.format("Preview failed: %1$@", error.localizedDescription)
           self.isAnalyzing = false
         }
       }

@@ -1,6 +1,20 @@
 import AppCore
 import SwiftUI
 
+extension SFTPTransferItem {
+  var isActiveTransfer: Bool {
+    switch status {
+    case .queued, .running: return true
+    default: return false
+    }
+  }
+
+  var canRevealInFinder: Bool {
+    guard kind == .download, case .completed = status else { return false }
+    return true
+  }
+}
+
 private extension SFTPTransferStatus {
   var localizedLabel: String {
     switch self {
@@ -161,6 +175,9 @@ private struct TransferRow: View {
           }
 
           HStack(spacing: 8) {
+            Image(systemName: statusSymbol)
+              .foregroundStyle(statusColor)
+              .accessibilityHidden(true)
             Text(statusDescription)
               .font(.caption.weight(.medium))
               .foregroundStyle(statusColor)
@@ -178,6 +195,12 @@ private struct TransferRow: View {
         }
 
         Spacer()
+
+        if item.canRevealInFinder {
+          Button(AppLocalization.string("Reveal in Finder")) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.destinationDescription)])
+          }
+        }
 
         if isRunningOrQueued {
           Button(AppLocalization.string("Cancel"), role: .destructive, action: onCancel)
@@ -207,6 +230,16 @@ private struct TransferRow: View {
 
   private var statusDescription: String {
     item.status.localizedLabel
+  }
+
+  private var statusSymbol: String {
+    switch item.status {
+    case .completed: return "checkmark.circle.fill"
+    case .running: return "arrow.triangle.2.circlepath"
+    case .queued: return "clock"
+    case .failed: return "exclamationmark.circle.fill"
+    case .cancelled: return "xmark.circle"
+    }
   }
 
   private var statusColor: Color {
