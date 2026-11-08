@@ -447,6 +447,30 @@ private struct WorkspaceShellView: View {
 
 // MARK: - Focus & Commands
 
+struct SelectedHostActions {
+  let host: HostRecord
+  let connect: () -> Void
+  let sftp: () -> Void
+  let rdp: () -> Void
+  let edit: () -> Void
+  let delete: () -> Void
+
+  func supports(_ name: String) -> Bool {
+    host.protocols.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+  }
+}
+
+private struct SelectedHostActionsKey: FocusedValueKey {
+  typealias Value = SelectedHostActions
+}
+
+extension FocusedValues {
+  var selectedHostActions: SelectedHostActions? {
+    get { self[SelectedHostActionsKey.self] }
+    set { self[SelectedHostActionsKey.self] = newValue }
+  }
+}
+
 private struct WorkspaceDestinationKey: FocusedValueKey {
   typealias Value = Binding<AppDestination>
 }
@@ -480,6 +504,7 @@ private struct WorkspaceCommands: Commands {
   @FocusedValue(\.workspaceDestination) private var destination: Binding<AppDestination>?
   @FocusedValue(\.commandPalette) private var commandPalette: Binding<Bool>?
   @FocusedValue(\.activeSheet) private var activeSheet: Binding<InventorySheet?>?
+  @FocusedValue(\.selectedHostActions) private var hostActions: SelectedHostActions?
 
   var body: some Commands {
     CommandGroup(replacing: .newItem) {
@@ -502,6 +527,27 @@ private struct WorkspaceCommands: Commands {
         activeSheet?.wrappedValue = .importExport(.export)
       }
       .disabled(activeSheet == nil)
+    }
+
+    CommandMenu(AppLocalization.string("Host")) {
+      if hostActions == nil || hostActions?.supports("ssh") == true {
+        Button(AppLocalization.string("Connect SSH")) { hostActions?.connect() }
+          .keyboardShortcut("o", modifiers: .command)
+          .disabled(hostActions == nil)
+        Button(AppLocalization.string("Open SFTP")) { hostActions?.sftp() }
+          .disabled(hostActions == nil)
+      }
+      if hostActions == nil || hostActions?.supports("rdp") == true {
+        Button(AppLocalization.string("Open RDP")) { hostActions?.rdp() }
+          .disabled(hostActions == nil)
+      }
+      Divider()
+      Button(AppLocalization.string("Edit…")) { hostActions?.edit() }
+        .keyboardShortcut("i", modifiers: .command)
+        .disabled(hostActions == nil)
+      Button(AppLocalization.string("Delete…")) { hostActions?.delete() }
+        .keyboardShortcut(.delete, modifiers: .command)
+        .disabled(hostActions == nil)
     }
 
     CommandMenu(AppLocalization.string("Navigate")) {

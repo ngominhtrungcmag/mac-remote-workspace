@@ -119,6 +119,14 @@ struct NativeInventoryView: View {
           }
       }
     }
+    .focusedSceneValue(\.selectedHostActions, selectedHost.map { host in
+      SelectedHostActions(host: host,
+        connect: { openWindow(id: "ssh-session", value: host.id) },
+        sftp: { activeSheet = .browseSftp(host) },
+        rdp: { activeSheet = .launchRdp(host) },
+        edit: { activeSheet = .editHost(host) },
+        delete: { deleteTarget = .host(host) })
+    })
     .navigationTitle(scopeTitle)
     .navigationSubtitle(scopeSubtitle)
     .searchable(

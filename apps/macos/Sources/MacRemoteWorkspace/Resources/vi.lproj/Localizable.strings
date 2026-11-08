@@ -710,3 +710,5 @@
 "SSH session unavailable" = "Phiên SSH không khả dụng";
 
 "Disconnected" = "Đã ngắt kết nối";
+"Open SFTP" = "Mở SFTP";
+"Open RDP" = "Mở RDP";

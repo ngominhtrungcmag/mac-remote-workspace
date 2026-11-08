@@ -711,3 +711,5 @@
 "SSH session unavailable" = "SSH session unavailable";
 
 "Disconnected" = "Disconnected";
+"Open SFTP" = "Open SFTP";
+"Open RDP" = "Open RDP";
