@@ -812,6 +812,61 @@ public final class NativeSSHHostTrustService: Sendable {
     )
   }
 
+  /// The lock file has a stable inode even when the trust store is replaced.
+  private func lockKnownHosts(createIfMissing: Bool) throws -> Int32? {
+    let directory = knownHostsFileURL.deletingLastPathComponent()
+    if createIfMissing {
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+    let directoryFD = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard directoryFD >= 0 else {
+      if !createIfMissing && errno == ENOENT { return nil }
+      throw SSHHostTrustError.knownHostsFileUnwritable(directory.path)
+    }
+    defer { close(directoryFD) }
+    var directoryInfo = stat()
+    guard fstat(directoryFD, &directoryInfo) == 0, directoryInfo.st_uid == geteuid(),
+          (directoryInfo.st_mode & S_IFMT) == S_IFDIR, directoryInfo.st_mode & 0o022 == 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(directory.path)
+    }
+    let path = knownHostsFileURL.path + ".mrw.lock"
+    var fd: Int32 = -1
+    for _ in 0..<10 {
+      fd = openat(directoryFD, knownHostsFileURL.lastPathComponent + ".mrw.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      if fd >= 0 || errno != ENOENT { break }
+      usleep(1_000)
+    }
+    guard fd >= 0 else { throw SSHHostTrustError.knownHostsFileUnwritable(path) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+          info.st_uid == geteuid(), info.st_nlink == 1, fchmod(fd, 0o600) == 0 else {
+      close(fd)
+      throw SSHHostTrustError.knownHostsFileUnwritable(path)
+    }
+    while flock(fd, LOCK_EX) != 0 {
+      if errno == EINTR { continue }
+      close(fd)
+      throw SSHHostTrustError.knownHostsFileUnwritable(path)
+    }
+    return fd
+  }
+
+  private func replaceKnownHosts(_ data: Data) throws {
+    let directory = knownHostsFileURL.deletingLastPathComponent()
+    let dirFD = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard dirFD >= 0 else { throw SSHHostTrustError.knownHostsFileUnwritable(directory.path) }
+    defer { close(dirFD) }
+    let temporary = ".mrw-known-hosts-" + UUID().uuidString
+    let fd = openat(dirFD, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { throw SSHHostTrustError.knownHostsFileUnwritable(directory.path) }
+    defer { close(fd); unlinkat(dirFD, temporary, 0) }
+    guard fchmod(fd, 0o600) == 0 else { throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path) }
+    try Self.overwrite(fd: fd, with: data, path: knownHostsFileURL.path)
+    guard renameat(dirFD, temporary, dirFD, knownHostsFileURL.lastPathComponent) == 0 else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(knownHostsFileURL.path)
+    }
+  }
+
   // MARK: - Trust Persistence
 
   /// Persists the approved challenge into the known_hosts file safely using coordinated file locking.
@@ -837,21 +892,15 @@ public final class NativeSSHHostTrustService: Sendable {
     try Self.validateEndpoint(host: expectedHost, port: expectedPort)
     guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
 
-    // Open or create the owned, private trust file without following a final symlink.
     let filePath = knownHostsFileURL.path
-    guard let fd = try openSecureKnownHostsFile(createIfMissing: true, writable: true) else {
+    guard let lockFD = try lockKnownHosts(createIfMissing: true) else {
       throw SSHHostTrustError.knownHostsFileUnwritable(filePath)
     }
-
-    defer {
-      flock(fd, LOCK_UN)
-      close(fd)
+    defer { flock(lockFD, LOCK_UN); close(lockFD) }
+    guard let fd = try openSecureKnownHostsFile(createIfMissing: true) else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(filePath)
     }
-
-    // Acquire exclusive advisory lock
-    guard flock(fd, LOCK_EX) == 0 else {
-      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to acquire exclusive lock on \(filePath)")
-    }
+    defer { close(fd) }
 
     // Safety check under lock: ensure no conflicting entry exists in known_hosts
     let currentRecorded = try queryRecordedKeys(host: expectedHost, port: expectedPort, isCancelled: isCancelled)
@@ -898,35 +947,10 @@ public final class NativeSSHHostTrustService: Sendable {
     }
 
     let persist = {
-      var offset = 0
-      do {
-        try entryData.withUnsafeBytes { ptr in
-          guard let baseAddress = ptr.baseAddress else {
-            throw SSHHostTrustError.parsingFailed("Known_hosts entry is empty.")
-          }
-          while offset < ptr.count {
-            let written = write(fd, baseAddress.advanced(by: offset), ptr.count - offset)
-            if written > 0 {
-              offset += written
-            } else if written < 0 && errno == EINTR {
-              continue
-            } else {
-              throw SSHHostTrustError.knownHostsFileUnwritable("Failed to write entry to \(filePath)")
-            }
-          }
-        }
-        guard fsync(fd) == 0 else {
-          throw SSHHostTrustError.knownHostsFileUnwritable("Failed to sync entry to \(filePath)")
-        }
-      } catch {
-        if offset > 0 {
-          guard ftruncate(fd, currentLength) == 0 else {
-            throw SSHHostTrustError.knownHostsFileUnwritable("Failed to restore \(filePath) after a partial write")
-          }
-          _ = fsync(fd)
-        }
-        throw error
+      guard let original = try? Data(contentsOf: self.knownHostsFileURL) else {
+        throw SSHHostTrustError.knownHostsFileUnwritable(filePath)
       }
+      try self.replaceKnownHosts(original + entryData)
     }
 
     if let authorizePersistence {
@@ -1029,18 +1053,14 @@ public final class NativeSSHHostTrustService: Sendable {
   ) throws {
     guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
     let filePath = knownHostsFileURL.path
-    guard let fd = try openSecureKnownHostsFile(createIfMissing: false, writable: true) else {
+    guard let lockFD = try lockKnownHosts(createIfMissing: false) else {
       throw SSHHostTrustError.knownHostsFileUnwritable(filePath)
     }
-
-    defer {
-      flock(fd, LOCK_UN)
-      close(fd)
+    defer { flock(lockFD, LOCK_UN); close(lockFD) }
+    guard let fd = try openSecureKnownHostsFile(createIfMissing: false) else {
+      throw SSHHostTrustError.knownHostsFileUnwritable(filePath)
     }
-
-    guard flock(fd, LOCK_EX) == 0 else {
-      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to acquire lock on \(filePath)")
-    }
+    defer { close(fd) }
 
     guard let contents = try? String(contentsOf: knownHostsFileURL, encoding: .utf8) else {
       throw SSHHostTrustError.knownHostsUnparseable("Cannot read \(filePath)")
@@ -1068,7 +1088,7 @@ public final class NativeSSHHostTrustService: Sendable {
       throw SSHHostTrustError.parsingFailed("Failed to encode updated known_hosts.")
     }
 
-    try Self.overwrite(fd: fd, with: data, path: filePath)
+    try replaceKnownHosts(data)
     RedactedLogger.shared.info("hostkey", "ssh.hostkey.removed success")
     audit?("ssh.hostkey.removed", entry.hostPattern, .success, nil)
   }
@@ -1120,16 +1140,14 @@ public final class NativeSSHHostTrustService: Sendable {
     guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
 
     let filePath = knownHostsFileURL.path
-    guard let fd = try openSecureKnownHostsFile(createIfMissing: false, writable: true) else {
+    guard let lockFD = try lockKnownHosts(createIfMissing: false) else {
       throw SSHHostTrustError.hostKeyNotFound(host: expectedHost, port: expectedPort)
     }
-    defer {
-      flock(fd, LOCK_UN)
-      close(fd)
+    defer { flock(lockFD, LOCK_UN); close(lockFD) }
+    guard let fd = try openSecureKnownHostsFile(createIfMissing: false) else {
+      throw SSHHostTrustError.hostKeyNotFound(host: expectedHost, port: expectedPort)
     }
-    guard flock(fd, LOCK_EX) == 0 else {
-      throw SSHHostTrustError.knownHostsFileUnwritable("Failed to acquire lock on \(filePath)")
-    }
+    defer { close(fd) }
 
     let old = try queryRecordedKeys(host: expectedHost, port: expectedPort, isCancelled: isCancelled)
     guard !old.isEmpty else {
@@ -1150,6 +1168,23 @@ public final class NativeSSHHostTrustService: Sendable {
     for line in contents.components(separatedBy: .newlines) {
       if oldLines.contains(line.trimmingCharacters(in: .whitespaces)) {
         removedCount += 1
+        let pattern = Self.formatHostPattern(host: expectedHost, port: expectedPort)
+        let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+        guard parts.count == 2 else { throw SSHHostTrustError.knownHostsUnparseable("Malformed host entry") }
+        var hosts = parts[0].split(separator: ",").map(String.init)
+        if hosts.count > 1 {
+          let matchedLiteral = hosts.contains { $0.lowercased() == pattern.lowercased() }
+          hosts.removeAll { $0.lowercased() == pattern.lowercased() }
+          if !hosts.isEmpty {
+            if !matchedLiteral || hosts.contains(where: { $0.contains("*") || $0.contains("?") }) {
+              // A wildcard may still match the rotated endpoint.
+              hosts.insert("!" + pattern, at: 0)
+            }
+            kept.append(hosts.joined(separator: ",") + " " + parts[1])
+          }
+        } else if hosts.first?.lowercased() != pattern.lowercased() && !(hosts.first?.hasPrefix("|1|") ?? false) {
+          kept.append("!" + pattern + "," + parts[0] + " " + parts[1])
+        }
       } else {
         kept.append(line)
       }
@@ -1164,12 +1199,7 @@ public final class NativeSSHHostTrustService: Sendable {
     }
     guard !isCancelled() else { throw SSHHostTrustError.staleChallenge }
 
-    do {
-      try Self.overwrite(fd: fd, with: data, path: filePath)
-    } catch {
-      try? Self.overwrite(fd: fd, with: originalData, path: filePath)
-      throw error
-    }
+    try replaceKnownHosts(data)
     let oldFP = old.map(\.fingerprintSHA256).joined(separator: ",")
     let entity = "\(expectedHost):\(expectedPort) old=\(oldFP) new=\(new.fingerprintSHA256)"
     RedactedLogger.shared.info("hostkey", "ssh.hostkey.rotated \(entity)")
