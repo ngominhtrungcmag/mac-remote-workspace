@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds FreeRDP v3 + OpenSSL 3 (static, from source) into apps/macos/vendor/FreeRDP.xcframework.
-# See docs/adr/embedded-rdp-freerdp.md and .squad/plans/native-embedded-rdp.md (SP-04).
+# See docs/adr/embedded-rdp-freerdp.md.
 #
 # Env: ARCHS="arm64 x86_64" (default; override to build a single architecture)
 # No sudo / brew needed: if cmake or ninja are missing they are installed into a venv under the
@@ -47,21 +47,23 @@ FRDP_SRC="${BUILD_DIR}/FreeRDP-${FREERDP_VERSION}"
 # --- per-arch build -----------------------------------------------------------
 for ARCH in "${ARCHS[@]}"; do
     PREFIX="${BUILD_DIR}/install-${ARCH}"
-    [ -f "${PREFIX}/.done" ] && continue
-    rm -rf "${PREFIX}" "${BUILD_DIR}/ossl-${ARCH}" "${BUILD_DIR}/build-${ARCH}"
+    OSSL_PREFIX="/usr/local/mrw-openssl"
+    OSSL_STAGE="${BUILD_DIR}/stage-${ARCH}${OSSL_PREFIX}"
+    [ -f "${PREFIX}/.done-openssl-staged" ] && continue
+    rm -rf "${PREFIX}" "${BUILD_DIR}/stage-${ARCH}" "${BUILD_DIR}/ossl-${ARCH}" "${BUILD_DIR}/build-${ARCH}"
     mkdir -p "${PREFIX}" "${BUILD_DIR}/ossl-${ARCH}"
 
     case "${ARCH}" in arm64) OT=darwin64-arm64-cc ;; x86_64) OT=darwin64-x86_64-cc ;; *) echo "bad arch" >&2; exit 1 ;; esac
     ( cd "${BUILD_DIR}/ossl-${ARCH}" &&
       "${OSSL_SRC}/Configure" "${OT}" no-shared no-tests no-apps no-docs no-legacy no-autoload-config \
-          --prefix="${PREFIX}" --openssldir=/etc/ssl --libdir=lib "-mmacosx-version-min=${MIN_MACOS}" &&
-      make -j"${JOBS}" build_libs >/dev/null && make install_dev >/dev/null )
+          --prefix="${OSSL_PREFIX}" --openssldir=/etc/ssl --libdir=lib "-mmacosx-version-min=${MIN_MACOS}" &&
+      make -j"${JOBS}" build_libs >/dev/null && make DESTDIR="${BUILD_DIR}/stage-${ARCH}" install_dev >/dev/null )
 
     cmake -G Ninja -B "${BUILD_DIR}/build-${ARCH}" -S "${FRDP_SRC}" \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_OSX_SYSROOT="${SDK}" -DCMAKE_OSX_DEPLOYMENT_TARGET="${MIN_MACOS}" \
         -DCMAKE_OSX_ARCHITECTURES="${ARCH}" -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
-        -DCMAKE_PREFIX_PATH="${PREFIX}" -DOPENSSL_ROOT_DIR="${PREFIX}" -DOPENSSL_USE_STATIC_LIBS=ON \
+        -DCMAKE_PREFIX_PATH="${PREFIX}" -DOPENSSL_ROOT_DIR="${OSSL_STAGE}" -DOPENSSL_USE_STATIC_LIBS=ON \
         -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
         -DWITH_CLIENT=ON -DWITH_CLIENT_COMMON=ON -DWITH_CLIENT_SDL=OFF -DWITH_CLIENT_MAC=OFF -DWITH_CLIENT_CHANNELS=ON \
         -DWITH_SERVER=OFF -DWITH_SHADOW=OFF -DWITH_PROXY=OFF -DWITH_SAMPLE=OFF -DWITH_MANPAGES=OFF \
@@ -79,14 +81,14 @@ for ARCH in "${ARCHS[@]}"; do
         -DCHANNEL_DISP=ON -DCHANNEL_CLIPRDR=ON -DCHANNEL_RDPGFX=ON -DCHANNEL_DRDYNVC=ON
     cmake --build "${BUILD_DIR}/build-${ARCH}" --parallel "${JOBS}"
     cmake --install "${BUILD_DIR}/build-${ARCH}"
-    touch "${PREFIX}/.done"
+    touch "${PREFIX}/.done-openssl-staged"
 done
 
 # --- merge static libs per arch, lipo, xcframework ----------------------------
 MERGED=()
 for ARCH in "${ARCHS[@]}"; do
     P="${BUILD_DIR}/install-${ARCH}"
-    libtool -static -o "${BUILD_DIR}/libFreeRDPAll-${ARCH}.a" "${P}"/lib/*.a
+    libtool -static -o "${BUILD_DIR}/libFreeRDPAll-${ARCH}.a" "${P}"/lib/*.a "${BUILD_DIR}/stage-${ARCH}/usr/local/mrw-openssl/lib/"*.a
     MERGED+=("${BUILD_DIR}/libFreeRDPAll-${ARCH}.a")
 done
 lipo -create "${MERGED[@]}" -output "${BUILD_DIR}/libFreeRDPAll.a"
