@@ -337,8 +337,7 @@ public struct InventoryImportExportSheet: View {
         let preview: InventoryImportPreview
         if fileURL.lastPathComponent == "config" || fileURL.pathExtension.lowercased() == "sshconfig" {
           // Declarative OpenSSH config source (P2); parsed as text only, never executed.
-          let content = try String(contentsOf: fileURL, encoding: .utf8)
-          preview = try InventoryImportExportService.previewSSHConfig(text: content, repository: repo)
+          preview = try InventoryImportExportService.previewSSHConfig(fileURL: fileURL, repository: repo)
         } else if fileURL.pathExtension.lowercased() == "csv" {
           let content = try String(contentsOf: fileURL, encoding: .utf8)
           preview = try InventoryImportExportService.previewCSV(text: content, repository: repo)

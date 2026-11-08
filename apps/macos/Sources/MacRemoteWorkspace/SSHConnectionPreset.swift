@@ -30,8 +30,12 @@ extension SSHConnectionSettings {
   }
 
   func save(hostID: String) {
-    guard let repository = try? SQLiteHostRepository.openApplicationRepository() else { return }
+    try? saveThrowing(hostID: hostID)
+  }
+
+  func saveThrowing(hostID: String) throws {
+    let repository = try SQLiteHostRepository.openApplicationRepository()
     defer { try? repository.close() }
-    try? repository.upsertSSHConnectionSettings(hostID: hostID, settings: self)
+    try repository.upsertSSHConnectionSettings(hostID: hostID, settings: self)
   }
 }

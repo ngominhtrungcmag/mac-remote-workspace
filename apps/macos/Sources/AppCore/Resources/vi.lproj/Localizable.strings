@@ -26,7 +26,7 @@
 "Strict RDP certificate verification failed: %1$@. Connection blocked to prevent potential MITM attack." = "Xác minh chứng chỉ RDP nghiêm ngặt thất bại: %1$@. Đã chặn kết nối để ngăn nguy cơ tấn công MITM.";
 "Failed to persist RDP host trust record: %1$@" = "Không lưu được bản ghi tin cậy máy chủ RDP: %1$@";
 
-"Unsupported schema version %1$@. This app supports version 1." = "Phiên bản lược đồ %1$@ không được hỗ trợ. Ứng dụng này hỗ trợ phiên bản 1.";
+"Unsupported schema version %1$@. This app supports versions 1 and 2." = "Phiên bản lược đồ %1$@ không được hỗ trợ. Ứng dụng này hỗ trợ phiên bản 1 và 2.";
 "The import file is not valid JSON." = "Tệp nhập không phải JSON hợp lệ.";
 "The import file contains duplicate %1$@ identifiers." = "Tệp nhập có mã định danh %1$@ bị trùng.";
 "The import CSV file is invalid: %1$@" = "Tệp CSV nhập vào không hợp lệ: %1$@";

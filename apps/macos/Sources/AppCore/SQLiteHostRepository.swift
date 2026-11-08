@@ -203,9 +203,11 @@ public struct ImportedWorkspaceDraft: Sendable, Equatable {
 public struct ImportedGroupDraft: Sendable, Equatable {
   public let workspaceName: String
   public let name: String
-  public init(workspaceName: String, name: String) {
+  public let snippets: [ExportedSnippet]?
+  public init(workspaceName: String, name: String, snippets: [ExportedSnippet]? = nil) {
     self.workspaceName = workspaceName
     self.name = name
+    self.snippets = snippets
   }
 }
 
@@ -215,14 +217,22 @@ public struct ImportedHostDraft: Sendable, Equatable {
   public let displayName: String
   public let address: String
   public let environment: HostEnvironment
+  public let tags: [String]?
+  public let profiles: [ExportedProfile]?
+  public let sshSettings: SSHConnectionSettings?
+  public let snippets: [ExportedSnippet]?
+  public let matchAliasOnly: Bool
 
   public init(
     workspaceName: String,
     groupName: String?,
     displayName: String,
     address: String,
-    environment: HostEnvironment
+    environment: HostEnvironment, tags: [String]? = nil, profiles: [ExportedProfile]? = nil,
+    sshSettings: SSHConnectionSettings? = nil, snippets: [ExportedSnippet]? = nil, matchAliasOnly: Bool = false
   ) {
+    self.tags = tags; self.profiles = profiles; self.sshSettings = sshSettings
+    self.snippets = snippets; self.matchAliasOnly = matchAliasOnly
     self.workspaceName = workspaceName
     self.groupName = groupName
     self.displayName = displayName
@@ -942,7 +952,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
   }
 
   public func sshConnectionSettings(hostID: String) throws -> SSHConnectionSettings? {
-    let statement = try prepare("SELECT username, port, auth_method, credential_id, key_file_path FROM host_connection_settings WHERE host_id = ?")
+    let statement = try prepare("SELECT username, port, auth_method, credential_id, key_file_path, proxy_jump FROM host_connection_settings WHERE host_id = ?")
     defer { sqlite3_finalize(statement) }
     try bind([hostID], to: statement)
     let status = sqlite3_step(statement)
@@ -952,16 +962,17 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
       throw SQLiteRepositoryError.sqlite(code: SQLITE_CORRUPT, message: "Invalid SSH authentication method")
     }
     return SSHConnectionSettings(username: columnText(statement, 0), port: Int(sqlite3_column_int(statement, 1)),
-      auth: auth, credentialID: optionalColumnText(statement, 3), keyFilePath: columnText(statement, 4))
+      auth: auth, credentialID: optionalColumnText(statement, 3), keyFilePath: columnText(statement, 4), proxyJump: optionalColumnText(statement, 5))
   }
 
   public func upsertSSHConnectionSettings(hostID: String, settings: SSHConnectionSettings) throws {
+    if let jump = settings.proxyJump { try SSHConnectionSettings.validateProxyJump(jump) }
     let ref = settings.credentialID
-    try execute("INSERT INTO host_connection_settings (host_id, username, port, auth_method, credential_id, key_file_path) "
-      + "VALUES (?, ?, ?, ?, \(ref == nil ? "NULL" : "?"), ?) ON CONFLICT(host_id) DO UPDATE SET "
+    try execute("INSERT INTO host_connection_settings (host_id, username, port, auth_method, credential_id, key_file_path, proxy_jump) "
+      + "VALUES (?, ?, ?, ?, \(ref == nil ? "NULL" : "?"), ?, \(settings.proxyJump == nil ? "NULL" : "?")) ON CONFLICT(host_id) DO UPDATE SET "
       + "username = excluded.username, port = excluded.port, auth_method = excluded.auth_method, "
-      + "credential_id = excluded.credential_id, key_file_path = excluded.key_file_path",
-      [hostID, settings.username, String(settings.port), settings.auth.rawValue] + (ref.map { [$0] } ?? []) + [settings.keyFilePath])
+      + "credential_id = excluded.credential_id, key_file_path = excluded.key_file_path, proxy_jump = excluded.proxy_jump",
+      [hostID, settings.username, String(settings.port), settings.auth.rawValue] + (ref.map { [$0] } ?? []) + [settings.keyFilePath] + (settings.proxyJump.map { [$0] } ?? []))
   }
 
   public func deleteSSHConnectionSettings(hostID: String) throws {
@@ -990,6 +1001,71 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
       return keys
     }
     for key in imported { defaults.removeObject(forKey: key) }
+  }
+
+  public func exportedProfiles(hostID: String) throws -> [ExportedProfile] {
+    let statement = try prepare("SELECT protocol, port, username, auth_method, private_key_path FROM connection_profiles WHERE host_id = ? ORDER BY rowid")
+    defer { sqlite3_finalize(statement) }
+    try bind([hostID], to: statement)
+    var result: [ExportedProfile] = []
+    while true {
+      let status = sqlite3_step(statement)
+      if status == SQLITE_DONE { return result }
+      guard status == SQLITE_ROW else { throw lastError() }
+      let proto = columnText(statement, 0)
+      let method = columnText(statement, 3)
+      result.append(ExportedProfile(protocolName: proto, port: Int(sqlite3_column_int(statement, 1)),
+        username: columnText(statement, 2), authMethod: method,
+        keyPath: optionalColumnText(statement, 4)))
+    }
+  }
+
+  public func exportedSnippets(hostID: String?, groupID: String?) throws -> [ExportedSnippet] {
+    let records = try listCommandSnippets(hostID: hostID ?? "", groupID: groupID)
+    return try records.map { snippet in
+      _ = try CommandSnippetDraft(title: snippet.title, commandText: snippet.commandText, scope: snippet.scope).validated()
+      return ExportedSnippet(title: snippet.title, command: snippet.commandText)
+    }
+  }
+
+  private func importSnippets(_ snippets: [ExportedSnippet], hostID: String? = nil, groupID: String? = nil) throws {
+    let owner = hostID.map(CommandSnippetScope.host) ?? .group(groupID!)
+    for snippet in snippets {
+      let draft = try CommandSnippetDraft(title: snippet.title, commandText: snippet.command, scope: owner).validated()
+      let column = hostID == nil ? "group_id" : "host_id"
+      let statement = try prepare("SELECT 1 FROM command_snippets WHERE \(column) = ? AND title = ? AND command_text = ? LIMIT 1")
+      defer { sqlite3_finalize(statement) }
+      try bind([owner.ownerID, draft.title, draft.commandText], to: statement)
+      let status = sqlite3_step(statement)
+      if status == SQLITE_ROW { continue }
+      guard status == SQLITE_DONE else { throw lastError() }
+      try execute("INSERT INTO command_snippets (id, title, command_text, \(column)) VALUES (?, ?, ?, ?)",
+        [UUID().uuidString.lowercased(), draft.title, draft.commandText, owner.ownerID])
+    }
+  }
+
+  private func importHostMetadata(_ draft: ImportedHostDraft, hostID: String) throws {
+    if let settings = draft.sshSettings { try upsertSSHConnectionSettings(hostID: hostID, settings: settings) }
+    if let tags = draft.tags {
+      try execute("DELETE FROM host_tags WHERE host_id = ?", [hostID])
+      for tag in tags {
+        let name = try validatedOrganizationName(tag)
+        let id = UUID().uuidString.lowercased()
+        try execute("INSERT OR IGNORE INTO tags (id, name, normalized_name) VALUES (?, ?, ?)", [id, name, name.lowercased()])
+        try execute("INSERT OR IGNORE INTO host_tags (host_id, tag_id) SELECT ?, id FROM tags WHERE normalized_name = ?", [hostID, name.lowercased()])
+      }
+    }
+    if let profiles = draft.profiles {
+      let existing = try exportedProfiles(hostID: hostID)
+      for profile in profiles where !existing.contains(profile) {
+        let method = profile.authMethod
+        let keyPath = profile.keyPath
+        try execute("INSERT INTO connection_profiles (id, host_id, protocol, port, username, auth_method, private_key_path) "
+          + "VALUES (?, ?, ?, ?, ?, ?, \(keyPath == nil ? "NULL" : "?"))",
+          [UUID().uuidString.lowercased(), hostID, profile.protocolName, String(profile.port), profile.username, method] + (keyPath.map { [$0] } ?? []))
+      }
+    }
+    if let snippets = draft.snippets { try importSnippets(snippets, hostID: hostID) }
   }
 
   /// Most recently updated RDP profile for a host: (username, credentialRefID), used to prefill launch UI.
@@ -1315,12 +1391,12 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     let migrations: [(Int32, String)] = [
       (1, "0001_initial.sql"), (2, "0002_rdp_profiles.sql"), (3, "0003_command_snippets.sql"),
       (4, "0004_rdp_embedded_and_host_trust.sql"),
-      (5, "0005_rdp_credential_kind.sql"), (6, "0006_host_connection_settings.sql"),
+      (5, "0005_rdp_credential_kind.sql"), (6, "0006_host_connection_settings.sql"), (7, "0007_ssh_proxy_jump.sql"),
     ]
-    guard (0...6).contains(currentVersion) else {
+    guard (0...7).contains(currentVersion) else {
       throw SQLiteRepositoryError.unsupportedSchemaVersion(currentVersion)
     }
-    guard currentVersion < 6 else { return }
+    guard currentVersion < 7 else { return }
 
     if backUpExistingDatabase { try makePreMigrationBackup(version: currentVersion) }
     for (version, filename) in migrations where version > currentVersion {
@@ -1559,6 +1635,9 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
             groupByName[grpKey] = created
             createdGroups += 1
           }
+          if let group = groupByName[grpKey], let snippets = grpDraft.snippets {
+            try importSnippets(snippets, groupID: group.id)
+          }
         }
 
         // 3. Process hosts
@@ -1603,7 +1682,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
           // A conflict is defined as existing host in same workspace with same address OR same display name
           let conflict = existingHosts.first { h in
             h.workspaceID == targetWs.id && (
-              h.address.caseInsensitiveCompare(draft.address) == .orderedSame ||
+              (!hostDraft.matchAliasOnly && h.address.caseInsensitiveCompare(draft.address) == .orderedSame) ||
               h.displayName.caseInsensitiveCompare(draft.displayName) == .orderedSame
             )
           }
@@ -1626,6 +1705,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
                   [draft.displayName, draft.address, draft.environment.rawValue, existing.id]
                 )
               }
+              try importHostMetadata(hostDraft, hostID: existing.id)
               updatedHosts += 1
             case .keepBoth:
               let renamed = "\(draft.displayName) (Imported)"
@@ -1650,6 +1730,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
                   [newID, targetWs.id, newDraft.displayName, newDraft.address, newDraft.environment.rawValue]
                 )
               }
+              try importHostMetadata(hostDraft, hostID: newID)
               addedHosts += 1
             }
           } else {
@@ -1667,6 +1748,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
                 [newID, targetWs.id, draft.displayName, draft.address, draft.environment.rawValue]
               )
             }
+            try importHostMetadata(hostDraft, hostID: newID)
             addedHosts += 1
           }
         }

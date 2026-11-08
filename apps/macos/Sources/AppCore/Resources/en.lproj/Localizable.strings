@@ -26,7 +26,7 @@
 "Strict RDP certificate verification failed: %1$@. Connection blocked to prevent potential MITM attack." = "Strict RDP certificate verification failed: %1$@. Connection blocked to prevent potential MITM attack.";
 "Failed to persist RDP host trust record: %1$@" = "Failed to persist RDP host trust record: %1$@";
 
-"Unsupported schema version %1$@. This app supports version 1." = "Unsupported schema version %1$@. This app supports version 1.";
+"Unsupported schema version %1$@. This app supports versions 1 and 2." = "Unsupported schema version %1$@. This app supports versions 1 and 2.";
 "The import file is not valid JSON." = "The import file is not valid JSON.";
 "The import file contains duplicate %1$@ identifiers." = "The import file contains duplicate %1$@ identifiers.";
 "The import CSV file is invalid: %1$@" = "The import CSV file is invalid: %1$@";

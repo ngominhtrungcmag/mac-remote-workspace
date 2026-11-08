@@ -251,7 +251,7 @@ struct HostEditorSheet: View {
           preset.credentialID = record.id
         }
       }
-      preset.save(hostID: saved.id)
+      try preset.saveThrowing(hostID: saved.id)
       dismiss()
     } catch {
       validationError = error.localizedDescription
