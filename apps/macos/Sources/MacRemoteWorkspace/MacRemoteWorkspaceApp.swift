@@ -512,9 +512,13 @@ extension HostRecord {
     protocols.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
   }
 
-  /// SSH wins over RDP; protocol order from storage is not meaningful.
+  static let preferredProtocolKey = "defaultConnectionProtocol"
+
+  /// Settings choice (SSH by default) wins when supported; protocol order from storage is not meaningful.
   var defaultConnectionProtocol: String? {
-    supportsProtocol("ssh") ? "ssh" : supportsProtocol("rdp") ? "rdp" : nil
+    let preferred = UserDefaults.standard.string(forKey: Self.preferredProtocolKey) == "rdp" ? "rdp" : "ssh"
+    let other = preferred == "ssh" ? "rdp" : "ssh"
+    return supportsProtocol(preferred) ? preferred : supportsProtocol(other) ? other : nil
   }
 }
 

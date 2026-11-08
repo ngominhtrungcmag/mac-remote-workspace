@@ -713,3 +713,5 @@
 "Open RDP" = "Open RDP";
 "Search hosts and workspaces" = "Search hosts and workspaces";
 "Reveal in Finder" = "Reveal in Finder";
+"Default protocol" = "Default protocol";
+"Used when opening a host that supports both SSH and RDP." = "Used when opening a host that supports both SSH and RDP.";

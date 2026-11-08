@@ -712,3 +712,5 @@
 "Open RDP" = "Mở RDP";
 "Search hosts and workspaces" = "Tìm máy chủ và không gian làm việc";
 "Reveal in Finder" = "Hiển thị trong Finder";
+"Default protocol" = "Giao thức mặc định";
+"Used when opening a host that supports both SSH and RDP." = "Dùng khi mở máy chủ hỗ trợ cả SSH và RDP.";
