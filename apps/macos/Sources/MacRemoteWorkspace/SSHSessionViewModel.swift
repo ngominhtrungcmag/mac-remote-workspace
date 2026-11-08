@@ -34,7 +34,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
   @Published public private(set) var status: SessionStatus = .idle
   @Published private(set) var trustEndpointRole: TrustEndpointRole?
-  @Published public private(set) var terminalOutput: String = ""
+  public private(set) var terminalOutput: String = ""
   @Published public var inputBuffer: String = ""
   @Published public private(set) var localTunnels: [NativeSSHTunnelSummary] = []
   @Published public private(set) var tunnelError: String?
@@ -809,7 +809,7 @@ public final class SSHSessionViewModel: ObservableObject {
     }
   }
 
-  private func appendOutput(_ newText: String) {
+  func appendOutput(_ newText: String) {
     terminalOutput.append(newText)
     if terminalOutput.count > maxTerminalCharacters {
       let excess = terminalOutput.count - maxTerminalCharacters

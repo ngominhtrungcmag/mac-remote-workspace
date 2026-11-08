@@ -714,3 +714,11 @@
 "Reveal in Finder" = "Hiển thị trong Finder";
 "Default protocol" = "Giao thức mặc định";
 "Used when opening a host that supports both SSH and RDP." = "Dùng khi mở máy chủ hỗ trợ cả SSH và RDP.";
+
+"SFTP Session" = "Phiên SFTP";
+"SFTP — %1$@" = "SFTP — %1$@";
+"SFTP session unavailable" = "Phiên SFTP không khả dụng";
+"Close SFTP window with active transfers?" = "Đóng cửa sổ SFTP khi đang truyền tệp?";
+"Closing may interrupt transfers." = "Việc đóng cửa sổ có thể làm gián đoạn truyền tệp.";
+"Keep Window Open" = "Giữ cửa sổ mở";
+"Close Window" = "Đóng cửa sổ";

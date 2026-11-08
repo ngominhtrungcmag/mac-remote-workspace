@@ -5,7 +5,6 @@ public struct SFTPBrowserSheet: View {
   let host: HostRecord
   @ObservedObject var transferQueue: SFTPTransferQueue
   @StateObject private var viewModel: SFTPBrowserViewModel
-  @Environment(\.dismiss) private var dismiss
 
   @State private var renameText: String = ""
   @State private var confirmingRotation = false
@@ -59,6 +58,15 @@ public struct SFTPBrowserSheet: View {
     .sheet(isPresented: $showingNewFolderDialog) {
       newFolderSheet
     }
+    .background(WindowCloseGuard {
+      guard transferQueue.hasActiveTransfers else { return true }
+      let alert = NSAlert()
+      alert.messageText = AppLocalization.string("Close SFTP window with active transfers?")
+      alert.informativeText = AppLocalization.string("Closing may interrupt transfers.")
+      alert.addButton(withTitle: AppLocalization.string("Keep Window Open"))
+      alert.addButton(withTitle: AppLocalization.string("Close Window"))
+      return alert.runModal() == .alertSecondButtonReturn
+    })
     .onDisappear {
       viewModel.disconnect()
     }
@@ -110,7 +118,7 @@ public struct SFTPBrowserSheet: View {
       }
 
       Button(AppLocalization.string("Close")) {
-        dismiss()
+        NSApp.keyWindow?.performClose(nil)
       }
     }
     .padding(14)
@@ -237,7 +245,7 @@ public struct SFTPBrowserSheet: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button(AppLocalization.string("Cancel")) {
-            dismiss()
+            NSApp.keyWindow?.performClose(nil)
           }
           .keyboardShortcut(.cancelAction)
         }
@@ -336,7 +344,7 @@ public struct SFTPBrowserSheet: View {
 
       HStack {
         Button(AppLocalization.string("Close")) {
-          dismiss()
+          NSApp.keyWindow?.performClose(nil)
         }
         .buttonStyle(WorkspaceSecondaryButtonStyle())
         Button(AppLocalization.string("Replace Trusted Key…"), role: .destructive) {

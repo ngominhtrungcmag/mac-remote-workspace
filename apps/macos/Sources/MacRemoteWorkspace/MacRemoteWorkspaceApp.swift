@@ -37,6 +37,17 @@ struct MacRemoteWorkspaceApp: App {
     }
     .defaultSize(width: 1000, height: 720)
 
+    WindowGroup(AppLocalization.string("SFTP Session"), id: "sftp-session", for: String.self) { $hostID in
+      if let host = store.hosts.first(where: { $0.id == hostID }) {
+        SFTPBrowserSheet(host: host, transferQueue: AppLifecycle.shared.transferQueue)
+          .navigationTitle(AppLocalization.format("SFTP — %1$@", host.displayName))
+          .environment(\.locale, appLocale)
+      } else {
+        UnavailableSessionView(title: AppLocalization.string("SFTP session unavailable"), symbol: "folder")
+      }
+    }
+    .defaultSize(width: 1000, height: 720)
+
     WindowGroup(AppLocalization.string("Remote Desktop"), id: "rdp-session", for: String.self) { $windowID in
       if let windowID {
         RdpSessionWindowView(windowID: windowID)
@@ -452,8 +463,6 @@ private struct WorkspaceShellView: View {
       SerialConsoleSheet()
     case .hostMetrics(let host):
       HostMetricsSheet(host: host)
-    case .browseSftp(let host):
-      SFTPBrowserSheet(host: host, transferQueue: transferQueue)
     case .addHost(let workspaceID, let groupID):
       HostEditorSheet(
         host: nil,
