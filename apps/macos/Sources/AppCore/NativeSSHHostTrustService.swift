@@ -162,9 +162,11 @@ public final class NativeSSHHostTrustService: Sendable {
     audit?(action, "\(host):\(port)", outcome, code)
   }
 
+  private static let auditRepository = try? SQLiteHostRepository.openApplicationRepository()
+
   /// Production sink writing to the application audit table.
   public static let appAuditSink: AuditSink = { action, entity, outcome, code in
-    guard let repo = try? SQLiteHostRepository.openApplicationRepository() else { return }
+    guard let repo = auditRepository else { return }
     try? repo.recordAuditEvent(action: action, entityType: "ssh_host_key", entityID: entity, outcome: outcome, errorCode: code)
   }
 

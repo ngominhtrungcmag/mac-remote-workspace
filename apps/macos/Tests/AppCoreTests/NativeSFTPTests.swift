@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import AppCore
@@ -330,6 +331,34 @@ final class NativeSFTPTests: XCTestCase {
     XCTAssertEqual(queue.items.first(where: { $0.id == pending })?.status, .cancelled)
     queue.clearFinished()
     XCTAssertFalse(queue.items.contains(where: { $0.id == pending }))
+  }
+
+  @MainActor
+  func testPendingTransfersStartInFIFOOrder() async throws {
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    let agent = tempDir.appendingPathComponent("agent.sock")
+    try Data().write(to: knownHosts)
+    try Data().write(to: agent)
+    let client = try NativeSFTPClient(configuration: NativeSSHConfiguration(
+      host: "127.0.0.1", username: "user", knownHostsFileURL: knownHosts,
+      authentication: .agent(socketURL: agent)))
+    let queue = SFTPTransferQueue()
+    var starts: [UUID] = []
+    let subscription = queue.$items.sink { items in
+      for item in items {
+        if case .running = item.status, !starts.contains(item.id) { starts.append(item.id) }
+      }
+    }
+    let ids = (0..<6).map { index in
+      queue.enqueueUpload(client: client, localURL: tempDir.appendingPathComponent("missing"),
+        remotePath: "/file\(index)", overwrite: false)
+    }
+    for _ in 0..<200 where queue.hasActiveTransfers {
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    withExtendedLifetime(subscription) {}
+    XCTAssertFalse(queue.hasActiveTransfers)
+    XCTAssertEqual(starts, ids)
   }
 
   // MARK: - Live Fixture Integration Tests (FR-009, FR-010, TC-008, TC-010)

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -449,8 +450,11 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     ).first else {
       throw CocoaError(.fileNoSuchFile)
     }
-    return try SQLiteHostRepository(
-      databaseURL: applicationDatabaseURL(applicationSupportDirectory: supportDirectory))
+    let url = applicationDatabaseURL(applicationSupportDirectory: supportDirectory)
+    let directory = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+    return try SQLiteHostRepository(databaseURL: url)
   }
 
   public init(databaseURL: URL) throws {
@@ -459,6 +463,11 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     databaseExistedWithData = ((existingAttributes?[.size] as? NSNumber)?.intValue ?? 0) > 0
     try FileManager.default.createDirectory(
       at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    let fd = open(databaseURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+    if fd >= 0 { Darwin.close(fd) }
+    else if errno != EEXIST { throw SQLiteRepositoryError.localPermissionDenied }
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: databaseURL.path)
 
     var database: OpaquePointer?
     let openStatus = databaseURL.path.withCString {
@@ -1297,6 +1306,11 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     let backupURL = databaseURL.deletingLastPathComponent().appendingPathComponent(backupName)
     try FileManager.default.copyItem(at: databaseURL, to: backupURL)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+    let prefix = "\(databaseURL.deletingPathExtension().lastPathComponent).sqlite.bak-v"
+    let backups = try FileManager.default.contentsOfDirectory(at: backupURL.deletingLastPathComponent(), includingPropertiesForKeys: [.contentModificationDateKey])
+      .filter { $0.lastPathComponent.hasPrefix(prefix) }
+      .sorted { ((try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) > ((try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) }
+    for old in backups.dropFirst(3) { try FileManager.default.removeItem(at: old) }
   }
 
   private func hasForeignKeyViolation() throws -> Bool {
