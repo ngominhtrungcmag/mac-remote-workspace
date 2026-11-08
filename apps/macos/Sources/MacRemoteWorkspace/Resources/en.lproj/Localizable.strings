@@ -727,3 +727,14 @@
 "Folder uploads are not supported yet." = "Folder uploads are not supported yet.";
 
 "Edit" = "Edit";
+"Tags (comma-separated)" = "Tags (comma-separated)";
+"Enter a valid host name (up to 120 characters)." = "Enter a valid host name (up to 120 characters).";
+"Enter a valid host address." = "Enter a valid host address.";
+"Tags must be 80 characters or fewer and contain no control characters." = "Tags must be 80 characters or fewer and contain no control characters.";
+"Enter a valid ProxyJump endpoint." = "Enter a valid ProxyJump endpoint.";
+"Import from ~/.ssh/config" = "Import from ~/.ssh/config";
+"Import file…" = "Import file…";
+"Reading SSH configuration…" = "Reading SSH configuration…";
+"Some SSH configuration entries are invalid." = "Some SSH configuration entries are invalid.";
+"No hosts found in SSH configuration." = "No hosts found in SSH configuration.";
+"Already in inventory" = "Already in inventory";

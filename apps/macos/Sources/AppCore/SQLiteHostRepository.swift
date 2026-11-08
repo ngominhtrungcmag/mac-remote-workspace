@@ -66,14 +66,19 @@ public struct HostDraft: Equatable, Sendable {
   public let environment: HostEnvironment
   public let workspaceID: String?
   public let groupID: String?
+  public let tags: [String]?
+  public let protocols: [String]?
 
   public init(
     displayName: String,
     address: String,
     environment: HostEnvironment,
     workspaceID: String? = nil,
-    groupID: String? = nil
+    groupID: String? = nil,
+    tags: [String]? = nil, protocols: [String]? = nil
   ) {
+    self.tags = tags
+    self.protocols = protocols
     self.displayName = displayName
     self.address = address
     self.environment = environment
@@ -219,6 +224,7 @@ public struct ImportedHostDraft: Sendable, Equatable {
   public let environment: HostEnvironment
   public let tags: [String]?
   public let profiles: [ExportedProfile]?
+  public let protocols: [String]?
   public let sshSettings: SSHConnectionSettings?
   public let snippets: [ExportedSnippet]?
   public let matchAliasOnly: Bool
@@ -228,10 +234,10 @@ public struct ImportedHostDraft: Sendable, Equatable {
     groupName: String?,
     displayName: String,
     address: String,
-    environment: HostEnvironment, tags: [String]? = nil, profiles: [ExportedProfile]? = nil,
+    environment: HostEnvironment, tags: [String]? = nil, profiles: [ExportedProfile]? = nil, protocols: [String]? = nil,
     sshSettings: SSHConnectionSettings? = nil, snippets: [ExportedSnippet]? = nil, matchAliasOnly: Bool = false
   ) {
-    self.tags = tags; self.profiles = profiles; self.sshSettings = sshSettings
+    self.tags = tags; self.profiles = profiles; self.protocols = protocols; self.sshSettings = sshSettings
     self.snippets = snippets; self.matchAliasOnly = matchAliasOnly
     self.workspaceName = workspaceName
     self.groupName = groupName
@@ -659,7 +665,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     let statement = try prepare(
       "SELECT id, workspace_id, group_id, display_name, address, environment, version, "
         + "(SELECT group_concat(t.name, char(31)) FROM host_tags ht JOIN tags t ON t.id = ht.tag_id WHERE ht.host_id = hosts.id), "
-        + "(SELECT group_concat(DISTINCT p.protocol) FROM connection_profiles p WHERE p.host_id = hosts.id) "
+        + "(SELECT CASE WHEN ssh_enabled = 1 THEN 'ssh' ELSE '' END || CASE WHEN rdp_enabled = 1 THEN ',rdp' ELSE '' END FROM host_protocols WHERE host_id = hosts.id) "
         + "FROM hosts ORDER BY display_name COLLATE NOCASE ASC, created_at ASC")
     defer { sqlite3_finalize(statement) }
 
@@ -772,47 +778,63 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
 
   @discardableResult
   public func createHost(_ draft: HostDraft) throws -> HostRecord {
-    let normalized = try validated(draft)
-    if normalized.groupID != nil,
-      normalized.workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
-    {
-      throw SQLiteRepositoryError.workspaceRequired
+    try inImmediateTransaction {
+      let normalized = try validated(draft)
+      if normalized.groupID != nil && normalized.workspaceID?.isEmpty != false { throw SQLiteRepositoryError.workspaceRequired }
+      let workspaceID = try resolveWorkspaceID(normalized.workspaceID)
+      try validateHostGroup(normalized.groupID, workspaceID: workspaceID)
+      let id = UUID().uuidString.lowercased()
+      let groupID = normalized.groupID
+      try execute("INSERT INTO hosts (id, workspace_id, group_id, display_name, address, environment) "
+        + "VALUES (?, ?, \(groupID == nil ? "NULL" : "?"), ?, ?, ?)",
+        [id, workspaceID] + (groupID.map { [$0] } ?? []) + [normalized.displayName, normalized.address, normalized.environment.rawValue])
+      try updateHostMetadata(id: id, tags: normalized.tags, protocols: normalized.protocols)
+      guard let host = try listHosts().first(where: { $0.id == id }) else { throw SQLiteRepositoryError.hostNotFound }
+      return host
     }
-    let workspaceID = try resolveWorkspaceID(draft.workspaceID)
-    let id = UUID().uuidString.lowercased()
-    if let groupID = normalized.groupID {
-      guard let group = try group(id: groupID) else { throw SQLiteRepositoryError.groupNotFound }
-      guard group.workspaceID == workspaceID else { throw SQLiteRepositoryError.groupWorkspaceMismatch }
-      try execute(
-        "INSERT INTO hosts (id, workspace_id, group_id, display_name, address, environment) "
-          + "VALUES (?, ?, ?, ?, ?, ?)",
-        [id, workspaceID, groupID, normalized.displayName, normalized.address, normalized.environment.rawValue]
-      )
-    } else {
-      try execute(
-        "INSERT INTO hosts (id, workspace_id, display_name, address, environment) "
-          + "VALUES (?, ?, ?, ?, ?)",
-        [id, workspaceID, normalized.displayName, normalized.address, normalized.environment.rawValue]
-      )
-    }
-    guard let host = try host(id: id) else { throw SQLiteRepositoryError.hostNotFound }
-    return host
   }
 
   @discardableResult
   public func updateHost(id: String, expectedVersion: Int64, draft: HostDraft) throws -> HostRecord {
-    let normalized = try validated(draft)
-    let changes = try execute(
-      "UPDATE hosts SET display_name = ?, address = ?, environment = ?, "
-        + "updated_at = CURRENT_TIMESTAMP, version = version + 1 WHERE id = ? AND version = ?",
-      [normalized.displayName, normalized.address, normalized.environment.rawValue, id, String(expectedVersion)]
-    )
-    guard changes > 0 else {
-      guard try host(id: id) != nil else { throw SQLiteRepositoryError.hostNotFound }
-      throw SQLiteRepositoryError.hostChanged
+    try inImmediateTransaction {
+      let normalized = try validated(draft)
+      guard let current = try host(id: id) else { throw SQLiteRepositoryError.hostNotFound }
+      guard current.version == expectedVersion else { throw SQLiteRepositoryError.hostChanged }
+      let workspaceID = normalized.workspaceID ?? current.workspaceID
+      let groupID = normalized.workspaceID == nil ? current.groupID : normalized.groupID
+      guard try workspace(id: workspaceID) != nil else { throw SQLiteRepositoryError.workspaceNotFound }
+      try validateHostGroup(groupID, workspaceID: workspaceID)
+      let changes = try execute("UPDATE hosts SET display_name = ?, address = ?, environment = ?, workspace_id = ?, "
+        + "group_id = \(groupID == nil ? "NULL" : "?"), updated_at = CURRENT_TIMESTAMP, version = version + 1 WHERE id = ? AND version = ?",
+        [normalized.displayName, normalized.address, normalized.environment.rawValue, workspaceID] + (groupID.map { [$0] } ?? []) + [id, String(expectedVersion)])
+      guard changes > 0 else { throw SQLiteRepositoryError.hostChanged }
+      try updateHostMetadata(id: id, tags: normalized.tags, protocols: normalized.protocols)
+      guard let result = try listHosts().first(where: { $0.id == id }) else { throw SQLiteRepositoryError.hostNotFound }
+      return result
     }
-    guard let host = try host(id: id) else { throw SQLiteRepositoryError.hostNotFound }
-    return host
+  }
+
+  private func validateHostGroup(_ groupID: String?, workspaceID: String) throws {
+    guard let groupID else { return }
+    guard let group = try group(id: groupID) else { throw SQLiteRepositoryError.groupNotFound }
+    guard group.workspaceID == workspaceID else { throw SQLiteRepositoryError.groupWorkspaceMismatch }
+  }
+
+  private func updateHostMetadata(id: String, tags: [String]?, protocols: [String]?) throws {
+    if let tags {
+      try execute("DELETE FROM host_tags WHERE host_id = ?", [id])
+      for tag in tags {
+        let name = try validatedOrganizationName(tag)
+        try execute("INSERT OR IGNORE INTO tags (id, name, normalized_name) VALUES (?, ?, ?)",
+          [UUID().uuidString.lowercased(), name, name.lowercased()])
+        try execute("INSERT OR IGNORE INTO host_tags (host_id, tag_id) SELECT ?, id FROM tags WHERE normalized_name = ?", [id, name.lowercased()])
+      }
+    }
+    if let protocols {
+      guard Set(protocols).isSubset(of: ["ssh", "rdp"]) else { throw SQLiteRepositoryError.sqlite(code: SQLITE_CONSTRAINT, message: "Invalid protocol") }
+      try execute("UPDATE host_protocols SET ssh_enabled = ?, rdp_enabled = ? WHERE host_id = ?",
+        [protocols.contains("ssh") ? "1" : "0", protocols.contains("rdp") ? "1" : "0", id])
+    }
   }
 
   @discardableResult
@@ -1046,15 +1068,9 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
 
   private func importHostMetadata(_ draft: ImportedHostDraft, hostID: String) throws {
     if let settings = draft.sshSettings { try upsertSSHConnectionSettings(hostID: hostID, settings: settings) }
-    if let tags = draft.tags {
-      try execute("DELETE FROM host_tags WHERE host_id = ?", [hostID])
-      for tag in tags {
-        let name = try validatedOrganizationName(tag)
-        let id = UUID().uuidString.lowercased()
-        try execute("INSERT OR IGNORE INTO tags (id, name, normalized_name) VALUES (?, ?, ?)", [id, name, name.lowercased()])
-        try execute("INSERT OR IGNORE INTO host_tags (host_id, tag_id) SELECT ?, id FROM tags WHERE normalized_name = ?", [hostID, name.lowercased()])
-      }
-    }
+    let protocols = draft.protocols ?? draft.profiles.map { Array(Set($0.map(\.protocolName))) }
+      ?? (draft.matchAliasOnly ? ["ssh"] : nil)
+    try updateHostMetadata(id: hostID, tags: draft.tags, protocols: protocols)
     if let profiles = draft.profiles {
       let existing = try exportedProfiles(hostID: hostID)
       for profile in profiles where !existing.contains(profile) {
@@ -1106,6 +1122,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
       try execute(
         sql, [UUID().uuidString.lowercased(), hostID, String(port), user, method] + (ref.map { [$0] } ?? []))
     }
+    try execute("UPDATE host_protocols SET rdp_enabled = 1 WHERE host_id = ?", [hostID])
   }
 
   public func credentialRefUsageCount(id: String) throws -> Int {
@@ -1382,7 +1399,7 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
       address: address,
       environment: draft.environment,
       workspaceID: draft.workspaceID,
-      groupID: groupID?.isEmpty == false ? groupID : nil
+      groupID: groupID?.isEmpty == false ? groupID : nil, tags: draft.tags, protocols: draft.protocols
     )
   }
 
@@ -1391,12 +1408,12 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     let migrations: [(Int32, String)] = [
       (1, "0001_initial.sql"), (2, "0002_rdp_profiles.sql"), (3, "0003_command_snippets.sql"),
       (4, "0004_rdp_embedded_and_host_trust.sql"),
-      (5, "0005_rdp_credential_kind.sql"), (6, "0006_host_connection_settings.sql"), (7, "0007_ssh_proxy_jump.sql"),
+      (5, "0005_rdp_credential_kind.sql"), (6, "0006_host_connection_settings.sql"), (7, "0007_ssh_proxy_jump.sql"), (8, "0008_host_protocols.sql"),
     ]
-    guard (0...7).contains(currentVersion) else {
+    guard (0...8).contains(currentVersion) else {
       throw SQLiteRepositoryError.unsupportedSchemaVersion(currentVersion)
     }
-    guard currentVersion < 7 else { return }
+    guard currentVersion < 8 else { return }
 
     if backUpExistingDatabase { try makePreMigrationBackup(version: currentVersion) }
     for (version, filename) in migrations where version > currentVersion {

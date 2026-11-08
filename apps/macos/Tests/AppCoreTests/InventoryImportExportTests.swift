@@ -121,6 +121,21 @@ final class InventoryImportExportTests: XCTestCase {
     XCTAssertEqual(try second.exportedSnippets(hostID: nil, groupID: host.groupID), groupSnippets)
   }
 
+  func testV2DisabledProtocolSurvivesRoundTripWithPreservedProfile() throws {
+    let profile = ExportedProfile(protocolName: "ssh", port: 22, username: "alice", authMethod: "ssh_agent")
+    _ = try repository.importInventory(workspaces: [ImportedWorkspaceDraft(name: "Local")], groups: [],
+      hosts: [ImportedHostDraft(workspaceName: "Local", groupName: nil, displayName: "host", address: "host.test",
+        environment: .development, profiles: [profile], protocols: [])], conflictPolicy: .skip)
+    let data = try InventoryImportExportService.exportToJSON(repository: repository)
+    let target = try SQLiteHostRepository(databaseURL: tempDir.appendingPathComponent("disabled.sqlite"))
+    defer { try? target.close() }
+    let preview = try InventoryImportExportService.previewJSON(data: data, repository: target)
+    _ = try target.importInventory(workspaces: preview.workspaces, groups: preview.groups, hosts: preview.hosts, conflictPolicy: .skip)
+    let host = try XCTUnwrap(target.listHosts().first)
+    XCTAssertTrue(host.protocols.isEmpty)
+    XCTAssertEqual(try target.exportedProfiles(hostID: host.id), [profile])
+  }
+
   func testV1JSONStillImports() throws {
     let data = Data("""
       {"schema_version":1,"generated_at":"now","workspaces":[{"id":"w","name":"Local"}],"groups":[],

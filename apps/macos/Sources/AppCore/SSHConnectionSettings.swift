@@ -24,7 +24,7 @@ public struct SSHConnectionSettings: Codable, Equatable, Sendable {
 
 extension SSHConnectionSettings {
   /// Validate the supported single-hop OpenSSH [user@]host[:port] form.
-  static func validateProxyJump(_ value: String) throws {
+  public static func validateProxyJump(_ value: String) throws {
     let userAndHost = value.split(separator: "@", omittingEmptySubsequences: false)
     guard (1...2).contains(userAndHost.count) else { throw NativeSSHError.invalidHost(value) }
     let user = userAndHost.count == 2 ? String(userAndHost[0]) : "placeholder"

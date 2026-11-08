@@ -7,7 +7,7 @@ final class InventoryExportAllowlistTests: XCTestCase {
     try InventoryImportExportService.validateExportFields(JSONSerialization.data(withJSONObject: base))
     let allowed: [String: Any] = ["id": "1", "ssh_settings": ["username": "user", "port": 22, "auth": "sshAgent", "keyFilePath": ""],
       "profiles": [["protocol": "rdp", "port": 3389, "username": "user", "auth_method": "external"]],
-      "snippets": [["title": "Status", "command": "uptime"]], "tags": ["prod"]]
+      "snippets": [["title": "Status", "command": "uptime"]], "tags": ["prod"], "protocols": ["ssh", "rdp"]]
     var v2 = base
     v2["schema_version"] = 2
     v2["hosts"] = [allowed]

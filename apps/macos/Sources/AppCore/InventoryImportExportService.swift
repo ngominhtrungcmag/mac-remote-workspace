@@ -64,6 +64,7 @@ public struct ExportedHost: Codable, Sendable, Equatable {
   public let environment: String
   public let tags: [String]?
   public let profiles: [ExportedProfile]?
+  public let protocols: [String]?
   public let sshSettings: SSHConnectionSettings?
   public let snippets: [ExportedSnippet]?
 
@@ -73,7 +74,7 @@ public struct ExportedHost: Codable, Sendable, Equatable {
     case groupId = "group_id"
     case displayName = "display_name"
     case address
-    case environment, tags, profiles, snippets
+    case environment, tags, profiles, protocols, snippets
     case sshSettings = "ssh_settings"
   }
 
@@ -83,7 +84,7 @@ public struct ExportedHost: Codable, Sendable, Equatable {
     groupId: String?,
     displayName: String,
     address: String,
-    environment: String, tags: [String]? = nil, profiles: [ExportedProfile]? = nil,
+    environment: String, tags: [String]? = nil, profiles: [ExportedProfile]? = nil, protocols: [String]? = nil,
     sshSettings: SSHConnectionSettings? = nil, snippets: [ExportedSnippet]? = nil
   ) {
     self.id = id
@@ -92,7 +93,7 @@ public struct ExportedHost: Codable, Sendable, Equatable {
     self.displayName = displayName
     self.address = address
     self.environment = environment
-    self.tags = tags; self.profiles = profiles; self.sshSettings = sshSettings; self.snippets = snippets
+    self.tags = tags; self.profiles = profiles; self.protocols = protocols; self.sshSettings = sshSettings; self.snippets = snippets
   }
 }
 
@@ -237,7 +238,7 @@ public enum InventoryImportExportService {
     for (key, allowed) in [
       ("workspaces", Set(["id", "name"])),
       ("groups", Set(["id", "workspace_id", "name", "snippets"])),
-      ("hosts", Set(["id", "workspace_id", "group_id", "display_name", "address", "environment", "tags", "profiles", "ssh_settings", "snippets"]))
+      ("hosts", Set(["id", "workspace_id", "group_id", "display_name", "address", "environment", "tags", "profiles", "protocols", "ssh_settings", "snippets"]))
     ] {
       guard let records = root[key] as? [[String: Any]], records.allSatisfy({ Set($0.keys).isSubset(of: allowed) }) else {
         throw InventoryImportExportError.secretsDetectedInExport
@@ -263,6 +264,7 @@ public enum InventoryImportExportService {
             throw InventoryImportExportError.secretsDetectedInExport
           }
         }
+        if let protocols = record["protocols"], !(protocols is [String]) { throw InventoryImportExportError.secretsDetectedInExport }
         if let tags = record["tags"], !(tags is [String]) { throw InventoryImportExportError.secretsDetectedInExport }
       }
     }
@@ -315,7 +317,7 @@ public enum InventoryImportExportService {
         displayName: $0.displayName,
         address: $0.address,
         environment: $0.environment.rawValue, tags: $0.tags,
-        profiles: try sqlite?.exportedProfiles(hostID: $0.id),
+        profiles: try sqlite?.exportedProfiles(hostID: $0.id), protocols: $0.protocols,
         sshSettings: try sqlite?.sshConnectionSettings(hostID: $0.id),
         snippets: try sqlite?.exportedSnippets(hostID: $0.id, groupID: nil)
       )
@@ -382,7 +384,7 @@ public enum InventoryImportExportService {
         groupName: grpName,
         displayName: host.displayName,
         address: host.address,
-        environment: env, tags: host.tags, profiles: host.profiles, sshSettings: host.sshSettings, snippets: host.snippets
+        environment: env, tags: host.tags, profiles: host.profiles, protocols: host.protocols, sshSettings: host.sshSettings, snippets: host.snippets
       ))
     }
 

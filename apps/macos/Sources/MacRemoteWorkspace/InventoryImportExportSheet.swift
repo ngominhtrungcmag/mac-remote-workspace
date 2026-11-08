@@ -23,6 +23,7 @@ public struct InventoryImportExportSheet: View {
   @State private var exportErrorMessage: String?
 
   // Import State
+  @State private var showSSHConfigImport = false
   @State private var selectedImportURL: URL?
   @State private var importPreview: InventoryImportPreview?
   @State private var conflictPolicy: ImportConflictPolicy = .skip
@@ -78,6 +79,7 @@ public struct InventoryImportExportSheet: View {
       .padding()
     }
     .frame(minWidth: 540, idealWidth: 600, minHeight: 460, idealHeight: 520)
+    .sheet(isPresented: $showSSHConfigImport) { SSHConfigImportSheet(store: store) }
   }
 
   // MARK: - Export View
@@ -162,6 +164,8 @@ public struct InventoryImportExportSheet: View {
         Text(AppLocalization.string("Import hosts and workspaces from a JSON or CSV file. Preview duplicates before making changes."))
           .font(.subheadline)
           .foregroundStyle(.secondary)
+
+        Button(AppLocalization.string("Import from ~/.ssh/config")) { showSSHConfigImport = true }
 
         HStack {
           Button {
