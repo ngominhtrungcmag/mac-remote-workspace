@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import AppCore
@@ -64,6 +65,83 @@ final class HostKeyRotationAuditTests: XCTestCase {
     XCTAssertEqual(recorded.map(\.keyBase64), [newKey.keyBase64])
     // Old key no longer trusted: approving it again is now a blocked mismatch.
     XCTAssertThrowsError(try service.approveChallenge(challenge(oldKey), expectedHost: "127.0.0.1", expectedPort: 22))
+  }
+
+  func testRotationAtomicallyPreservesOtherHostPatternsAndPermissions() throws {
+    let oldKey = try makeKey()
+    let newKey = try makeKey()
+    let original = "# preserved\n127.0.0.1,other.example \(oldKey.keyType) \(oldKey.keyBase64)\n"
+    try Data(original.utf8).write(to: file)
+    let oldFD = open(file.path, O_RDONLY)
+    XCTAssertGreaterThanOrEqual(oldFD, 0)
+    defer { close(oldFD) }
+    try service.rotateKnownHostKey(challenge(newKey), expectedHost: "127.0.0.1", expectedPort: 22)
+    let result = try String(contentsOf: file, encoding: .utf8)
+    XCTAssertTrue(result.contains("# preserved\nother.example \(oldKey.keyType) \(oldKey.keyBase64)\n"))
+    XCTAssertEqual(try service.queryRecordedKeys(host: "other.example", port: 22).map(\.keyBase64), [oldKey.keyBase64])
+    XCTAssertEqual(try service.queryRecordedKeys(host: "127.0.0.1", port: 22).map(\.keyBase64), [newKey.keyBase64])
+    let oldContents = FileHandle(fileDescriptor: oldFD, closeOnDealloc: false).readDataToEndOfFile()
+    XCTAssertEqual(String(data: oldContents, encoding: .utf8), original)
+    for path in [file.path, file.path + ".mrw.lock"] {
+      let mode = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? NSNumber)
+      XCTAssertEqual(mode.intValue & 0o777, 0o600)
+    }
+  }
+
+  func testRotationRemovesDuplicateHostPatterns() throws {
+    let oldKey = try makeKey()
+    let newKey = try makeKey()
+    try Data("127.0.0.1,127.0.0.1 \(oldKey.keyType) \(oldKey.keyBase64)\n".utf8).write(to: file)
+    try service.rotateKnownHostKey(challenge(newKey), expectedHost: "127.0.0.1", expectedPort: 22)
+    XCTAssertEqual(try service.queryRecordedKeys(host: "127.0.0.1", port: 22).map(\.keyBase64), [newKey.keyBase64])
+  }
+
+  func testRotationExcludesHostFromRemainingWildcard() throws {
+    let oldKey = try makeKey()
+    let newKey = try makeKey()
+    let line = "127.0.0.1,* \(oldKey.keyType) \(oldKey.keyBase64)\n"
+    try Data(line.utf8).write(to: file)
+    try service.rotateKnownHostKey(challenge(newKey), expectedHost: "127.0.0.1", expectedPort: 22)
+    XCTAssertEqual(try service.queryRecordedKeys(host: "127.0.0.1", port: 22).map(\.keyBase64), [newKey.keyBase64])
+    XCTAssertEqual(try service.queryRecordedKeys(host: "other.example", port: 22).map(\.keyBase64), [oldKey.keyBase64])
+  }
+
+  func testRotationPreservesOtherHashedEntry() throws {
+    let oldKey = try makeKey()
+    let newKey = try makeKey()
+    let original = "127.0.0.1 \(oldKey.keyType) \(oldKey.keyBase64)\nother.example \(oldKey.keyType) \(oldKey.keyBase64)\n"
+    try Data(original.utf8).write(to: file)
+    let hash = Process()
+    hash.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+    hash.arguments = ["-q", "-H", "-f", file.path]
+    hash.standardError = FileHandle.nullDevice
+    try hash.run()
+    hash.waitUntilExit()
+    XCTAssertEqual(hash.terminationStatus, 0)
+    try service.rotateKnownHostKey(challenge(newKey), expectedHost: "127.0.0.1", expectedPort: 22)
+    XCTAssertEqual(try service.queryRecordedKeys(host: "other.example", port: 22).map(\.keyBase64), [oldKey.keyBase64])
+    XCTAssertEqual(try service.queryRecordedKeys(host: "127.0.0.1", port: 22).map(\.keyBase64), [newKey.keyBase64])
+  }
+
+  func testConcurrentApprovalsPreserveBothEntries() throws {
+    let key = try makeKey()
+    let hosts = ["first.example", "second.example"]
+    let url = file!
+    let lock = NSLock()
+    nonisolated(unsafe) var errors: [Error] = []
+    DispatchQueue.concurrentPerform(iterations: hosts.count) { index in
+      do {
+        let service = NativeSSHHostTrustService(knownHostsFileURL: url)
+        let challenge = SSHHostTrustChallenge(host: hosts[index], port: 22, presentedKey: key)
+        try service.approveChallenge(challenge, expectedHost: hosts[index], expectedPort: 22)
+      } catch {
+        lock.lock(); errors.append(error); lock.unlock()
+      }
+    }
+    XCTAssertTrue(errors.isEmpty, "\(errors)")
+    for host in hosts {
+      XCTAssertEqual(try service.queryRecordedKeys(host: host, port: 22).map(\.keyBase64), [key.keyBase64])
+    }
   }
 
   func testMismatchWithoutRotationRejectsAndDoesNotRotate() throws {

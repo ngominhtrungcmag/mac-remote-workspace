@@ -26,4 +26,6 @@ Run `./run-ssh-fixture.sh` and `./run-proxyjump-fixture.sh` for disposable local
 
 ## Limitations
 
+RDP credential delivery for CA-validated certificates is deferred until after 1.0.
+
 ProxyJump supports one hop and the active SSH agent. SSH tabs are not restored between launches. Embedded RDP interoperability, clipboard behavior and keyboard layouts should be verified against the intended Windows server. Updates are installed manually.
