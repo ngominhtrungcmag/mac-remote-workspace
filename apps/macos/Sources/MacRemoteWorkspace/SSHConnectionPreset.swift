@@ -1,17 +1,15 @@
+import AppCore
 import Foundation
 
-/// Per-host SSH connection defaults set in Edit Host, so Connect needs no typing.
-/// Holds no secrets: passwords/keys live in Keychain and are referenced by credential ID.
-// ponytail: UserDefaults keyed by host ID; move to a host_ssh_settings table if import/export must carry it.
-struct SSHConnectionPreset: Codable, Equatable {
-  enum Auth: String, Codable, CaseIterable { case password, keychainCredential, sshAgent }
+/// UI-facing name for non-secret per-host SSH settings.
+typealias SSHConnectionPreset = SSHConnectionSettings
 
-  // Defaults come from Settings > SSH.
-  var username = UserDefaults.standard.string(forKey: "defaultSSHUsername").flatMap { $0.isEmpty ? nil : $0 } ?? ""
-  var port = UserDefaults.standard.object(forKey: "defaultSSHPort") as? Int ?? 22
-  var auth = Auth.password
-  var credentialID: String?
-  var keyFilePath = ""
+extension SSHConnectionSettings {
+  init() {
+    self.init(
+      username: UserDefaults.standard.string(forKey: "defaultSSHUsername") ?? "",
+      port: UserDefaults.standard.object(forKey: "defaultSSHPort") as? Int ?? 22)
+  }
 
   var canConnectWithoutPrompt: Bool {
     switch auth {
@@ -21,13 +19,19 @@ struct SSHConnectionPreset: Codable, Equatable {
     }
   }
 
-  private static func key(_ hostID: String) -> String { "ssh.preset.\(hostID)" }
+  static func load(hostID: String) -> Self? {
+    guard let repository = try? SQLiteHostRepository.openApplicationRepository() else { return nil }
+    defer { try? repository.close() }
+    return try? load(hostID: hostID, repository: repository)
+  }
 
-  static func load(hostID: String) -> SSHConnectionPreset? {
-    UserDefaults.standard.data(forKey: key(hostID)).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? Self()
+  static func load(hostID: String, repository: SQLiteHostRepository) throws -> Self {
+    try repository.sshConnectionSettings(hostID: hostID) ?? Self()
   }
 
   func save(hostID: String) {
-    UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: Self.key(hostID))
+    guard let repository = try? SQLiteHostRepository.openApplicationRepository() else { return }
+    defer { try? repository.close() }
+    try? repository.upsertSSHConnectionSettings(hostID: hostID, settings: self)
   }
 }

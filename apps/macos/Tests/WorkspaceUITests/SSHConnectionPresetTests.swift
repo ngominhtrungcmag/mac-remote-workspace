@@ -1,8 +1,9 @@
 import XCTest
+import AppCore
 @testable import MacRemoteWorkspace
 
 final class SSHConnectionPresetTests: XCTestCase {
-  func testMissingPresetUsesConfiguredDefaults() {
+  func testMissingPresetUsesConfiguredDefaults() throws {
     let defaults = UserDefaults.standard
     let oldUsername = defaults.object(forKey: "defaultSSHUsername")
     let oldPort = defaults.object(forKey: "defaultSSHPort")
@@ -12,9 +13,13 @@ final class SSHConnectionPresetTests: XCTestCase {
     }
     defaults.set("example-user", forKey: "defaultSSHUsername")
     defaults.set(2222, forKey: "defaultSSHPort")
-    let preset = SSHConnectionPreset.load(hostID: UUID().uuidString)
-    XCTAssertEqual(preset?.username, "example-user")
-    XCTAssertEqual(preset?.port, 2222)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let repository = try SQLiteHostRepository(databaseURL: directory.appendingPathComponent("metadata.sqlite"))
+    defer { try? repository.close() }
+    let preset = try SSHConnectionPreset.load(hostID: UUID().uuidString, repository: repository)
+    XCTAssertEqual(preset.username, "example-user")
+    XCTAssertEqual(preset.port, 2222)
   }
 
   func testDirectConnectionRequiresAnAgentOrExplicitSavedCredential() {

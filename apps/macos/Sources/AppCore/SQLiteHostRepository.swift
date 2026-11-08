@@ -454,7 +454,9 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     let directory = url.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-    return try SQLiteHostRepository(databaseURL: url)
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    try repository.importLegacySSHConnectionSettings(from: .standard)
+    return repository
   }
 
   public init(databaseURL: URL) throws {
@@ -939,6 +941,57 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     }
   }
 
+  public func sshConnectionSettings(hostID: String) throws -> SSHConnectionSettings? {
+    let statement = try prepare("SELECT username, port, auth_method, credential_id, key_file_path FROM host_connection_settings WHERE host_id = ?")
+    defer { sqlite3_finalize(statement) }
+    try bind([hostID], to: statement)
+    let status = sqlite3_step(statement)
+    if status == SQLITE_DONE { return nil }
+    guard status == SQLITE_ROW else { throw lastError() }
+    guard let auth = SSHConnectionSettings.Auth(rawValue: columnText(statement, 2)) else {
+      throw SQLiteRepositoryError.sqlite(code: SQLITE_CORRUPT, message: "Invalid SSH authentication method")
+    }
+    return SSHConnectionSettings(username: columnText(statement, 0), port: Int(sqlite3_column_int(statement, 1)),
+      auth: auth, credentialID: optionalColumnText(statement, 3), keyFilePath: columnText(statement, 4))
+  }
+
+  public func upsertSSHConnectionSettings(hostID: String, settings: SSHConnectionSettings) throws {
+    let ref = settings.credentialID
+    try execute("INSERT INTO host_connection_settings (host_id, username, port, auth_method, credential_id, key_file_path) "
+      + "VALUES (?, ?, ?, ?, \(ref == nil ? "NULL" : "?"), ?) ON CONFLICT(host_id) DO UPDATE SET "
+      + "username = excluded.username, port = excluded.port, auth_method = excluded.auth_method, "
+      + "credential_id = excluded.credential_id, key_file_path = excluded.key_file_path",
+      [hostID, settings.username, String(settings.port), settings.auth.rawValue] + (ref.map { [$0] } ?? []) + [settings.keyFilePath])
+  }
+
+  public func deleteSSHConnectionSettings(hostID: String) throws {
+    try execute("DELETE FROM host_connection_settings WHERE host_id = ?", [hostID])
+  }
+
+  /// Import only valid presets for existing hosts; leave unreadable or orphaned entries available for recovery.
+  public func importLegacySSHConnectionSettings(from defaults: UserDefaults) throws {
+    let prefix = "ssh.preset."
+    let entries = defaults.dictionaryRepresentation().compactMap { key, value -> (String, String, SSHConnectionSettings)? in
+      guard key.hasPrefix(prefix), let data = value as? Data,
+        let settings = try? JSONDecoder().decode(SSHConnectionSettings.self, from: data),
+        (1...65535).contains(settings.port) else { return nil }
+      return (key, String(key.dropFirst(prefix.count)), settings)
+    }
+    guard !entries.isEmpty else { return }
+    let imported = try inImmediateTransaction { () -> [String] in
+      var keys: [String] = []
+      for (key, hostID, settings) in entries {
+        guard try host(id: hostID) != nil else { continue }
+        if try sshConnectionSettings(hostID: hostID) == nil {
+          try upsertSSHConnectionSettings(hostID: hostID, settings: settings)
+        }
+        keys.append(key)
+      }
+      return keys
+    }
+    for key in imported { defaults.removeObject(forKey: key) }
+  }
+
   /// Most recently updated RDP profile for a host: (username, credentialRefID), used to prefill launch UI.
   public func rdpProfileDefaults(hostID: String) throws -> (port: Int, username: String, credentialRefID: String?)? {
     let statement = try prepare(
@@ -1262,12 +1315,12 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
     let migrations: [(Int32, String)] = [
       (1, "0001_initial.sql"), (2, "0002_rdp_profiles.sql"), (3, "0003_command_snippets.sql"),
       (4, "0004_rdp_embedded_and_host_trust.sql"),
-      (5, "0005_rdp_credential_kind.sql"),
+      (5, "0005_rdp_credential_kind.sql"), (6, "0006_host_connection_settings.sql"),
     ]
-    guard (0...5).contains(currentVersion) else {
+    guard (0...6).contains(currentVersion) else {
       throw SQLiteRepositoryError.unsupportedSchemaVersion(currentVersion)
     }
-    guard currentVersion < 5 else { return }
+    guard currentVersion < 6 else { return }
 
     if backUpExistingDatabase { try makePreMigrationBackup(version: currentVersion) }
     for (version, filename) in migrations where version > currentVersion {
