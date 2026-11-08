@@ -128,7 +128,7 @@ struct SerialConsoleSheet: View {
           Button(AppLocalization.string("Connect")) { model.open() }.buttonStyle(WorkspacePrimaryButtonStyle()).disabled(model.config.path.isEmpty)
         }
         Spacer()
-        Button(AppLocalization.string("Close")) { model.close(); dismiss() }.keyboardShortcut(.cancelAction)
+        Button(AppLocalization.string("Close")) { model.close(); dismiss() }
       }
     }
     .padding()

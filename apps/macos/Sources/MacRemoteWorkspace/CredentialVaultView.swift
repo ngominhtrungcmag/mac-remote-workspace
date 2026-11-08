@@ -81,7 +81,7 @@ struct CredentialVaultView: View {
   private var emptyView: some View {
     VStack(spacing: 12) {
       Image(systemName: "key.horizontal")
-        .font(.system(size: 44))
+        .font(.largeTitle)
         .foregroundStyle(.secondary)
         .accessibilityHidden(true)
       Text(AppLocalization.string("No Keychain credentials yet"))

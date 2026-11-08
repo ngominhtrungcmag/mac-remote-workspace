@@ -12,6 +12,7 @@ struct MacRemoteWorkspaceApp: App {
   var body: some Scene {
     WindowGroup(AppLocalization.string("Mac Remote Workspace")) {
       WorkspaceShellView(store: store)
+        .id(language)
         .frame(minWidth: 780, minHeight: 480)
         .environment(\.locale, appLocale)
     }
@@ -30,6 +31,8 @@ struct MacRemoteWorkspaceApp: App {
         )
         .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
         .environment(\.locale, appLocale)
+      } else {
+        UnavailableSessionView(title: AppLocalization.string("SSH session unavailable"), symbol: "terminal")
       }
     }
     .defaultSize(width: 1000, height: 720)
@@ -49,13 +52,37 @@ struct MacRemoteWorkspaceApp: App {
   }
 }
 
+
+struct UnavailableSessionView: View {
+  @Environment(\.dismiss) private var dismiss
+  let title: String
+  let symbol: String
+
+  var body: some View {
+    ContentUnavailableView {
+      Label(title, systemImage: symbol)
+    } actions: {
+      Button(AppLocalization.string("Close")) { dismiss() }
+    }
+  }
+}
+
+private struct PaletteResult: Identifiable {
+  let id: String
+  let title: String
+}
+
 private struct WorkspaceShellView: View {
   @ObservedObject var store: WorkspaceStore
   @ObservedObject private var transferQueue = AppLifecycle.shared.transferQueue
   @State private var selection: ShellDestination = .inventory(.all)
+  @SceneStorage("sidebarSelection") private var savedSelection = "inventory-all"
+  @Environment(\.openWindow) private var openWindow
   @State private var showPalette = false
   @State private var paletteQuery = ""
-  @Environment(\.openWindow) private var openWindow
+  @State private var paletteIndex = 0
+  @State private var pendingPaletteRdpHost: HostRecord?
+  @FocusState private var paletteFocused: Bool
 
   // Sheets and alerts managed at shell level
   @State private var activeSheet: InventorySheet?
@@ -104,24 +131,33 @@ private struct WorkspaceShellView: View {
     }
     .focusedSceneValue(\.commandPalette, $showPalette)
     .focusedSceneValue(\.activeSheet, $activeSheet)
-    .sheet(isPresented: $showPalette) {
+    .sheet(isPresented: $showPalette, onDismiss: {
+      if let host = pendingPaletteRdpHost { activeSheet = .launchRdp(host); pendingPaletteRdpHost = nil }
+    }) {
       VStack(alignment: .leading, spacing: 12) {
-        Text(AppLocalization.string("Switch workspace")).font(.headline)
-        TextField(AppLocalization.string("Search workspaces"), text: $paletteQuery)
-        List {
-          Button(AppLocalization.string("All Hosts")) { selection = .inventory(.all); showPalette = false }
-          ForEach(store.workspaces.filter { paletteQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(paletteQuery) }) { workspace in
-            Button(workspace.name) { selection = .inventory(.workspace(workspace.id)); showPalette = false }
-          }
+        Text(AppLocalization.string("Search hosts and workspaces")).font(.headline)
+        TextField(AppLocalization.string("Search hosts and workspaces"), text: $paletteQuery)
+          .focused($paletteFocused)
+          .onSubmit { openPaletteResult() }
+          .onKeyPress(.downArrow) { movePaletteSelection(1); return .handled }
+          .onKeyPress(.upArrow) { movePaletteSelection(-1); return .handled }
+        List(Array(paletteResults.enumerated()), id: \.element.id) { index, result in
+          Button(result.title) { paletteIndex = index; openPaletteResult() }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .listRowBackground(index == paletteIndex ? Color.accentColor.opacity(0.2) : Color.clear)
         }
         Button(AppLocalization.string("Close")) { showPalette = false }.keyboardShortcut(.cancelAction)
       }
       .padding()
       .frame(width: 420, height: 360)
+      .onAppear { paletteIndex = 0; paletteFocused = true }
+      .onChange(of: paletteQuery) { _, _ in paletteIndex = 0 }
       .onDisappear { paletteQuery = "" }
     }
+    .onAppear { restoreSidebarSelection() }
+    .onChange(of: selection) { _, value in savedSelection = value.id }
     .sheet(item: $activeSheet, content: sheetContent)
-    .onChange(of: activeSheet?.id) { _, _ in openSshWindowIfNeeded(activeSheet) }
     .confirmationDialog(
       deleteTarget?.title ?? AppLocalization.string("Delete item?"),
       isPresented: deleteConfirmationPresented,
@@ -145,6 +181,45 @@ private struct WorkspaceShellView: View {
     }
   }
 
+  private var paletteResults: [PaletteResult] {
+    let workspaceNames = Dictionary(store.workspaces.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+    let groupNames = Dictionary(store.groups.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+    let hosts = HostSearch.filter(store.hosts, query: paletteQuery, workspaceNames: workspaceNames, groupNames: groupNames)
+      .map { PaletteResult(id: "host:" + $0.id, title: $0.displayName) }
+    let workspaces = store.workspaces.filter { paletteQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(paletteQuery) }
+      .map { PaletteResult(id: "workspace:" + $0.id, title: $0.name) }
+    if paletteQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return [PaletteResult(id: "all", title: AppLocalization.string("All Hosts"))] + workspaces + hosts
+    }
+    return hosts + workspaces
+  }
+
+  private func movePaletteSelection(_ offset: Int) {
+    guard !paletteResults.isEmpty else { return }
+    paletteIndex = min(max(0, paletteIndex + offset), paletteResults.count - 1)
+  }
+
+  private func openPaletteResult() {
+    guard paletteResults.indices.contains(paletteIndex) else { return }
+    let id = paletteResults[paletteIndex].id
+    if id == "all" { selection = .inventory(.all) }
+    else if id.hasPrefix("workspace:") { selection = .inventory(.workspace(String(id.dropFirst(10)))) }
+    else if id.hasPrefix("host:"), let host = store.hosts.first(where: { $0.id == String(id.dropFirst(5)) }) {
+      switch host.defaultConnectionProtocol {
+      case "ssh": openWindow(id: "ssh-session", value: host.id)
+      case "rdp": pendingPaletteRdpHost = host
+      default: return
+      }
+    }
+    showPalette = false
+  }
+
+  private func restoreSidebarSelection() {
+    guard let restored = ShellDestination(storedID: savedSelection) else { return }
+    selection = restored
+    validateSelectionAfterStoreChange()
+  }
+
   // MARK: - Sidebar
 
   private var sidebarList: some View {
@@ -158,6 +233,7 @@ private struct WorkspaceShellView: View {
         NavigationLink(value: ShellDestination.security(.transfers)) {
         Label(AppDestination.transfers.localizedTitle, systemImage: AppDestination.transfers.symbolName)
         }
+        .badge(transferQueue.items.filter(\.isActiveTransfer).count)
         .accessibilityLabel(AppDestination.transfers.localizedTitle)
       }
 
@@ -256,7 +332,7 @@ private struct WorkspaceShellView: View {
       } else {
         VStack(spacing: 12) {
           Image(systemName: destination.symbolName)
-            .font(.system(size: 40))
+            .font(.largeTitle)
             .foregroundStyle(.secondary)
             .accessibilityHidden(true)
 
@@ -367,20 +443,9 @@ private struct WorkspaceShellView: View {
 
   // MARK: - Sheets
 
-  private func openSshWindowIfNeeded(_ sheet: InventorySheet?) {
-    guard case .connectSsh(let host) = sheet else { return }
-    activeSheet = nil
-    openWindow(id: "ssh-session", value: host.id)
-  }
-
   @ViewBuilder
   private func sheetContent(for sheet: InventorySheet) -> some View {
     switch sheet {
-    case .connectSsh(let host):
-      SSHSessionTabsSheet(
-        host: host,
-        group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
-      )
     case .launchRdp(let host):
       RdpLaunchSheet(host: host)
     case .serialConsole:
@@ -442,6 +507,41 @@ private struct WorkspaceShellView: View {
 
 // MARK: - Focus & Commands
 
+extension HostRecord {
+  func supportsProtocol(_ name: String) -> Bool {
+    protocols.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+  }
+
+  /// SSH wins over RDP; protocol order from storage is not meaningful.
+  var defaultConnectionProtocol: String? {
+    supportsProtocol("ssh") ? "ssh" : supportsProtocol("rdp") ? "rdp" : nil
+  }
+}
+
+struct SelectedHostActions {
+  let host: HostRecord
+  let connect: () -> Void
+  let sftp: () -> Void
+  let rdp: () -> Void
+  let edit: () -> Void
+  let delete: () -> Void
+
+  func supports(_ name: String) -> Bool {
+    host.supportsProtocol(name)
+  }
+}
+
+private struct SelectedHostActionsKey: FocusedValueKey {
+  typealias Value = SelectedHostActions
+}
+
+extension FocusedValues {
+  var selectedHostActions: SelectedHostActions? {
+    get { self[SelectedHostActionsKey.self] }
+    set { self[SelectedHostActionsKey.self] = newValue }
+  }
+}
+
 private struct WorkspaceDestinationKey: FocusedValueKey {
   typealias Value = Binding<AppDestination>
 }
@@ -475,8 +575,19 @@ private struct WorkspaceCommands: Commands {
   @FocusedValue(\.workspaceDestination) private var destination: Binding<AppDestination>?
   @FocusedValue(\.commandPalette) private var commandPalette: Binding<Bool>?
   @FocusedValue(\.activeSheet) private var activeSheet: Binding<InventorySheet?>?
+  @FocusedValue(\.selectedHostActions) private var hostActions: SelectedHostActions?
 
   var body: some Commands {
+    CommandGroup(replacing: .newItem) {
+      Button(AppLocalization.string("New Host")) {
+        activeSheet?.wrappedValue = .addHost(workspaceID: nil, groupID: nil)
+      }
+      .keyboardShortcut("n", modifiers: .command)
+      .disabled(activeSheet == nil)
+      Button(AppLocalization.string("Serial Console")) { activeSheet?.wrappedValue = .serialConsole }
+        .disabled(activeSheet == nil)
+    }
+
     CommandGroup(replacing: .importExport) {
       Button(AppLocalization.string("Import Inventory…")) {
         activeSheet?.wrappedValue = .importExport(.importTab)
@@ -489,20 +600,41 @@ private struct WorkspaceCommands: Commands {
       .disabled(activeSheet == nil)
     }
 
+    CommandMenu(AppLocalization.string("Host")) {
+      if hostActions == nil || hostActions?.supports("ssh") == true {
+        Button(AppLocalization.string("Connect SSH")) { hostActions?.connect() }
+          .keyboardShortcut("o", modifiers: .command)
+          .disabled(hostActions == nil)
+        Button(AppLocalization.string("Open SFTP")) { hostActions?.sftp() }
+          .disabled(hostActions == nil)
+      }
+      if hostActions == nil || hostActions?.supports("rdp") == true {
+        Button(AppLocalization.string("Open RDP")) { hostActions?.rdp() }
+          .disabled(hostActions == nil)
+      }
+      Divider()
+      Button(AppLocalization.string("Edit…")) { hostActions?.edit() }
+        .keyboardShortcut("i", modifiers: .command)
+        .disabled(hostActions == nil)
+      Button(AppLocalization.string("Delete…")) { hostActions?.delete() }
+        .keyboardShortcut(.delete, modifiers: .command)
+        .disabled(hostActions == nil)
+    }
+
     CommandMenu(AppLocalization.string("Navigate")) {
       Button(AppLocalization.string("Command Palette…")) { commandPalette?.wrappedValue = true }
         .keyboardShortcut("k", modifiers: .command)
         .disabled(commandPalette == nil)
       Divider()
       ForEach(AppDestination.allCases) { item in
-        Button(item.title) {
+        Button(item.localizedTitle) {
           destination?.wrappedValue = item
         }
         .keyboardShortcut(KeyEquivalent(item.keyboardShortcut), modifiers: .command)
       }
     }
 
-    CommandGroup(replacing: .help) {
+    CommandGroup(after: .help) {
       Button(AppLocalization.string("Export Diagnostics Report…")) {
         exportDiagnostics()
       }
@@ -517,7 +649,11 @@ private struct WorkspaceCommands: Commands {
     savePanel.nameFieldStringValue = "mrw-diagnostics-\(Date().formatted(.iso8601.year().month().day())).md"
     savePanel.allowedContentTypes = [.plainText]
     if savePanel.runModal() == .OK, let targetURL = savePanel.url {
-      try? report.write(to: targetURL, atomically: true, encoding: .utf8)
+      do {
+        try report.write(to: targetURL, atomically: true, encoding: .utf8)
+      } catch {
+        NSAlert(error: error).runModal()
+      }
     }
   }
 }

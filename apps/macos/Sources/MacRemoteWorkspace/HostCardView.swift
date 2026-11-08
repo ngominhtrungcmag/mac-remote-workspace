@@ -6,6 +6,7 @@ struct HostCardView<Actions: View>: View {
   let workspaceName: String
   let isSelected: Bool
   let onSelect: () -> Void
+  var onConnect: () -> Void = {}
   @ViewBuilder let actions: () -> Actions
   @Environment(\.colorSchemeContrast) private var contrast
 
@@ -13,15 +14,6 @@ struct HostCardView<Actions: View>: View {
     VStack(alignment: .leading, spacing: 0) {
       Button(action: onSelect) {
         VStack(alignment: .leading, spacing: 16) {
-          HStack {
-            Label(AppLocalization.string("Saved Host"), systemImage: "desktopcomputer")
-              .font(.callout)
-            Spacer(minLength: 8)
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-              .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-          }
-          .foregroundStyle(.secondary)
-
           Image(systemName: "server.rack")
             .font(.largeTitle)
             .foregroundStyle(.tint)
@@ -45,6 +37,7 @@ struct HostCardView<Actions: View>: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
+      .simultaneousGesture(TapGesture(count: 2).onEnded { onConnect() })
       .accessibilityLabel(AppLocalization.format(
         "Host %1$@, address %2$@, workspace %3$@, environment %4$@",
         String(describing: host.displayName),

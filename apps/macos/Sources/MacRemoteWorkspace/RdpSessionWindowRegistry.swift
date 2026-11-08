@@ -48,7 +48,7 @@ struct RdpSessionWindowView: View {
       .id(entry.session.id)
       .onDisappear { registry.close(windowID: windowID, sessionID: entry.session.id) }
     } else {
-      ContentUnavailableView(AppLocalization.string("Remote desktop session ended"), systemImage: "display")
+      UnavailableSessionView(title: AppLocalization.string("Remote desktop session ended"), symbol: "display")
     }
   }
 }

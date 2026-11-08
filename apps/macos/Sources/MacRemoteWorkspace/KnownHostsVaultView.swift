@@ -95,6 +95,7 @@ public struct KnownHostsVaultView: View {
             .tag(entry)
           }
         }
+        .onDeleteCommand { if let entry = viewModel.selectedEntry { viewModel.confirmRemoval(for: entry) } }
         .listStyle(.inset(alternatesRowBackgrounds: true))
       }
     }
@@ -227,7 +228,7 @@ private struct RandomartSheet: View {
 
       if let art = entry.keyRecord.visualArt, !art.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
-          Text(AppLocalization.string("Visual Art (Out-of-band verification)"))
+          Text(AppLocalization.string("Visual fingerprint"))
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
 

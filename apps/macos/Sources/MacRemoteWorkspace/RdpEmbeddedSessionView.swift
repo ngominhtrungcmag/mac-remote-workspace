@@ -115,6 +115,17 @@ public struct RdpEmbeddedSessionView: View {
         if !model.hasReceivedFrame { firstFrameOverlay }
       }
     }
+    .background(WindowCloseGuard {
+      switch model.state {
+      case .idle, .disconnected, .failed: return true
+      default:
+        let alert = NSAlert()
+        alert.messageText = AppLocalization.string("Close and disconnect?")
+        alert.addButton(withTitle: AppLocalization.string("Keep Session"))
+        alert.addButton(withTitle: AppLocalization.string("Disconnect and Close"))
+        return alert.runModal() == .alertSecondButtonReturn
+      }
+    })
     .frame(minWidth: 800, minHeight: 600)
     .navigationTitle(AppLocalization.format("Remote Desktop — %1$@", String(describing: host.displayName)))
     .onAppear { model.start() }
@@ -215,7 +226,7 @@ public struct RdpEmbeddedSessionView: View {
   private func rendererFailureOverlay(_ message: String) -> some View {
     VStack(spacing: 16) {
       Image(systemName: "display.trianglebadge.exclamationmark")
-        .font(.system(size: 40))
+        .font(.largeTitle)
         .foregroundStyle(.red)
       Text(AppLocalization.string("Remote Desktop Display Failed")).font(.title2.bold())
       Text(message).multilineTextAlignment(.center).font(.subheadline)
@@ -256,7 +267,7 @@ public struct RdpEmbeddedSessionView: View {
     VStack(spacing: 20) {
       HStack(spacing: 12) {
         Image(systemName: "lock.shield.fill")
-          .font(.system(size: 32))
+          .font(.largeTitle)
           .foregroundStyle(.yellow)
         VStack(alignment: .leading, spacing: 4) {
           Text(AppLocalization.string("Verify Windows Server Identity"))
@@ -330,7 +341,7 @@ public struct RdpEmbeddedSessionView: View {
   private var helperCrashedBanner: some View {
     VStack(spacing: 16) {
       Image(systemName: "exclamationmark.triangle.fill")
-        .font(.system(size: 40))
+        .font(.largeTitle)
         .foregroundStyle(.orange)
       Text(AppLocalization.string("Remote Desktop Stopped"))
         .font(.title2.bold())
@@ -359,7 +370,7 @@ public struct RdpEmbeddedSessionView: View {
   private var certificateRejectedBanner: some View {
     VStack(spacing: 16) {
       Image(systemName: "xmark.shield.fill")
-        .font(.system(size: 40))
+        .font(.largeTitle)
         .foregroundStyle(.red)
       Text(AppLocalization.string("Connection Cancelled"))
         .font(.title2.bold())
@@ -382,7 +393,7 @@ public struct RdpEmbeddedSessionView: View {
   private func disconnectedBanner(reason: RdpDisconnectReason) -> some View {
     VStack(spacing: 16) {
       Image(systemName: "power")
-        .font(.system(size: 36))
+        .font(.largeTitle)
         .foregroundStyle(.secondary)
       Text(AppLocalization.string("Session Disconnected"))
         .font(.title2.bold())
@@ -399,7 +410,7 @@ public struct RdpEmbeddedSessionView: View {
   private func errorOverlay(error: RdpSessionError) -> some View {
     VStack(spacing: 16) {
       Image(systemName: "xmark.circle.fill")
-        .font(.system(size: 40))
+        .font(.largeTitle)
         .foregroundStyle(.red)
       Text(AppLocalization.string("Connection Failed"))
         .font(.title2.bold())

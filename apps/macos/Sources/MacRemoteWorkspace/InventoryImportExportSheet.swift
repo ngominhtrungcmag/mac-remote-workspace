@@ -156,10 +156,10 @@ public struct InventoryImportExportSheet: View {
   private var importPane: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 14) {
-        Text(AppLocalization.string("Import Inventory (FR-014 / TC-012)"))
+        Text(AppLocalization.string("Import Inventory"))
           .font(.title3.bold())
 
-        Text(AppLocalization.string("Import hosts and workspaces from a JSON or CSV export file. A safe dry-run preview is generated first to check for duplicate hosts before making changes."))
+        Text(AppLocalization.string("Import hosts and workspaces from a JSON or CSV file. Preview duplicates before making changes."))
           .font(.subheadline)
           .foregroundStyle(.secondary)
 
@@ -181,7 +181,7 @@ public struct InventoryImportExportSheet: View {
           ProgressView(AppLocalization.string("Analyzing import file..."))
             .padding()
         } else if let preview = importPreview {
-          GroupBox(AppLocalization.string("Dry-Run Validation Summary")) {
+          GroupBox(AppLocalization.string("Import Preview")) {
             VStack(alignment: .leading, spacing: 6) {
               HStack {
                 Text(AppLocalization.string("Hosts found in file:"))
@@ -353,7 +353,7 @@ public struct InventoryImportExportSheet: View {
         }
       } catch {
         await MainActor.run {
-          self.importErrorMessage = AppLocalization.format("Dry-run failed: %1$@", error.localizedDescription)
+          self.importErrorMessage = AppLocalization.format("Preview failed: %1$@", error.localizedDescription)
           self.isAnalyzing = false
         }
       }
