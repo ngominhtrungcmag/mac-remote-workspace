@@ -26,6 +26,7 @@ public final class SFTPTransferQueue: ObservableObject {
 
   private let maxConcurrency = 2
   private var activeCount = 0
+  private var pendingOrder: [UUID] = []
   private var pendingTransfers: [UUID: @Sendable () async -> Void] = [:]
   private var cancellationBoxes: [UUID: CancellationBox] = [:]
   private var activeTransfers: Set<UUID> = []
@@ -65,6 +66,7 @@ public final class SFTPTransferQueue: ObservableObject {
     let box = CancellationBox()
     cancellationBoxes[id] = box
 
+    pendingOrder.append(id)
     pendingTransfers[id] = { [weak self] in
       await self?.executeUpload(
         id: id,
@@ -103,6 +105,7 @@ public final class SFTPTransferQueue: ObservableObject {
     let box = CancellationBox()
     cancellationBoxes[id] = box
 
+    pendingOrder.append(id)
     pendingTransfers[id] = { [weak self] in
       await self?.executeDownload(
         id: id,
@@ -125,6 +128,7 @@ public final class SFTPTransferQueue: ObservableObject {
     guard let box = cancellationBoxes[id] else { return }
     box.cancel()
     if pendingTransfers.removeValue(forKey: id) != nil {
+      pendingOrder.removeAll { $0 == id }
       cancellationBoxes.removeValue(forKey: id)
       updateStatus(id: id, status: .cancelled)
     }
@@ -170,10 +174,8 @@ public final class SFTPTransferQueue: ObservableObject {
 
   private func processNext() {
     guard activeCount < maxConcurrency else { return }
-    guard let nextPair = pendingTransfers.first else { return }
-
-    let (id, work) = nextPair
-    pendingTransfers.removeValue(forKey: id)
+    guard let id = pendingOrder.first, let work = pendingTransfers.removeValue(forKey: id) else { return }
+    pendingOrder.removeFirst()
     activeCount += 1
     activeTransfers.insert(id)
     updateStatus(id: id, status: .running(progress: 0))

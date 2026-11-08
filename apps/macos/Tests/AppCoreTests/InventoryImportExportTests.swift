@@ -128,6 +128,14 @@ final class InventoryImportExportTests: XCTestCase {
     }
   }
 
+  func testCSVFormulaInjectionIsEscaped() {
+    for value in ["=1+1", "+1", "-1", "@sum", "\tvalue", "\rvalue"] {
+      let escaped = InventoryImportExportService.escapeCSVField(value)
+      XCTAssertEqual(InventoryImportExportService.parseCSV(escaped).first?.first, "'" + value)
+    }
+    XCTAssertEqual(InventoryImportExportService.escapeCSVField("safe"), "safe")
+  }
+
   func testCSVExportAndImportRoundTrip() throws {
     let ws = try repository.createWorkspace(name: "Staging Fleet")
     let grp = try repository.createGroup(workspaceID: ws.id, name: "App Servers")

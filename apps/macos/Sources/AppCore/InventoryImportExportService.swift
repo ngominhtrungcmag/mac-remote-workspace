@@ -440,7 +440,8 @@ public enum InventoryImportExportService {
 
   // MARK: - CSV Helpers (RFC 4180)
 
-  private static func escapeCSVField(_ value: String) -> String {
+  static func escapeCSVField(_ input: String) -> String {
+    let value = input.first.map { "=+-@\t\r".contains($0) } == true ? "'" + input : input
     if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
       let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
       return "\"\(escaped)\""
