@@ -13,6 +13,7 @@ struct NativeInventoryView: View {
   @Binding var deleteTarget: DeleteTarget?
   @Binding var operationError: String?
 
+  @State private var showSSHConfigImport = false
   @State private var selectedHostID: String?
   @State private var searchText: String = ""
   @State private var tagFilter: String?
@@ -118,6 +119,9 @@ struct NativeInventoryView: View {
             }
           }
       }
+    }
+    .sheet(isPresented: $showSSHConfigImport) {
+      SSHConfigImportSheet(store: store)
     }
     .focusedSceneValue(\.selectedHostActions, selectedHost.map { host in
       SelectedHostActions(host: host,
@@ -331,7 +335,11 @@ struct NativeInventoryView: View {
     } description: {
       Text(AppLocalization.string("Add a host to keep its address and environment on this Mac."))
     } actions: {
-      Button(AppLocalization.string("Add Host"), action: addHost).buttonStyle(WorkspacePrimaryButtonStyle())
+      VStack(spacing: 8) {
+        Button(AppLocalization.string("Add Host"), action: addHost).buttonStyle(WorkspacePrimaryButtonStyle())
+        Button(AppLocalization.string("Import from ~/.ssh/config")) { showSSHConfigImport = true }
+        Button(AppLocalization.string("Import file…")) { activeSheet = .importExport(.importTab) }
+      }
     }
   }
 
@@ -439,5 +447,95 @@ struct NativeInventoryView: View {
     } catch {
       operationError = error.localizedDescription
     }
+  }
+}
+
+
+struct SSHConfigImportSelection {
+  let preview: InventoryImportPreview
+  var existingNames: Set<String> = []
+
+  var existingAliases: Set<String> {
+    Set(preview.conflicts.map { $0.displayName.lowercased() }).union(existingNames.map { $0.lowercased() })
+  }
+  var selectable: [ImportedHostDraft] { preview.hosts.filter { !existingAliases.contains($0.displayName.lowercased()) } }
+  var initialSelection: Set<String> { Set(selectable.map { $0.displayName.lowercased() }) }
+  func selected(_ aliases: Set<String>) -> [ImportedHostDraft] {
+    selectable.filter { aliases.contains($0.displayName.lowercased()) }
+  }
+}
+
+struct SSHConfigImportSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  @ObservedObject var store: WorkspaceStore
+  @State private var preview: InventoryImportPreview?
+  @State private var selected: Set<String> = []
+  @State private var error: String?
+  @State private var loading = true
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(AppLocalization.string("Import from ~/.ssh/config")).font(.headline)
+      if loading {
+        ProgressView(AppLocalization.string("Reading SSH configuration…"))
+      } else if let preview {
+        let selection = SSHConfigImportSelection(preview: preview, existingNames: Set(store.hosts.map(\.displayName)))
+        if !preview.validationErrors.isEmpty {
+          Text(AppLocalization.string("Some SSH configuration entries are invalid.")).foregroundStyle(.red)
+          ForEach(preview.validationErrors, id: \.self) { Text($0).font(.caption) }
+        }
+        if preview.hosts.isEmpty { Text(AppLocalization.string("No hosts found in SSH configuration.")) }
+        List(preview.hosts, id: \.displayName) { host in
+          let key = host.displayName.lowercased()
+          let exists = selection.existingAliases.contains(key)
+          Toggle(isOn: Binding(get: { selected.contains(key) }, set: { enabled in
+            if enabled { selected.insert(key) } else { selected.remove(key) }
+          })) {
+            VStack(alignment: .leading) {
+              Text(host.displayName)
+              Text(exists ? AppLocalization.string("Already in inventory") : host.address).font(.caption).foregroundStyle(.secondary)
+            }
+          }
+          .disabled(exists)
+        }
+      }
+      if let error { Text(error).foregroundStyle(.red).accessibilityAddTraits(.updatesFrequently) }
+      HStack {
+        Spacer()
+        Button(AppLocalization.string("Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+        Button(AppLocalization.string("Import")) { importSelected() }
+          .buttonStyle(WorkspacePrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+          .disabled(preview == nil || selected.isEmpty || !(preview?.validationErrors.isEmpty ?? false))
+      }
+    }
+    .padding().frame(minWidth: 480, minHeight: 360)
+    .task { await load() }
+  }
+
+  private func load() async {
+    guard let repository = store.currentRepository as? SQLiteHostRepository else {
+      error = AppLocalization.string("Workspace inventory is unavailable")
+      loading = false
+      return
+    }
+    do {
+      let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
+      let result = try await Task.detached {
+        try InventoryImportExportService.previewSSHConfig(fileURL: url, repository: repository)
+      }.value
+      preview = result
+      selected = SSHConfigImportSelection(preview: result, existingNames: Set(store.hosts.map(\.displayName))).initialSelection
+    } catch { self.error = error.localizedDescription }
+    loading = false
+  }
+
+  private func importSelected() {
+    guard let preview else { return }
+    do {
+      let hosts = SSHConfigImportSelection(preview: preview, existingNames: Set(store.hosts.map(\.displayName))).selected(selected)
+      guard !hosts.isEmpty else { dismiss(); return }
+      _ = try store.importInventory(workspaces: preview.workspaces, groups: preview.groups, hosts: hosts, conflictPolicy: .skip)
+      dismiss()
+    } catch { self.error = error.localizedDescription }
   }
 }
