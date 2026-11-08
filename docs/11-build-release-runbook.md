@@ -82,3 +82,7 @@ Release step (SEC-T08): run `scripts/sbom-macos.sh` (offline) to regenerate `doc
 Gate checklist sống ở `checklists/release-gates.md`. Stable release requires CHANGELOG, known limitations, license inventory, privacy disclosure, binary checksums, documented supported macOS versions, security contact and reproducible build steps where possible.
 
 
+
+## Native release artifacts
+
+Build FreeRDP with `scripts/build-freerdp-macos.sh`, then bundle with `apps/macos/bundle-app.sh`. Use `scripts/release-macos.sh` for signing and notarization with the required credentials; CI does not publish releases.
