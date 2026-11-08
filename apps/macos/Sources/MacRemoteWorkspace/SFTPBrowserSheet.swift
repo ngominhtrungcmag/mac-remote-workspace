@@ -34,23 +34,19 @@ public struct SFTPBrowserSheet: View {
     .confirmationDialog(
       AppLocalization.string("Delete remote item?"),
       isPresented: Binding(
-        get: { viewModel.entryPendingDeletion != nil },
-        set: { if !$0 { viewModel.entryPendingDeletion = nil } }
+        get: { !viewModel.entriesPendingDeletion.isEmpty },
+        set: { if !$0 { viewModel.entriesPendingDeletion = [] } }
       ),
       titleVisibility: .visible
     ) {
-      if let target = viewModel.entryPendingDeletion {
-        Button(AppLocalization.string("Delete"), role: .destructive) {
-          viewModel.deleteEntry(target)
-        }
+      Button(AppLocalization.string("Delete"), role: .destructive) {
+        viewModel.deleteConfirmedEntries()
       }
       Button(AppLocalization.string("Cancel"), role: .cancel) {
-        viewModel.entryPendingDeletion = nil
+        viewModel.entriesPendingDeletion = []
       }
     } message: {
-      if let target = viewModel.entryPendingDeletion {
-        Text(NativeSFTPClient.deleteConfirmationMessage(for: target))
-      }
+      Text(viewModel.entriesPendingDeletion.map { NativeSFTPClient.deleteConfirmationMessage(for: $0) }.joined(separator: "\n"))
     }
     .sheet(isPresented: $showingRenameDialog) {
       renameSheet
@@ -386,6 +382,11 @@ public struct SFTPBrowserSheet: View {
         fileTable
       }
     }
+    .dropDestination(for: URL.self) { urls, _ in
+      guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+      uploadFiles(urls)
+      return true
+    }
   }
 
   private var navigationToolbar: some View {
@@ -419,6 +420,7 @@ public struct SFTPBrowserSheet: View {
       } label: {
         Label(AppLocalization.string("New Folder"), systemImage: "folder.badge.plus")
       }
+      .keyboardShortcut("n", modifiers: [.command, .shift])
       .help(AppLocalization.string("Create new folder"))
 
       Button {
@@ -465,7 +467,7 @@ public struct SFTPBrowserSheet: View {
   }
 
   private var fileTable: some View {
-    Table(viewModel.filteredEntries, selection: $viewModel.selectedEntryID) {
+    Table(viewModel.filteredEntries, selection: $viewModel.selectedEntryIDs) {
       TableColumn(AppLocalization.string("Name")) { entry in
         HStack(spacing: 6) {
           Image(systemName: iconName(for: entry))
@@ -485,32 +487,12 @@ public struct SFTPBrowserSheet: View {
           }
         }
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-          if entry.isDirectory {
-            viewModel.navigateTo(entry: entry)
-          }
-        }
         .accessibilityActions {
           if entry.isDirectory {
             Button(AppLocalization.string("Open Folder")) { viewModel.navigateTo(entry: entry) }
           }
         }
         .accessibilityAddTraits(entry.isDirectory ? .isButton : [])
-        .contextMenu {
-          if !entry.isDirectory {
-            Button(AppLocalization.string("Download…")) {
-              pickAndDownloadFile(entry: entry)
-            }
-          }
-          Button(AppLocalization.string("Rename…")) {
-            renameText = entry.name
-            viewModel.entryPendingRename = entry
-            showingRenameDialog = true
-          }
-          Button(AppLocalization.string("Delete"), role: .destructive) {
-            viewModel.entryPendingDeletion = entry
-          }
-        }
       }
       .width(min: 240, ideal: 320)
 
@@ -535,18 +517,53 @@ public struct SFTPBrowserSheet: View {
       }
       .width(ideal: 140)
     }
+    .contextMenu(forSelectionType: String.self) { selection in
+      let entries = viewModel.entries(for: selection)
+      if entries.count == 1, let entry = entries.first {
+        if !entry.isDirectory {
+          Button(AppLocalization.string("Download…")) { pickAndDownloadFile(entry: entry) }
+        }
+        Button(AppLocalization.string("Rename…")) {
+          renameText = entry.name
+          viewModel.entryPendingRename = entry
+          showingRenameDialog = true
+        }
+      }
+      if !entries.isEmpty {
+        Button(AppLocalization.string("Delete"), role: .destructive) {
+          viewModel.entriesPendingDeletion = entries
+        }
+      }
+    } primaryAction: { selection in
+      guard let entry = viewModel.entries(for: selection).first, selection.count == 1 else { return }
+      if entry.isDirectory { viewModel.navigateTo(entry: entry) }
+      else { pickAndDownloadFile(entry: entry) }
+    }
+    .onDeleteCommand {
+      viewModel.entriesPendingDeletion = viewModel.entries(for: viewModel.selectedEntryIDs)
+    }
   }
 
   // MARK: - Actions
 
   private func pickAndUploadFile() {
     let panel = NSOpenPanel()
-    panel.allowsMultipleSelection = false
+    panel.allowsMultipleSelection = true
     panel.canChooseDirectories = false
     panel.canChooseFiles = true
-    if panel.runModal() == .OK, let url = panel.url {
-      viewModel.upload(localURL: url, queue: transferQueue)
+    if panel.runModal() == .OK { uploadFiles(panel.urls) }
+  }
+
+  private func uploadFiles(_ urls: [URL]) {
+    var rejectedFolder = false
+    for url in urls where url.isFileURL {
+      if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != false {
+        rejectedFolder = true
+      } else {
+        viewModel.upload(localURL: url, queue: transferQueue)
+      }
     }
+    if rejectedFolder { viewModel.errorMessage = AppLocalization.string("Folder uploads are not supported yet.") }
   }
 
   private func pickAndDownloadFile(entry: SFTPFileEntry) {

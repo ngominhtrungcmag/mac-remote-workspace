@@ -723,3 +723,5 @@
 "Closing may interrupt transfers." = "Closing may interrupt transfers.";
 "Keep Window Open" = "Keep Window Open";
 "Close Window" = "Close Window";
+
+"Folder uploads are not supported yet." = "Folder uploads are not supported yet.";

@@ -41,11 +41,14 @@ public final class SFTPBrowserViewModel: ObservableObject {
   @Published public private(set) var entries: [SFTPFileEntry] = []
   @Published public private(set) var isLoadingDirectory: Bool = false
   @Published public var searchQuery: String = ""
-  @Published public var selectedEntryID: String? = nil
+  @Published public var selectedEntryIDs: Set<String> = []
 
-  public var selectedEntry: SFTPFileEntry? {
-    guard let id = selectedEntryID else { return nil }
-    return entries.first { $0.id == id }
+  public func entries(for selection: Set<String>) -> [SFTPFileEntry] {
+    Self.entries(filteredEntries, matching: selection)
+  }
+
+  static func entries(_ entries: [SFTPFileEntry], matching selection: Set<String>) -> [SFTPFileEntry] {
+    entries.filter { selection.contains($0.id) }
   }
 
   // Navigation History
@@ -53,7 +56,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
   @Published public private(set) var historyIndex: Int = 0
 
   // Action targets
-  @Published public var entryPendingDeletion: SFTPFileEntry? = nil
+  @Published public var entriesPendingDeletion: [SFTPFileEntry] = []
   @Published public var entryPendingRename: SFTPFileEntry? = nil
   @Published public var newFolderName: String = ""
   @Published public var isShowingNewFolderSheet: Bool = false
@@ -418,7 +421,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
           self.currentPath = path
           self.entries = loaded
           self.isLoadingDirectory = false
-          self.selectedEntryID = nil
+          self.selectedEntryIDs = []
         }
       } catch {
         await MainActor.run {
@@ -487,25 +490,24 @@ public final class SFTPBrowserViewModel: ObservableObject {
     }
   }
 
-  public func deleteEntry(_ entry: SFTPFileEntry) {
-    // FR-011: delete only runs for the entry the user explicitly confirmed.
-    guard let client = sftpClient, entryPendingDeletion?.id == entry.id else { return }
-    let target = entry.path
-
+  public func deleteConfirmedEntries() {
+    // FR-011: only delete the exact entries shown in the confirmation.
+    guard let client = sftpClient, !entriesPendingDeletion.isEmpty else { return }
+    let targets = entriesPendingDeletion
+    entriesPendingDeletion = []
     Task.detached(priority: .userInitiated) {
       do {
-        if entry.isDirectory {
-          try client.deleteDirectory(at: target)
-        } else {
-          try client.deleteFile(at: target)
+        for entry in targets {
+          if entry.isDirectory {
+            try client.deleteDirectory(at: entry.path)
+          } else {
+            try client.deleteFile(at: entry.path)
+          }
         }
-        await MainActor.run {
-          self.entryPendingDeletion = nil
-          self.loadDirectory(path: self.currentPath)
-        }
+        await MainActor.run { self.loadDirectory(path: self.currentPath) }
       } catch {
         await MainActor.run {
-          self.entryPendingDeletion = nil
+          self.loadDirectory(path: self.currentPath)
           self.errorMessage = error.localizedDescription
         }
       }
