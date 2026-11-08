@@ -894,6 +894,8 @@ public final class NativeSSHSession: @unchecked Sendable {
       "-o", "UpdateHostKeys=no",
       "-o", "CheckHostIP=no",
       "-o", "ConnectTimeout=10",
+      "-o", "ServerAliveInterval=30",
+      "-o", "ServerAliveCountMax=3",
       "-o", "EscapeChar=none",
       "-o", "ForwardAgent=no",
       "-o", "ForwardX11=no",
@@ -1168,7 +1170,7 @@ public final class KeychainAskpassHelper: @unchecked Sendable {
     }
 
     let scriptURL = directoryURL.appendingPathComponent("mrw-askpass.sh", isDirectory: false)
-    let descriptor = open(scriptURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o700)
+    var descriptor = open(scriptURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o700)
     guard descriptor >= 0 else {
       _ = rmdir(directoryURL.path)
       throw NativeSSHError.askpassUnavailable
@@ -1192,6 +1194,7 @@ public final class KeychainAskpassHelper: @unchecked Sendable {
         throw NativeSSHError.askpassUnavailable
       }
       Darwin.close(descriptor)
+      descriptor = -1
 
       #if !os(iOS)
       var attributes = try FileManager.default.attributesOfItem(atPath: scriptURL.path)
@@ -1210,7 +1213,7 @@ public final class KeychainAskpassHelper: @unchecked Sendable {
 
       return KeychainAskpassHelper(scriptURL: scriptURL, directoryURL: directoryURL)
     } catch {
-      Darwin.close(descriptor)
+      if descriptor >= 0 { Darwin.close(descriptor) }
       _ = unlink(scriptURL.path)
       _ = rmdir(directoryURL.path)
       throw error

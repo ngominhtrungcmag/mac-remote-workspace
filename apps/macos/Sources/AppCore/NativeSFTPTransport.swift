@@ -224,6 +224,8 @@ public final class NativeSFTPClient: Sendable {
     guard !isCancelled() else { throw SFTPError.cancelled }
 
     var args: [String] = [
+      "-F", "/dev/null",
+      "-o", "GlobalKnownHostsFile=/dev/null",
       "-o", "StrictHostKeyChecking=yes",
       "-o", "UserKnownHostsFile=\(configuration.knownHostsFileURL.path)",
       "-P", String(configuration.port),

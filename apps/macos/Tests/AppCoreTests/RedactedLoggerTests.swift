@@ -114,6 +114,7 @@ final class RedactedLoggerTests: XCTestCase {
 
     logger.info("TestCategory", "Application initialized successfully.")
 
+    logger.flush()
     let logFile = customDir.appendingPathComponent("mrw.log")
     XCTAssertTrue(FileManager.default.fileExists(atPath: logFile.path))
 
@@ -124,4 +125,15 @@ final class RedactedLoggerTests: XCTestCase {
     let permissions = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
     XCTAssertEqual(permissions & 0o777, 0o600, "Log file must have 0600 permissions")
   }
+  func testRotationPreservesPreviousLog() throws {
+    let dir = tempDir.appendingPathComponent("rotation")
+    let logger = RedactedLogger(customLogDirectory: dir)
+    let log = dir.appendingPathComponent("mrw.log")
+    try Data(repeating: 65, count: 10 * 1024 * 1024 + 1).write(to: log)
+    logger.info("test", "new entry")
+    logger.flush()
+    XCTAssertEqual(try Data(contentsOf: log.appendingPathExtension("1")).count, 10 * 1024 * 1024 + 1)
+    XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("new entry"))
+  }
+
 }

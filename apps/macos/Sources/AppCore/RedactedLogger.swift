@@ -42,6 +42,7 @@ public final class RedactedLogger: @unchecked Sendable {
   public static let shared = RedactedLogger()
 
   private let lock = NSLock()
+  private let fileQueue = DispatchQueue(label: "mrw.redacted-log", qos: .utility)
   private var memoryBuffer: [LogEntry] = []
   private let maxMemoryEntries = 500
   private let maxFileSize: Int64 = 10 * 1024 * 1024 // 10 MB per NFR-009
@@ -72,7 +73,7 @@ public final class RedactedLogger: @unchecked Sendable {
       memoryBuffer.removeFirst(memoryBuffer.count - maxMemoryEntries)
     }
 
-    appendToFile(entry)
+    fileQueue.async { self.appendToFile(entry) }
   }
 
   public func debug(_ category: String, _ message: String) { log(.debug, category: category, message) }
@@ -92,10 +93,21 @@ public final class RedactedLogger: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     memoryBuffer.removeAll()
-    if let url = logFileURL {
-      try? FileManager.default.removeItem(at: url)
+    fileQueue.async {
+      if let url = self.logFileURL {
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: url.appendingPathExtension("1"))
+      }
     }
   }
+
+  private static let pemRegex = try? NSRegularExpression(pattern: "-----[A-Z0-9 ]*BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\\s\\S]*?-----[A-Z0-9 ]*END [A-Z0-9 ]+PRIVATE KEY-----")
+
+  private static let kvRegex = try? NSRegularExpression(pattern: "(?i)(password|passwd|secret|passphrase|token|auth_token)\\s*[:=]\\s*(?:'[^']*'|\"[^\"]*\"|[^\\s,;]+)")
+
+  private static let urlRegex = try? NSRegularExpression(pattern: "([a-zA-Z][a-zA-Z0-9+.-]*://)([^:/\\s]+):(.*?)@([a-zA-Z0-9.-]+(?::[0-9]+)?(?:/|$))")
+
+  private static let bearerRegex = try? NSRegularExpression(pattern: "(?i)Bearer\\s+[A-Za-z0-9\\-._~+/]+=*")
 
   // MARK: - Redaction Engine (TC-018)
 
@@ -105,35 +117,33 @@ public final class RedactedLogger: @unchecked Sendable {
     var text = rawText
 
     // 1. Private keys (PEM blocks)
-    let pemPattern = "-----[A-Z0-9 ]*BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\\s\\S]*?-----[A-Z0-9 ]*END [A-Z0-9 ]+PRIVATE KEY-----"
-    if let regex = try? NSRegularExpression(pattern: pemPattern) {
+    if let regex = Self.pemRegex {
       let range = NSRange(text.startIndex..., in: text)
       text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "[REDACTED PRIVATE KEY]")
     }
 
     // 2. Passwords / secrets / tokens in key-value or query format (handles quoted and unquoted values)
-    let kvPattern = "(?i)(password|passwd|secret|passphrase|token|auth_token)\\s*[:=]\\s*(?:'[^']*'|\"[^\"]*\"|[^\\s,;]+)"
-    if let regex = try? NSRegularExpression(pattern: kvPattern) {
+    if let regex = Self.kvRegex {
       let range = NSRange(text.startIndex..., in: text)
       text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1=[REDACTED]")
     }
 
     // 3. Basic auth embedded in URLs (e.g., https://user:pass@host)
-    let urlPattern = "([a-zA-Z][a-zA-Z0-9+.-]*://)([^:/\\s]+):(.*?)@([a-zA-Z0-9.-]+(?::[0-9]+)?(?:/|$))"
-    if let regex = try? NSRegularExpression(pattern: urlPattern) {
+    if let regex = Self.urlRegex {
       let range = NSRange(text.startIndex..., in: text)
       text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1[REDACTED]@$4")
     }
 
     // 4. Bearer tokens
-    let bearerPattern = "(?i)Bearer\\s+[A-Za-z0-9\\-._~+/]+=*"
-    if let regex = try? NSRegularExpression(pattern: bearerPattern) {
+    if let regex = Self.bearerRegex {
       let range = NSRange(text.startIndex..., in: text)
       text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "Bearer [REDACTED]")
     }
 
     return text
   }
+
+  func flush() { fileQueue.sync {} }
 
   // MARK: - File Appender & Size Cap (NFR-009)
 
@@ -153,9 +163,11 @@ public final class RedactedLogger: @unchecked Sendable {
     if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
        let fileSize = attrs[.size] as? Int64,
        fileSize > maxFileSize {
-      // Rotate: overwrite with truncated buffer
-      let recent = memoryBuffer.map { $0.formattedLine }.joined(separator: "\n") + "\n"
-      try? recent.data(using: .utf8)?.write(to: url, options: .atomic)
+      let rotated = url.appendingPathExtension("1")
+      try? FileManager.default.removeItem(at: rotated)
+      do { try FileManager.default.moveItem(at: url, to: rotated) } catch { return }
+      try? lineData.write(to: url, options: .atomic)
+      try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
       return
     }
 

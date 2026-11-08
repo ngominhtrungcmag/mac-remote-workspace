@@ -32,6 +32,7 @@ final class RdpHelperProcess: @unchecked Sendable {
   private let process = Process()
   let clipboardDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("mrw-rdp-session-" + UUID().uuidString, isDirectory: true)
   private var clipboardFocused = false
+  private var appActive = false
   private let finished = DispatchSemaphore(value: 0)
   private let lock = NSLock()
   private var channel: RdpHelperChannel?
@@ -98,9 +99,11 @@ final class RdpHelperProcess: @unchecked Sendable {
 
   private func readLoop(_ channel: RdpHelperChannel) {
     defer {
+      DispatchQueue.main.async { [clipboardDirectory] in
       let urls = NSPasteboard.general.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
       if !urls.isEmpty, urls.allSatisfy({ $0.resolvingSymlinksInPath().path.hasPrefix(clipboardDirectory.resolvingSymlinksInPath().path + "/") }) {
         NSPasteboard.general.clearContents()
+      }
       }
       try? FileManager.default.removeItem(at: clipboardDirectory)
       finished.signal()
@@ -114,8 +117,7 @@ final class RdpHelperProcess: @unchecked Sendable {
       case .connected:
         lock.withLock { connected = true }
         callbacks.onConnected()
-        let isActive = DispatchQueue.main.sync { NSApp?.isActive ?? false }
-        pushClipboardActive(isActive)
+        pushClipboardActive()
       case .clipboardStatus(let message, let busy):
         callbacks.onClipboardStatus?(message, busy)
       case .frame(let w, let h, let bpr, let data):
@@ -142,21 +144,27 @@ final class RdpHelperProcess: @unchecked Sendable {
     let nc = NotificationCenter.default
     observers = [
       nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
-        self?.pushClipboardActive(true)
+        self?.setAppActive(true)
       },
       nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
-        self?.pushClipboardActive(false)
+        self?.setAppActive(false)
       },
     ]
+    DispatchQueue.main.async { [weak self] in self?.setAppActive(NSApp?.isActive ?? false) }
   }
 
-  private func pushClipboardActive(_ active: Bool) {
-    send(.clipboardActive(active && lock.withLock { clipboardFocused }))
+  private func setAppActive(_ active: Bool) {
+    lock.withLock { appActive = active }
+    pushClipboardActive()
+  }
+
+  private func pushClipboardActive() {
+    send(.clipboardActive(lock.withLock { appActive && clipboardFocused }))
   }
 
   func setClipboardFocused(_ focused: Bool) {
     lock.withLock { clipboardFocused = focused }
-    DispatchQueue.main.async { [weak self] in self?.pushClipboardActive(NSApp?.isActive ?? false) }
+    pushClipboardActive()
   }
 
   func cancelClipboardFiles() { send(.cancelClipboardFiles) }

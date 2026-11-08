@@ -5,6 +5,36 @@ import XCTest
 @testable import AppCore
 
 final class SQLiteHostRepositoryTests: XCTestCase {
+  func testDatabaseAndSidecarsArePrivate() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("metadata.sqlite")
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    defer { try? repository.close() }
+    for path in [url.path, url.path + "-wal", url.path + "-shm"] {
+      let permissions = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? NSNumber)
+      XCTAssertEqual(permissions.intValue & 0o777, 0o600)
+    }
+  }
+
+  func testMigrationKeepsOnlyThreeNewestBackups() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("metadata.sqlite")
+    try createFixture(at: url, version: 1)
+    for index in 0..<4 {
+      let backup = directory.appendingPathComponent("metadata.sqlite.bak-v1-old\(index)")
+      try Data("old".utf8).write(to: backup)
+      try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(index + 1))], ofItemAtPath: backup.path)
+    }
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    defer { try? repository.close() }
+    let backups = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("metadata.sqlite.bak-v") }
+    XCTAssertEqual(backups.count, 3)
+    XCTAssertTrue(backups.contains("metadata.sqlite.bak-v1-old3"))
+    XCTAssertFalse(backups.contains("metadata.sqlite.bak-v1-old0"))
+  }
+
   func testHostCreateUpdateDeletePersistsAndUsesSelectedWorkspace() throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }

@@ -192,13 +192,25 @@ public enum InventoryImportExportService {
     let data = try encoder.encode(doc)
     RedactedLogger.shared.info("export", "inventory export JSON")
 
-    // Security check: ensure no canary or secret leaked
-    if let jsonString = String(data: data, encoding: .utf8) {
-      if jsonString.contains("password") && !jsonString.contains("secrets_included") {
+    try validateExportFields(data)
+    return data
+  }
+
+  static func validateExportFields(_ data: Data) throws {
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          Set(root.keys).isSubset(of: ["schema_version", "generated_at", "workspaces", "groups", "hosts", "secrets_included"]),
+          root["secrets_included"] as? Bool == false else {
+      throw InventoryImportExportError.secretsDetectedInExport
+    }
+    for (key, allowed) in [
+      ("workspaces", Set(["id", "name"])),
+      ("groups", Set(["id", "workspace_id", "name"])),
+      ("hosts", Set(["id", "workspace_id", "group_id", "display_name", "address", "environment"]))
+    ] {
+      guard let records = root[key] as? [[String: Any]], records.allSatisfy({ Set($0.keys).isSubset(of: allowed) }) else {
         throw InventoryImportExportError.secretsDetectedInExport
       }
     }
-    return data
   }
 
   /// Exports inventory as an RFC 4180 compliant CSV table.
@@ -440,7 +452,8 @@ public enum InventoryImportExportService {
 
   // MARK: - CSV Helpers (RFC 4180)
 
-  private static func escapeCSVField(_ value: String) -> String {
+  static func escapeCSVField(_ input: String) -> String {
+    let value = input.first.map { "=+-@\t\r".contains($0) } == true ? "'" + input : input
     if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
       let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
       return "\"\(escaped)\""

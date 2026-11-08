@@ -186,6 +186,8 @@ final class NativeSSHTransportTests: XCTestCase {
     XCTAssertEqual(args[args.firstIndex(of: "-p")! + 1], "2222")
 
     XCTAssertTrue(args.contains("BatchMode=yes"))
+    XCTAssertTrue(args.contains("ServerAliveInterval=30"))
+    XCTAssertTrue(args.contains("ServerAliveCountMax=3"))
     XCTAssertTrue(args.contains("StrictHostKeyChecking=yes"))
     XCTAssertTrue(args.contains("UserKnownHostsFile=/var/tmp/app_known_hosts"))
     XCTAssertTrue(args.contains("GlobalKnownHostsFile=/dev/null"))
