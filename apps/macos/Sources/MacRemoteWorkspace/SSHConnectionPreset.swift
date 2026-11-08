@@ -7,7 +7,7 @@ struct SSHConnectionPreset: Codable, Equatable {
   enum Auth: String, Codable, CaseIterable { case password, keychainCredential, sshAgent }
 
   // Defaults come from Settings > SSH.
-  var username = UserDefaults.standard.string(forKey: "defaultSSHUsername").flatMap { $0.isEmpty ? nil : $0 } ?? NSUserName()
+  var username = UserDefaults.standard.string(forKey: "defaultSSHUsername").flatMap { $0.isEmpty ? nil : $0 } ?? ""
   var port = UserDefaults.standard.object(forKey: "defaultSSHPort") as? Int ?? 22
   var auth = Auth.password
   var credentialID: String?
@@ -24,7 +24,7 @@ struct SSHConnectionPreset: Codable, Equatable {
   private static func key(_ hostID: String) -> String { "ssh.preset.\(hostID)" }
 
   static func load(hostID: String) -> SSHConnectionPreset? {
-    UserDefaults.standard.data(forKey: key(hostID)).flatMap { try? JSONDecoder().decode(Self.self, from: $0) }
+    UserDefaults.standard.data(forKey: key(hostID)).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? Self()
   }
 
   func save(hostID: String) {
