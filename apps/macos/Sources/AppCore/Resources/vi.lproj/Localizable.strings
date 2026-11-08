@@ -202,3 +202,7 @@
 "Windows / RDP password" = "Mật khẩu Windows / RDP";
 "%1$@ (%2$@) — %3$@" = "%1$@ (%2$@) — %3$@";
 "Clipboard file transfer failed. Check file permissions and free disk space." = "Truyền tệp qua bảng nhớ tạm thất bại. Hãy kiểm tra quyền của tệp và dung lượng trống.";
+
+"ProxyJump is not supported for SFTP." = "SFTP không hỗ trợ ProxyJump.";
+
+"SFTP listing contains an invalid or unsupported filename." = "Danh sách SFTP chứa tên tệp không hợp lệ hoặc không được hỗ trợ.";

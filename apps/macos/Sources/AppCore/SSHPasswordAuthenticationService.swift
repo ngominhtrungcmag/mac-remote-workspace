@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Result of preparing password authentication for an SSH connection.
 public struct PreparedPasswordAuthentication: Sendable, Equatable {
@@ -46,6 +47,22 @@ public final class SSHPasswordAuthenticationService: SSHPasswordAuthenticationSe
   ) {
     self.credentialStore = credentialStore
     self.repositoryOpener = repositoryOpener
+  }
+
+  public static func purgeEphemeralCredentials() throws {
+    try purgeCredentials(service: ephemeralService)
+  }
+
+  static func purgeCredentials(service: String) throws {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecMatchLimit as String: kSecMatchLimitAll,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      throw CredentialStoreError.unexpected(status)
+    }
   }
 
   public func preparePasswordAuthentication(

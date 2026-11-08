@@ -20,7 +20,7 @@ private extension SFTPTransferStatus {
     switch self {
     case .queued: AppLocalization.string("Queued")
     case .running(let progress):
-      AppLocalization.format("%1$@%%", String(Int(progress * 100)))
+      progress.map { AppLocalization.format("%1$@%%", String(Int($0 * 100))) } ?? AppLocalization.string("Running")
     case .completed: AppLocalization.string("Completed")
     case .failed(let error):
       AppLocalization.format("Failed: %1$@", error)
@@ -184,7 +184,7 @@ private struct TransferRow: View {
               .lineLimit(2)
               .help(statusDescription)
 
-            if item.totalBytes > 0 {
+            if item.totalBytes > 0 && !isIndeterminate {
               Text("•")
                 .foregroundStyle(.tertiary)
               Text(byteCountString)
@@ -214,7 +214,7 @@ private struct TransferRow: View {
         ProgressView(value: progress)
           .progressViewStyle(.linear)
           .accessibilityLabel(AppLocalization.string("Transfer progress"))
-          .accessibilityValue(AppLocalization.format("%1$@ percent", String(describing: Int((progress * 100).rounded()))))
+          .accessibilityValue(progress.map { AppLocalization.format("%1$@ percent", String(describing: Int(($0 * 100).rounded()))) } ?? AppLocalization.string("Running"))
           .padding(.top, 2)
       }
     }
@@ -226,6 +226,11 @@ private struct TransferRow: View {
     case .queued, .running: return true
     default: return false
     }
+  }
+
+  private var isIndeterminate: Bool {
+    if case .running(nil) = item.status { return true }
+    return false
   }
 
   private var statusDescription: String {

@@ -377,7 +377,12 @@ public final class NativeSSHSession: @unchecked Sendable {
     var askpassHelper: KeychainAskpassHelper?
       if case .keychainAskpass = configuration.authentication {
       do {
-        let helper = try KeychainAskpassHelper.install()
+        let helper = try KeychainAskpassHelper.install(for: configuration, isCancelled: { [weak self] in
+          guard let self else { return true }
+          self.lock.lock()
+          defer { self.lock.unlock() }
+          return self.isClosed
+        })
         askpassHelper = helper
         env.merge(helper.childEnvironment(for: configuration.authentication)) { _, new in new }
       } catch {
@@ -1054,7 +1059,7 @@ public final class NativeSSHTunnel: @unchecked Sendable {
       // Tunnels reuse the owner session's strict configuration; the askpass
       // helper is inherited because forwarding uses no terminal prompts and
       // any credential error fails the tunnel child immediately.
-      let helper = try KeychainAskpassHelper.install()
+      let helper = try KeychainAskpassHelper.install(for: sshConfiguration)
       askpassHelper = helper
       for (key, value) in helper.childEnvironment(for: sshConfiguration.authentication) {
         tunnelProcess.environment?[key] = value
@@ -1135,121 +1140,131 @@ private extension Character {
   }
 }
 
-/// Installs a short-lived askpass helper that delivers a Keychain-stored
-/// password or key passphrase to OpenSSH without placing secret values in
-/// argv, the environment, files, or the terminal PTY.
-///
-/// The helper script contains no secret bytes: it reads the metadata-only
-/// service/account reference from its own environment, and the secret is
-/// fetched by the fixed system executable `/usr/bin/security`. The script is
-/// removed when the owning SSH session closes or its process terminates.
+/// Delivers a Keychain secret once through a private FIFO, never through argv or environment.
 public final class KeychainAskpassHelper: @unchecked Sendable {
-  public static let serviceEnvironmentKey = "MRW_KEYCHAIN_SERVICE"
-  public static let accountEnvironmentKey = "MRW_KEYCHAIN_ACCOUNT"
-
   static let scriptContents = """
     #!/bin/sh
-    # Mac Remote Workspace askpass helper. Reads a generic-password secret by
-    # metadata reference only; no secret value is written to this file.
-    exec /usr/bin/security find-generic-password -s "$MRW_KEYCHAIN_SERVICE" -a "$MRW_KEYCHAIN_ACCOUNT" -w 2>/dev/null
+    exec /bin/cat "$MRW_ASKPASS_FIFO"
     """
 
-  private var helperDirectoryURL: URL?
+  private let directoryURL: URL
+  private let scriptURL: URL
+  private let fifoURL: URL
   private let lock = NSLock()
+  private var cancelled = false
 
   static func isValidReference(service: String, account: String) -> Bool {
     KeychainCredentialReference.isValid(service: service, account: account)
   }
 
-  /// Installs a fresh helper under a 0700 directory and returns the instance.
-  public static func install() throws -> KeychainAskpassHelper {
-    let directoryURL = FileManager.default.temporaryDirectory
+  static func install(
+    for configuration: NativeSSHConfiguration,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws -> KeychainAskpassHelper {
+    guard case .keychainAskpass(let service, let account, _) = configuration.authentication,
+      configuration.proxyJump == nil else { throw NativeSSHError.askpassUnavailable }
+    guard !isCancelled() else { throw NativeSSHError.sessionNotRunning }
+    let trust = NativeSSHHostTrustService(knownHostsFileURL: configuration.knownHostsFileURL)
+    guard case .trusted = try trust.evaluateEndpoint(host: configuration.host, port: configuration.port, isCancelled: isCancelled),
+      !isCancelled() else {
+      throw NativeSSHError.hostVerificationFailed(details: "Host key is not trusted.")
+    }
+    return try install {
+      guard !isCancelled() else { throw NativeSSHError.sessionNotRunning }
+      return try KeychainCredentialStore().read(.init(service: service, account: account))
+    }
+  }
+
+  static func install(secret: ProtectedSecret) throws -> KeychainAskpassHelper {
+    try install { secret }
+  }
+
+  static func install(readSecret: @escaping @Sendable () throws -> ProtectedSecret) throws -> KeychainAskpassHelper {
+    let directory = FileManager.default.temporaryDirectory
       .appendingPathComponent("mrw-askpass-\(UUID().uuidString)", isDirectory: true)
-    guard mkdir(directoryURL.path, 0o700) == 0 else {
-      throw NativeSSHError.askpassUnavailable
-    }
-
-    let scriptURL = directoryURL.appendingPathComponent("mrw-askpass.sh", isDirectory: false)
-    var descriptor = open(scriptURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o700)
-    guard descriptor >= 0 else {
-      _ = rmdir(directoryURL.path)
-      throw NativeSSHError.askpassUnavailable
-    }
-
+    guard mkdir(directory.path, 0o700) == 0 else { throw NativeSSHError.askpassUnavailable }
+    let script = directory.appendingPathComponent("mrw-askpass.sh")
+    let fifo = directory.appendingPathComponent("secret.fifo")
     do {
-      var contents = scriptContents
-      let writeStatus = contents.withUTF8 { bytes -> Bool in
-        var total = 0
-        while total < bytes.count {
-          let written = Darwin.write(descriptor, bytes.baseAddress! + total, bytes.count - total)
-          if written < 0 {
-            if errno == EINTR { continue }
-            return false
-          }
-          total += written
-        }
-        return true
+      guard mkfifo(fifo.path, 0o600) == 0 else { throw NativeSSHError.askpassUnavailable }
+      let fd = open(script.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o700)
+      guard fd >= 0 else { throw NativeSSHError.askpassUnavailable }
+      let bytes = Array(scriptContents.utf8)
+      var offset = 0
+      while offset < bytes.count {
+        let n = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), bytes.count - offset) }
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { break }
+        offset += n
       }
-      guard writeStatus else {
-        throw NativeSSHError.askpassUnavailable
-      }
-      Darwin.close(descriptor)
-      descriptor = -1
-
-      #if !os(iOS)
-      var attributes = try FileManager.default.attributesOfItem(atPath: scriptURL.path)
-      attributes[.posixPermissions] = NSNumber(value: 0o700)
-      try FileManager.default.setAttributes(attributes, ofItemAtPath: scriptURL.path)
-      #endif
-
-      var info = stat()
-      guard lstat(scriptURL.path, &info) == 0,
-        (info.st_mode & S_IFMT) == S_IFREG,
-        info.st_uid == geteuid(),
-        (info.st_mode & 0o777) == 0o700
-      else {
-        throw NativeSSHError.askpassUnavailable
-      }
-
-      return KeychainAskpassHelper(scriptURL: scriptURL, directoryURL: directoryURL)
+      Darwin.close(fd)
+      guard offset == bytes.count else { throw NativeSSHError.askpassUnavailable }
+      let helper = KeychainAskpassHelper(directory: directory, script: script, fifo: fifo)
+      DispatchQueue.global(qos: .userInitiated).async { helper.deliver(readSecret: readSecret) }
+      return helper
     } catch {
-      if descriptor >= 0 { Darwin.close(descriptor) }
-      _ = unlink(scriptURL.path)
-      _ = rmdir(directoryURL.path)
+      _ = unlink(script.path)
+      _ = unlink(fifo.path)
+      _ = rmdir(directory.path)
       throw error
     }
   }
 
-  private let scriptURL: URL
-
-  private init(scriptURL: URL, directoryURL: URL) {
-    self.scriptURL = scriptURL
-    self.helperDirectoryURL = directoryURL
+  private init(directory: URL, script: URL, fifo: URL) {
+    directoryURL = directory
+    scriptURL = script
+    fifoURL = fifo
   }
 
-  /// Environment handed to the ssh child process. Contains metadata
-  /// references only — never a secret value.
+  private func deliver(readSecret: @escaping @Sendable () throws -> ProtectedSecret) {
+    defer { _ = unlink(fifoURL.path) }
+    let deadline = DispatchTime.now().uptimeNanoseconds + 30_000_000_000
+    while DispatchTime.now().uptimeNanoseconds < deadline {
+      lock.lock()
+      let shouldStop = cancelled
+      lock.unlock()
+      if shouldStop { return }
+      let fd = open(fifoURL.path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW)
+      if fd >= 0 {
+        defer { Darwin.close(fd) }
+        guard fcntl(fd, F_SETNOSIGPIPE, 1) != -1 else { return }
+        lock.lock()
+        let shouldStop = cancelled
+        lock.unlock()
+        guard !shouldStop, let secret = try? readSecret() else { return }
+        var bytes = secret.withBytes { $0 } ?? []
+        defer { for index in bytes.indices { bytes[index] = 0 } }
+        var offset = 0
+        while offset < bytes.count {
+          lock.lock()
+          let shouldStop = cancelled
+          lock.unlock()
+          if shouldStop || DispatchTime.now().uptimeNanoseconds >= deadline { return }
+          let n = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), bytes.count - offset) }
+          if n > 0 { offset += n }
+          else if n < 0 && (errno == EINTR || errno == EAGAIN) { usleep(20_000) }
+          else { return }
+        }
+        return
+      }
+      if errno != ENXIO && errno != EINTR { return }
+      usleep(20_000)
+    }
+  }
+
   func childEnvironment(for authentication: NativeSSHAuthentication) -> [String: String] {
-    guard case .keychainAskpass(let service, let account, _) = authentication else { return [:] }
-    return [
-      "SSH_ASKPASS": scriptURL.path,
-      "SSH_ASKPASS_REQUIRE": "force",
-      Self.serviceEnvironmentKey: service,
-      Self.accountEnvironmentKey: account,
-    ]
+    guard case .keychainAskpass = authentication else { return [:] }
+    return ["SSH_ASKPASS": scriptURL.path, "SSH_ASKPASS_REQUIRE": "force", "MRW_ASKPASS_FIFO": fifoURL.path]
   }
 
-  /// Removes the helper script and its 0700 directory. Idempotent.
   public func cleanup() {
     lock.lock()
-    defer { lock.unlock() }
-    guard let directoryURL = helperDirectoryURL else { return }
+    cancelled = true
+    _ = unlink(fifoURL.path)
     _ = unlink(scriptURL.path)
     _ = rmdir(directoryURL.path)
-    helperDirectoryURL = nil
+    lock.unlock()
   }
 
-  deinit {
-    cleanup()
-  }
+  deinit { cleanup() }
 }

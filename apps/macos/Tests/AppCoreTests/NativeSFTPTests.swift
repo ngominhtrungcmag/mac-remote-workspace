@@ -20,6 +20,29 @@ final class NativeSFTPTests: XCTestCase {
     try super.tearDownWithError()
   }
 
+  func testProxyJumpIsRejectedInsteadOfConnectingDirectly() throws {
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    let agent = tempDir.appendingPathComponent("agent.sock")
+    try Data().write(to: knownHosts)
+    try Data().write(to: agent)
+    let config = NativeSSHConfiguration(
+      host: "target.example", username: "user", knownHostsFileURL: knownHosts,
+      authentication: .agent(socketURL: agent),
+      proxyJump: NativeSSHProxyJumpEndpoint(host: "jump.example", username: "user"))
+    XCTAssertThrowsError(try NativeSFTPClient(configuration: config)) { error in
+      guard case SFTPError.connectionFailed = error else { return XCTFail("Unexpected error: \(error)") }
+    }
+  }
+
+  func testIdleTimeoutResetsOnlyWhenDownloadGrows() {
+    var tracker = SFTPIdleTracker(now: 0)
+    XCTAssertFalse(tracker.hasTimedOut(now: 9_000_000_000, seconds: 10))
+    XCTAssertTrue(tracker.observe(size: 10, now: 9_000_000_000))
+    XCTAssertFalse(tracker.observe(size: 10, now: 15_000_000_000))
+    XCTAssertFalse(tracker.hasTimedOut(now: 18_000_000_000, seconds: 10))
+    XCTAssertTrue(tracker.hasTimedOut(now: 19_000_000_000, seconds: 10))
+  }
+
   // MARK: - Path Sanitization Tests (TC-008 / FR-009)
 
   func testSanitizeRemotePathNormalizesAndRejectsControlCharacters() throws {
@@ -82,6 +105,11 @@ final class NativeSFTPTests: XCTestCase {
     XCTAssertEqual(entries[3].name, "test file.txt")
     XCTAssertFalse(entries[3].isDirectory)
     XCTAssertEqual(entries[3].size, 1024)
+  }
+
+  func testAmbiguousSymlinkListingIsSkipped() {
+    let line = "lrwxrwxrwx 1 user staff 1 Oct 30 19:45 a -> b -> c"
+    XCTAssertTrue(NativeSFTPClient.parseListingOutput(line, inDirectory: "/tmp").isEmpty)
   }
 
   func testListingPreservesFilenameWhitespace() {
@@ -313,6 +341,21 @@ final class NativeSFTPTests: XCTestCase {
   }
 
   @MainActor
+  func testTransferProgressUsesKnownDownloadSizeAndKeepsUploadsIndeterminate() {
+    let queue = SFTPTransferQueue()
+    let upload = SFTPTransferItem(kind: .upload, sourceDescription: "a", destinationDescription: "b",
+      totalBytes: 100, transferredBytes: 0, status: .running(progress: nil))
+    let download = SFTPTransferItem(kind: .download, sourceDescription: "b", destinationDescription: "a",
+      totalBytes: 100, transferredBytes: 0, status: .running(progress: nil))
+    queue.insertActiveItemForTesting(upload)
+    queue.insertActiveItemForTesting(download)
+    queue.updateProgress(id: upload.id, transferred: 0, total: 0)
+    queue.updateProgress(id: download.id, transferred: 30, total: 0)
+    XCTAssertEqual(queue.items.first { $0.id == upload.id }?.status, .running(progress: nil))
+    XCTAssertEqual(queue.items.first { $0.id == download.id }?.status, .running(progress: 0.3))
+  }
+
+  @MainActor
   func testQueuedTransferCanCancelAndClearImmediately() throws {
     let knownHosts = tempDir.appendingPathComponent("known_hosts")
     let agent = tempDir.appendingPathComponent("agent.sock")
@@ -435,6 +478,24 @@ final class NativeSFTPTests: XCTestCase {
 
     let downloadedContent = try String(contentsOf: downloadedURL, encoding: .utf8)
     XCTAssertEqual(downloadedContent, payload)
+
+    // Literal metacharacters must never select other remote files.
+    let siblingRemote = "\(remoteTestDir)/abc"
+    try payload.write(toFile: siblingRemote, atomically: true, encoding: .utf8)
+    for (index, name) in ["a*", "a?", "a[b]", "a\\b"].enumerated() {
+      let literalRemote = "\(remoteTestDir)/\(name)"
+      try payload.write(toFile: literalRemote, atomically: true, encoding: .utf8)
+      let downloaded = try client.downloadFile(from: literalRemote, to: downloadDest, filename: "literal-\(index)", overwrite: false)
+      XCTAssertEqual(try String(contentsOf: downloaded, encoding: .utf8), payload)
+      try client.deleteFile(at: literalRemote)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: siblingRemote))
+    }
+    try client.deleteFile(at: siblingRemote)
+
+    let newlineURL = URL(fileURLWithPath: "\(remoteTestDir)/line\nbreak")
+    try payload.write(to: newlineURL, atomically: true, encoding: .utf8)
+    XCTAssertThrowsError(try client.listDirectory(at: remoteTestDir))
+    try FileManager.default.removeItem(at: newlineURL)
 
     // 6. Delete file and directory
     try client.deleteFile(at: remoteFilePath)
