@@ -87,8 +87,9 @@ final class RdpHelperProcessTests: XCTestCase {
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: path) }
     let file = open(path.path, O_CREAT | O_RDWR, 0o600)
-    XCTAssertEqual(file, fds[0])
     defer { Darwin.close(file) }
+    // Another thread (e.g. the async logger) may grab the freed number first.
+    guard file == fds[0] else { throw XCTSkip("descriptor number reused by another thread") }
     XCTAssertFalse(channel.send(.abort))
     XCTAssertEqual(lseek(file, 0, SEEK_END), 0)
   }
