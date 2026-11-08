@@ -26,6 +26,10 @@ Run `./run-ssh-fixture.sh` and `./run-proxyjump-fixture.sh` for disposable local
 
 ## Limitations
 
-RDP credential delivery for CA-validated certificates is deferred until after 1.0.
-
-ProxyJump supports one hop and the active SSH agent. SSH tabs are not restored between launches. Embedded RDP interoperability, clipboard behavior and keyboard layouts should be verified against the intended Windows server. Updates are installed manually.
+- ProxyJump supports one hop and authenticates through the active SSH agent only; Keychain/password credentials are rejected for jump hosts. SFTP and host metrics do not support ProxyJump hosts yet and say so instead of connecting directly.
+- SFTP listings are parsed from OpenSSH batch `ls -l` output; a server that deliberately crafts file names containing newlines can display misleading rows.
+- Folder upload and dragging files from the SFTP browser to Finder are not supported yet; uploads have no idle timeout (cancel manually), downloads time out after 5 minutes without progress.
+- Credentials for the SSH password prompt are delivered through a one-shot FIFO that waits up to 30 seconds for `ssh` to ask.
+- RDP credential delivery for CA-validated certificates is deferred until after 1.0.
+- SSH tabs are not restored between launches. Embedded RDP interoperability, clipboard behavior and keyboard layouts should be verified against the intended Windows server.
+- Updates are installed manually from GitHub Releases.
