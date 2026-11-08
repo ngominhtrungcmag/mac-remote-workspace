@@ -22,6 +22,30 @@ enum SheetAuthenticationMode: Hashable {
   var credentialRefs: [CredentialRefRecord] = []
   var selectedCredentialID: String?
   var credentialKeyFilePath: String = ""
+
+  static func jumpComponents(_ value: String, defaultUser: String) -> (user: String, host: String, port: Int)? {
+    let parts = value.split(separator: "@", omittingEmptySubsequences: false)
+    guard (1...2).contains(parts.count), let last = parts.last else { return nil }
+    let user = parts.count == 2 ? String(parts[0]) : defaultUser
+    let endpoint = String(last)
+    let host: String
+    let port: Int
+    if endpoint.hasPrefix("[") {
+      guard let close = endpoint.firstIndex(of: "]") else { return nil }
+      host = String(endpoint[endpoint.index(after: endpoint.startIndex)..<close])
+      let suffix = endpoint[endpoint.index(after: close)...]
+      if suffix.isEmpty { port = 22 }
+      else if suffix.first == ":", let parsed = Int(suffix.dropFirst()) { port = parsed }
+      else { return nil }
+    } else {
+      let hostParts = endpoint.split(separator: ":", omittingEmptySubsequences: false)
+      guard (1...2).contains(hostParts.count), let parsed = hostParts.count == 2 ? Int(hostParts[1]) : 22 else { return nil }
+      host = String(hostParts[0])
+      port = parsed
+    }
+    guard !user.isEmpty, !host.isEmpty, (1...65535).contains(port) else { return nil }
+    return (user, host, port)
+  }
 }
 
 struct ConnectionFormView<Action: View>: View {

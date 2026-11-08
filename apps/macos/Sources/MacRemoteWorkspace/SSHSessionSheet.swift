@@ -9,6 +9,8 @@ struct SSHSessionSheet: View {
   private let embedded: Bool
   private let connectOnOpen: Bool
   @State private var didPrepareConnection = false
+  @State private var hasSavedSettings = false
+  @State private var canAutoConnect = false
   private let onRunningChange: ((Bool) -> Void)?
   private let onLiveChange: ((Bool) -> Void)?
   private let onUsernameChange: ((String) -> Void)?
@@ -103,14 +105,18 @@ struct SSHSessionSheet: View {
         }
 
         // Configuration bar (collapsed once connected)
-        if isRunning && !showConnectionSettings {
-          Button(AppLocalization.string("Show connection settings"), systemImage: "chevron.down") { showConnectionSettings = true }
-            .buttonStyle(.plain)
-            .font(.caption)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.bar)
+        if hasSavedSettings && !showConnectionSettings && !shouldShowConnectionForm {
+          HStack {
+            Text("\(form.username)@\(viewModel.host.address):\(form.portString)")
+              .font(.system(.subheadline, design: .monospaced))
+            Text(authenticationTitle)
+              .foregroundStyle(.secondary)
+            Spacer()
+            Button(AppLocalization.string("Edit")) { showConnectionSettings = true }
+            connectActionButton
+          }
+          .padding(12)
+          .background(.bar)
         } else {
           ViewThatFits(in: .vertical) {
             ConnectionFormView(form: form, isConnectionConfigurationLocked: isConnectionConfigurationLocked, isDiagnosingConnection: isDiagnosingConnection, performDiagnostics: performDiagnostics) { connectActionButton }
@@ -147,7 +153,7 @@ struct SSHSessionSheet: View {
       .onChange(of: form.username, initial: true) { _, value in onUsernameChange?(value) }
       .onChange(of: viewModel.status) { _, _ in
         let running = isRunning
-        if !running { showConnectionSettings = false }
+        if running { showConnectionSettings = false }
         onRunningChange?(running)
         onLiveChange?(viewModel.hasLiveSession)
       }
@@ -209,8 +215,8 @@ struct SSHSessionSheet: View {
         didPrepareConnection = true
         applyPreset()
         loadCredentialRefs()
-        if connectOnOpen,
-           SSHConnectionPreset.load(hostID: viewModel.host.id)?.canConnectWithoutPrompt == true {
+        if connectOnOpen, canAutoConnect,
+           (form.authenticationMode != .keychainCredential || form.credentialRefs.contains(where: { $0.id == form.selectedCredentialID })) {
           performConnect()
         }
       }
@@ -409,8 +415,35 @@ struct SSHSessionSheet: View {
 
   // MARK: - Credential Metadata (US-005)
 
+  private var authenticationTitle: String {
+    switch form.authenticationMode {
+    case .password: AppLocalization.string("Password")
+    case .keychainCredential: AppLocalization.string("Keychain credential")
+    case .sshAgent: AppLocalization.string("SSH agent")
+    }
+  }
+
+  private var shouldShowConnectionForm: Bool {
+    if form.validationError != nil { return true }
+    if viewModel.status == .idle && (!connectOnOpen || !canAutoConnect ||
+      (form.authenticationMode == .keychainCredential && !form.credentialRefs.contains(where: { $0.id == form.selectedCredentialID }))) { return true }
+    switch viewModel.status {
+    case .failed, .disconnected: return true
+    default: return false
+    }
+  }
+
   private func applyPreset() {
-    guard let preset = SSHConnectionPreset.load(hostID: viewModel.host.id) else { return }
+    let saved: SSHConnectionSettings?
+    do {
+      saved = try openCredentialRepository().sshConnectionSettings(hostID: viewModel.host.id)
+    } catch {
+      form.validationError = error.localizedDescription
+      return
+    }
+    hasSavedSettings = saved != nil
+    canAutoConnect = saved?.canConnectWithoutPrompt ?? false
+    let preset = saved ?? SSHConnectionPreset()
     form.username = preset.username
     form.portString = String(preset.port)
     form.credentialKeyFilePath = preset.keyFilePath
@@ -419,6 +452,18 @@ struct SSHSessionSheet: View {
     case .password: .password
     case .keychainCredential: .keychainCredential
     case .sshAgent: .sshAgent
+    }
+    if let jump = preset.proxyJump {
+      form.proxyJumpEnabled = true
+      form.proxyJumpExpanded = true
+      if let endpoint = SSHConnectionFormState.jumpComponents(jump, defaultUser: NSUserName()) {
+        form.jumpHost = endpoint.host
+        form.jumpUsername = endpoint.user
+        form.jumpPortString = String(endpoint.port)
+      } else {
+        // Keep ProxyJump enabled so invalid saved data can never fall back to a direct connection.
+        form.jumpHost = ""
+      }
     }
   }
 
