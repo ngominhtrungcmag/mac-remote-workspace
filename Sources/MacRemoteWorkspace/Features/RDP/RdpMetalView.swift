@@ -6,6 +6,7 @@ import SwiftUI
 /// NSViewRepresentable wrapping CAMetalLayer for native RDP display and input.
 public struct RdpMetalView: NSViewRepresentable {
   let renderer: RdpMetalRenderer
+  let options: RdpConnectionOptions
   let frameRevision: UInt64
   let onResize: (RdpDisplayResolution) -> Void
   let onKeyEvent: (RdpKeyboardEvent) -> Void
@@ -15,11 +16,13 @@ public struct RdpMetalView: NSViewRepresentable {
   public init(
     renderer: RdpMetalRenderer,
     frameRevision: UInt64 = 0,
+    options: RdpConnectionOptions = RdpConnectionOptions(),
     onResize: @escaping (RdpDisplayResolution) -> Void,
     onKeyEvent: @escaping (RdpKeyboardEvent) -> Void,
     onPointerEvent: @escaping (UInt16, UInt16, UInt16) -> Void,
     onClipboardFocus: @escaping (Bool) -> Void = { _ in }
   ) {
+    self.options = options
     self.renderer = renderer
     self.frameRevision = frameRevision
     self.onResize = onResize
@@ -29,7 +32,7 @@ public struct RdpMetalView: NSViewRepresentable {
   }
 
   public func makeNSView(context: Context) -> RdpMetalHostingView {
-    let view = RdpMetalHostingView(renderer: renderer)
+    let view = RdpMetalHostingView(renderer: renderer, options: options)
     view.onResize = onResize
     view.onKeyEvent = onKeyEvent
     view.onPointerEvent = onPointerEvent
@@ -49,6 +52,7 @@ public struct RdpMetalView: NSViewRepresentable {
 
 /// AppKit view owning the CAMetalLayer and mapping local input to remote pixels.
 public final class RdpMetalHostingView: NSView {
+  private let options: RdpConnectionOptions
   private let renderer: RdpMetalRenderer
   private var metalLayer: CAMetalLayer?
   private let debouncer = RdpDisplayDebouncer()
@@ -67,7 +71,8 @@ public final class RdpMetalHostingView: NSView {
 
   private let pointerButtonPairs: [(down: UInt16, up: UInt16)] = [(0x01, 0x02), (0x04, 0x08), (0x09, 0x0A)]
 
-  public init(renderer: RdpMetalRenderer) {
+  public init(renderer: RdpMetalRenderer, options: RdpConnectionOptions = RdpConnectionOptions()) {
+    self.options = options
     self.renderer = renderer
     super.init(frame: .zero)
     wantsLayer = true
@@ -175,7 +180,7 @@ public final class RdpMetalHostingView: NSView {
 
   private func triggerResize() {
     guard bounds.width > 0, bounds.height > 0 else { return }
-    let resolution = RdpDisplayResolution.from(
+    let resolution = options.resolution(
       pointWidth: Double(bounds.width),
       pointHeight: Double(bounds.height),
       backingScaleFactor: Double(window?.backingScaleFactor ?? 2)

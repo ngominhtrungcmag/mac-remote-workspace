@@ -45,6 +45,7 @@ public struct RdpEmbeddedSessionView: View {
       RdpMetalView(
         renderer: renderer,
         frameRevision: model.frameRevision,
+        options: session.configuration.options,
         onResize: { resolution in
           model.updateResolution(resolution)
         },

@@ -68,6 +68,7 @@ public struct RdpSessionConfiguration: Sendable, Equatable {
   public let port: Int
   public let username: String
   public let credentialRefID: String?
+  public let options: RdpConnectionOptions
   public let initialResolution: RdpDisplayResolution
   /// Mac folder shared with Windows as `\\tsclient\<name>`; nil = no device redirection.
   public var sharedFolderPath: String?
@@ -79,14 +80,16 @@ public struct RdpSessionConfiguration: Sendable, Equatable {
     username: String,
     credentialRefID: String?,
     initialResolution: RdpDisplayResolution = RdpDisplayResolution(width: 1920, height: 1080, scaleFactor: 100),
-    sharedFolderPath: String? = nil
+    sharedFolderPath: String? = nil,
+    options: RdpConnectionOptions = RdpConnectionOptions()
   ) {
     self.id = id
     self.host = host
     self.port = port
     self.username = username
     self.credentialRefID = credentialRefID
-    self.initialResolution = initialResolution
+    self.options = options
+    self.initialResolution = options.initialResolution(initialResolution)
     self.sharedFolderPath = sharedFolderPath
   }
 }
@@ -247,7 +250,7 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
     }
     let client = RdpHelperProcess(
       helperURL: url, host: configuration.host, port: configuration.port,
-      resolution: configuration.initialResolution, sharedFolder: sharedFolder?.path,
+      resolution: configuration.initialResolution, sharedFolder: sharedFolder?.path, options: configuration.options,
       callbacks: .init(
         onCertificate: { [weak self] cert, changed in
           // verification may wait for the user; keep the helper reader thread free for the watchdog
@@ -446,7 +449,7 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
   }
 
   public func updateResolution(_ resolution: RdpDisplayResolution) {
-    guard state == .connected else { return }
+    guard state == .connected, configuration.options.displayMode == .window else { return }
     client?.resize(resolution)
   }
 

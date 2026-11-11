@@ -43,7 +43,7 @@ final class RdpHelperProcess: @unchecked Sendable {
   var processIdentifier: Int32? { lock.withLock { process.isRunning ? process.processIdentifier : nil } }
 
   init(
-    helperURL: URL, host: String, port: Int, resolution: RdpDisplayResolution, sharedFolder: String? = nil,
+    helperURL: URL, host: String, port: Int, resolution: RdpDisplayResolution, sharedFolder: String? = nil, options: RdpConnectionOptions = RdpConnectionOptions(),
     callbacks: Callbacks
   ) {
     self.helperURL = helperURL
@@ -51,7 +51,7 @@ final class RdpHelperProcess: @unchecked Sendable {
     startMessage = .start(
       host: host, port: port, width: resolution.width, height: resolution.height,
       scaleFactor: resolution.scaleFactor, clipboardDirectory: clipboardDirectory.path,
-      sharedFolder: sharedFolder)
+      sharedFolder: sharedFolder, options: options)
   }
 
   deinit {
