@@ -185,19 +185,22 @@ public final class SerialSession: @unchecked Sendable {
 
   public func write(_ data: Data) throws {
     lock.lock()
-    defer { lock.unlock() }
-    guard !isClosed else { throw SerialError.closed }
+    guard !isClosed else { lock.unlock(); throw SerialError.closed }
+    let writeFD = Darwin.dup(fd)
+    lock.unlock()
+    guard writeFD >= 0 else { throw SerialError.system(config.path, errno) }
+    defer { Darwin.close(writeFD) }
     var offset = 0
     var stalls = 0
     try data.withUnsafeBytes { raw in
       while offset < raw.count {
-        let n = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
+        let n = Darwin.write(writeFD, raw.baseAddress! + offset, raw.count - offset)
         if n > 0 { offset += n; stalls = 0; continue }
         guard n < 0, errno == EAGAIN || errno == EINTR, stalls < 50 else {
           throw SerialError.system(config.path, errno)
         }
         stalls += 1
-        var p = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        var p = pollfd(fd: writeFD, events: Int16(POLLOUT), revents: 0)
         _ = poll(&p, 1, 100)  // bounded: ~5 s max stall, then error
       }
     }

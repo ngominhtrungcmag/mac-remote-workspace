@@ -331,9 +331,20 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
   private func awaitMilestone(starting body: () -> Void) async throws {
     try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
       lock.lock()
-      milestone = c
+      let terminal: Result<Void, Error>?
+      if isClosed {
+        terminal = .failure(CancellationError())
+      } else {
+        switch _state {
+        case .failed(let error): terminal = .failure(error)
+        case .disconnected: terminal = .failure(CancellationError())
+        case .connected: terminal = .success(())
+        default: terminal = nil
+        }
+      }
+      if terminal == nil { milestone = c }
       lock.unlock()
-      body()
+      if let terminal { c.resume(with: terminal) } else { body() }
     }
   }
 

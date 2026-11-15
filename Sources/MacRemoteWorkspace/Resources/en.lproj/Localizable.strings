@@ -380,6 +380,7 @@
 "No hosts in %1$@ match the current search and filters." = "No hosts in %1$@ match the current search and filters.";
 "No matching hosts" = "No matching hosts";
 "No output yet." = "No output yet.";
+"No results" = "No results";
 "No saved Keychain credentials. Add one in Security → Credentials." = "No saved Keychain credentials. Add one in Security → Credentials.";
 "No saved hosts" = "No saved hosts";
 "No trusted host keys yet" = "No trusted host keys yet";
@@ -445,6 +446,7 @@
 "Refresh" = "Refresh";
 "Refresh directory" = "Refresh directory";
 "Refresh metrics" = "Refresh metrics";
+"Refreshing…" = "Refreshing…";
 "Refreshing metrics" = "Refreshing metrics";
 "Reject & Cancel" = "Reject & Cancel";
 "Reject & Disconnect" = "Reject & Disconnect";
@@ -544,6 +546,7 @@
 "Serial input" = "Serial input";
 "Session %1$@" = "Session %1$@";
 "Session %1$@, %2$@" = "Session %1$@, %2$@";
+"Session %1$@, %2$@, %3$@" = "Session %1$@, %2$@, %3$@";
 "Session Disconnected" = "Session Disconnected";
 "Session Lifecycle & Security" = "Session Lifecycle & Security";
 "Session idle — verify host trust, choose authentication, then click Connect" = "Session idle — verify host trust, choose authentication, then click Connect";
@@ -764,6 +767,7 @@
 "Quick Connect…" = "Quick Connect…";
 "Quick Connect" = "Quick Connect";
 "Connects without saving this host to your workspace inventory. Host trust verification is still enforced before authentication." = "Connects without saving this host to your workspace inventory. Host trust verification is still enforced before authentication.";
+"ssh://user@host:22, rdp://host:3389, or host" = "ssh://user@host:22, rdp://host:3389, or host";
 "Enter a valid target such as ssh://user@host:22 or rdp://host:3389." = "Enter a valid target such as ssh://user@host:22 or rdp://host:3389.";
 "View Only" = "View Only";
 "View-only mode is on. Keyboard, mouse, and clipboard input are blocked." = "View-only mode is on. Keyboard, mouse, and clipboard input are blocked.";

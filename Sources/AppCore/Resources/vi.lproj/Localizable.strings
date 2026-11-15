@@ -33,6 +33,8 @@
 "Export aborted: secrets or credentials detected in output." = "Đã hủy xuất vì phát hiện bí mật hoặc thông tin xác thực trong dữ liệu đầu ra.";
 "The file contains no host records to import." = "Tệp không có bản ghi máy chủ để nhập.";
 "SSH config exceeds 1 MiB." = "Tệp cấu hình SSH vượt quá 1 MiB.";
+"Local port in use: %1$@" = "Cổng cục bộ đang được sử dụng: %1$@";
+"Timed out waiting for local tunnel." = "Đã hết thời gian chờ đường hầm cục bộ.";
 "SSH config contains binary data." = "Tệp cấu hình SSH chứa dữ liệu nhị phân.";
 "File is empty." = "Tệp đang trống.";
 "Header must contain DisplayName and Address columns." = "Hàng tiêu đề phải có cột DisplayName và Address.";

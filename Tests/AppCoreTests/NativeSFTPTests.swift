@@ -74,13 +74,13 @@ final class NativeSFTPTests: XCTestCase {
   func testParseListingOutputExtractsMetadataAndSortsDirectoriesFirst() {
     let rawOutput = """
     sftp> cd "/tmp"
-    sftp> ls -la
-    drwxrwxrwt   30 root     wheel         960 Oct 30 19:40 .
-    drwxr-xr-x    6 root     wheel         192 Oct 28 14:40 ..
-    -rw-r--r--    1 user  staff        1024 Oct 30 19:45 test file.txt
-    drwxr-xr-x    2 user  staff          64 Oct 30 19:46 folder1
-    lrwxr-xr-x    1 user  staff          12 Oct 30 19:47 symlink_entry -> /var/folders
-    -rwxr-xr-x@   1 user  staff       12345 Oct 30  2024 script.sh
+    sftp> ls -lna
+    drwxrwxrwt   30 0        0         960 Oct 30 19:40 .
+    drwxr-xr-x    6 0        0         192 Oct 28 14:40 ..
+    -rw-r--r--    1 501   20        1024 Oct 30 19:45 test file.txt
+    drwxr-xr-x    2 501   20          64 Oct 30 19:46 folder1
+    lrwxr-xr-x    1 501   20          12 Oct 30 19:47 symlink_entry -> /var/folders
+    -rwxr-xr-x@   1 501   20       12345 Oct 30  2024 script.sh
     """
 
     let entries = NativeSFTPClient.parseListingOutput(rawOutput, inDirectory: "/tmp")
@@ -108,12 +108,12 @@ final class NativeSFTPTests: XCTestCase {
   }
 
   func testAmbiguousSymlinkListingIsSkipped() {
-    let line = "lrwxrwxrwx 1 user staff 1 Oct 30 19:45 a -> b -> c"
+    let line = "lrwxrwxrwx 1 501 20 1 Oct 30 19:45 a -> b -> c"
     XCTAssertTrue(NativeSFTPClient.parseListingOutput(line, inDirectory: "/tmp").isEmpty)
   }
 
   func testListingPreservesFilenameWhitespace() {
-    let line = "-rw-r--r-- 1 user staff 3 Oct 30 19:45   name  "
+    let line = "-rw-r--r-- 1 501 20 3 Oct 30 19:45   name  "
     let entries = NativeSFTPClient.parseListingOutput(line, inDirectory: "/tmp")
     XCTAssertEqual(entries.first?.name, "  name  ")
     XCTAssertEqual(entries.first?.path, "/tmp/  name  ")

@@ -263,6 +263,7 @@ struct TunnelPanelView: View {
               .textSelection(.enabled)
               .frame(maxWidth: .infinity, alignment: .leading)
             tunnelStateLabel(tunnel.state)
+              .help(tunnel.failureDetails ?? "")
             Button(AppLocalization.string("Stop")) {
               viewModel.stopLocalTunnel(id: tunnel.id)
             }

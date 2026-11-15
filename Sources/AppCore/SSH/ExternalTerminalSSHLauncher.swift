@@ -50,8 +50,9 @@ public enum ExternalTerminalSSHLauncher {
   }
 
   public static func script(arguments: [String], privateDirectory: URL) -> String {
-    "#!/bin/sh\n/usr/bin/ssh " + arguments.map(quote).joined(separator: " ")
-      + "\nstatus=$?\nrm -rf -- " + quote(privateDirectory.path) + "\nexit \"$status\"\n"
+    "#!/bin/sh\ntrap " + quote("rm -rf -- " + quote(privateDirectory.path))
+      + " EXIT HUP INT TERM\n/usr/bin/ssh " + arguments.map(quote).joined(separator: " ")
+      + "\nstatus=$?\nexit \"$status\"\n"
   }
 
   public static func prepareLaunch(
@@ -78,7 +79,8 @@ public enum ExternalTerminalSSHLauncher {
     do {
       let configuration = """
         Host *
-          StrictHostKeyChecking ask
+          StrictHostKeyChecking yes
+          CheckHostIP no
           UserKnownHostsFile "\(path)"
           GlobalKnownHostsFile /dev/null
           UpdateHostKeys no

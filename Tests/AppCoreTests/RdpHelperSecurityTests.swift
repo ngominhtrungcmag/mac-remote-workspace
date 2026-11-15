@@ -169,9 +169,13 @@ final class RdpHelperSecurityTests: XCTestCase {
     let f = try makeFixture("trap '' TERM\n/bin/cat \"$D/connected\"\nwhile :; do /bin/sleep 1; done")
     let session = makeSession(f, verifier: UnusedCertificateVerifier(), resolver: UnusedCredentialResolver())
     try await session.connect()
+    let pid = try XCTUnwrap(session.helperProcessIdentifier)
+    defer { if isAlive(pid) { kill(pid, SIGKILL) } }
     let start = Date()
     await session.disconnect()  // must return (bounded wait), not hang the UI
     XCTAssertLessThan(Date().timeIntervalSince(start), 8)
+    try await waitFor(3) { !isAlive(pid) }
+    XCTAssertFalse(isAlive(pid), "TERM-ignoring helper must be killed and reaped")
   }
 
   // MARK: malformed messages

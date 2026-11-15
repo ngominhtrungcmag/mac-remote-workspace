@@ -488,11 +488,17 @@ public struct SFTPBrowserSheet: View {
         }
         .contentShape(Rectangle())
         .accessibilityActions {
-          if entry.isDirectory {
-            Button(AppLocalization.string("Open Folder")) { viewModel.navigateTo(entry: entry) }
+          if entry.isDirectory || entry.isSymlink {
+            Button(AppLocalization.string("Open Folder")) {
+              Task {
+                await viewModel.openEntry(entry) { fileEntry in
+                  pickAndDownloadFile(entry: fileEntry)
+                }
+              }
+            }
           }
         }
-        .accessibilityAddTraits(entry.isDirectory ? .isButton : [])
+        .accessibilityAddTraits((entry.isDirectory || entry.isSymlink) ? .isButton : [])
       }
       .width(min: 240, ideal: 320)
 
@@ -520,6 +526,15 @@ public struct SFTPBrowserSheet: View {
     .contextMenu(forSelectionType: String.self) { selection in
       let entries = viewModel.entries(for: selection)
       if entries.count == 1, let entry = entries.first {
+        if entry.isDirectory || entry.isSymlink {
+          Button(AppLocalization.string("Open Folder")) {
+            Task {
+              await viewModel.openEntry(entry) { fileEntry in
+                pickAndDownloadFile(entry: fileEntry)
+              }
+            }
+          }
+        }
         if !entry.isDirectory {
           Button(AppLocalization.string("Download…")) { pickAndDownloadFile(entry: entry) }
         }
@@ -536,8 +551,17 @@ public struct SFTPBrowserSheet: View {
       }
     } primaryAction: { selection in
       guard let entry = viewModel.entries(for: selection).first, selection.count == 1 else { return }
-      if entry.isDirectory { viewModel.navigateTo(entry: entry) }
-      else { pickAndDownloadFile(entry: entry) }
+      if entry.isDirectory {
+        viewModel.navigateTo(entry: entry)
+      } else if entry.isSymlink {
+        Task {
+          await viewModel.openEntry(entry) { fileEntry in
+            pickAndDownloadFile(entry: fileEntry)
+          }
+        }
+      } else {
+        pickAndDownloadFile(entry: entry)
+      }
     }
     .onDeleteCommand {
       viewModel.entriesPendingDeletion = viewModel.entries(for: viewModel.selectedEntryIDs)

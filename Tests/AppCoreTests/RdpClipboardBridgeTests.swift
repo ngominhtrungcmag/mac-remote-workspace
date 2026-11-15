@@ -3,7 +3,7 @@ import CFreeRDP
 import XCTest
 @testable import AppCore
 
-private final class ClipboardBridgeHarness {
+final class ClipboardBridgeHarness {
   let pb = NSPasteboard.withUniqueName()
   let context = UnsafeMutablePointer<CliprdrClientContext>.allocate(capacity: 1)
   let bridge: RdpClipboardBridge

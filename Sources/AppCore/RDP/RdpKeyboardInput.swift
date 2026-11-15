@@ -20,11 +20,16 @@ public struct RdpKeyboardInput {
   }
 
   public mutating func modifierChanged(_ key: UInt16) -> [RdpKeyboardEvent] {
+    modifierChanged(key, isDown: !modifiers.contains(key))
+  }
+
+  public mutating func modifierChanged(_ key: UInt16, isDown: Bool) -> [RdpKeyboardEvent] {
     let wasPressed = modifiers.contains(key)
+    guard wasPressed != isDown else { return [] }
     if Self.commands.contains(key), !wasPressed, modifiers.isDisjoint(with: Self.commands) {
       commandUsed = false
     }
-    if !modifiers.insert(key).inserted { modifiers.remove(key) }
+    if isDown { modifiers.insert(key) } else { modifiers.remove(key) }
     var tap: [RdpKeyboardEvent] = []
     if Self.commands.contains(key), wasPressed, !commandUsed,
       let event = RdpScancodeMapper.mapMacKeyCode(key) {

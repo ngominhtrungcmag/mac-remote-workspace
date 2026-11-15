@@ -196,16 +196,22 @@ private struct WorkspaceShellView: View {
           .onSubmit { openPaletteResult() }
           .onKeyPress(.downArrow) { movePaletteSelection(1); return .handled }
           .onKeyPress(.upArrow) { movePaletteSelection(-1); return .handled }
-        List(Array(paletteResults.enumerated()), id: \.element.id) { index, result in
-          Button(result.title) { paletteIndex = index; openPaletteResult() }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .listRowBackground(index == paletteIndex ? Color.accentColor.opacity(0.2) : Color.clear)
+        if paletteResults.isEmpty {
+          Text(AppLocalization.string("No results"))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+          List(Array(paletteResults.enumerated()), id: \.element.id) { index, result in
+            Button(result.title) { paletteIndex = index; openPaletteResult() }
+              .buttonStyle(.plain)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .accessibilityAddTraits(index == paletteIndex ? .isSelected : [])
+              .listRowBackground(index == paletteIndex ? Color.accentColor.opacity(0.2) : Color.clear)
+          }
         }
         Button(AppLocalization.string("Close")) { showPalette = false }.keyboardShortcut(.cancelAction)
       }
       .padding()
-      .frame(width: 420, height: 360)
+      .frame(minWidth: 420, idealWidth: 420, minHeight: 360, idealHeight: 360)
       .onAppear { paletteIndex = 0; paletteFocused = true }
       .onChange(of: paletteQuery) { _, _ in paletteIndex = 0 }
       .onDisappear { paletteQuery = "" }

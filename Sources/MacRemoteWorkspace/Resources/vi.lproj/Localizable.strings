@@ -380,6 +380,7 @@
 "No hosts in %1$@ match the current search and filters." = "Không có máy chủ nào trong %1$@ khớp với nội dung tìm kiếm và bộ lọc hiện tại.";
 "No matching hosts" = "Không có máy chủ phù hợp";
 "No output yet." = "Chưa có dữ liệu đầu ra.";
+"No results" = "Không có kết quả";
 "No saved Keychain credentials. Add one in Security → Credentials." = "Chưa lưu thông tin xác thực nào trong Keychain. Hãy thêm tại Bảo mật → Thông tin xác thực.";
 "No saved hosts" = "Chưa có máy chủ nào được lưu";
 "No trusted host keys yet" = "Chưa có khóa máy chủ đáng tin cậy";
@@ -445,6 +446,7 @@
 "Refresh" = "Làm mới";
 "Refresh directory" = "Làm mới thư mục";
 "Refresh metrics" = "Làm mới số liệu";
+"Refreshing…" = "Đang làm mới…";
 "Refreshing metrics" = "Đang làm mới số liệu";
 "Reject & Cancel" = "Từ chối và hủy";
 "Reject & Disconnect" = "Từ chối và ngắt kết nối";
@@ -544,6 +546,7 @@
 "Serial input" = "Dữ liệu nhập nối tiếp";
 "Session %1$@" = "Phiên %1$@";
 "Session %1$@, %2$@" = "Phiên %1$@, %2$@";
+"Session %1$@, %2$@, %3$@" = "Phiên %1$@, %2$@, %3$@";
 "Session Disconnected" = "Phiên đã ngắt kết nối";
 "Session Lifecycle & Security" = "Vòng đời phiên và bảo mật";
 "Session idle — verify host trust, choose authentication, then click Connect" = "Phiên đang chờ — xác minh máy chủ, chọn cách xác thực rồi nhấn Kết nối";
@@ -763,6 +766,7 @@
 "Quick Connect…" = "Kết nối nhanh…";
 "Quick Connect" = "Kết nối nhanh";
 "Connects without saving this host to your workspace inventory. Host trust verification is still enforced before authentication." = "Kết nối mà không lưu máy chủ này vào danh sách không gian làm việc. Danh tính máy chủ vẫn được xác minh trước khi xác thực.";
+"ssh://user@host:22, rdp://host:3389, or host" = "ssh://user@host:22, rdp://host:3389 hoặc máy chủ";
 "Enter a valid target such as ssh://user@host:22 or rdp://host:3389." = "Nhập đích hợp lệ, ví dụ ssh://user@host:22 hoặc rdp://host:3389.";
 "View Only" = "Chỉ xem";
 "View-only mode is on. Keyboard, mouse, and clipboard input are blocked." = "Chế độ chỉ xem đang bật. Đầu vào từ bàn phím, chuột và bảng nhớ tạm bị chặn.";

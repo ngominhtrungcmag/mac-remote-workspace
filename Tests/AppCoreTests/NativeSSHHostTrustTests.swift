@@ -292,10 +292,10 @@ final class NativeSSHHostTrustTests: XCTestCase {
     guard case .mismatch(_, let shown) = NativeSSHHostTrustService.classify(recordedKeys: [ecdsa], presentedKeys: [ed, rotated], host: "h", port: 22)
     else { return XCTFail("expected mismatch") }
     XCTAssertEqual(shown.keyBase64, "ZZZ")
-    // No type overlap: unknown, preferred key presented.
-    guard case .unknown(let challenge) = NativeSSHHostTrustService.classify(recordedKeys: [rsa], presentedKeys: [ed, ecdsa], host: "h", port: 22)
-    else { return XCTFail("expected unknown") }
-    XCTAssertEqual(challenge.presentedKey.keyType, "ssh-ed25519")
+    // Algorithm replacement: mismatch, preferred key presented.
+    guard case .mismatch(_, let presented) = NativeSSHHostTrustService.classify(recordedKeys: [rsa], presentedKeys: [ed, ecdsa], host: "h", port: 22)
+    else { return XCTFail("expected mismatch") }
+    XCTAssertEqual(presented.keyType, "ssh-ed25519")
   }
 
   func testQuerySecuresOwnedKnownHostsPermissions() throws {

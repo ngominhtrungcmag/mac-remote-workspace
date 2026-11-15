@@ -49,12 +49,13 @@ public final class HostMetricsViewModel: ObservableObject {
   private let trustService: NativeSSHHostTrustService
   private var pollTask: Task<Void, Never>?
   private var fetchTask: Task<Void, Never>?
-  private var credentialRepository: SQLiteHostRepository?
+  private let workCoordinator = NativeSSHSessionCoordinator()
 
   public init(
     host: HostRecord,
     trustService: NativeSSHHostTrustService = NativeSSHHostTrustService(
-      knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL)
+      knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL,
+      audit: NativeSSHHostTrustService.appAuditSink)
   ) {
     self.host = host
     self.trustService = trustService
@@ -65,7 +66,7 @@ public final class HostMetricsViewModel: ObservableObject {
       selectedCredentialID = preset.credentialID
     }
     if let repo = try? SQLiteHostRepository.openApplicationRepository() {
-      credentialRepository = repo
+      defer { try? repo.close() }
       availableCredentials = (try? repo.listCredentialRefs()) ?? []
       if selectedCredentialID == nil { selectedCredentialID = availableCredentials.first?.id }
     }
@@ -82,11 +83,17 @@ public final class HostMetricsViewModel: ObservableObject {
     mismatchBlocked = nil
     let address = host.address
     let targetPort = port
+    let coordinator = workCoordinator
+    let workID = coordinator.reset()
+    let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(workID) }
     fetchTask = Task { [trustService] in
       do {
-        let status = try await Task.detached { try trustService.evaluateEndpoint(host: address, port: targetPort) }.value
+        let status = try await Task.detached {
+          try trustService.evaluateEndpoint(host: address, port: targetPort, isCancelled: isCancelled)
+        }.value
+        guard !isCancelled() else { return }
         switch status {
-        case .trusted: await fetch()
+        case .trusted: await fetch(isCancelled: isCancelled)
         case .unknown(let challenge):
           isLoading = false
           trustChallenge = challenge
@@ -96,6 +103,7 @@ public final class HostMetricsViewModel: ObservableObject {
           stopPolling()
         }
       } catch {
+        guard !isCancelled() else { return }
         isLoading = false
         errorMessage = error.localizedDescription
         stopPolling()
@@ -105,14 +113,19 @@ public final class HostMetricsViewModel: ObservableObject {
 
   public func approveTrustChallengeAndRefresh() {
     guard let challenge = trustChallenge else { return }
-    Task { [trustService] in  // ssh-keygen runs off the main thread
+    let coordinator = workCoordinator
+    let workID = coordinator.reset()
+    let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(workID) }
+    fetchTask = Task { [trustService] in  // ssh-keygen runs off the main thread
       do {
         try await Task.detached {
-          try trustService.approveChallenge(challenge, expectedHost: challenge.host, expectedPort: challenge.port)
+          try trustService.approveChallenge(challenge, expectedHost: challenge.host, expectedPort: challenge.port, isCancelled: isCancelled)
         }.value
+        guard !isCancelled() else { return }
         trustChallenge = nil
         refresh()
       } catch {
+        guard !isCancelled() else { return }
         errorMessage = AppLocalization.format("Failed to trust host key: %1$@", error.localizedDescription)
       }
     }
@@ -122,14 +135,19 @@ public final class HostMetricsViewModel: ObservableObject {
   public func rotateTrustAndRefresh() {
     guard let mismatch = mismatchBlocked else { return }
     let challenge = SSHHostTrustChallenge(host: host.address, port: port, presentedKey: mismatch.presented)
-    Task { [trustService] in
+    let coordinator = workCoordinator
+    let workID = coordinator.reset()
+    let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(workID) }
+    fetchTask = Task { [trustService] in
       do {
         try await Task.detached {
-          try trustService.rotateKnownHostKey(challenge, expectedHost: challenge.host, expectedPort: challenge.port)
+          try trustService.rotateKnownHostKey(challenge, expectedHost: challenge.host, expectedPort: challenge.port, isCancelled: isCancelled)
         }.value
+        guard !isCancelled() else { return }
         mismatchBlocked = nil
         refresh()
       } catch {
+        guard !isCancelled() else { return }
         errorMessage = AppLocalization.format("Failed to rotate host key: %1$@", error.localizedDescription)
       }
     }
@@ -139,22 +157,27 @@ public final class HostMetricsViewModel: ObservableObject {
 
   public func stop() {
     stopPolling()
+    workCoordinator.invalidate()
     fetchTask?.cancel()
+    fetchTask = nil
+    isLoading = false
   }
 
-  private func fetch() async {
+  private func fetch(isCancelled: @escaping @Sendable () -> Bool) async {
     do {
       let config = NativeSSHConfiguration(
         host: host.address, port: port, username: username,
         knownHostsFileURL: trustService.knownHostsFileURL, authentication: try buildAuthentication())
       let client = try NativeSSHMetricsClient(configuration: config)
       let result = try await Task.detached {
-        try client.fetch()
+        try client.fetch(isCancelled: isCancelled)
       }.value
+      guard !isCancelled() else { return }
       metrics = result
       lastUpdated = Date()
     } catch is CancellationError {
     } catch {
+      guard !isCancelled() else { return }
       errorMessage = error.localizedDescription
       // A trust failure must not keep polling.
       if case NativeSSHError.hostVerificationFailed = error { stopPolling() }

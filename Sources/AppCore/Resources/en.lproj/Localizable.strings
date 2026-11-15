@@ -33,6 +33,8 @@
 "Export aborted: secrets or credentials detected in output." = "Export aborted: secrets or credentials detected in output.";
 "The file contains no host records to import." = "The file contains no host records to import.";
 "SSH config exceeds 1 MiB." = "SSH config exceeds 1 MiB.";
+"Local port in use: %1$@" = "Local port in use: %1$@";
+"Timed out waiting for local tunnel." = "Timed out waiting for local tunnel.";
 "SSH config contains binary data." = "SSH config contains binary data.";
 "File is empty." = "File is empty.";
 "Header must contain DisplayName and Address columns." = "Header must contain DisplayName and Address columns.";

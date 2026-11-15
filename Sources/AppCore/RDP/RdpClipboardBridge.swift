@@ -107,8 +107,7 @@ final class RdpClipboardBridge: @unchecked Sendable {
     guard shouldCancel else { return false }
     generation &+= 1
     remoteFormat = nil
-    requestedFormat = nil
-    formatDeadline = nil
+    // Untagged responses must drain before a newer generation can request data.
     files.cancel(clearPublished: true)
     files.clearSource()
     announcedText = false
@@ -310,7 +309,7 @@ final class RdpClipboardBridge: @unchecked Sendable {
   }
 
   private func serverDataResponse(_ resp: UnsafePointer<CLIPRDR_FORMAT_DATA_RESPONSE>) -> UInt32 {
-    if processPendingCancellation(context) { return 0 }
+    _ = processPendingCancellation(context)
     guard !formatTimedOut, requestedFormat != nil else { return 0 }
     formatDeadline = nil
     requestedFormat = nil

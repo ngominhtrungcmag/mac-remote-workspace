@@ -5,6 +5,110 @@ import XCTest
 
 final class NativeSSHTransportTests: XCTestCase {
 
+  func testZeroResizeProducesOneByOneWinsize() throws {
+    var master: Int32 = -1
+    var slave: Int32 = -1
+    XCTAssertEqual(openpty(&master, &slave, nil, nil, nil), 0)
+    defer { Darwin.close(master); Darwin.close(slave) }
+    try NativeSSHSession.resizePTY(master, rows: 0, columns: 0)
+    var size = winsize()
+    XCTAssertEqual(ioctl(slave, TIOCGWINSZ, &size), 0)
+    XCTAssertEqual(size.ws_row, 1)
+    XCTAssertEqual(size.ws_col, 1)
+  }
+
+  private func makeTunnel(port: Int, onStateChange: (@Sendable (NativeSSHTunnelState) -> Void)? = nil) -> NativeSSHTunnel {
+    NativeSSHTunnel(
+      sshConfiguration: NativeSSHConfiguration(host: "localhost", port: 22, username: "test",
+        knownHostsFileURL: URL(fileURLWithPath: "/dev/null"),
+        authentication: .agent(socketURL: URL(fileURLWithPath: "/tmp/nonexistent-agent"))),
+      proxyJumpConfigurationFile: nil,
+      tunnelConfiguration: NativeSSHLocalTunnelConfiguration(localPort: port, remoteHost: "localhost", remotePort: 22),
+      onStateChange: onStateChange)
+  }
+
+  func testOccupiedTunnelPortFailsBeforeSpawning() throws {
+    let (fd, port) = try makeLoopbackListener()
+    defer { Darwin.close(fd) }
+    let tunnel = makeTunnel(port: port)
+    XCTAssertThrowsError(try tunnel.start(executableURL: URL(fileURLWithPath: "/nonexistent"))) {
+      XCTAssertTrue($0.localizedDescription.contains("Local port in use"))
+    }
+  }
+
+  func testImmediateTunnelExitFailsNeverRunning() throws {
+    let failed = expectation(description: "Exited tunnel fails")
+    let tunnel = makeTunnel(port: try unusedLoopbackPort()) { state in
+      XCTAssertNotEqual(state, .running)
+      if case .failed = state { failed.fulfill() }
+    }
+    try tunnel.start(executableURL: URL(fileURLWithPath: "/usr/bin/true"))
+    wait(for: [failed], timeout: 3)
+    XCTAssertEqual(tunnel.state, .failed(exitCode: 0))
+  }
+
+  func testTunnelStartsBeforeListenerIsReady() throws {
+    let port = try unusedLoopbackPort()
+    let starting = expectation(description: "Starting before listener")
+    let running = expectation(description: "Listener ready")
+    let tunnel = makeTunnel(port: port) { state in
+      if state == .starting { starting.fulfill() }
+      if state == .running { running.fulfill() }
+    }
+    let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data("#!/bin/sh\nexec /bin/sleep 5\n".utf8).write(to: script)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    defer { try? FileManager.default.removeItem(at: script); tunnel.stop() }
+    try tunnel.start(executableURL: script)
+    wait(for: [starting], timeout: 1)
+    XCTAssertEqual(tunnel.state, .starting)
+    // Bind only after the preflight check, emulating OpenSSH installing its forward.
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    defer { Darwin.close(fd) }
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = UInt16(port).bigEndian
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let result = withUnsafePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    XCTAssertEqual(result, 0)
+    XCTAssertEqual(listen(fd, 1), 0)
+    wait(for: [running], timeout: 3)
+  }
+
+  func testTunnelReadinessTimeoutFailsAndStopsChild() throws {
+    let failed = expectation(description: "Listener timeout")
+    let tunnel = makeTunnel(port: try unusedLoopbackPort()) { state in
+      XCTAssertNotEqual(state, .running)
+      if case .failed = state { failed.fulfill() }
+    }
+    let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data("#!/bin/sh\nexec /bin/sleep 5\n".utf8).write(to: script)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    defer { try? FileManager.default.removeItem(at: script); tunnel.stop() }
+    try tunnel.start(executableURL: script, readinessTimeout: 0.1)
+    wait(for: [failed], timeout: 3)
+    XCTAssertEqual(tunnel.state, .failed(exitCode: -1))
+    XCTAssertTrue(tunnel.summary.failureDetails?.contains("Timed out") == true)
+  }
+
+  func testTunnelFailureIncludesRedactedStderr() throws {
+    let failed = expectation(description: "stderr captured")
+    let tunnel = makeTunnel(port: try unusedLoopbackPort()) { state in
+      if case .failed = state { failed.fulfill() }
+    }
+    let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data("#!/bin/sh\necho 'forwarding failed password=hidden-value' >&2\nexit 1\n".utf8).write(to: script)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    defer { try? FileManager.default.removeItem(at: script) }
+    try tunnel.start(executableURL: script)
+    wait(for: [failed], timeout: 3)
+    XCTAssertEqual(tunnel.state, .failed(exitCode: 1))
+    XCTAssertTrue(tunnel.summary.failureDetails?.contains("forwarding failed") == true)
+    XCTAssertFalse(tunnel.summary.failureDetails?.contains("hidden-value") == true)
+  }
+
   // MARK: - Validation & Injection Tests
 
   func testValidationRejectsInvalidHostnames() {
@@ -339,32 +443,24 @@ final class NativeSSHTransportTests: XCTestCase {
 
     let (occupiedDescriptor, occupiedPort) = try makeLoopbackListener()
     defer { Darwin.close(occupiedDescriptor) }
-    let conflictExpectation = expectation(description: "OpenSSH refuses a tunnel port already in use")
-    let conflictTunnel = try session.startLocalTunnel(
-      configuration: NativeSSHLocalTunnelConfiguration(
-        localPort: occupiedPort,
-        remoteHost: "127.0.0.1",
-        remotePort: targetPort
-      ),
-      onStateChange: { state in
-        if case .failed = state {
-          conflictExpectation.fulfill()
-        }
-      }
-    )
-    wait(for: [conflictExpectation], timeout: 5)
-    XCTAssertEqual(conflictTunnel.state, .failed(exitCode: 255))
-    XCTAssertTrue(canConnectToLoopbackPort(occupiedPort), "The existing listener must remain owned by its original process")
-    XCTAssertTrue(session.stopLocalTunnel(id: conflictTunnel.id))
+    XCTAssertThrowsError(try session.startLocalTunnel(
+      configuration: NativeSSHLocalTunnelConfiguration(localPort: occupiedPort, remoteHost: "127.0.0.1", remotePort: targetPort)
+    ))
+    XCTAssertTrue(canConnectToLoopbackPort(occupiedPort))
 
     let explicitPort = try unusedLoopbackPort()
+    let ready = expectation(description: "OpenSSH forward ready")
     let explicitTunnel = try session.startLocalTunnel(
       configuration: NativeSSHLocalTunnelConfiguration(
         localPort: explicitPort,
         remoteHost: "127.0.0.1",
         remotePort: targetPort
-      )
+      ),
+      onStateChange: { state in
+        if state == .running { ready.fulfill() }
+      }
     )
+    wait(for: [ready], timeout: 5)
     XCTAssertEqual(explicitTunnel.state, .running)
     XCTAssertEqual(try waitForEcho(port: explicitPort, payload: Data("explicit-stop".utf8)), Data("explicit-stop".utf8))
 
@@ -650,6 +746,8 @@ final class NativeSSHTransportTests: XCTestCase {
     // Command uses printf with split pieces so the literal string 'SENTINEL_REMOTE_VERIFIED' never appears in input or local echo
     try trustedSession.write(string: "printf '%s_%s\\n' 'SENTINEL' 'REMOTE_VERIFIED'\n")
     wait(for: [sentinelExpectation], timeout: 5)
+
+    XCTAssertNoThrow(try trustedSession.resize(rows: 0, columns: 0))
 
     // Resize terminal to 40 rows and 120 columns
     XCTAssertNoThrow(try trustedSession.resize(rows: 40, columns: 120))

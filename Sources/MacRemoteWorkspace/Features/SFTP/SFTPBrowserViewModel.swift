@@ -69,8 +69,9 @@ public final class SFTPBrowserViewModel: ObservableObject {
   /// Queue that may still need the ephemeral Keychain secret after `disconnect()`.
   private weak var transferQueue: SFTPTransferQueue?
   private let trustService: NativeSSHHostTrustService
-  private var credentialRepository: SQLiteHostRepository?
+  private let repositoryOpener: @Sendable () throws -> SQLiteHostRepository
   private let passwordAuthService: SSHPasswordAuthenticationServiceProtocol
+  private var directoryListerOverride: (@Sendable (String) throws -> [SFTPFileEntry])?
 
   private final class EphemeralHolder: @unchecked Sendable {
     private let lock = NSLock()
@@ -98,17 +99,24 @@ public final class SFTPBrowserViewModel: ObservableObject {
       knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL,
       audit: NativeSSHHostTrustService.appAuditSink
     ),
-    credentialRepository: SQLiteHostRepository? = nil,
-    passwordAuthService: SSHPasswordAuthenticationServiceProtocol = SSHPasswordAuthenticationService()
+    repositoryOpener: @escaping @Sendable () throws -> SQLiteHostRepository = {
+      try SQLiteHostRepository.openApplicationRepository()
+    },
+    passwordAuthService: SSHPasswordAuthenticationServiceProtocol = SSHPasswordAuthenticationService(),
+    directoryLister: (@Sendable (String) throws -> [SFTPFileEntry])? = nil
   ) {
     self.host = host
     self.trustService = trustService
-    self.credentialRepository = credentialRepository
+    self.repositoryOpener = repositoryOpener
     self.passwordAuthService = passwordAuthService
+    self.directoryListerOverride = directoryLister
+    if directoryLister != nil {
+      self.isConnected = true
+    }
 
-    let preset = SSHConnectionPreset.load(hostID: host.id)
+    let preset = Self.loadSavedPreset(hostID: host.id, repositoryOpener: repositoryOpener)
     if let preset {
-      self.username = preset.username
+      self.username = preset.username.isEmpty ? NSUserName() : preset.username
       self.portString = String(preset.port)
       self.keyFilePath = preset.keyFilePath
       self.selectedCredentialID = preset.credentialID
@@ -129,6 +137,21 @@ public final class SFTPBrowserViewModel: ObservableObject {
         self.selectedCredentialID = credID
       }
     }
+  }
+
+  private static func loadSavedPreset(
+    hostID: String,
+    repositoryOpener: () throws -> SQLiteHostRepository
+  ) -> SSHConnectionPreset? {
+    guard let repository = try? repositoryOpener() else { return nil }
+    defer { try? repository.close() }
+    return try? repository.sshConnectionSettings(hostID: hostID)
+  }
+
+  private func withRepository<T>(_ body: (SQLiteHostRepository) throws -> T) throws -> T {
+    let repository = try repositoryOpener()
+    defer { try? repository.close() }
+    return try body(repository)
   }
 
   deinit {
@@ -162,9 +185,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
 
   public func loadCredentials() {
     do {
-      let repo = try credentialRepository ?? SQLiteHostRepository.openApplicationRepository()
-      self.credentialRepository = repo
-      self.availableCredentials = try repo.listCredentialRefs()
+      self.availableCredentials = try withRepository { try $0.listCredentialRefs() }
       if selectedCredentialID == nil || !availableCredentials.contains(where: { $0.id == selectedCredentialID }) {
         self.selectedCredentialID = availableCredentials.first?.id
       }
@@ -365,7 +386,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
     }
   }
 
-  private func buildAuthentication() throws -> NativeSSHAuthentication {
+  func buildAuthentication() throws -> NativeSSHAuthentication {
     switch authMethod {
     case .password:
       guard !password.isEmpty else {
@@ -383,18 +404,30 @@ public final class SFTPBrowserViewModel: ObservableObject {
       if let ephemeral = prepared.ephemeralReference {
         self.ephemeralHolder.set(ephemeral)
       }
-      if let saved = prepared.savedRecord {
+      if savePasswordToKeychain, let saved = prepared.savedRecord {
         self.loadCredentials()
         self.selectedCredentialID = saved.id
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetPort = port
+        try? withRepository { repo in
+          if var existing = try repo.sshConnectionSettings(hostID: host.id) {
+            guard existing.auth == .password else { return }
+            existing.username = trimmedUser
+            existing.port = targetPort
+            existing.credentialID = saved.id
+            existing.auth = .keychainCredential
+            try repo.upsertSSHConnectionSettings(hostID: host.id, settings: existing)
+          } else {
+            let preset = SSHConnectionPreset(
+              username: trimmedUser,
+              port: targetPort,
+              auth: .keychainCredential,
+              credentialID: saved.id
+            )
+            try repo.upsertSSHConnectionSettings(hostID: host.id, settings: preset)
+          }
+        }
       }
-      var preset = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
-      preset.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
-      preset.port = port
-      preset.auth = .password
-      if savePasswordToKeychain, let saved = prepared.savedRecord {
-        preset.credentialID = saved.id
-      }
-      preset.save(hostID: host.id)
       return prepared.authentication
 
     case .keychain:
@@ -405,14 +438,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
       }
       let identityFileURL = resolvedKeyFileURL
 
-      var preset = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
-      preset.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
-      preset.port = port
-      preset.auth = .keychainCredential
-      preset.credentialID = cred.id
-      preset.keyFilePath = keyFilePath
-      preset.save(hostID: host.id)
-
+      try saveExplicitAuthenticationPreset(auth: .keychainCredential)
       return .keychainAskpass(
         service: reference.service,
         account: reference.account,
@@ -424,19 +450,42 @@ public final class SFTPBrowserViewModel: ObservableObject {
             FileManager.default.fileExists(atPath: sock) else {
         throw NativeSSHError.missingAgentSocket(AppLocalization.string("No active SSH agent found (SSH_AUTH_SOCK missing or invalid)."))
       }
-      var preset = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
+      try saveExplicitAuthenticationPreset(auth: .sshAgent)
+      return .agent(socketURL: URL(fileURLWithPath: sock))
+    }
+  }
+
+  private func saveExplicitAuthenticationPreset(auth: SSHConnectionSettings.Auth) throws {
+    try withRepository { repo in
+      var preset = try repo.sshConnectionSettings(hostID: host.id) ?? SSHConnectionPreset()
       preset.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
       preset.port = port
-      preset.auth = .sshAgent
-      preset.save(hostID: host.id)
-      return .agent(socketURL: URL(fileURLWithPath: sock))
+      preset.auth = auth
+      preset.credentialID = selectedCredentialID
+      preset.keyFilePath = keyFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+      try repo.upsertSSHConnectionSettings(hostID: host.id, settings: preset)
     }
   }
 
   // MARK: - Directory Navigation
 
+  private var activeDirectoryLister: (@Sendable (String) throws -> [SFTPFileEntry])? {
+    if let override = directoryListerOverride {
+      return override
+    }
+    guard let client = sftpClient else { return nil }
+    return { path in try client.listDirectory(at: path) }
+  }
+
   public func loadDirectory(path: String) {
-    guard let client = sftpClient else { return }
+    guard let lister = activeDirectoryLister else { return }
+    let cleanPath: String
+    do {
+      cleanPath = try NativeSFTPClient.sanitizeRemotePath(path)
+    } catch {
+      errorMessage = error.localizedDescription
+      return
+    }
     isLoadingDirectory = true
     errorMessage = nil
     listGeneration += 1
@@ -444,10 +493,10 @@ public final class SFTPBrowserViewModel: ObservableObject {
 
     Task.detached(priority: .userInitiated) {
       do {
-        let loaded = try client.listDirectory(at: path)
+        let loaded = try lister(cleanPath)
         await MainActor.run {
           guard generation == self.listGeneration, self.isConnected else { return }
-          self.currentPath = path
+          self.currentPath = cleanPath
           self.entries = loaded
           self.isLoadingDirectory = false
           self.selectedEntryIDs = []
@@ -457,7 +506,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
           guard generation == self.listGeneration, self.isConnected else { return }
           self.isLoadingDirectory = false
           self.errorMessage = error.localizedDescription
-          if self.entries.isEmpty && path == "/" {
+          if self.entries.isEmpty && cleanPath == "/" {
             self.disconnect()
             self.errorMessage = error.localizedDescription
           }
@@ -466,16 +515,106 @@ public final class SFTPBrowserViewModel: ObservableObject {
     }
   }
 
+  public func openDirectory(path: String) {
+    guard let cleanPath = try? NativeSFTPClient.sanitizeRemotePath(path) else { return }
+    if historyIndex < history.count - 1 {
+      history.removeSubrange((historyIndex + 1)...)
+    }
+    history.append(cleanPath)
+    historyIndex = history.count - 1
+    loadDirectory(path: cleanPath)
+  }
+
   public func navigateTo(entry: SFTPFileEntry) {
     if entry.isDirectory {
-      let newPath = entry.path
-      if historyIndex < history.count - 1 {
-        history.removeSubrange((historyIndex + 1)...)
+      openDirectory(path: entry.path)
+    } else if entry.isSymlink {
+      Task {
+        await openEntry(entry)
       }
-      history.append(newPath)
-      historyIndex = history.count - 1
-      loadDirectory(path: newPath)
     }
+  }
+
+  /// Opens a remote entry:
+  /// - Directories navigate directly via `openDirectory(path:)`.
+  /// - Symlinks attempt to list the entry path as a directory; if that succeeds, the browser enters the directory;
+  ///   if it fails, the symlink is treated as a file and passed to `onFileSelected`.
+  /// - Regular files are passed directly to `onFileSelected`.
+  public func openEntry(
+    _ entry: SFTPFileEntry,
+    onFileSelected: @escaping @MainActor (SFTPFileEntry) -> Void = { _ in }
+  ) async {
+    let cleanPath: String
+    do {
+      cleanPath = try NativeSFTPClient.sanitizeRemotePath(entry.path)
+    } catch {
+      errorMessage = error.localizedDescription
+      return
+    }
+
+    if entry.isDirectory {
+      guard let lister = activeDirectoryLister else { return }
+      isLoadingDirectory = true
+      errorMessage = nil
+      listGeneration += 1
+      let generation = listGeneration
+      do {
+        let loaded = try await Task.detached(priority: .userInitiated) {
+          try lister(cleanPath)
+        }.value
+        guard generation == self.listGeneration, self.isConnected else { return }
+        if historyIndex < history.count - 1 {
+          history.removeSubrange((historyIndex + 1)...)
+        }
+        history.append(cleanPath)
+        historyIndex = history.count - 1
+        currentPath = cleanPath
+        entries = loaded
+        isLoadingDirectory = false
+        selectedEntryIDs = []
+      } catch {
+        guard generation == self.listGeneration, self.isConnected else { return }
+        isLoadingDirectory = false
+        errorMessage = error.localizedDescription
+      }
+      return
+    }
+
+    if entry.isSymlink {
+      guard let lister = activeDirectoryLister else { return }
+      isLoadingDirectory = true
+      errorMessage = nil
+      listGeneration += 1
+      let generation = listGeneration
+      do {
+        let loaded = try await Task.detached(priority: .userInitiated) {
+          try lister(cleanPath)
+        }.value
+        guard generation == self.listGeneration, self.isConnected else { return }
+        if historyIndex < history.count - 1 {
+          history.removeSubrange((historyIndex + 1)...)
+        }
+        history.append(cleanPath)
+        historyIndex = history.count - 1
+        currentPath = cleanPath
+        entries = loaded
+        isLoadingDirectory = false
+        selectedEntryIDs = []
+      } catch {
+        guard generation == self.listGeneration, self.isConnected else { return }
+        isLoadingDirectory = false
+        if error is CancellationError || (error as? SFTPError) == .cancelled { return }
+        if case .remoteError(let details) = error as? SFTPError,
+           details.localizedCaseInsensitiveContains("not a directory") {
+          onFileSelected(entry)
+        } else {
+          errorMessage = error.localizedDescription
+        }
+      }
+      return
+    }
+
+    onFileSelected(entry)
   }
 
   public func navigateUp() {

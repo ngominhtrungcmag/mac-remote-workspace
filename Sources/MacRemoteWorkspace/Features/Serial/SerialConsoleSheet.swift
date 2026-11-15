@@ -11,6 +11,7 @@ final class SerialConsoleViewModel: ObservableObject {
   @Published var input = ""
 
   private var session: SerialSession?
+  private let writeQueue = DispatchQueue(label: "serial.console.write")
   private let buffer = SSHOutputBuffer(capacity: 64 * 1024)
   private static let maxOutputChars = 64 * 1024
 
@@ -51,11 +52,17 @@ final class SerialConsoleViewModel: ObservableObject {
 
   func send() {
     guard let session, !input.isEmpty else { return }
-    do {
-      try session.write(Data((input + "\r").utf8))
-      input = ""
-    } catch {
-      errorMessage = error.localizedDescription
+    let data = Data((input + "\r").utf8)
+    input = ""
+    writeQueue.async { [weak self, session] in
+      do {
+        try session.write(data)
+      } catch {
+        Task { @MainActor [weak self, session] in
+          guard let self, self.session === session else { return }
+          self.errorMessage = error.localizedDescription
+        }
+      }
     }
   }
 

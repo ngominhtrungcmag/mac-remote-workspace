@@ -262,7 +262,7 @@ public final class SFTPTransferQueue: ObservableObject {
           let idx = items.firstIndex(where: { $0.id == id }),
           case .running = items[idx].status else { return }
     items[idx].transferredBytes = transferred
-    let knownTotal = total > 0 ? total : (items[idx].kind == .download ? items[idx].totalBytes : 0)
+    let knownTotal = total > 0 ? total : (transferred > 0 ? items[idx].totalBytes : 0)
     items[idx].status = .running(progress: knownTotal > 0 ? min(1, Double(transferred) / Double(knownTotal)) : nil)
   }
 

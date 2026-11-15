@@ -390,7 +390,8 @@ public final class NativeSSHHostTrustService: Sendable {
   /// 1. Look up any existing keys for the endpoint in `knownHostsFileURL`.
   /// 2. Probe the endpoint for its currently offered host key using `ssh-keyscan`.
   /// 3. Compare:
-  ///    - If known_hosts contains a matching key for the same algorithm -> `.trusted`
+  ///    - Any conflicting offered algorithm or complete algorithm replacement -> `.mismatch`
+  ///    - Otherwise, a matching recorded key -> `.trusted`
   ///    - If known_hosts has a key for this host but the key differs -> `.mismatch`
   ///    - If known_hosts has no record for this host -> `.unknown`
   public func evaluateEndpoint(
@@ -468,21 +469,27 @@ public final class NativeSSHHostTrustService: Sendable {
   }
 
   /// `presentedKeys[0]` is the preferred key shown for first-use approval.
-  /// - trusted: any presented key equals a recorded key of the same type.
-  /// - mismatch: a recorded key has a type the server also offers, but the key differs.
-  /// - unknown: no type overlap (nothing recorded contradicts the server).
+  /// - mismatch: an offered recorded algorithm differs, even if another matches, or no key matches.
+  /// - trusted: a presented key matches and no offered recorded algorithm conflicts.
+  /// - unknown: no keys are recorded. Callers must supply at least one presented key.
   public static func classify(
     recordedKeys: [SSHHostKeyRecord],
     presentedKeys: [SSHHostKeyRecord],
     host: String,
     port: Int
   ) -> SSHHostTrustStatus {
+    if let conflicting = presentedKeys.first(where: { presented in
+      let sameType = recordedKeys.filter { $0.keyType == presented.keyType }
+      return !sameType.isEmpty && !sameType.contains { $0.keyBase64 == presented.keyBase64 }
+    }) {
+      return .mismatch(recordedKeys: recordedKeys, presentedKey: conflicting)
+    }
     for recorded in recordedKeys
     where presentedKeys.contains(where: { $0.keyType == recorded.keyType && $0.keyBase64 == recorded.keyBase64 }) {
       return .trusted(matchedKey: recorded)
     }
-    if let conflicting = presentedKeys.first(where: { p in recordedKeys.contains { $0.keyType == p.keyType } }) {
-      return .mismatch(recordedKeys: recordedKeys, presentedKey: conflicting)
+    if !recordedKeys.isEmpty {
+      return .mismatch(recordedKeys: recordedKeys, presentedKey: presentedKeys[0])
     }
     return .unknown(challenge: SSHHostTrustChallenge(host: host, port: port, presentedKey: presentedKeys[0]))
   }

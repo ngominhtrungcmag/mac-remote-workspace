@@ -90,7 +90,12 @@ public struct HostMetricsSheet: View {
       }
       HStack {
         Button { viewModel.refresh() } label: {
-          if viewModel.isLoading { ProgressView().controlSize(.small) } else { Text(AppLocalization.string("Refresh")) }
+          if viewModel.isLoading {
+            HStack {
+              ProgressView().controlSize(.small)
+              Text(AppLocalization.string("Refreshing…"))
+            }
+          } else { Text(AppLocalization.string("Refresh")) }
         }
         .buttonStyle(WorkspacePrimaryButtonStyle())
         .accessibilityLabel(viewModel.isLoading ? AppLocalization.string("Refreshing metrics") : AppLocalization.string("Refresh metrics"))

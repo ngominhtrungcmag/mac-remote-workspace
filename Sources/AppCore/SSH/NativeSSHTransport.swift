@@ -81,6 +81,7 @@ public struct NativeSSHTunnelSummary: Sendable, Equatable, Identifiable {
   public let id: UUID
   public let configuration: NativeSSHLocalTunnelConfiguration
   public let state: NativeSSHTunnelState
+  public let failureDetails: String?
 }
 
 /// High-level session lifecycle state.
@@ -592,12 +593,16 @@ public final class NativeSSHSession: @unchecked Sendable {
       throw NativeSSHError.sessionNotRunning
     }
 
-    var size = winsize(ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
-    guard ioctl(resizeFD, TIOCSWINSZ, &size) == 0 else {
-      throw NativeSSHError.systemCallFailed("ioctl(TIOCSWINSZ)", errno)
-    }
+    try Self.resizePTY(resizeFD, rows: rows, columns: columns)
     guard kill(pid, SIGWINCH) == 0 else {
       throw NativeSSHError.systemCallFailed("kill(SIGWINCH)", errno)
+    }
+  }
+
+  static func resizePTY(_ fd: Int32, rows: UInt16, columns: UInt16) throws {
+    var size = winsize(ws_row: max(1, rows), ws_col: max(1, columns), ws_xpixel: 0, ws_ypixel: 0)
+    guard ioctl(fd, TIOCSWINSZ, &size) == 0 else {
+      throw NativeSSHError.systemCallFailed("ioctl(TIOCSWINSZ)", errno)
     }
   }
 
@@ -1023,6 +1028,7 @@ public final class NativeSSHTunnel: @unchecked Sendable {
   private var process: Process?
   private var isStopping = false
   private var askpassHelper: KeychainAskpassHelper?
+  private var failureDetails: String?
   private let stateCallback: (@Sendable (NativeSSHTunnelState) -> Void)?
 
   public var state: NativeSSHTunnelState {
@@ -1034,10 +1040,10 @@ public final class NativeSSHTunnel: @unchecked Sendable {
   public var summary: NativeSSHTunnelSummary {
     lock.lock()
     defer { lock.unlock() }
-    return NativeSSHTunnelSummary(id: id, configuration: configuration, state: _state)
+    return NativeSSHTunnelSummary(id: id, configuration: configuration, state: _state, failureDetails: failureDetails)
   }
 
-  fileprivate init(
+  init(
     sshConfiguration: NativeSSHConfiguration,
     proxyJumpConfigurationFile: NativeSSHProxyJumpConfigurationFile?,
     tunnelConfiguration: NativeSSHLocalTunnelConfiguration,
@@ -1053,9 +1059,16 @@ public final class NativeSSHTunnel: @unchecked Sendable {
     stop()
   }
 
-  fileprivate func start() throws {
+  func start(executableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh"), readinessTimeout: TimeInterval = 10) throws {
+    try NativeSSHSession.validate(localTunnel: configuration)
+    let reservation = try loopbackSocket()
+    guard withLoopbackAddress({ Darwin.bind(reservation, $0, $1) }) == 0 else {
+      Darwin.close(reservation)
+      throw NativeSSHError.connectionFailed(details: AppCoreLocalization.format("Local port in use: %1$@", String(configuration.localPort)))
+    }
+    Darwin.close(reservation)
     let tunnelProcess = Process()
-    tunnelProcess.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+    tunnelProcess.executableURL = executableURL
     tunnelProcess.arguments = NativeSSHSession.buildLocalTunnelSSHArguments(
       configuration: sshConfiguration,
       localTunnel: configuration,
@@ -1085,10 +1098,8 @@ public final class NativeSSHTunnel: @unchecked Sendable {
     }
     tunnelProcess.standardInput = FileHandle.nullDevice
     tunnelProcess.standardOutput = FileHandle.nullDevice
-    tunnelProcess.standardError = FileHandle.nullDevice
-    tunnelProcess.terminationHandler = { [weak self] process in
-      self?.handleTermination(status: process.terminationStatus)
-    }
+    let stderr = Pipe()
+    tunnelProcess.standardError = stderr
 
     lock.lock()
     guard _state == .starting, !isStopping else {
@@ -1104,9 +1115,81 @@ public final class NativeSSHTunnel: @unchecked Sendable {
       lock.unlock()
       throw NativeSSHError.connectionFailed(details: error.localizedDescription)
     }
-    _state = .running
     lock.unlock()
-    stateCallback?(.running)
+    stateCallback?(.starting)
+    let drained = DispatchGroup()
+    drained.enter()
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      defer { drained.leave() }
+      var captured = Data()
+      while let data = try? stderr.fileHandleForReading.read(upToCount: 4096), !data.isEmpty {
+        captured.append(data.prefix(max(0, 8192 - captured.count)))
+      }
+      guard let self else { return }
+      self.lock.lock()
+      self.failureDetails = RedactedLogger.redact(String(decoding: captured, as: UTF8.self))
+      self.lock.unlock()
+    }
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      let deadline = Date().addingTimeInterval(readinessTimeout)
+      while tunnelProcess.isRunning {
+        guard let self else { return }
+        self.lock.lock()
+        let starting = self._state == .starting && !self.isStopping
+        self.lock.unlock()
+        if starting {
+          if self.isListening() {
+            self.lock.lock()
+            let ready = self._state == .starting && !self.isStopping && tunnelProcess.isRunning
+            if ready { self._state = .running }
+            self.lock.unlock()
+            if ready {
+              self.stateCallback?(.running)
+              tunnelProcess.waitUntilExit()
+              break
+            }
+          } else if Date() >= deadline {
+            NativeSSHSession.terminateProcess(tunnelProcess)
+            drained.wait()
+            self.handleTermination(status: -1, fallback: AppCoreLocalization.string("Timed out waiting for local tunnel."))
+            return
+          }
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+      }
+      drained.wait()
+      self?.handleTermination(status: tunnelProcess.terminationStatus)
+    }
+  }
+
+  private func loopbackSocket() throws -> Int32 {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw NativeSSHError.systemCallFailed("socket", errno) }
+    return fd
+  }
+
+  private func withLoopbackAddress(_ operation: (UnsafePointer<sockaddr>, socklen_t) -> Int32) -> Int32 {
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = UInt16(configuration.localPort).bigEndian
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    return withUnsafePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { operation($0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+  }
+
+  private func isListening() -> Bool {
+    guard let fd = try? loopbackSocket() else { return false }
+    defer { Darwin.close(fd) }
+    guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
+    if withLoopbackAddress({ Darwin.connect(fd, $0, $1) }) == 0 { return true }
+    guard errno == EINPROGRESS else { return false }
+    var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+    guard poll(&descriptor, 1, 50) > 0 else { return false }
+    var error: Int32 = 0
+    var length = socklen_t(MemoryLayout<Int32>.size)
+    return getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0
   }
 
   public func stop() {
@@ -1134,7 +1217,7 @@ public final class NativeSSHTunnel: @unchecked Sendable {
     stateCallback?(.stopped)
   }
 
-  private func handleTermination(status: Int32) {
+  private func handleTermination(status: Int32, fallback: String? = nil) {
     lock.lock()
     guard !isStopping, _state != .stopped else {
       lock.unlock()
@@ -1143,7 +1226,8 @@ public final class NativeSSHTunnel: @unchecked Sendable {
     process = nil
     let helperCleanup = askpassHelper
     askpassHelper = nil
-    let finalState: NativeSSHTunnelState = status == 0 ? .stopped : .failed(exitCode: status)
+    if let fallback { failureDetails = fallback + " " + (failureDetails ?? "") }
+    let finalState: NativeSSHTunnelState = status == 0 && _state == .running ? .stopped : .failed(exitCode: status)
     _state = finalState
     lock.unlock()
     if let helperCleanup { helperCleanup.cleanup() }

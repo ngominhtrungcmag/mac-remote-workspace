@@ -964,8 +964,13 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
 
   public func deleteCredentialRef(id: String) throws {
     do {
-      guard try execute("DELETE FROM credential_refs WHERE id = ?", [id]) > 0 else {
-        throw SQLiteRepositoryError.credentialRefNotFound
+      try inImmediateTransaction {
+        guard try credentialRefUsageCount(id: id) == 0 else {
+          throw SQLiteRepositoryError.credentialRefInUse
+        }
+        guard try execute("DELETE FROM credential_refs WHERE id = ?", [id]) > 0 else {
+          throw SQLiteRepositoryError.credentialRefNotFound
+        }
       }
       _ = try? recordAuditEvent(
         action: "credential.delete", entityType: "credential", entityID: id, outcome: .success, errorCode: nil)
@@ -1132,9 +1137,10 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
 
   public func credentialRefUsageCount(id: String) throws -> Int {
     let statement = try prepare(
-      "SELECT COUNT(*) FROM connection_profiles WHERE credential_ref_id = ?")
+      "SELECT (SELECT COUNT(*) FROM connection_profiles WHERE credential_ref_id = ?) "
+        + "+ (SELECT COUNT(*) FROM host_connection_settings WHERE credential_id = ?)")
     defer { sqlite3_finalize(statement) }
-    try bind([id], to: statement)
+    try bind([id, id], to: statement)
     guard sqlite3_step(statement) == SQLITE_ROW else { throw lastError() }
     return Int(sqlite3_column_int(statement, 0))
   }

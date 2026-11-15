@@ -36,6 +36,11 @@ final class RdpHelperProcess: @unchecked Sendable {
   private let finished = DispatchSemaphore(value: 0)
   private let lock = NSLock()
   private var channel: RdpHelperChannel?
+  private let writer = DispatchQueue(label: "mrw.rdp.writer")
+  private var pendingMessages: [RdpHelperMessage] = []
+  private var writing = false
+  private var outgoingClosed = false
+  private var terminationArmed = false
   private var connected = false
   private var ended = false
   private var observers: [NSObjectProtocol] = []
@@ -89,15 +94,18 @@ final class RdpHelperProcess: @unchecked Sendable {
       throw RdpSessionError.helperProcessFailed(error.localizedDescription)
     }
     Darwin.close(fds[1])  // so the child's death is EOF for us
+    // Bound socket stalls; a timed-out partial message must close the stream.
+    var writeTimeout = timeval(tv_sec: 1, tv_usec: 0)
+    _ = setsockopt(fds[0], SOL_SOCKET, SO_SNDTIMEO, &writeTimeout, socklen_t(MemoryLayout<timeval>.size))
     let channel = RdpHelperChannel(fd: fds[0])
     let initialActive = lock.withLock { () -> Bool in
       self.channel = channel
       return appActive && clipboardFocused
     }
-    channel.send(startMessage)
-    channel.send(.clipboardActive(initialActive))
+    send(startMessage)
+    send(.clipboardActive(initialActive))
     if !initialActive {
-      channel.send(.cancelClipboardFiles)
+      send(.cancelClipboardFiles)
     }
     observeAppActivity()
 
@@ -135,6 +143,7 @@ final class RdpHelperProcess: @unchecked Sendable {
         lock.withLock { ended = true }
         callbacks.onEnded(code, text, wasConnected)
         channel.close()
+        armTermination(after: 5)
         process.waitUntilExit()
         return
       default:
@@ -143,7 +152,7 @@ final class RdpHelperProcess: @unchecked Sendable {
     }
     // EOF or protocol violation without `ended`: treat as crash.
     channel.close()
-    process.terminate()
+    armTermination(after: 0)
     process.waitUntilExit()
     let (wasEnded, wasConnected) = lock.withLock { (ended, connected) }
     if !wasEnded { callbacks.onCrash(wasConnected) }
@@ -179,7 +188,48 @@ final class RdpHelperProcess: @unchecked Sendable {
   func cancelClipboardFiles() { send(.cancelClipboardFiles) }
 
   private func send(_ message: RdpHelperMessage) {
-    lock.withLock { channel }?.send(message)
+    lock.lock()
+    guard channel != nil, !ended, !outgoingClosed else { lock.unlock(); return }
+    if case .pointer(_, _, 0x0800) = message,
+      case .pointer(_, _, 0x0800)? = pendingMessages.last {
+      pendingMessages[pendingMessages.count - 1] = message
+      lock.unlock()
+      return
+    }
+    guard pendingMessages.count < 256 else {
+      if case .pointer(_, _, 0x0800) = message { lock.unlock(); return }
+      outgoingClosed = true
+      pendingMessages.removeAll()
+      lock.unlock()
+      // Losing key/button transitions could leave remote input held: end the session instead.
+      armTermination(after: 0)
+      return
+    }
+    pendingMessages.append(message)
+    let shouldStart = !writing
+    writing = true
+    lock.unlock()
+    if shouldStart { writer.async { [self] in drainMessages() } }
+  }
+
+  private func drainMessages() {
+    while true {
+      let next = lock.withLock { () -> (RdpHelperChannel, RdpHelperMessage)? in
+        guard let channel, !pendingMessages.isEmpty, !ended, !outgoingClosed else {
+          pendingMessages.removeAll()
+          writing = false
+          return nil
+        }
+        return (channel, pendingMessages.removeFirst())
+      }
+      guard let (channel, message) = next else { return }
+      if !channel.send(message) {
+        lock.withLock { pendingMessages.removeAll(); writing = false; outgoingClosed = true }
+        armTermination(after: 0)
+        channel.close()
+        return
+      }
+    }
   }
 
   /// Credentials are sent only on acceptance, i.e. after the app's own trust decision.
@@ -203,11 +253,29 @@ final class RdpHelperProcess: @unchecked Sendable {
     send(.resize(width: r.width, height: r.height, scaleFactor: r.scaleFactor))
   }
 
-  /// Asks the helper to stop; hard-kills it if it has not exited within 5 s.
+  /// Asks the helper to stop, then sends TERM at 5 s and KILL after a 0.5 s grace.
   func abort() {
+    armTermination(after: 5)
     send(.abort)
+  }
+
+  private func armTermination(after delay: TimeInterval) {
+    let arm = lock.withLock { () -> Bool in
+      guard !terminationArmed else { return false }
+      terminationArmed = true
+      return true
+    }
+    guard arm else { return }
     let process = process
-    DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if process.isRunning { process.terminate() } }
+    let channel = lock.withLock { channel }
+    DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+      if process.isRunning { process.terminate() }
+      DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        // A descendant may inherit the socket; release the reader even if it still holds it.
+        channel?.close()
+      }
+    }
   }
 
   /// Returns false on timeout.

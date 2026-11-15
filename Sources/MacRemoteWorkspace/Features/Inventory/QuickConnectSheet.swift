@@ -597,7 +597,7 @@ struct QuickConnectSheet: View {
       TextField(
         AppLocalization.string("Address"),
         text: $model.rawInput,
-        prompt: Text("ssh://user@host:22, rdp://host:3389, or host")
+        prompt: Text(AppLocalization.string("ssh://user@host:22, rdp://host:3389, or host"))
       )
       .focused($targetFieldFocused)
       .font(.system(.body, design: .monospaced))

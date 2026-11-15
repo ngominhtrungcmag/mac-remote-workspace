@@ -6,8 +6,9 @@ typealias SSHConnectionPreset = SSHConnectionSettings
 
 extension SSHConnectionSettings {
   init() {
+    let username = UserDefaults.standard.string(forKey: "defaultSSHUsername") ?? ""
     self.init(
-      username: UserDefaults.standard.string(forKey: "defaultSSHUsername") ?? "",
+      username: username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? NSUserName() : username,
       port: UserDefaults.standard.object(forKey: "defaultSSHPort") as? Int ?? 22)
   }
 

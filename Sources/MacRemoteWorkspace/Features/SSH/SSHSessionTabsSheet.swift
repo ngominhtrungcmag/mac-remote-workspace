@@ -138,13 +138,14 @@ struct SSHSessionTabsSheet: View {
     HStack(spacing: 4) {
       ForEach(Array(tabs.enumerated()), id: \.element) { index, id in
         let isRunning = running.contains(id)
+        let endpoint = "\(usernames[id] ?? NSUserName())@\(host.address)"
         HStack(spacing: 6) {
           Button { selected = id } label: {
             HStack(spacing: 6) {
               Image(systemName: isRunning ? "circle.fill" : "circle")
                 .font(.caption2)
                 .foregroundStyle(isRunning ? Color(nsColor: .systemGreen) : Color.secondary)
-              Text("\(usernames[id] ?? NSUserName())@\(host.address)")
+              Text(endpoint)
               Text(isRunning ? AppLocalization.string("Connected") : AppLocalization.string("Not connected"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -152,11 +153,12 @@ struct SSHSessionTabsSheet: View {
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-                    .accessibilityLabel(AppLocalization.format(
-                      "Session %1$@, %2$@",
-                      String(index + 1),
-                      AppLocalization.string(isRunning ? "connected" : "not connected")
-                    ))
+          .accessibilityLabel(AppLocalization.format(
+            "Session %1$@, %2$@, %3$@",
+            String(index + 1),
+            endpoint,
+            AppLocalization.string(isRunning ? "connected" : "not connected")
+          ))
           .accessibilityAddTraits(id == selected ? .isSelected : [])
           Button(AppLocalization.string("Close session"), systemImage: "xmark") { closeTab(id) }
             .labelStyle(.iconOnly)

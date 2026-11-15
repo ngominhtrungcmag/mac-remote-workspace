@@ -37,6 +37,26 @@ final class SerialConsoleTests: XCTestCase {
     }
   }
 
+  func testCloseDoesNotWaitForBlockedWrite() throws {
+    var master: Int32 = -1
+    var slave: Int32 = -1
+    var name = [CChar](repeating: 0, count: 128)
+    XCTAssertEqual(openpty(&master, &slave, &name, nil, nil), 0)
+    defer { Darwin.close(master); Darwin.close(slave) }
+    let session = try SerialSession.open(
+      SerialConfig(path: String(cString: name)), devicePrefix: "/dev/", onData: { _ in })
+    let finished = expectation(description: "write finishes")
+    DispatchQueue.global().async {
+      try? session.write(Data(repeating: 65, count: 1_000_000))
+      finished.fulfill()
+    }
+    Thread.sleep(forTimeInterval: 0.2)
+    let start = Date()
+    session.close()
+    XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    wait(for: [finished], timeout: 8)
+  }
+
   func testPtyLoopback() throws {
     var master: Int32 = -1
     var slave: Int32 = -1

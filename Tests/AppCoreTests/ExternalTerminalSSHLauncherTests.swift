@@ -59,9 +59,11 @@ final class ExternalTerminalSSHLauncherTests: XCTestCase {
   func testScriptQuotesRoundTripThroughShell() throws {
     let arguments = ["/tmp/key with 'quotes'", "$(touch /never-execute)", "`x`", "a\nb", "", "--", "user@::1"]
     let script = ExternalTerminalSSHLauncher.script(arguments: arguments, privateDirectory: URL(fileURLWithPath: "/tmp/private dir'"))
-    XCTAssertTrue(script.hasPrefix("#!/bin/sh\n/usr/bin/ssh "))
-    XCTAssertTrue(script.hasSuffix("status=$?\nrm -rf -- '/tmp/private dir'\\'''\nexit \"$status\"\n"))
-    let quoted = String(script.components(separatedBy: "\nstatus=$?\n")[0].dropFirst("#!/bin/sh\n/usr/bin/ssh ".count))
+    XCTAssertTrue(script.hasPrefix("#!/bin/sh\ntrap "))
+    XCTAssertTrue(script.contains(" EXIT HUP INT TERM\n"))
+    XCTAssertTrue(script.hasSuffix("status=$?\nexit \"$status\"\n"))
+    let command = try XCTUnwrap(script.components(separatedBy: "\n/usr/bin/ssh ").last)
+    let quoted = try XCTUnwrap(command.components(separatedBy: "\nstatus=$?\n").first)
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/sh")
     process.arguments = ["-c", "printf '%s\\000' " + quoted]
@@ -74,6 +76,23 @@ final class ExternalTerminalSSHLauncherTests: XCTestCase {
     XCTAssertEqual(data, Data((arguments.joined(separator: "\0") + "\0").utf8))
   }
 
+  func testTrapCleansPrivateDirectoryOnExitAndSignals() throws {
+    for action in ["/usr/bin/false", "kill -HUP $$", "kill -INT $$", "kill -TERM $$"] {
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent("mrw-trap-'\(UUID())")
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let script = ExternalTerminalSSHLauncher.script(arguments: [], privateDirectory: directory)
+        .replacingOccurrences(of: "/usr/bin/ssh ", with: action)
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: "/bin/sh")
+      process.arguments = ["-c", script]
+      try process.run()
+      process.waitUntilExit()
+      XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path), action)
+      if action == "/usr/bin/false" { XCTAssertEqual(process.terminationStatus, 1) }
+    }
+  }
+
   func testScriptPermissions() throws {
     let url = try ExternalTerminalSSHLauncher.prepareLaunch(
       host: "host", settings: .init(username: "user", port: 22),
@@ -82,8 +101,9 @@ final class ExternalTerminalSSHLauncherTests: XCTestCase {
     XCTAssertEqual(url.pathExtension, "command")
     let configURL = url.deletingLastPathComponent().appendingPathComponent("ssh_config")
     let config = try String(contentsOf: configURL, encoding: .utf8)
-    XCTAssertTrue(config.contains("StrictHostKeyChecking ask\n"))
-    for forbidden in ["StrictHostKeyChecking no", "accept-new", "StrictHostKeyChecking off"] {
+    XCTAssertTrue(config.contains("StrictHostKeyChecking yes\n"))
+    XCTAssertTrue(config.contains("CheckHostIP no\n"))
+    for forbidden in ["StrictHostKeyChecking ask", "StrictHostKeyChecking no", "accept-new", "StrictHostKeyChecking off"] {
       XCTAssertFalse(config.contains(forbidden))
     }
     XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: configURL.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
@@ -143,7 +163,7 @@ final class ExternalTerminalSSHLauncherTests: XCTestCase {
       let result = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
       process.waitUntilExit()
       XCTAssertEqual(process.terminationStatus, 0)
-      XCTAssertTrue(result.contains("stricthostkeychecking ask\n"), result)
+      XCTAssertTrue(result.contains("stricthostkeychecking true\n"), result)
       XCTAssertTrue(result.contains("userknownhostsfile " + knownHosts.path + "\n"), result)
       if host == "target.example" {
         XCTAssertTrue(result.contains("-F") && result.contains(configURL.path) && result.contains("Setting implicit ProxyCommand from ProxyJump:"), result)

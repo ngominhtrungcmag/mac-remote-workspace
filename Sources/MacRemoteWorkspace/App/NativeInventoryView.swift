@@ -302,11 +302,66 @@ struct NativeInventoryView: View {
   private func openExternalTerminal(host: HostRecord) {
     Task {
       do {
+        let settings = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
+        let trustService = NativeSSHHostTrustService(
+          knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL,
+          audit: NativeSSHHostTrustService.appAuditSink)
+        @MainActor func requireTrust(_ status: SSHHostTrustStatus) async throws -> Bool {
+          switch status {
+          case .trusted: return true
+          case .mismatch:
+            throw SSHHostTrustError.mismatchBlocked(
+              details: AppLocalization.string("Host Key Mismatch — Connection Blocked"))
+          case .unknown(let challenge):
+            let alert = NSAlert()
+            alert.messageText = AppLocalization.format(
+              "The authenticity of endpoint '%1$@:%2$@' cannot be established.",
+              challenge.host, String(challenge.port))
+            alert.informativeText = "\(challenge.presentedKey.algorithm)\n\(challenge.presentedKey.fingerprintSHA256)\n\n"
+              + AppLocalization.string("Check this fingerprint with your system administrator or trusted records before trusting this host.")
+            alert.addButton(withTitle: AppLocalization.string("Reject & Cancel"))
+            alert.addButton(withTitle: AppLocalization.string("Trust & Connect"))
+            guard alert.runModal() == .alertSecondButtonReturn else { return false }
+            try await Task.detached(priority: .userInitiated) {
+              try trustService.approveChallenge(
+                challenge, expectedHost: challenge.host, expectedPort: challenge.port)
+            }.value
+            return true
+          }
+        }
+        let jump: NativeSSHProxyJumpEndpoint?
+        if let value = settings.proxyJump, !value.isEmpty {
+          try SSHConnectionSettings.validateProxyJump(value)
+          let target = try QuickConnectTarget.parse(value, explicitProtocol: .ssh)
+          let endpoint = NativeSSHProxyJumpEndpoint(
+            host: target.host, port: target.port, username: target.username ?? NSUserName())
+          let status = try await Task.detached(priority: .userInitiated) {
+            try trustService.evaluateEndpoint(host: endpoint.host, port: endpoint.port)
+          }.value
+          guard try await requireTrust(status) else { return }
+          jump = endpoint
+        } else { jump = nil }
+        let status = try await Task.detached(priority: .userInitiated) {
+          if let jump {
+            guard let socket = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !socket.isEmpty else {
+              throw NativeSSHError.missingAgentSocket(
+                AppLocalization.string("No active SSH agent found (SSH_AUTH_SOCK missing or invalid)."))
+            }
+            let username = settings.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            return try NativeSSHProxyJumpProbe.evaluateTargetHost(
+              configuration: NativeSSHConfiguration(
+                host: host.address, port: settings.port, username: username.isEmpty ? NSUserName() : username,
+                knownHostsFileURL: trustService.knownHostsFileURL,
+                authentication: .agent(socketURL: URL(fileURLWithPath: socket)), proxyJump: jump),
+              trustService: trustService)
+          }
+          return try trustService.evaluateEndpoint(host: host.address, port: settings.port)
+        }.value
+        guard try await requireTrust(status) else { return }
         let url = try await Task.detached(priority: .userInitiated) {
-          let settings = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
-          return try ExternalTerminalSSHLauncher.prepareLaunch(
+          try ExternalTerminalSSHLauncher.prepareLaunch(
             host: host.address, settings: settings, defaultUsername: NSUserName(),
-            knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL)
+            knownHostsFileURL: trustService.knownHostsFileURL)
         }.value
         guard NSWorkspace.shared.open(url) else {
           try? FileManager.default.removeItem(at: url.deletingLastPathComponent())

@@ -3,6 +3,21 @@ import Metal
 import QuartzCore
 import SwiftUI
 
+struct RdpWheelAccumulator {
+  private var remainder = 0.0
+
+  mutating func ticks(delta: Double, precise: Bool) -> Int {
+    guard delta.isFinite, delta != 0 else { return 0 }
+    let units = delta * (precise ? 10 : 120)
+    guard units.isFinite else { return 0 }
+    if remainder.sign != units.sign { remainder = 0 }
+    remainder += units
+    let count = Int(min(abs(remainder / 120), 8)) * (remainder < 0 ? -1 : 1)
+    remainder -= Double(count) * 120
+    return count
+  }
+}
+
 /// NSViewRepresentable wrapping CAMetalLayer for native RDP display and input.
 public struct RdpMetalView: NSViewRepresentable {
   let renderer: RdpMetalRenderer
@@ -67,11 +82,15 @@ public final class RdpMetalHostingView: NSView {
   private var metalLayer: CAMetalLayer?
   private let debouncer = RdpDisplayDebouncer()
   private var lastRenderedRevision: UInt64?
+  private var latestRevision: UInt64?
+  private var renderRetryScheduled = false
   private var trackingArea: NSTrackingArea?
   nonisolated(unsafe) private var windowObserver: NSObjectProtocol?
   nonisolated(unsafe) private var windowKeyObserver: NSObjectProtocol?
   private var keyboardInput = RdpKeyboardInput()
   private var pressedButtons: Set<UInt16> = []
+  private var verticalWheel = RdpWheelAccumulator()
+  private var horizontalWheel = RdpWheelAccumulator()
   private var lastRemotePoint: (x: UInt16, y: UInt16) = (0, 0)
   public private(set) var isViewOnly = false
 
@@ -160,7 +179,7 @@ public final class RdpMetalHostingView: NSView {
     }
     updateDrawableSize()
     triggerResize()
-    if let revision = lastRenderedRevision { renderFrame(revision: revision) }
+    if let revision = latestRevision { renderFrame(revision: revision) }
   }
 
   public override func viewDidChangeBackingProperties() {
@@ -205,7 +224,12 @@ public final class RdpMetalHostingView: NSView {
     guard let metalLayer else { return }
     let scale = window?.backingScaleFactor ?? 2
     metalLayer.contentsScale = scale
-    metalLayer.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+    let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+    if metalLayer.drawableSize != size {
+      metalLayer.drawableSize = size
+      lastRenderedRevision = nil
+      if let revision = latestRevision { renderFrame(revision: revision) }
+    }
   }
 
   private func triggerResize() {
@@ -221,10 +245,22 @@ public final class RdpMetalHostingView: NSView {
   }
 
   func renderFrame(revision: UInt64) {
-    guard lastRenderedRevision != revision else { return }
-    lastRenderedRevision = revision
-    guard let metalLayer else { return }
-    _ = renderer.render(to: metalLayer)
+    latestRevision = revision
+    presentFrame(revision: revision, retry: true)
+  }
+
+  private func presentFrame(revision: UInt64, retry: Bool) {
+    guard lastRenderedRevision != revision, let metalLayer else { return }
+    if renderer.render(to: metalLayer) {
+      lastRenderedRevision = revision
+    } else if retry && !renderRetryScheduled {
+      renderRetryScheduled = true
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        guard let self else { return }
+        self.renderRetryScheduled = false
+        if let revision = self.latestRevision { self.presentFrame(revision: revision, retry: false) }
+      }
+    }
   }
 
   // MARK: - Keyboard Input
@@ -263,7 +299,12 @@ public final class RdpMetalHostingView: NSView {
       super.flagsChanged(with: event)
       return
     }
-    for mapped in keyboardInput.modifierChanged(event.keyCode) { onKeyEvent?(mapped) }
+    let deviceMasks: [UInt16: UInt] = [
+      0x37: 0x08, 0x36: 0x10, 0x38: 0x02, 0x3C: 0x04,
+      0x3A: 0x20, 0x3D: 0x40, 0x3B: 0x01, 0x3E: 0x2000,
+    ]
+    let isDown = event.modifierFlags.rawValue & deviceMasks[event.keyCode, default: 0] != 0
+    for mapped in keyboardInput.modifierChanged(event.keyCode, isDown: isDown) { onKeyEvent?(mapped) }
   }
 
   /// Releases any held keyboard keys/modifiers and mouse buttons via the existing release path.
@@ -273,6 +314,8 @@ public final class RdpMetalHostingView: NSView {
       onPointerEvent?(lastRemotePoint.x, lastRemotePoint.y, up)
     }
     pressedButtons.removeAll()
+    verticalWheel = RdpWheelAccumulator()
+    horizontalWheel = RdpWheelAccumulator()
   }
 
   // MARK: - Pointer Input
@@ -297,18 +340,12 @@ public final class RdpMetalHostingView: NSView {
   public override func scrollWheel(with event: NSEvent) {
     guard !isViewOnly else { return }
     guard let point = remotePoint(event: event, clampToImage: false) else { return }
-    let deltaY = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.deltaY * 10
-    let deltaX = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.deltaX * 10
-    let flags: UInt16
-    if abs(deltaY) >= abs(deltaX), deltaY != 0 {
-      flags = deltaY > 0 ? 0x10 : 0x20
-    } else if deltaX != 0 {
-      flags = deltaX > 0 ? 0x40 : 0x80
-    } else {
-      return
-    }
+    let precise = event.hasPreciseScrollingDeltas
+    let vertical = verticalWheel.ticks(delta: precise ? event.scrollingDeltaY : event.deltaY, precise: precise)
+    let horizontal = horizontalWheel.ticks(delta: precise ? event.scrollingDeltaX : event.deltaX, precise: precise)
     lastRemotePoint = (point.x, point.y)
-    onPointerEvent?(point.x, point.y, flags)
+    for _ in 0..<abs(vertical) { onPointerEvent?(point.x, point.y, vertical > 0 ? 0x10 : 0x20) }
+    for _ in 0..<abs(horizontal) { onPointerEvent?(point.x, point.y, horizontal > 0 ? 0x40 : 0x80) }
   }
 
   private func forwardPointer(event: NSEvent, buttonFlag: UInt16) {
