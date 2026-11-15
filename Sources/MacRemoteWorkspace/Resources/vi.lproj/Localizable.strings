@@ -770,3 +770,13 @@
 "On" = "Bật";
 "Off" = "Tắt";
 "Quick Connect without saving host" = "Kết nối nhanh mà không lưu máy chủ";
+
+// External SSH terminal
+"Built-in terminal" = "Terminal tích hợp";
+"External terminal" = "Terminal ngoài";
+"Open SSH sessions in" = "Mở phiên SSH bằng";
+"Open in External Terminal" = "Mở bằng Terminal ngoài";
+"External terminal uses the system ssh and prompts for passwords itself." = "Terminal ngoài sử dụng ssh của hệ thống và tự yêu cầu mật khẩu.";
+"SSH identity must be an existing regular file." = "Khóa SSH phải là tệp thông thường hiện có.";
+"Could not create the external terminal script." = "Không thể tạo tập lệnh cho Terminal ngoài.";
+"Could not open the external terminal." = "Không thể mở Terminal ngoài.";

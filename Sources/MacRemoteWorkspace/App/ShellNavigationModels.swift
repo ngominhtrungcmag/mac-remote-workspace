@@ -63,6 +63,10 @@ enum InventorySheet: Identifiable {
   case importExport(ImportExportTab)
   case serialConsole
 
+  static func rdpLaunch(for host: HostRecord) -> InventorySheet? {
+    host.supportsProtocol("rdp") ? .launchRdp(host) : nil
+  }
+
   var id: String {
     switch self {
     case .launchRdp(let host): "launch-rdp-\(host.id)"

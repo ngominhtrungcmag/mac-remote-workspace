@@ -13,6 +13,37 @@ enum RdpLaunchMode: String, CaseIterable, Identifiable {
   var localizedTitle: String { AppLocalization.string(rawValue) }
 }
 
+/// A single background read; no filesystem or SQLite work in the SwiftUI render path.
+struct RdpLaunchPreparation: Sendable {
+  let credentialRefs: [CredentialRefRecord]
+  let defaults: (port: Int, username: String, credentialRefID: String?)?
+  let clientAvailable: Bool
+  let sharedFolder: URL?
+
+  static func load(
+    hostID: String, launcher: RdpClientLaunching, sharedFolderPath: String? = nil,
+    openRepository: @escaping @Sendable () throws -> SQLiteHostRepository = {
+      try SQLiteHostRepository.openApplicationRepository()
+    }
+  ) async throws -> Self {
+    let result = try await Task.detached(priority: .userInitiated) {
+      let repository = try openRepository()
+      defer { try? repository.close() }
+      return try Self(
+        credentialRefs: repository.listCredentialRefs().sorted { a, b in
+          if (a.kind == .rdpPassword) != (b.kind == .rdpPassword) { return a.kind == .rdpPassword }
+          return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
+        },
+        defaults: repository.rdpProfileDefaults(hostID: hostID),
+        clientAvailable: launcher.isClientAvailable(),
+        sharedFolder: sharedFolderPath.flatMap { try? RdpSharedFolder.validate($0) }
+      )
+    }.value
+    try Task.checkCancellation()
+    return result
+  }
+}
+
 struct RdpLaunchSheet: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(\.openWindow) private var openWindow
@@ -28,7 +59,11 @@ struct RdpLaunchSheet: View {
   @State private var selectedCredentialID: String?
   @State private var embeddedError: String?
   @State private var didPrepareConnection = false
+  @State private var isPreparing = true
+  @State private var isClientAvailable = false
   @State private var sharedFolderPath: String?
+  @State private var embeddedTask: Task<Void, Never>?
+  @State private var externalTask: Task<Void, Never>?
 
   init(host: HostRecord, launcher: RdpClientLaunching = RdpLauncher()) {
     self.host = host
@@ -54,13 +89,13 @@ struct RdpLaunchSheet: View {
     return try? RdpLauncher.formatEndpoint(address: host.address, port: port)
   }
 
-  private var isClientAvailable: Bool {
-    launcher.isClientAvailable()
-  }
-
   var body: some View {
     NavigationStack {
         Form {
+          if isPreparing { ProgressView() }
+          if launchMode == .external, let embeddedError {
+            Text(embeddedError).foregroundStyle(.red)
+          }
           Section {
             HStack { EnvironmentBadge(environment: host.environment); Spacer() }
           }
@@ -266,6 +301,7 @@ struct RdpLaunchSheet: View {
             }
           }
         }
+        .disabled(isPreparing)
         .formStyle(.grouped)
         .navigationTitle(launchMode == .embedded ? AppLocalization.string("Embedded RDP Session") : AppLocalization.string("Launch External RDP"))
         .toolbar {
@@ -283,7 +319,7 @@ struct RdpLaunchSheet: View {
                 Label(AppLocalization.string("Connect"), systemImage: "display")
               }
               .keyboardShortcut(.defaultAction)
-              .disabled(endpointString == nil || credentialRefs.isEmpty)
+              .disabled(isPreparing || endpointString == nil || credentialRefs.isEmpty)
               .accessibilityLabel(AppLocalization.string("Connect embedded RDP"))
             } else {
               Button {
@@ -292,30 +328,58 @@ struct RdpLaunchSheet: View {
                 Label(AppLocalization.string("Launch Windows App"), systemImage: "arrow.up.forward.app")
               }
               .keyboardShortcut(.defaultAction)
-              .disabled(!isClientAvailable || endpointString == nil || launchState == .launching)
+              .disabled(isPreparing || !isClientAvailable || endpointString == nil || launchState == .launching)
               .accessibilityLabel(AppLocalization.string("Launch Windows App"))
             }
           }
         }
         .frame(minWidth: 480, minHeight: 520)
+        .onDisappear {
+          embeddedTask?.cancel()
+          externalTask?.cancel()
+        }
         .task {
           guard !didPrepareConnection else { return }
           didPrepareConnection = true
-          loadCredentialRefs()
-          if launchMode == .external {
-            submitPrimaryAction()
-          } else if let defaults = try? SQLiteHostRepository.openApplicationRepository().rdpProfileDefaults(hostID: host.id),
-                    let ref = defaults.credentialRefID,
-                    credentialRefs.contains(where: { $0.id == ref }),
-                    !defaults.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            startEmbeddedSession()
+          do {
+            let savedFolder = UserDefaults.standard.string(forKey: sharedFolderKey)
+            let preparation = try await RdpLaunchPreparation.load(
+              hostID: host.id, launcher: launcher, sharedFolderPath: savedFolder)
+            credentialRefs = preparation.credentialRefs
+            isClientAvailable = preparation.clientAvailable
+            sharedFolderPath = preparation.sharedFolder?.path
+            if savedFolder != nil && sharedFolderPath == nil {
+              UserDefaults.standard.removeObject(forKey: sharedFolderKey)
+            }
+            selectedCredentialID = credentialRefs.first?.id
+            if let defaults = preparation.defaults {
+              portString = String(defaults.port)
+              username = defaults.username
+              if let ref = defaults.credentialRefID, credentialRefs.contains(where: { $0.id == ref }) {
+                selectedCredentialID = ref
+              }
+            }
+            isPreparing = false
+            if launchMode == .external {
+              submitPrimaryAction()
+            } else if let defaults = preparation.defaults,
+                      let ref = defaults.credentialRefID,
+                      credentialRefs.contains(where: { $0.id == ref }),
+                      !defaults.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+              startEmbeddedSession()
+            }
+          } catch is CancellationError {
+            didPrepareConnection = false
+          } catch {
+            isPreparing = false
+            embeddedError = error.localizedDescription
           }
         }
     }
   }
 
   private func submitPrimaryAction() {
-    guard endpointString != nil else { return }
+    guard !isPreparing, endpointString != nil else { return }
     if launchMode == .embedded {
       if !credentialRefs.isEmpty { startEmbeddedSession() }
     } else if isClientAvailable, launchState != .launching {
@@ -337,33 +401,8 @@ struct RdpLaunchSheet: View {
     UserDefaults.standard.set(url.path, forKey: sharedFolderKey)
   }
 
-  private func loadCredentialRefs() {
-    if let path = UserDefaults.standard.string(forKey: sharedFolderKey) {
-      if let folder = try? RdpSharedFolder.validate(path) {
-        sharedFolderPath = folder.path
-      } else {
-        UserDefaults.standard.removeObject(forKey: sharedFolderKey)
-      }
-    }
-    let loaded = (try? SQLiteHostRepository.openApplicationRepository().listCredentialRefs()) ?? []
-    credentialRefs = loaded.sorted { a, b in
-      if (a.kind == .rdpPassword) != (b.kind == .rdpPassword) {
-        return a.kind == .rdpPassword
-      }
-      return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
-    }
-    if selectedCredentialID == nil { selectedCredentialID = credentialRefs.first?.id }
-    if let d = try? SQLiteHostRepository.openApplicationRepository().rdpProfileDefaults(hostID: host.id) {
-      portString = String(d.port)
-      if username.isEmpty { username = d.username }
-      if let ref = d.credentialRefID, credentialRefs.contains(where: { $0.id == ref }) {
-        selectedCredentialID = ref
-      }
-    }
-  }
-
   private func startEmbeddedSession() {
-    guard let port = parsedPort else { return }
+    guard !isPreparing, let port = parsedPort else { return }
     let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !user.isEmpty else {
       embeddedError = RdpCredentialError.emptyUsername.localizedDescription
@@ -373,40 +412,43 @@ struct RdpLaunchSheet: View {
       embeddedError = RdpCredentialError.missingCredentialReference.localizedDescription
       return
     }
-    let validatedFolder: URL?
-    if let sharedFolderPath {
+    isPreparing = true
+    embeddedTask = Task {
+      defer { isPreparing = false }
       do {
-        validatedFolder = try RdpSharedFolder.validate(sharedFolderPath)
+        let folderPath = sharedFolderPath
+        let hostID = host.id
+        let (repository, validatedFolder) = try await Task.detached(priority: .userInitiated) {
+          let folder = try folderPath.map(RdpSharedFolder.validate)
+          let repository = try SQLiteHostRepository.openApplicationRepository()
+          try repository.upsertRdpProfile(
+            hostID: hostID, port: Int(port), username: user, credentialRefID: refID)
+          return (repository, folder)
+        }.value
+        guard !Task.isCancelled else { return }
+        embeddedError = nil
+        let verifier = NativeRdpCertificateTrustService(repository: repository)
+        let refs = credentialRefs
+        let resolver = RdpCredentialResolver(credentialLookup: { id in refs.first { $0.id == id } })
+        let address = host.address
+        let options = RdpConnectionPreferences().resolved(hostID: host.id)
+        let makeSession = {
+          NativeRdpSession(
+            configuration: RdpSessionConfiguration(
+              host: address, port: Int(port), username: user, credentialRefID: refID,
+              sharedFolderPath: validatedFolder?.path, options: options),
+            certificateVerifier: verifier,
+            credentialResolver: resolver
+          )
+        }
+        let windowID = UUID().uuidString
+        RdpSessionWindowRegistry.shared.open(windowID: windowID, host: host, makeSession: makeSession)
+        openWindow(id: "rdp-session", value: windowID)
+        dismiss()
       } catch {
-        embeddedError = AppLocalization.string("Shared folder is not an accessible folder.")
-        return
+        embeddedError = error.localizedDescription
       }
-    } else {
-      validatedFolder = nil
     }
-    embeddedError = nil
-    let repo = (try? SQLiteHostRepository.openApplicationRepository())
-    try? repo?.upsertRdpProfile(
-      hostID: host.id, port: Int(port), username: user, credentialRefID: refID)
-    let verifier = repo.map { NativeRdpCertificateTrustService(repository: $0) }
-      ?? NativeRdpCertificateTrustService(repository: InMemoryRdpHostTrustRepository())
-    let refs = credentialRefs
-    let resolver = RdpCredentialResolver(credentialLookup: { id in refs.first { $0.id == id } })
-    let address = host.address
-    let options = RdpConnectionPreferences().resolved(hostID: host.id)
-    let makeSession = {
-      NativeRdpSession(
-        configuration: RdpSessionConfiguration(
-          host: address, port: Int(port), username: user, credentialRefID: refID,
-          sharedFolderPath: validatedFolder?.path, options: options),
-        certificateVerifier: verifier,
-        credentialResolver: resolver
-      )
-    }
-    let windowID = UUID().uuidString
-    RdpSessionWindowRegistry.shared.open(windowID: windowID, host: host, makeSession: makeSession)
-    openWindow(id: "rdp-session", value: windowID)
-    dismiss()
   }
 
   private func performLaunch() {
@@ -415,12 +457,16 @@ struct RdpLaunchSheet: View {
       return
     }
     launchState = .launching
-    Task {
+    externalTask = Task {
       do {
         try await launcher.launch(endpoint: endpoint)
+        try Task.checkCancellation()
         launchState = .launched
         dismiss()
+      } catch is CancellationError {
+        return
       } catch {
+        guard !Task.isCancelled else { return }
         launchState = .failed(error.localizedDescription)
       }
     }

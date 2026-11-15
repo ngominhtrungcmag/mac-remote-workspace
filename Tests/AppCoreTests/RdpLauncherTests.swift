@@ -2,6 +2,35 @@ import XCTest
 @testable import AppCore
 
 final class RdpLauncherTests: XCTestCase {
+  func testCancellationDuringClientDetectionPreventsProcessLaunch() async {
+    for available in [false, true] {
+      let detecting = expectation(description: "Client detection started")
+      let resumeDetection = DispatchSemaphore(value: 0)
+      let launcher = RdpLauncher(searchRoots: [])
+      let task = Task {
+        try await launcher.launch(endpoint: "127.0.0.1:3389", detectClient: {
+          detecting.fulfill()
+          resumeDetection.wait()
+          return available
+        }, makeProcess: {
+          XCTFail("Cancelled detection must never reach process launch")
+          throw CancellationError()
+        })
+      }
+      await fulfillment(of: [detecting], timeout: 5)
+      task.cancel()
+      resumeDetection.signal()
+      do {
+        try await task.value
+        XCTFail("Expected cancellation")
+      } catch is CancellationError {
+        // Cancellation must win over both detection outcomes.
+      } catch {
+        XCTFail("Unexpected error: \(error)")
+      }
+    }
+  }
+
   func testValidIpv4Endpoint() throws {
     let url = try RdpLauncher.makeRdpURI(endpoint: "127.0.0.1:3389")
     XCTAssertEqual(url.absoluteString, "rdp://full%20address=s%3A127.0.0.1%3A3389")

@@ -204,23 +204,33 @@ public struct RdpLauncher: RdpClientLaunching, Sendable {
   }
 
   public func launch(endpoint: String) async throws {
+    try await launch(endpoint: endpoint, detectClient: { isClientAvailable() })
+  }
+
+  func launch(
+    endpoint: String,
+    detectClient: @escaping @Sendable () -> Bool,
+    makeProcess: @escaping @Sendable () throws -> Process = { Process() }
+  ) async throws {
     let uri = try Self.makeRdpURI(endpoint: endpoint)
-
-    guard isClientAvailable() else {
-      RedactedLogger.shared.error("rdp", "session start failed: client not found")
-      throw RdpLauncherError.clientNotFound
-    }
-
-    RedactedLogger.shared.info("rdp", "session start \(endpoint)")
-    do { try await Task.detached(priority: .userInitiated) {
+    let work = Task.detached(priority: .userInitiated) {
+      try Task.checkCancellation()
+      let available = detectClient()
+      try Task.checkCancellation()
+      guard available else {
+        RedactedLogger.shared.error("rdp", "session start failed: client not found")
+        throw RdpLauncherError.clientNotFound
+      }
+      RedactedLogger.shared.info("rdp", "session start \(endpoint)")
       // Execute /usr/bin/open directly without any shell
-      let process = Process()
+      let process = try makeProcess()
       process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
       process.arguments = ["-b", Self.bundleID, uri.absoluteString]
       let pipe = Pipe()
       process.standardError = pipe
       process.standardOutput = pipe
 
+      try Task.checkCancellation()
       do {
         try process.run()
         // Drain pipe asynchronously before or alongside waitUntilExit to prevent buffer deadlock
@@ -235,7 +245,15 @@ public struct RdpLauncher: RdpClientLaunching, Sendable {
       } catch {
         throw RdpLauncherError.launchFailed(error.localizedDescription)
       }
-    }.value
+    }
+    do {
+      try await withTaskCancellationHandler {
+        try await work.value
+      } onCancel: {
+        work.cancel()
+      }
+    } catch is CancellationError {
+      throw CancellationError()
     } catch {
       RedactedLogger.shared.error("rdp", "session start failed \(endpoint)")
       throw error

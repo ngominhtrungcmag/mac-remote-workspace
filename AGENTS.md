@@ -56,3 +56,4 @@ Work on one vertical slice at a time in an isolated worktree when other work is 
 5. Include screenshots for UX changes and disposable-server evidence for protocol changes.
 6. Report changed paths, commands/results, risks, and known limitations.
 7. Keep credentials out of the repository and logs; host-key failure must reject authentication.
+8. After every bug fix, build a new release bundle (`./bundle-app.sh`) and copy it to `/Applications/Mac Remote Workspace.app`.

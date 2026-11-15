@@ -20,6 +20,7 @@ struct NativeInventoryView: View {
   @State private var tagFilter: String?
   @State private var protocolFilter: String?
   @State private var isInspectorPresented: Bool = true
+  @AppStorage("sshLaunchMode") private var sshLaunchMode: SSHLaunchMode = .builtIn
   @AppStorage("inventoryGridView") private var showsGrid = false
 
   private var selectedWorkspace: WorkspaceRecord? {
@@ -109,7 +110,7 @@ struct NativeInventoryView: View {
                 workspaces: store.workspaces,
                 groups: store.groups,
                 onConnectSSH: { openSSHWindow(hostID: $0.id) },
-                onLaunchRDP: { activeSheet = .launchRdp($0) },
+                onLaunchRDP: { activeSheet = InventorySheet.rdpLaunch(for: $0) },
                 onBrowseSFTP: { openWindow(id: "sftp-session", value: $0.id) },
                 onShowMetrics: { activeSheet = .hostMetrics($0) },
                 onEdit: { activeSheet = .editHost($0) },
@@ -131,7 +132,7 @@ struct NativeInventoryView: View {
       SelectedHostActions(host: host,
         connect: { openSSHWindow(hostID: host.id) },
         sftp: { openWindow(id: "sftp-session", value: host.id) },
-        rdp: { activeSheet = .launchRdp(host) },
+        rdp: { activeSheet = InventorySheet.rdpLaunch(for: host) },
         edit: { activeSheet = .editHost(host) },
         delete: { deleteTarget = .host(host) })
     })
@@ -290,14 +291,35 @@ struct NativeInventoryView: View {
   }
 
   private func openSSHWindow(hostID: String) {
+    if sshLaunchMode == .external {
+      if let host = store.hosts.first(where: { $0.id == hostID }) { openExternalTerminal(host: host) }
+      return
+    }
     SSHWindowOpenRequests.shared.request(hostID: hostID)
     openWindow(id: "ssh-session", value: hostID)
+  }
+
+  private func openExternalTerminal(host: HostRecord) {
+    Task {
+      do {
+        let url = try await Task.detached(priority: .userInitiated) {
+          let settings = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
+          return try ExternalTerminalSSHLauncher.prepareLaunch(
+            host: host.address, settings: settings, defaultUsername: NSUserName(),
+            knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL)
+        }.value
+        guard NSWorkspace.shared.open(url) else {
+          try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+          throw ExternalTerminalSSHLauncherError.launchFailed
+        }
+      } catch { operationError = AppLocalization.string(error.localizedDescription) }
+    }
   }
 
   private func connectDefault(_ host: HostRecord) {
     switch host.defaultConnectionProtocol {
     case "ssh": openSSHWindow(hostID: host.id)
-    case "rdp": activeSheet = .launchRdp(host)
+    case "rdp": activeSheet = InventorySheet.rdpLaunch(for: host)
     default: break
     }
   }
@@ -309,12 +331,17 @@ struct NativeInventoryView: View {
         openSSHWindow(hostID: host.id)
       } label: {
         Label(AppLocalization.string("Connect SSH"), systemImage: "terminal")
-    }
+      }
+      Button {
+        openExternalTerminal(host: host)
+      } label: {
+        Label(AppLocalization.string("Open in External Terminal"), systemImage: "apple.terminal")
+      }
 
     }
     if host.supportsProtocol("rdp") {
       Button {
-        activeSheet = .launchRdp(host)
+        activeSheet = InventorySheet.rdpLaunch(for: host)
       } label: {
         Label(AppLocalization.string("Remote Desktop (RDP)…"), systemImage: "display")
     }

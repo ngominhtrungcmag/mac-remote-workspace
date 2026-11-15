@@ -771,3 +771,13 @@
 "On" = "On";
 "Off" = "Off";
 "Quick Connect without saving host" = "Quick Connect without saving host";
+
+// External SSH terminal
+"Built-in terminal" = "Built-in terminal";
+"External terminal" = "External terminal";
+"Open SSH sessions in" = "Open SSH sessions in";
+"Open in External Terminal" = "Open in External Terminal";
+"External terminal uses the system ssh and prompts for passwords itself." = "External terminal uses the system ssh and prompts for passwords itself.";
+"SSH identity must be an existing regular file." = "SSH identity must be an existing regular file.";
+"Could not create the external terminal script." = "Could not create the external terminal script.";
+"Could not open the external terminal." = "Could not open the external terminal.";

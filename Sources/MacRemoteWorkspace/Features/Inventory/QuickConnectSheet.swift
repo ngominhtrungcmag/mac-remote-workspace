@@ -197,6 +197,38 @@ final class QuickConnectFormModel: ObservableObject {
     var id: Self { self }
   }
 
+  @Published private(set) var isPreparing = true
+  @Published private(set) var isRdpClientAvailable = false
+  @Published private(set) var preparationError: String?
+
+  func prepare(
+    launcher: any RdpClientLaunching,
+    credentialReferenceSource: @escaping @Sendable () throws -> [CredentialRefRecord]
+  ) async {
+    guard !Task.isCancelled else { return }
+    isPreparing = true
+    preparationError = nil
+    let preparation = Task.detached {
+      let available = launcher.isClientAvailable()
+      let credentials = Result { try credentialReferenceSource() }
+      return (available, credentials)
+    }
+    let (available, credentials) = await preparation.value
+    guard !Task.isCancelled else { return }
+    isRdpClientAvailable = available
+    switch credentials {
+    case .success(let records):
+      updateCredentialRefs(records)
+    case .failure:
+      updateCredentialRefs([])
+      preparationError = AppLocalization.format(
+        "Credential metadata unavailable: %1$@",
+        AppLocalization.string("The operation could not be completed.")
+      )
+    }
+    isPreparing = false
+  }
+
   private var isSyncingProtocolAndScheme = false
 
   @Published var rawInput: String = "" {
@@ -481,12 +513,12 @@ struct QuickConnectSheet: View {
 
   private let launcher: RdpClientLaunching
 
-  private let credentialReferenceSource: () throws -> [CredentialRefRecord]
+  private let credentialReferenceSource: @Sendable () throws -> [CredentialRefRecord]
 
   init(
     launcher: RdpClientLaunching = RdpLauncher(),
     model: QuickConnectFormModel = QuickConnectFormModel(),
-    credentialReferenceSource: @escaping () throws -> [CredentialRefRecord] = {
+    credentialReferenceSource: @escaping @Sendable () throws -> [CredentialRefRecord] = {
       let repository = try SQLiteHostRepository.openApplicationRepository()
       defer { try? repository.close() }
       return try repository.listCredentialRefs()
@@ -505,6 +537,14 @@ struct QuickConnectSheet: View {
     NavigationStack {
       Form {
         targetSection
+        if model.isPreparing {
+          ProgressView()
+            .accessibilityLabel(AppLocalization.string("Quick Connect"))
+        } else if let error = model.preparationError {
+          Label(error, systemImage: "exclamationmark.triangle.fill")
+            .foregroundStyle(.red)
+            .accessibilityElement(children: .combine)
+        }
         previewSection
         if activeProtocol == .ssh {
           sshAuthenticationSection
@@ -533,14 +573,16 @@ struct QuickConnectSheet: View {
           }
           .buttonStyle(WorkspacePrimaryButtonStyle())
           .keyboardShortcut(.defaultAction)
-          .disabled(!model.canConnect || (activeProtocol == .rdp && model.rdpLaunchMode == .external && !launcher.isClientAvailable()))
+          .disabled(!canConnect)
           .accessibilityLabel(AppLocalization.string("Connect"))
         }
       }
       .frame(minWidth: 500, minHeight: 460)
       .onAppear {
         targetFieldFocused = true
-        loadCredentialRefs()
+      }
+      .task {
+        await model.prepare(launcher: launcher, credentialReferenceSource: credentialReferenceSource)
       }
       .onDisappear {
         model.clearSensitiveFields()
@@ -560,7 +602,7 @@ struct QuickConnectSheet: View {
       .focused($targetFieldFocused)
       .font(.system(.body, design: .monospaced))
       .onSubmit {
-        if model.canConnect {
+        if canConnect {
           connect()
         } else {
           _ = model.validateForConnect()
@@ -661,7 +703,12 @@ struct QuickConnectSheet: View {
           .privacySensitive()
           .accessibilityLabel(AppLocalization.string("SSH Password"))
       case .keychainCredential:
-        if model.credentialRefs.isEmpty {
+        if model.isPreparing {
+          ProgressView()
+            .accessibilityLabel(AppLocalization.string("Quick Connect"))
+        } else if let error = model.preparationError {
+          Text(error).font(.caption).foregroundStyle(.red)
+        } else if model.credentialRefs.isEmpty {
           Text(AppLocalization.string("No saved Keychain credentials. Add one in Security → Credentials."))
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -703,7 +750,12 @@ struct QuickConnectSheet: View {
         TextField(AppLocalization.string("Username"), text: $model.rdpUsername)
           .accessibilityLabel(AppLocalization.string("RDP Username"))
 
-        if model.credentialRefs.isEmpty {
+        if model.isPreparing {
+          ProgressView()
+            .accessibilityLabel(AppLocalization.string("Quick Connect"))
+        } else if let error = model.preparationError {
+          Text(error).font(.caption).foregroundStyle(.red)
+        } else if model.credentialRefs.isEmpty {
           Text(AppLocalization.string("No saved Keychain credentials. Add one in Security → Credentials."))
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -719,7 +771,10 @@ struct QuickConnectSheet: View {
           }
         }
       } else {
-        if launcher.isClientAvailable() {
+        if model.isPreparing {
+          ProgressView()
+            .accessibilityLabel(AppLocalization.string("Quick Connect"))
+        } else if model.isRdpClientAvailable {
           HStack(spacing: 8) {
             Image(systemName: "checkmark.circle.fill")
               .foregroundStyle(.green)
@@ -758,11 +813,13 @@ struct QuickConnectSheet: View {
 
   // MARK: - Actions
 
-  private func loadCredentialRefs() {
-    model.updateCredentialRefs((try? credentialReferenceSource()) ?? [])
+  private var canConnect: Bool {
+    !model.isPreparing && model.canConnect
+      && (activeProtocol != .rdp || model.rdpLaunchMode != .external || model.isRdpClientAvailable)
   }
 
   private func connect() {
+    guard canConnect else { return }
     guard let plan = model.validateForConnect() else { return }
 
     switch plan {

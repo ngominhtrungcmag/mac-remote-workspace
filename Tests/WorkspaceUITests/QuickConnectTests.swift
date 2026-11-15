@@ -499,7 +499,7 @@ final class QuickConnectTests: XCTestCase {
   // MARK: - UI Hosting & Screenshot Verification (C3)
 
   @MainActor
-  func testQuickConnectSheetRendersLightAndDarkStates() throws {
+  func testQuickConnectSheetRendersLightAndDarkStates() async throws {
     let defaults = UserDefaults.standard
     let arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
     defer { defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
@@ -516,18 +516,18 @@ final class QuickConnectTests: XCTestCase {
         let record = CredentialRefRecord(
           id: "fixture", label: "Synthetic credential", kind: .password, keychainItemID: "synthetic"
         )
-        var loads = 0
+        let loads = RepositoryOpenCounter()
         let sheet = QuickConnectSheet(model: model, credentialReferenceSource: {
-          loads += 1
+          loads.increment()
           return [record]
         }).environment(\.colorScheme, scheme)
-        try renderSheet(
+        try await renderSheet(
           sheet,
           model: model,
           scheme: scheme,
           path: "/tmp/mrw-quick-connect-\(language)-\(scheme).png"
         )
-        XCTAssertGreaterThan(loads, 0)
+        XCTAssertGreaterThan(loads.count, 0)
         XCTAssertEqual(model.credentialRefs, [record])
         XCTAssertEqual(model.selectedCredentialID, record.id)
         XCTAssertFalse(model.canConnect)
@@ -536,7 +536,7 @@ final class QuickConnectTests: XCTestCase {
   }
 
   @MainActor
-  func testCredentialSourceFailureClearsStaleReferences() throws {
+  func testCredentialSourceFailureClearsStaleReferences() async throws {
     let defaults = UserDefaults.standard
     let arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
     var syntheticArguments = arguments
@@ -552,7 +552,7 @@ final class QuickConnectTests: XCTestCase {
     let sheet = QuickConnectSheet(model: model, credentialReferenceSource: {
       throw CocoaError(.fileReadNoPermission)
     })
-    try renderSheet(
+    try await renderSheet(
       sheet,
       model: model,
       scheme: .light,
@@ -568,7 +568,7 @@ final class QuickConnectTests: XCTestCase {
     model: QuickConnectFormModel,
     scheme: ColorScheme,
     path: String?
-  ) throws {
+  ) async throws {
     let appearanceName: NSAppearance.Name = scheme == .dark ? .darkAqua : .aqua
     let appearance = NSAppearance(named: appearanceName)
     var isPresented = true
@@ -600,6 +600,8 @@ final class QuickConnectTests: XCTestCase {
     let sheet = try XCTUnwrap(window.attachedSheet, "Must present a real sheet with toolbar actions")
     sheet.appearance = appearance
     let sheetView = try XCTUnwrap(sheet.contentView)
+    await waitForPreparation(model)
+    XCTAssertFalse(model.isPreparing, "Preparation must complete before checking rendered content")
     sheetView.layoutSubtreeIfNeeded()
     sheet.displayIfNeeded()
     XCTAssertEqual(sheet.accessibilityRole(), .sheet)
@@ -634,6 +636,14 @@ final class QuickConnectTests: XCTestCase {
     _ = sheet.performKeyEquivalent(with: escape)
     waitUntil { !isPresented }
     XCTAssertFalse(isPresented, "Escape must invoke the sheet's Cancel action")
+  }
+
+  @MainActor
+  private func waitForPreparation(_ model: QuickConnectFormModel) async {
+    let deadline = Date().addingTimeInterval(3)
+    while model.isPreparing && Date() < deadline {
+      try? await Task.sleep(for: .milliseconds(10))
+    }
   }
 
   @MainActor
