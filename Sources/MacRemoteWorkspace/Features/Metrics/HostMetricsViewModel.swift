@@ -47,6 +47,8 @@ public final class HostMetricsViewModel: ObservableObject {
   @Published public var errorMessage: String?
 
   private let trustService: NativeSSHHostTrustService
+  private let evaluateEndpoint: @Sendable (String, Int, @escaping @Sendable () -> Bool) throws -> SSHHostTrustStatus
+  private let fetchMetrics: @Sendable (NativeSSHConfiguration, @escaping @Sendable () -> Bool) throws -> RemoteHostMetrics
   private var pollTask: Task<Void, Never>?
   private var fetchTask: Task<Void, Never>?
   private let workCoordinator = NativeSSHSessionCoordinator()
@@ -55,10 +57,18 @@ public final class HostMetricsViewModel: ObservableObject {
     host: HostRecord,
     trustService: NativeSSHHostTrustService = NativeSSHHostTrustService(
       knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL,
-      audit: NativeSSHHostTrustService.appAuditSink)
+      audit: NativeSSHHostTrustService.appAuditSink),
+    evaluateEndpoint: (@Sendable (String, Int, @escaping @Sendable () -> Bool) throws -> SSHHostTrustStatus)? = nil,
+    fetchMetrics: @escaping @Sendable (NativeSSHConfiguration, @escaping @Sendable () -> Bool) throws -> RemoteHostMetrics = { config, isCancelled in
+      try NativeSSHMetricsClient(configuration: config).fetch(isCancelled: isCancelled)
+    }
   ) {
     self.host = host
     self.trustService = trustService
+    self.evaluateEndpoint = evaluateEndpoint ?? { host, port, isCancelled in
+      try trustService.evaluateEndpoint(host: host, port: port, isCancelled: isCancelled)
+    }
+    self.fetchMetrics = fetchMetrics
     if let preset = SSHConnectionPreset.load(hostID: host.id) {
       username = preset.username
       portString = String(preset.port)
@@ -86,10 +96,11 @@ public final class HostMetricsViewModel: ObservableObject {
     let coordinator = workCoordinator
     let workID = coordinator.reset()
     let isCancelled: @Sendable () -> Bool = { !coordinator.isValid(workID) }
-    fetchTask = Task { [trustService] in
+    let evaluateEndpoint = self.evaluateEndpoint
+    fetchTask = Task {
       do {
         let status = try await Task.detached {
-          try trustService.evaluateEndpoint(host: address, port: targetPort, isCancelled: isCancelled)
+          try evaluateEndpoint(address, targetPort, isCancelled)
         }.value
         guard !isCancelled() else { return }
         switch status {
@@ -168,9 +179,9 @@ public final class HostMetricsViewModel: ObservableObject {
       let config = NativeSSHConfiguration(
         host: host.address, port: port, username: username,
         knownHostsFileURL: trustService.knownHostsFileURL, authentication: try buildAuthentication())
-      let client = try NativeSSHMetricsClient(configuration: config)
+      let fetchMetrics = self.fetchMetrics
       let result = try await Task.detached {
-        try client.fetch(isCancelled: isCancelled)
+        try fetchMetrics(config, isCancelled)
       }.value
       guard !isCancelled() else { return }
       metrics = result
