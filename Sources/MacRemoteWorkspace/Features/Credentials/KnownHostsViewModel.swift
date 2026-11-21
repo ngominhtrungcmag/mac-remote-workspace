@@ -1,17 +1,18 @@
 import AppCore
-import Combine
 import Foundation
+import Observation
 import SwiftUI
 
 @MainActor
-public final class KnownHostsViewModel: ObservableObject {
-  @Published public private(set) var entries: [KnownHostEntry] = []
-  @Published public private(set) var isLoading: Bool = false
-  @Published public var errorMessage: String? = nil
-  @Published public var searchQuery: String = ""
-  @Published public var selectedEntry: KnownHostEntry? = nil
-  @Published public var entryPendingDeletion: KnownHostEntry? = nil
-  @Published public var showRandomartForEntry: KnownHostEntry? = nil
+@Observable
+public final class KnownHostsViewModel {
+  public private(set) var entries: [KnownHostEntry] = []
+  public private(set) var isLoading: Bool = false
+  public var errorMessage: String? = nil
+  public var searchQuery: String = ""
+  public var selectedEntry: KnownHostEntry? = nil
+  public var entryPendingDeletion: KnownHostEntry? = nil
+  public var showRandomartForEntry: KnownHostEntry? = nil
 
   private let trustService: NativeSSHHostTrustService
 

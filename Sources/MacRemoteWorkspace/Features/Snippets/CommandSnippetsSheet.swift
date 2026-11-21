@@ -4,13 +4,12 @@ import SwiftUI
 /// Reusable host-session sheet. The caller supplies the live session check and PTY writer;
 /// this view never launches a command from selection, loading, or preview.
 struct CommandSnippetsSheet: View {
-  @Environment(\.dismiss) private var dismiss
-  @StateObject private var model: CommandSnippetsViewModel
+  let host: HostRecord
+  let group: HostGroupRecord?
   private let repository: CommandSnippetRepository
-
-  @State private var activeSheet: SnippetSheetRoute?
-  @State private var deleteTarget: CommandSnippetRecord?
-  @State private var operationError: String?
+  let isSessionActive: () -> Bool
+  let sendToSession: (String) -> Void
+  @State private var model: CommandSnippetsViewModel?
 
   init(
     host: HostRecord,
@@ -19,15 +18,44 @@ struct CommandSnippetsSheet: View {
     isSessionActive: @escaping () -> Bool,
     sendToSession: @escaping (String) -> Void
   ) {
+    self.host = host
+    self.group = group
     self.repository = repository
-    _model = StateObject(wrappedValue: CommandSnippetsViewModel(
-      host: host,
-      group: group,
-      repository: repository,
-      isSessionActive: isSessionActive,
-      sendToSession: sendToSession
-    ))
+    self.isSessionActive = isSessionActive
+    self.sendToSession = sendToSession
   }
+
+  var body: some View {
+    Group {
+      if let model {
+        CommandSnippetsSheetContent(model: model, repository: repository)
+      } else {
+        ProgressView()
+      }
+    }
+    .frame(minWidth: 760, minHeight: 520)
+    .task {
+      if model == nil {
+        model = CommandSnippetsViewModel(
+          host: host,
+          group: group,
+          repository: repository,
+          isSessionActive: isSessionActive,
+          sendToSession: sendToSession
+        )
+      }
+    }
+  }
+}
+
+private struct CommandSnippetsSheetContent: View {
+  @Environment(\.dismiss) private var dismiss
+  @Bindable var model: CommandSnippetsViewModel
+  let repository: CommandSnippetRepository
+
+  @State private var activeSheet: SnippetSheetRoute?
+  @State private var deleteTarget: CommandSnippetRecord?
+  @State private var operationError: String?
 
   var body: some View {
     NavigationStack {
@@ -44,7 +72,6 @@ struct CommandSnippetsSheet: View {
           Button(AppLocalization.string("Close")) { dismiss() }
         }
       }
-      .frame(minWidth: 760, minHeight: 520)
       .sheet(item: $activeSheet, onDismiss: model.cancelReview, content: sheetContent)
       .confirmationDialog(
         AppLocalization.format("Delete %1$@?", deleteTarget?.title ?? AppLocalization.string("snippet")),
@@ -61,7 +88,6 @@ struct CommandSnippetsSheet: View {
       } message: {
         Text(operationError ?? AppLocalization.string("The snippet operation could not be completed."))
       }
-      .onAppear(perform: model.reload)
     }
   }
 

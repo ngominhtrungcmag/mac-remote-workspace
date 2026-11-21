@@ -6,6 +6,35 @@ import XCTest
 @testable import AppCore
 
 final class RdpHelperProcessTests: XCTestCase {
+  func testEstablishedEndCodesControlReconnectOverHelperIPC() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("rdp-end-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cases: [(UInt32, Bool)] = [
+      (0x1000C, false), (0x10001, false), (0x10002, false), (0x10003, false),
+      (0x10004, false), (0x10005, false), (0x10006, false), (0x10007, false),
+      (0x10009, false), (0x1000A, false), (0x1000B, false), (0x10100, false),
+      (0x1FFFF, false), (0, false), (0x20009, false), (0x20006, true), (0x2000D, true),
+    ]
+    for (code, retries) in cases {
+      var wire = try RdpHelperMessage.connected.encoded()
+      wire.append(try RdpHelperMessage.ended(code: code, message: "logoff by user", connected: true).encoded())
+      try wire.write(to: directory.appendingPathComponent("messages"))
+      let script = directory.appendingPathComponent("helper")
+      try "#!/bin/sh\n/bin/cat '\(directory.path)/messages'\nexec /bin/cat > /dev/null\n"
+        .write(to: script, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+      let session = NativeRdpSession(
+        configuration: .init(host: "fixture.invalid", username: "fixture", credentialRefID: nil),
+        certificateVerifier: UnusedCertificateVerifier(), credentialResolver: UnusedCredentialResolver(), helperURL: script)
+      try await session.connect()
+      for _ in 0..<100 where session.state == .connected { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertEqual(session.state, .disconnected(reason: retries ? .networkDrop : .serverEnded), "code: \(code)")
+      XCTAssertEqual(RdpAutoReconnectPolicy().delay(for: session.state, attempt: 1, hadConnected: true) != nil, retries)
+      await session.disconnect()
+    }
+  }
+
   func testClipboardStatusDeliveryAndStagingCleanupAfterHelperCrash() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rdp-clipboard-helper-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)

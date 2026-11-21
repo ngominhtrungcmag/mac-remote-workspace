@@ -68,7 +68,6 @@ public struct RdpMetalView: NSViewRepresentable {
     nsView.onKeyEvent = onKeyEvent
     nsView.onPointerEvent = onPointerEvent
     nsView.onClipboardFocus = onClipboardFocus
-    onHostViewReady?(nsView)
     nsView.setViewOnly(isViewOnly)
     nsView.updateClipboardFocus()
     nsView.renderFrame(revision: frameRevision)
@@ -149,6 +148,22 @@ public final class RdpMetalHostingView: NSView {
   }
 
   public override var acceptsFirstResponder: Bool { true }
+
+  public override func isAccessibilityElement() -> Bool { true }
+
+  public override func accessibilityRole() -> NSAccessibility.Role? { .group }
+
+  public override func accessibilityRoleDescription() -> String? {
+    rdpSessionText("remote desktop")
+  }
+
+  public override func accessibilityLabel() -> String? {
+    rdpSessionText("Remote desktop")
+  }
+
+  public override func accessibilityHelp() -> String? {
+    rdpSessionText("Keyboard and pointer input is sent to the remote computer.")
+  }
 
   public override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()

@@ -2,11 +2,11 @@ import AppCore
 import SwiftUI
 
 public struct KnownHostsVaultView: View {
-  @StateObject private var viewModel: KnownHostsViewModel
+  @State private var viewModel: KnownHostsViewModel
   @State private var showingRandomartSheet = false
 
   public init(viewModel: @autoclosure @escaping () -> KnownHostsViewModel = KnownHostsViewModel()) {
-    _viewModel = StateObject(wrappedValue: viewModel())
+    _viewModel = State(initialValue: viewModel())
   }
 
   public var body: some View {

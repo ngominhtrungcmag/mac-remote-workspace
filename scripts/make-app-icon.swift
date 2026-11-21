@@ -24,13 +24,15 @@ func dots(_ colors: [NSColor], x: CGFloat, y: CGFloat, _ s: CGFloat) {
   }
 }
 
+var composer = false
+var small = false
 let layers: [(name: String, draw: (CGFloat) -> Void)] = [
   ("Shadow", { s in
     let sh = NSShadow()
     sh.shadowColor = .black.withAlphaComponent(0.45)
     sh.shadowBlurRadius = 24 * s
     sh.shadowOffset = NSSize(width: 0, height: -10 * s)
-    sh.set()
+    if !composer { sh.set() }
     rgb(0.04, 0.10, 0.30).setFill()
     tilePath(s).fill()
   }),
@@ -50,7 +52,7 @@ let layers: [(name: String, draw: (CGFloat) -> Void)] = [
     sh.shadowColor = .black.withAlphaComponent(0.30)
     sh.shadowBlurRadius = 30 * s
     sh.shadowOffset = NSSize(width: 0, height: -12 * s)
-    sh.set()
+    if !composer { sh.set() }
     rgb(0.96, 0.97, 1.00).setFill()
     win.fill()
     NSGraphicsContext.restoreGraphicsState()
@@ -58,18 +60,6 @@ let layers: [(name: String, draw: (CGFloat) -> Void)] = [
     let screen = NSBezierPath(roundedRect: r(342, 444, 438, 286, s), xRadius: 26 * s, yRadius: 26 * s)
     NSGradient(starting: rgb(0.55, 0.78, 1.00), ending: rgb(0.27, 0.55, 0.98))!
       .draw(in: screen, angle: -90)
-    NSGraphicsContext.saveGraphicsState()
-    screen.addClip()
-    let hill = NSBezierPath()
-    hill.move(to: NSPoint(x: 342 * s, y: 540 * s))
-    hill.curve(to: NSPoint(x: 780 * s, y: 600 * s),
-               controlPoint1: NSPoint(x: 500 * s, y: 640 * s), controlPoint2: NSPoint(x: 640 * s, y: 520 * s))
-    hill.line(to: NSPoint(x: 780 * s, y: 444 * s)); hill.line(to: NSPoint(x: 342 * s, y: 444 * s)); hill.close()
-    rgb(0.18, 0.42, 0.92, 0.85).setFill()
-    hill.fill()
-    rgb(1, 1, 1, 0.9).setFill()
-    NSBezierPath(ovalIn: r(690, 650, 50, 50, s)).fill()
-    NSGraphicsContext.restoreGraphicsState()
     dots([rgb(1.00, 0.37, 0.34), rgb(1.00, 0.74, 0.18), rgb(0.16, 0.79, 0.25)], x: 350, y: 752, s)
   }),
   ("Terminal Window", { s in
@@ -79,7 +69,7 @@ let layers: [(name: String, draw: (CGFloat) -> Void)] = [
     sh.shadowColor = .black.withAlphaComponent(0.45)
     sh.shadowBlurRadius = 36 * s
     sh.shadowOffset = NSSize(width: 0, height: -16 * s)
-    sh.set()
+    if !composer { sh.set() }
     NSGradient(starting: rgb(0.13, 0.15, 0.21), ending: rgb(0.06, 0.07, 0.11))!.draw(in: win, angle: -90)
     NSGraphicsContext.restoreGraphicsState()
     win.lineWidth = 3 * s
@@ -89,7 +79,7 @@ let layers: [(name: String, draw: (CGFloat) -> Void)] = [
     // ">_" prompt.
     let ink = rgb(0.33, 0.95, 0.72)
     let chevron = NSBezierPath()
-    chevron.lineWidth = 32 * s
+    chevron.lineWidth = (small ? 48 : 32) * s
     chevron.lineCapStyle = .round
     chevron.lineJoinStyle = .round
     chevron.move(to: NSPoint(x: 284 * s, y: 448 * s))
@@ -107,7 +97,7 @@ let layers: [(name: String, draw: (CGFloat) -> Void)] = [
     sh.shadowColor = .black.withAlphaComponent(0.35)
     sh.shadowBlurRadius = 24 * s
     sh.shadowOffset = NSSize(width: 0, height: -8 * s)
-    sh.set()
+    if !composer { sh.set() }
     rgb(1, 1, 1).setFill()
     disc.fill()
     NSGraphicsContext.restoreGraphicsState()
@@ -242,10 +232,33 @@ try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories
 let all = layers.map(\.draw)
 for base in [16, 32, 128, 256, 512] {
   for (scale, suffix) in [(1, ""), (2, "@2x")] {
-    try render(base * scale, all).representation(using: .png, properties: [:])!
+    small = base == 16 || (base == 32 && scale == 1)
+    try render(base * scale, small ? Array(all.dropLast()) : all).representation(using: .png, properties: [:])!
       .write(to: iconset.appendingPathComponent("icon_\(base)x\(base)\(suffix).png"))
   }
 }
+small = false
 let psdLayers = layers.map { ($0.name, planes(render(1024, [$0.draw]), crop: true)) }
 try psd(size: 1024, layers: psdLayers, composite: planes(render(1024, all), crop: false))
   .write(to: outDir.appendingPathComponent("AppIcon.psd"))
+
+// Icon Composer applies the outer shape and group effects at render time.
+composer = true
+let icon = outDir.appendingPathComponent("AppIcon.icon")
+let assets = icon.appendingPathComponent("Assets")
+try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+let names = ["Remote Desktop Window", "Terminal Window", "Sync Badge"]
+for name in names {
+  let layer = layers.first { $0.name == name }!
+  try render(1024, [layer.draw]).representation(using: .png, properties: [:])!
+    .write(to: assets.appendingPathComponent("\(name).png"))
+}
+let manifest: [String: Any] = [
+  "fill": ["linear-gradient": ["srgb:0.22,0.52,1.0,1.0", "srgb:0.06,0.16,0.48,1.0"],
+           "orientation": ["start": ["x": 0.5, "y": 0], "stop": ["x": 0.5, "y": 1]]],
+  "groups": names.map { ["layers": [["image-name": "\($0).png", "name": $0]],
+                          "translucency": ["enabled": true, "value": 0.5]] },
+  "supported-platforms": ["squares": "shared"]
+]
+try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+  .write(to: icon.appendingPathComponent("icon.json"))

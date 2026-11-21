@@ -17,6 +17,9 @@ public struct RdpEmbeddedSessionView: View {
   /// Creates a fresh session for the host; a finished session cannot be reused. When nil, no Reconnect action is offered.
   let onReconnect: (() -> Void)?
 
+  let autoReconnect: RdpSessionWindowRegistry.Retry?
+  let onCancelReconnect: (() -> Void)?
+
   @StateObject private var model: RdpEmbeddedSessionModel
   @State private var isToolbarHidden = false
 
@@ -25,7 +28,7 @@ public struct RdpEmbeddedSessionView: View {
   private var canReconnect: Bool {
     guard onReconnect != nil else { return false }
     switch model.state {
-    case .failed, .disconnected: return true
+    case .failed, .disconnected, .interrupted: return true
     default: return false
     }
   }
@@ -36,11 +39,26 @@ public struct RdpEmbeddedSessionView: View {
     renderer: RdpMetalRenderer = RdpMetalRenderer(),
     onReconnect: (() -> Void)? = nil
   ) {
+    self.init(host: host, session: session, renderer: renderer, onReconnect: onReconnect, autoReconnect: nil)
+  }
+
+  init(
+    host: HostRecord,
+    session: NativeRdpSession,
+    renderer: RdpMetalRenderer = RdpMetalRenderer(),
+    onReconnect: (() -> Void)? = nil,
+    autoReconnect: RdpSessionWindowRegistry.Retry?,
+    onCancelReconnect: (() -> Void)? = nil,
+    onSessionState: @escaping (NativeRdpSessionState) -> Void = { _ in },
+    model: RdpEmbeddedSessionModel? = nil
+  ) {
     self.host = host
     self.session = session
     self.renderer = renderer
     self.onReconnect = onReconnect
-    _model = StateObject(wrappedValue: RdpEmbeddedSessionModel(session: session, renderer: renderer))
+    self.autoReconnect = autoReconnect
+    self.onCancelReconnect = onCancelReconnect
+    _model = StateObject(wrappedValue: model ?? RdpEmbeddedSessionModel(session: session, renderer: renderer, onSessionState: onSessionState))
   }
 
   public var body: some View {
@@ -112,33 +130,50 @@ public struct RdpEmbeddedSessionView: View {
       }
 
       // State Overlays
-      switch model.state {
-      case .idle, .resolving, .connecting, .authenticating:
-        if model.renderError == nil { connectingOverlay }
-
-      case .verifyingCertificate(let challenge):
-        certificateTrustSheet(challenge: challenge)
-
-      case .disconnected(let reason):
-        if reason == .helperCrashed {
-          helperCrashedBanner
-        } else if reason == .certificateRejected {
-          certificateRejectedBanner
-        } else {
-          disconnectedBanner(reason: reason)
+      if let retry = autoReconnect, !isConnected {
+        VStack(spacing: 16) {
+          ProgressView()
+          Text(AppLocalization.format("Connection lost. Reconnecting… (attempt %1$@ of %2$@)", String(retry.attempt), String(RdpAutoReconnectPolicy.maximumAttempts)))
+          if retry.secondsRemaining > 0 {
+            Text(AppLocalization.format("Next attempt in %1$@ seconds", String(retry.secondsRemaining)))
+              .font(.caption).foregroundStyle(.secondary)
+          }
+          HStack {
+            Button(AppLocalization.string("Cancel")) { onCancelReconnect?() }
+            Button(AppLocalization.string("Reconnect")) { onReconnect?() }
+          }
         }
+        .padding(32).background(.regularMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+      } else {
+        switch model.state {
+        case .idle, .resolving, .connecting, .authenticating:
+          if model.renderError == nil { connectingOverlay }
 
-      case .failed(let error):
-        errorOverlay(error: error)
+        case .verifyingCertificate(let challenge):
+          certificateTrustSheet(challenge: challenge)
 
-      case .interrupted:
-        statusOverlay(AppLocalization.string("Connection interrupted. Trying to recover…"))
+        case .disconnected(let reason):
+          if reason == .helperCrashed {
+            helperCrashedBanner
+          } else if reason == .certificateRejected {
+            certificateRejectedBanner
+          } else {
+            disconnectedBanner(reason: reason)
+          }
 
-      case .disconnecting:
-        statusOverlay(AppLocalization.string("Disconnecting…"))
+        case .failed(let error):
+          errorOverlay(error: error)
 
-      case .connected:
-        if !model.hasReceivedFrame { firstFrameOverlay }
+        case .interrupted:
+          disconnectedBanner(reason: .networkDrop)
+
+        case .disconnecting:
+          statusOverlay(AppLocalization.string("Disconnecting…"))
+
+        case .connected:
+          if !model.hasReceivedFrame { firstFrameOverlay }
+        }
       }
     }
     .background(WindowCloseGuard {
@@ -443,7 +478,7 @@ public struct RdpEmbeddedSessionView: View {
       Image(systemName: "power")
         .font(.largeTitle)
         .foregroundStyle(.secondary)
-      Text(AppLocalization.string("Session Disconnected"))
+      Text(AppLocalization.string(reason == .serverEnded ? "The Windows host ended the session." : "Session Disconnected"))
         .font(.title2.bold())
       Button(AppLocalization.string("Close")) {
         dismiss()
@@ -485,7 +520,7 @@ public struct RdpEmbeddedSessionView: View {
 }
 
 @MainActor
-private final class RdpEmbeddedSessionModel: ObservableObject {
+final class RdpEmbeddedSessionModel: ObservableObject {
   @Published private(set) var state: NativeRdpSessionState = .idle
   @Published private(set) var inputPolicy: RdpInputPolicy
   @Published private(set) var hasReceivedFrame = false
@@ -498,6 +533,7 @@ private final class RdpEmbeddedSessionModel: ObservableObject {
   var isViewOnly: Bool { inputPolicy.isViewOnly }
 
   private let session: NativeRdpSession
+  private let onSessionState: (NativeRdpSessionState) -> Void
   private let renderer: RdpMetalRenderer
   private let uploader: RdpFrameUploader
   private weak var hostView: RdpMetalHostingView?
@@ -506,7 +542,8 @@ private final class RdpEmbeddedSessionModel: ObservableObject {
   private var firstFrameTimeout: Task<Void, Never>?
   private var requestedResolution: RdpDisplayResolution?
 
-  init(session: NativeRdpSession, renderer: RdpMetalRenderer) {
+  init(session: NativeRdpSession, renderer: RdpMetalRenderer, onSessionState: @escaping (NativeRdpSessionState) -> Void) {
+    self.onSessionState = onSessionState
     self.session = session
     self.renderer = renderer
     self.inputPolicy = session.inputPolicy
@@ -549,7 +586,7 @@ private final class RdpEmbeddedSessionModel: ObservableObject {
     hostView = view
     hostViewBox.view = view
     let currentPolicy = session.inputPolicy
-    inputPolicy = currentPolicy
+    if inputPolicy != currentPolicy { inputPolicy = currentPolicy }
     view.setViewOnly(currentPolicy.isViewOnly)
   }
 
@@ -615,7 +652,7 @@ private final class RdpEmbeddedSessionModel: ObservableObject {
 
   func fail(_ error: RdpSessionError) {
     guard !stopped else { return }
-    state = .failed(error: error)
+    update(.failed(error: error))
   }
 
   func updateResolution(_ resolution: RdpDisplayResolution) {
@@ -626,6 +663,8 @@ private final class RdpEmbeddedSessionModel: ObservableObject {
   private func update(_ state: NativeRdpSessionState) {
     guard !stopped else { return }
     self.state = state
+    if state != .connected { session.onReleaseHeldInput?() }
+    onSessionState(state)
     if state == .connected, let requestedResolution {
       session.updateResolution(requestedResolution)
     }

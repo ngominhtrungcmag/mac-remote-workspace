@@ -113,6 +113,14 @@ func mapFreeRdpError(code: UInt32, message: String) -> (RdpSessionError, RdpDisc
   }
 }
 
+/// Keep server ERRINFO distinct from ERRCONNECT codes in the existing IPC code field.
+func rdpSessionEndCode(errorInfo: UInt32, lastError: UInt32) -> UInt32 {
+  if errorInfo != UInt32(ERRINFO_SUCCESS), errorInfo != UInt32(ERRINFO_NONE) {
+    return 0x10000 | errorInfo
+  }
+  return lastError
+}
+
 // MARK: - Client
 
 /// How the user/verifier decided about a presented certificate. Credentials are only
@@ -292,15 +300,19 @@ final class FreeRdpClient: @unchecked Sendable {
       connected = true
       ioLock.unlock()
       callbacks.onConnected()
-      loop: while !freerdp_shall_disconnect_context(context) {
+      while !freerdp_shall_disconnect_context(context) {
         var handles = [HANDLE?](repeating: nil, count: 64)
         let count = freerdp_get_event_handles(context, &handles, 64)
         if count == 0 { break }
         let wait = WaitForMultipleObjects(count, handles, false, 100)
-        if wait == WAIT_FAILED { break loop }
-        if !freerdp_check_event_handles(context) { break loop }
+        if wait == WAIT_FAILED { break }
+        if !freerdp_check_event_handles(context) { break }
         clipboard.pollLocalChange()
       }
+      // Capture before disconnect/context cleanup can clear the server's ending reason.
+      let errorInfo = freerdp_error_info(inst)
+      lastError = rdpSessionEndCode(errorInfo: errorInfo, lastError: freerdp_get_last_error(context))
+      message = String(cString: freerdp_get_last_error_string(lastError))
     } else {
       lastError = freerdp_get_last_error(context)
       message = String(cString: freerdp_get_last_error_string(lastError))
@@ -409,7 +421,7 @@ final class FreeRdpClient: @unchecked Sendable {
     let device = RdpSharedFolder.driveName(for: sharedFolder).withCString { name in
       sharedFolder.path.withCString { path in
         var args: [UnsafePointer<CChar>?] = [name, path]
-        return freerdp_device_new(UInt32(RDPDR_DTYP_FILESYSTEM), args.count, &args)
+        return freerdp_device_new(UInt32(RDPDR_DTYP_FILESYSTEM.rawValue), args.count, &args)
       }
     }
     guard let device else { return false }

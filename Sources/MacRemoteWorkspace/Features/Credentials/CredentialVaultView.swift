@@ -158,7 +158,7 @@ struct CredentialVaultView: View {
     }
     .padding(10)
     .background(Color.yellow.opacity(0.15))
-    .cornerRadius(6)
+    .clipShape(.rect(cornerRadius: 6))
     .padding(12)
   }
 

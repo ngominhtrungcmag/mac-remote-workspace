@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- FreeRDP 3.33.1: upstream security and macOS audio/clipboard fixes. The build now includes VideoToolbox H.264 and macOS audio support, not yet enabled at runtime.
+
 ## 1.0.1 — 2026-11-08
 
 - FreeRDP 3.33.0: fixes RDP failing on Macs with long hostnames, plus upstream security fixes.

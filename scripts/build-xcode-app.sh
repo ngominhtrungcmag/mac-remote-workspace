@@ -22,4 +22,7 @@ mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/MacOS" "$TARGET_BUILD_DIR/$UNL
 cp "$bin_dir/RdpSessionHelper" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/MacOS/"
 cp -R Sources/MacRemoteWorkspace/Resources/*.lproj "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/"
 cp Resources/AppIcon.icns "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/icon.icns"
+xcrun actool --compile "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH" --platform macosx \
+  --minimum-deployment-target 14.0 --app-icon AppIcon \
+  --output-partial-info-plist "$DERIVED_FILE_DIR/AppIcon-info.plist" Resources/AppIcon.icon
 cp LICENSE THIRD_PARTY_NOTICES.md "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/"

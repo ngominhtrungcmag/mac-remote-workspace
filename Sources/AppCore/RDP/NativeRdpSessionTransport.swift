@@ -4,6 +4,7 @@ import Foundation
 public enum RdpDisconnectReason: Sendable, Equatable {
   case userInitiated
   case networkDrop
+  case serverEnded
   case helperCrashed
   case authenticationFailed
   case certificateRejected
@@ -501,7 +502,9 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
       return
     }
     if wasConnected {
-      transition(to: .disconnected(reason: .networkDrop))
+      // ERRCONNECT_CONNECT_FAILED / CONNECT_TRANSPORT_FAILED; all ERRINFO endings fail closed.
+      let reason: RdpDisconnectReason = [UInt32(0x20006), 0x2000D].contains(code) ? .networkDrop : .serverEnded
+      transition(to: .disconnected(reason: reason))
       return
     }
     let error = specific ?? mapFreeRdpError(code: code, message: message).0

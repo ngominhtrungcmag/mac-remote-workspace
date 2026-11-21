@@ -1,5 +1,4 @@
 import AppCore
-import Combine
 import Foundation
 import XCTest
 @testable import MacRemoteWorkspace
@@ -16,10 +15,8 @@ final class KnownHostsViewModelTests: XCTestCase {
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     let model = KnownHostsViewModel(trustService: NativeSSHHostTrustService(knownHostsFileURL: file))
     let loaded = expectation(description: "entries loaded")
-    var cancellables = Set<AnyCancellable>()
-    model.$isLoading.dropFirst().filter { !$0 }.prefix(1).sink { _ in loaded.fulfill() }.store(in: &cancellables)
     model.loadEntries()
-    wait(for: [loaded], timeout: 5)
+    awaitState(timeout: 5, expectation: loaded) { !model.isLoading && model.entries.count == 2 }
     XCTAssertEqual(model.entries.count, 2)
     model.searchQuery = " BETA "
     XCTAssertEqual(model.filteredEntries.map(\.hostPattern), ["beta.example"])
@@ -29,9 +26,8 @@ final class KnownHostsViewModelTests: XCTestCase {
     model.selectedEntry = entry
     model.confirmRemoval(for: entry)
     let removed = expectation(description: "entry removed")
-    model.$entries.dropFirst().filter { $0.count == 1 }.sink { _ in removed.fulfill() }.store(in: &cancellables)
     model.removeEntry(entry)
-    wait(for: [removed], timeout: 5)
+    awaitState(timeout: 5, expectation: removed) { model.entries.count == 1 }
     XCTAssertEqual(model.entries.map(\.hostPattern), ["beta.example"])
     XCTAssertNil(model.selectedEntry)
     XCTAssertNil(model.entryPendingDeletion)
@@ -44,18 +40,25 @@ final class KnownHostsViewModelTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: directory) }
     let file = directory.appendingPathComponent("known_hosts")
     let model = KnownHostsViewModel(trustService: NativeSSHHostTrustService(knownHostsFileURL: file))
-    var cancellables = Set<AnyCancellable>()
     let loaded = expectation(description: "missing file loaded")
-    model.$isLoading.dropFirst().filter { !$0 }.prefix(1).sink { _ in loaded.fulfill() }.store(in: &cancellables)
     model.loadEntries()
-    wait(for: [loaded], timeout: 5)
+    awaitState(timeout: 5, expectation: loaded) { !model.isLoading }
     XCTAssertTrue(model.entries.isEmpty)
     XCTAssertNil(model.errorMessage)
     try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
     let failed = expectation(description: "file error")
-    model.$errorMessage.compactMap { $0 }.prefix(1).sink { _ in failed.fulfill() }.store(in: &cancellables)
     model.loadEntries()
-    wait(for: [failed], timeout: 5)
+    awaitState(timeout: 5, expectation: failed) { model.errorMessage != nil }
     XCTAssertNotNil(model.errorMessage)
+  }
+
+  @MainActor
+  private func awaitState(timeout: TimeInterval, expectation: XCTestExpectation, condition: () -> Bool) {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() && Date() < deadline {
+      RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+    }
+    if condition() { expectation.fulfill() }
+    wait(for: [expectation], timeout: 0)
   }
 }

@@ -889,11 +889,31 @@ struct QuickConnectSSHSessionWindowView: View {
 }
 
 private struct QuickConnectSSHSessionContentView: View {
+  let entry: QuickConnectSessionRegistry.Entry
+  @State private var viewModel: SSHSessionViewModel?
+
+  var body: some View {
+    Group {
+      if let viewModel {
+        QuickConnectSSHSessionContent(entry: entry, viewModel: viewModel)
+      } else {
+        ProgressView()
+      }
+    }
+    .frame(minWidth: 700, minHeight: 540)
+    .task {
+      if viewModel == nil {
+        viewModel = SSHSessionViewModel(host: entry.host)
+      }
+    }
+  }
+}
+
+private struct QuickConnectSSHSessionContent: View {
   @Environment(\.dismiss) private var dismiss
   let entry: QuickConnectSessionRegistry.Entry
-
-  @StateObject private var viewModel: SSHSessionViewModel
-  @ObservedObject private var openRequests = SSHWindowOpenRequests.shared
+  @Bindable var viewModel: SSHSessionViewModel
+  private let openRequests = SSHWindowOpenRequests.shared
   @State private var openLifecycle = SSHSessionOpenLifecycle()
   @State private var connectToken = 0
   @State private var confirmingRotation = false
@@ -901,11 +921,6 @@ private struct QuickConnectSSHSessionContentView: View {
   @State private var tunnelRemoteHost = "127.0.0.1"
   @State private var tunnelRemotePortString = "5432"
   @State private var tunnelValidationError: String?
-
-  init(entry: QuickConnectSessionRegistry.Entry) {
-    self.entry = entry
-    _viewModel = StateObject(wrappedValue: SSHSessionViewModel(host: entry.host))
-  }
 
   private var username: String {
     entry.target.username ?? NSUserName()
@@ -1013,7 +1028,7 @@ private struct QuickConnectSSHSessionContentView: View {
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
         viewModel.terminateSync()
       }
-      .onReceive(openRequests.$revision) { _ in
+      .onChange(of: openRequests.revision, initial: true) { _, _ in
         guard openRequests.consume(hostID: entry.windowID, hasActiveSession: isActiveAttempt) else { return }
         connectToken += 1
       }

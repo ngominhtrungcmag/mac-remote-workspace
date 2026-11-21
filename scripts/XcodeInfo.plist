@@ -4,6 +4,7 @@
 <key>CFBundleDisplayName</key><string>Mac Remote Workspace</string>
 <key>CFBundleExecutable</key><string>MacRemoteWorkspace</string>
 <key>CFBundleIconFile</key><string>icon.icns</string>
+<key>CFBundleIconName</key><string>AppIcon</string>
 <key>CFBundleIdentifier</key><string>org.macremoteworkspace.desktop</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleName</key><string>Mac Remote Workspace</string>

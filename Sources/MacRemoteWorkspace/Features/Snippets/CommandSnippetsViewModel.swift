@@ -1,12 +1,13 @@
 import AppCore
-import Combine
 import Foundation
+import Observation
 
 @MainActor
-final class CommandSnippetsViewModel: ObservableObject {
-  @Published private(set) var snippets: [CommandSnippetRecord] = []
-  @Published var selectedSnippetID: String?
-  @Published private(set) var errorMessage: String?
+@Observable
+final class CommandSnippetsViewModel {
+  private(set) var snippets: [CommandSnippetRecord] = []
+  var selectedSnippetID: String?
+  private(set) var errorMessage: String?
 
   let host: HostRecord
   let group: HostGroupRecord?

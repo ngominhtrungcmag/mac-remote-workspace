@@ -10,8 +10,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${REPO_ROOT}/vendor/.build"
 OUTPUT_DIR="${REPO_ROOT}/vendor"
-FREERDP_VERSION="3.33.0"
-FREERDP_COMMIT="5a10d7b6b79a2fbc62e8eba77085cd356dc303a6"
+FREERDP_VERSION="3.33.1"
+FREERDP_COMMIT="65bcca1913a28cbdd7eb913599f692bd2b707991"
 OPENSSL_VERSION="3.4.1"
 OPENSSL_SHA256="002a2d6b30b58bf4bea46c43bdd96365aaf8daa6c428782aa4feee06da197df3"
 ARCHS=(${ARCHS:-arm64 x86_64})
@@ -44,12 +44,15 @@ FRDP_SRC="${BUILD_DIR}/FreeRDP-${FREERDP_VERSION}"
 [ -d "${FRDP_SRC}" ] || git clone -q --depth 1 --branch "${FREERDP_VERSION}" https://github.com/FreeRDP/FreeRDP.git "${FRDP_SRC}"
 [ "$(git -C "${FRDP_SRC}" rev-parse HEAD)" = "${FREERDP_COMMIT}" ] || { echo "FreeRDP commit mismatch" >&2; exit 1; }
 
+# Fingerprint all build inputs declared here, including versions and CMake options.
+BUILD_FINGERPRINT="$(shasum -a 256 "${BASH_SOURCE[0]}" | cut -d ' ' -f 1)"
+
 # --- per-arch build -----------------------------------------------------------
 for ARCH in "${ARCHS[@]}"; do
     PREFIX="${BUILD_DIR}/install-${ARCH}"
     OSSL_PREFIX="/usr/local/mrw-openssl"
     OSSL_STAGE="${BUILD_DIR}/stage-${ARCH}${OSSL_PREFIX}"
-    [ -f "${PREFIX}/.done-neutral-paths" ] && continue
+    [ -f "${PREFIX}/.done-${BUILD_FINGERPRINT}" ] && continue
     rm -rf "${PREFIX}" "${BUILD_DIR}/stage-${ARCH}" "${BUILD_DIR}/ossl-${ARCH}" "${BUILD_DIR}/build-${ARCH}"
     mkdir -p "${PREFIX}" "${BUILD_DIR}/ossl-${ARCH}"
 
@@ -69,12 +72,12 @@ for ARCH in "${ARCHS[@]}"; do
         -DWITH_SERVER=OFF -DWITH_SHADOW=OFF -DWITH_PROXY=OFF -DWITH_SAMPLE=OFF -DWITH_MANPAGES=OFF \
         -DWITH_X11=OFF -DWITH_WAYLAND=OFF -DWITH_CUPS=OFF -DWITH_PCSC=OFF -DWITH_PULSE=OFF -DWITH_ALSA=OFF \
         -DWITH_OSS=OFF -DWITH_FUSE=OFF -DWITH_CAIRO=OFF -DWITH_SWSCALE=OFF -DWITH_FFMPEG=OFF -DWITH_VIDEO_FFMPEG=OFF \
-        -DWITH_OPENH264=OFF -DWITH_APPLE_VIDEOTOOLBOX=OFF -DWITH_KRB5=OFF -DWITH_MBEDTLS=OFF -DWITH_OPENSSL=ON -DWITH_JPEG=OFF \
+        -DWITH_OPENH264=OFF -DWITH_APPLE_VIDEOTOOLBOX=ON -DWITH_KRB5=OFF -DWITH_MBEDTLS=OFF -DWITH_OPENSSL=ON -DWITH_JPEG=OFF \
         -DWITH_JSON_DISABLED=ON -DWITH_WEBVIEW=OFF -DWITH_AAD=OFF -DWITH_FREERDP_DEPRECATED_COMMANDLINE=OFF \
         -DWITH_INTERNAL_MD4=ON -DWITH_INTERNAL_MD5=ON -DWITH_INTERNAL_RC4=ON \
         -DWITH_SIMD=ON -DWITH_NEON=ON \
         -DCHANNEL_PRINTER=OFF -DCHANNEL_SMARTCARD=OFF -DCHANNEL_URBDRC=OFF -DCHANNEL_TSMF=OFF \
-        -DCHANNEL_RDPSND=OFF -DCHANNEL_AUDIN=OFF -DCHANNEL_PARALLEL=OFF -DCHANNEL_SERIAL=OFF \
+        -DCHANNEL_RDPSND=ON -DCHANNEL_RDPSND_CLIENT=ON -DWITH_MACAUDIO=ON -DCHANNEL_AUDIN=OFF -DCHANNEL_PARALLEL=OFF -DCHANNEL_SERIAL=OFF \
         -DCHANNEL_DRIVE=ON -DCHANNEL_RAIL=OFF -DCHANNEL_REMDESK=OFF -DCHANNEL_RDPEI=ON \
         -DCHANNEL_VIDEO=OFF -DCHANNEL_GEOMETRY=OFF -DCHANNEL_ECHO=OFF -DCHANNEL_LOCATION=OFF \
         -DCHANNEL_ENCOMSP=OFF -DCHANNEL_SSHAGENT=OFF -DCHANNEL_RDPDR=ON -DCHANNEL_RDP2TCP=OFF \
@@ -84,7 +87,7 @@ for ARCH in "${ARCHS[@]}"; do
     rm -rf "${BUILD_DIR}/fstage-${ARCH}"
     DESTDIR="${BUILD_DIR}/fstage-${ARCH}" cmake --install "${BUILD_DIR}/build-${ARCH}"
     cp -R "${BUILD_DIR}/fstage-${ARCH}/usr/local/mrw-freerdp/." "${PREFIX}/"
-    touch "${PREFIX}/.done-neutral-paths"
+    touch "${PREFIX}/.done-${BUILD_FINGERPRINT}"
 done
 
 # --- merge static libs per arch, lipo, xcframework ----------------------------
@@ -108,6 +111,13 @@ module CFreeRDP [system] {
     link framework "Security"
     link framework "CoreFoundation"
     link framework "SystemConfiguration"
+    link framework "VideoToolbox"
+    link framework "CoreMedia"
+    link framework "CoreVideo"
+    link framework "Cocoa"
+    link framework "CoreAudio"
+    link framework "AudioToolbox"
+    link framework "AVFoundation"
     export *
 }
 MM

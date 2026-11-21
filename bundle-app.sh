@@ -34,6 +34,11 @@ cp "$repo_root/LICENSE" "$repo_root/THIRD_PARTY_NOTICES.md" "$app_bundle/Content
 
 # Regenerate with: swift scripts/make-app-icon.swift <dir> && iconutil -c icns <dir>/AppIcon.iconset -o Resources/AppIcon.icns (layered source: Resources/AppIcon.psd)
 cp "$package_dir/Resources/AppIcon.icns" "$app_bundle/Contents/Resources/icon.icns"
+icon_info=$(mktemp)
+trap 'rm -f "$icon_info"' EXIT HUP INT TERM
+xcrun actool --compile "$app_bundle/Contents/Resources" --platform macosx \
+  --minimum-deployment-target 14.0 --app-icon AppIcon \
+  --output-partial-info-plist "$icon_info" "$package_dir/Resources/AppIcon.icon"
 
 cat << EOF > "$app_bundle/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -46,6 +51,8 @@ cat << EOF > "$app_bundle/Contents/Info.plist"
 	<string>MacRemoteWorkspace</string>
 	<key>CFBundleIconFile</key>
 	<string>icon.icns</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>org.macremoteworkspace.desktop</string>
 	<key>CFBundleInfoDictionaryVersion</key>
