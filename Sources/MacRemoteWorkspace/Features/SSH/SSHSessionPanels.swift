@@ -2,7 +2,7 @@ import AppCore
 import SwiftUI
 
 struct HostTrustReviewView: View {
-  @ObservedObject var viewModel: SSHSessionViewModel
+  var viewModel: SSHSessionViewModel
   let challenge: SSHHostTrustChallenge
   var body: some View {
     ScrollView {
@@ -48,7 +48,7 @@ struct HostTrustReviewView: View {
         }
         .padding(12)
         .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(8)
+        .clipShape(.rect(cornerRadius: 8))
 
         if let art = challenge.presentedKey.visualArt {
           DisclosureGroup(AppLocalization.string("View Key Randomart")) {
@@ -58,7 +58,7 @@ struct HostTrustReviewView: View {
               .padding(8)
               .frame(maxWidth: .infinity, alignment: .leading)
               .background(Color(nsColor: .textBackgroundColor))
-              .cornerRadius(6)
+              .clipShape(.rect(cornerRadius: 6))
           }
         }
 
@@ -106,7 +106,7 @@ struct HostTrustReviewView: View {
 }
 
 struct KeyMismatchView: View {
-  @ObservedObject var viewModel: SSHSessionViewModel
+  var viewModel: SSHSessionViewModel
   let recordedKeys: [SSHHostKeyRecord]
   let presentedKey: SSHHostKeyRecord
   @Binding var confirmingRotation: Bool
@@ -145,7 +145,7 @@ struct KeyMismatchView: View {
           .padding(8)
           .frame(maxWidth: .infinity, alignment: .leading)
           .background(Color.red.opacity(0.1))
-          .cornerRadius(6)
+          .clipShape(.rect(cornerRadius: 6))
 
           if let existing = recordedKeys.first {
             Text(AppLocalization.string("Previously recorded in known_hosts:"))
@@ -161,7 +161,7 @@ struct KeyMismatchView: View {
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(nsColor: .controlBackgroundColor))
-            .cornerRadius(6)
+            .clipShape(.rect(cornerRadius: 6))
           }
         }
 
@@ -213,16 +213,26 @@ struct KeyMismatchView: View {
 }
 
 struct TunnelPanelView: View {
-  @ObservedObject var viewModel: SSHSessionViewModel
+  var viewModel: SSHSessionViewModel
   let isRunning: Bool
   @Binding var localPortString: String
   @Binding var tunnelRemoteHost: String
   @Binding var tunnelRemotePortString: String
   @Binding var tunnelValidationError: String?
+  @State private var isSOCKS = false
+  @State private var socksPortString = "1080"
+
+  private var socksValidationError: String? {
+    do {
+      _ = try SSHSessionViewModel.dynamicTunnelConfiguration(localPort: socksPortString)
+      return nil
+    } catch { return socksPortString.isEmpty ? nil : error.localizedDescription }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
-        Label(AppLocalization.string("Local SSH Tunnels"), systemImage: "point.3.connected.trianglepath.dotted")
+        Label(AppLocalization.string("SSH Tunnels"), systemImage: "point.3.connected.trianglepath.dotted")
           .font(.headline)
         Spacer()
         Text(AppLocalization.format("Loopback only · %1$@/%2$@", String(describing: viewModel.localTunnels.count), String(describing: NativeSSHSession.maximumLocalTunnels)))
@@ -230,19 +240,29 @@ struct TunnelPanelView: View {
           .foregroundStyle(.secondary)
       }
 
-      HStack(spacing: 8) {
-        TextField(AppLocalization.string("Local port"), text: $localPortString)
-          .frame(width: 100)
-          .accessibilityLabel(AppLocalization.string("Local tunnel port"))
-        TextField(AppLocalization.string("Remote host"), text: $tunnelRemoteHost)
-          .accessibilityLabel(AppLocalization.string("Remote tunnel target host"))
-        TextField(AppLocalization.string("Remote port"), text: $tunnelRemotePortString)
-          .frame(width: 110)
-          .accessibilityLabel(AppLocalization.string("Remote tunnel target port"))
-        Button(AppLocalization.string("Start Tunnel"), systemImage: "plus") {
-          startTunnelFromForm()
+      Picker(AppLocalization.string("Forwarding mode"), selection: $isSOCKS) {
+        Text(AppLocalization.string("Local forward")).tag(false)
+        Text(AppLocalization.string("SOCKS proxy")).tag(true)
+      }
+      .pickerStyle(.segmented)
+      .onChange(of: isSOCKS) { _, _ in
+        tunnelValidationError = nil
+        viewModel.clearTunnelError()
+      }
+
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { tunnelForm }
+        VStack(alignment: .leading, spacing: 8) { tunnelForm }
+      }
+
+      if isSOCKS {
+        if let error = socksValidationError {
+          Text(error).font(.caption).foregroundStyle(.red)
         }
-        .disabled(!isRunning || viewModel.localTunnels.count >= NativeSSHSession.maximumLocalTunnels)
+        Label(AppLocalization.string("Traffic exits from the SSH server and can reach any host the server can reach. Only apps on this Mac can use the proxy (127.0.0.1)."), systemImage: "info.circle")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
 
       if let error = tunnelValidationError ?? viewModel.tunnelError {
@@ -252,16 +272,28 @@ struct TunnelPanelView: View {
       }
 
       if viewModel.localTunnels.isEmpty {
-        Text(AppLocalization.string("No active tunnels. Choose a local port and remote service endpoint."))
+        Text(AppLocalization.string("No active tunnels. Choose a forwarding mode and local port."))
           .font(.caption)
           .foregroundStyle(.secondary)
       } else {
         ForEach(viewModel.localTunnels) { tunnel in
           HStack(spacing: 10) {
-            Text("127.0.0.1:\(tunnel.configuration.localPort) → \(tunnel.configuration.remoteHost):\(tunnel.configuration.remotePort)")
+            Image(systemName: tunnel.configuration.kind == .dynamic ? "network" : "arrow.left.arrow.right")
+              .accessibilityHidden(true)
+            Text(SSHSessionViewModel.tunnelSummary(tunnel.configuration))
               .font(.system(.caption, design: .monospaced))
               .textSelection(.enabled)
               .frame(maxWidth: .infinity, alignment: .leading)
+            if tunnel.configuration.kind == .dynamic {
+              Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("127.0.0.1:\(tunnel.configuration.localPort)", forType: .string)
+              } label: {
+                Image(systemName: "doc.on.doc")
+              }
+              .help(AppLocalization.string("Copy proxy address"))
+              .accessibilityLabel(AppLocalization.format("Copy SOCKS proxy address on port %1$@", String(tunnel.configuration.localPort)))
+            }
             tunnelStateLabel(tunnel.state)
               .help(tunnel.failureDetails ?? "")
             Button(AppLocalization.string("Stop")) {
@@ -276,6 +308,29 @@ struct TunnelPanelView: View {
     }
     .padding(12)
     .background(Color(nsColor: .controlBackgroundColor))
+  }
+
+  @ViewBuilder
+  private var tunnelForm: some View {
+    if isSOCKS {
+      Text(AppLocalization.string("SOCKS local port"))
+      TextField("1080", text: $socksPortString)
+        .frame(width: 100)
+        .accessibilityLabel(AppLocalization.string("SOCKS local port"))
+    } else {
+      TextField(AppLocalization.string("Local port"), text: $localPortString)
+        .frame(width: 100)
+        .accessibilityLabel(AppLocalization.string("Local tunnel port"))
+      TextField(AppLocalization.string("Remote host"), text: $tunnelRemoteHost)
+        .accessibilityLabel(AppLocalization.string("Remote tunnel target host"))
+      TextField(AppLocalization.string("Remote port"), text: $tunnelRemotePortString)
+        .frame(width: 110)
+        .accessibilityLabel(AppLocalization.string("Remote tunnel target port"))
+    }
+    Button(AppLocalization.string("Start Tunnel"), systemImage: "plus") {
+      startTunnelFromForm()
+    }
+    .disabled(!isRunning || viewModel.localTunnels.count >= NativeSSHSession.maximumLocalTunnels || (isSOCKS && socksValidationError != nil))
   }
 
   @ViewBuilder
@@ -301,6 +356,11 @@ struct TunnelPanelView: View {
   }
 
   private func startTunnelFromForm() {
+    if isSOCKS {
+      tunnelValidationError = nil
+      viewModel.startDynamicTunnel(localPort: socksPortString)
+      return
+    }
     guard let localPort = Int(localPortString), (1...65535).contains(localPort) else {
       tunnelValidationError = AppLocalization.string("Local port must be between 1 and 65535.")
       return
@@ -320,7 +380,7 @@ struct TunnelPanelView: View {
 }
 
 struct SessionStatusBar: View {
-  @ObservedObject var viewModel: SSHSessionViewModel
+  var viewModel: SSHSessionViewModel
   let username: String
   let portString: String
   let isAuthRejectionOutput: Bool

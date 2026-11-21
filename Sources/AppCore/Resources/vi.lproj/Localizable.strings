@@ -25,6 +25,11 @@
 "Certificate challenge nonce verification failed." = "Không xác minh được nonce của thử thách chứng chỉ.";
 "Strict RDP certificate verification failed: %1$@. Connection blocked to prevent potential MITM attack." = "Xác minh chứng chỉ RDP nghiêm ngặt thất bại: %1$@. Đã chặn kết nối để ngăn nguy cơ tấn công MITM.";
 "Failed to persist RDP host trust record: %1$@" = "Không lưu được bản ghi tin cậy máy chủ RDP: %1$@";
+"The RDP file exceeds 64 KB." = "Tệp RDP vượt quá 64 KB.";
+"The RDP file exceeds 512 lines." = "Tệp RDP vượt quá 512 dòng.";
+"An RDP file line exceeds 4096 bytes." = "Một dòng trong tệp RDP vượt quá 4096 byte.";
+"The RDP file must use UTF-8 or UTF-16 with a byte order mark." = "Tệp RDP phải dùng UTF-8 hoặc UTF-16 có dấu thứ tự byte (BOM).";
+"The RDP file contains an invalid field." = "Tệp RDP chứa trường không hợp lệ.";
 
 "Unsupported schema version %1$@. This app supports versions 1 and 2." = "Phiên bản lược đồ %1$@ không được hỗ trợ. Ứng dụng này hỗ trợ phiên bản 1 và 2.";
 "The import file is not valid JSON." = "Tệp nhập không phải JSON hợp lệ.";
@@ -144,6 +149,7 @@
 "Host or port is invalid." = "Tên máy chủ hoặc cổng không hợp lệ.";
 
 "Invalid host '%1$@'. Host must be a valid DNS hostname or IPv4/IPv6 address and cannot start with '-'." = "Tên máy chủ '%1$@' không hợp lệ. Tên phải là DNS hoặc địa chỉ IPv4/IPv6 hợp lệ và không được bắt đầu bằng dấu '-'.";
+"Invalid SOCKS port '%1$@'. Port must be between 1024 and 65535." = "Cổng SOCKS '%1$@' không hợp lệ. Cổng phải nằm trong khoảng 1024 đến 65535.";
 "Invalid port '%1$@'. Port must be between 1 and 65535." = "Cổng '%1$@' không hợp lệ. Cổng phải nằm trong khoảng 1 đến 65535.";
 "Invalid username '%1$@'. Username cannot be empty, start with '-', or contain control characters." = "Tên người dùng '%1$@' không hợp lệ. Tên không được trống, bắt đầu bằng '-' hoặc chứa ký tự điều khiển.";
 "Known hosts file does not exist or is not readable: %1$@" = "Tệp known_hosts không tồn tại hoặc không đọc được: %1$@";

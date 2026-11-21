@@ -137,3 +137,5 @@ The projects are product research sources only. Reuse workflows and feature idea
 
 
 
+
+- **Deferred — remote SSH forwarding (`-R`, FR-017 / SEC-T10):** server `GatewayPorts=yes` can force wildcard binding despite a client loopback request, exposing Mac/LAN services to server-side users. Requires a separate enforceable server-side threat policy before implementation. Dynamic SOCKS (`-D`) is supported with `127.0.0.1` binding and ports 1024–65535; destinations resolve/connect from the SSH server.

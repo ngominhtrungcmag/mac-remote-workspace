@@ -3,19 +3,82 @@ import SwiftUI
 
 /// Sheet providing interactive terminal view, honest connection state, host trust verification dialogs, and lifecycle controls.
 struct SSHSessionSheet: View {
-  @Environment(\.dismiss) private var dismiss
-  @StateObject private var viewModel: SSHSessionViewModel
+  @State private var viewModel: SSHSessionViewModel?
+  private let host: HostRecord
   private let group: HostGroupRecord?
   private let embedded: Bool
+  private let isFocused: Bool
   private let connectOnOpenToken: Int
-  @State private var didPrepareConnection = false
-  @State private var openLifecycle = SSHSessionOpenLifecycle()
-  @State private var hasSavedSettings = false
-  @State private var canAutoConnect = false
   private let onRunningChange: ((Bool) -> Void)?
   private let onLiveChange: ((Bool) -> Void)?
   private let onActiveChange: ((Bool) -> Void)?
   private let onUsernameChange: ((String) -> Void)?
+
+  init(
+    host: HostRecord,
+    group: HostGroupRecord? = nil,
+    embedded: Bool = false,
+    isFocused: Bool = true,
+    connectOnOpen: Bool = false,
+    connectOnOpenToken: Int? = nil,
+    onUsernameChange: ((String) -> Void)? = nil,
+    onLiveChange: ((Bool) -> Void)? = nil,
+    onActiveChange: ((Bool) -> Void)? = nil,
+    onRunningChange: ((Bool) -> Void)? = nil
+  ) {
+    self.embedded = embedded
+    self.isFocused = isFocused
+    self.connectOnOpenToken = connectOnOpenToken ?? (connectOnOpen ? 1 : 0)
+    self.onRunningChange = onRunningChange
+    self.onUsernameChange = onUsernameChange
+    self.onLiveChange = onLiveChange
+    self.onActiveChange = onActiveChange
+    self.group = group?.id == host.groupID ? group : nil
+    self.host = host
+  }
+
+  var body: some View {
+    Group {
+      if let viewModel {
+        SSHSessionContent(
+          viewModel: viewModel,
+          group: group,
+          embedded: embedded,
+          isFocused: isFocused,
+          connectOnOpenToken: connectOnOpenToken,
+          onRunningChange: onRunningChange,
+          onLiveChange: onLiveChange,
+          onActiveChange: onActiveChange,
+          onUsernameChange: onUsernameChange
+        )
+      } else {
+        ProgressView()
+      }
+    }
+    .frame(minWidth: embedded ? 260 : 700, minHeight: embedded ? 200 : 540)
+    .task {
+      if viewModel == nil {
+        viewModel = SSHSessionViewModel(host: host)
+      }
+    }
+  }
+}
+
+private struct SSHSessionContent: View {
+  @Environment(\.dismiss) private var dismiss
+  @Bindable var viewModel: SSHSessionViewModel
+  let group: HostGroupRecord?
+  let embedded: Bool
+  let isFocused: Bool
+  let connectOnOpenToken: Int
+  @State private var didPrepareConnection = false
+  @State private var openLifecycle = SSHSessionOpenLifecycle()
+  @State private var hasSavedSettings = false
+  @State private var canAutoConnect = false
+  let onRunningChange: ((Bool) -> Void)?
+  let onLiveChange: ((Bool) -> Void)?
+  let onActiveChange: ((Bool) -> Void)?
+  let onUsernameChange: ((String) -> Void)?
 
   @State private var form = SSHConnectionFormState()
   @State private var confirmingRotation = false
@@ -31,27 +94,6 @@ struct SSHSessionSheet: View {
   @State private var snippetStorageError: String?
   @State private var showConnectionSettings = false
   @State private var confirmClose = false
-
-  init(
-    host: HostRecord,
-    group: HostGroupRecord? = nil,
-    embedded: Bool = false,
-    connectOnOpen: Bool = false,
-    connectOnOpenToken: Int? = nil,
-    onUsernameChange: ((String) -> Void)? = nil,
-    onLiveChange: ((Bool) -> Void)? = nil,
-    onActiveChange: ((Bool) -> Void)? = nil,
-    onRunningChange: ((Bool) -> Void)? = nil
-  ) {
-    self.embedded = embedded
-    self.connectOnOpenToken = connectOnOpenToken ?? (connectOnOpen ? 1 : 0)
-    self.onRunningChange = onRunningChange
-    self.onUsernameChange = onUsernameChange
-    self.onLiveChange = onLiveChange
-    self.onActiveChange = onActiveChange
-    self.group = group?.id == host.groupID ? group : nil
-    _viewModel = StateObject(wrappedValue: SSHSessionViewModel(host: host))
-  }
 
   private var parsedPort: Int? {
     guard let port = Int(form.portString), (1...65535).contains(port) else {
@@ -159,7 +201,6 @@ struct SSHSessionSheet: View {
 
         if embedded { snippetsButton.padding(10) }
       }
-      .frame(minWidth: 700, minHeight: 540)
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
         viewModel.terminateSync()
       }
@@ -538,7 +579,7 @@ struct SSHSessionSheet: View {
 
   private var terminalArea: some View {
     VStack(spacing: 0) {
-      SSHTerminalView(viewModel: viewModel, isActive: isRunning)
+      SSHTerminalView(viewModel: viewModel, isActive: isRunning && isFocused)
     }
   }
 

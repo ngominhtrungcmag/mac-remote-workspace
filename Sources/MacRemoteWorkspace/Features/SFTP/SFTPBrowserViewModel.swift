@@ -1,5 +1,5 @@
 import AppCore
-import Combine
+import Observation
 import Foundation
 import SwiftUI
 
@@ -12,36 +12,37 @@ public enum SFTPAuthMethod: String, CaseIterable, Identifiable, Sendable {
 }
 
 @MainActor
-public final class SFTPBrowserViewModel: ObservableObject {
+@Observable
+public final class SFTPBrowserViewModel {
   public let host: HostRecord
 
-  @Published public var username: String
-  @Published public var portString: String
-  @Published public var authMethod: SFTPAuthMethod
-  @Published public var password: String = ""
-  @Published public var savePasswordToKeychain: Bool = false
-  @Published public var passwordCredentialLabel: String = ""
-  @Published public var selectedCredentialID: String? = nil
-  @Published public var availableCredentials: [CredentialRefRecord] = []
-  @Published public var keyFilePath: String = ""
-  @Published public var privateKeyFileURL: URL? = nil
-  @Published public var validationError: String? = nil
-  @Published public var isDiagnosing: Bool = false
-  @Published public var diagnosticsReport: SSHConnectionDiagnosticReport? = nil
+  public var username: String
+  public var portString: String
+  public var authMethod: SFTPAuthMethod
+  public var password: String = ""
+  public var savePasswordToKeychain: Bool = false
+  public var passwordCredentialLabel: String = ""
+  public var selectedCredentialID: String? = nil
+  public var availableCredentials: [CredentialRefRecord] = []
+  public var keyFilePath: String = ""
+  public var privateKeyFileURL: URL? = nil
+  public var validationError: String? = nil
+  public var isDiagnosing: Bool = false
+  public var diagnosticsReport: SSHConnectionDiagnosticReport? = nil
 
   // Connection & Trust State
-  @Published public private(set) var isConnected: Bool = false
-  @Published public private(set) var isConnecting: Bool = false
-  @Published public private(set) var trustChallenge: SSHHostTrustChallenge? = nil
-  @Published public private(set) var mismatchBlocked: (recorded: [SSHHostKeyRecord], presented: SSHHostKeyRecord)? = nil
-  @Published public var errorMessage: String? = nil
+  public private(set) var isConnected: Bool = false
+  public private(set) var isConnecting: Bool = false
+  public private(set) var trustChallenge: SSHHostTrustChallenge? = nil
+  public private(set) var mismatchBlocked: (recorded: [SSHHostKeyRecord], presented: SSHHostKeyRecord)? = nil
+  public var errorMessage: String? = nil
 
   // Browsing State
-  @Published public private(set) var currentPath: String = "/"
-  @Published public private(set) var entries: [SFTPFileEntry] = []
-  @Published public private(set) var isLoadingDirectory: Bool = false
-  @Published public var searchQuery: String = ""
-  @Published public var selectedEntryIDs: Set<String> = []
+  public private(set) var currentPath: String = "/"
+  public private(set) var entries: [SFTPFileEntry] = []
+  public private(set) var isLoadingDirectory: Bool = false
+  public var searchQuery: String = ""
+  public var selectedEntryIDs: Set<String> = []
 
   public func entries(for selection: Set<String>) -> [SFTPFileEntry] {
     Self.entries(filteredEntries, matching: selection)
@@ -52,26 +53,26 @@ public final class SFTPBrowserViewModel: ObservableObject {
   }
 
   // Navigation History
-  @Published public private(set) var history: [String] = ["/"]
-  @Published public private(set) var historyIndex: Int = 0
+  public private(set) var history: [String] = ["/"]
+  public private(set) var historyIndex: Int = 0
 
   // Action targets
-  @Published public var entriesPendingDeletion: [SFTPFileEntry] = []
-  @Published public var entryPendingRename: SFTPFileEntry? = nil
-  @Published public var newFolderName: String = ""
-  @Published public var isShowingNewFolderSheet: Bool = false
+  public var entriesPendingDeletion: [SFTPFileEntry] = []
+  public var entryPendingRename: SFTPFileEntry? = nil
+  public var newFolderName: String = ""
+  public var isShowingNewFolderSheet: Bool = false
 
-  private var sftpClient: NativeSFTPClient?
+  @ObservationIgnored private var sftpClient: NativeSFTPClient?
   /// Bumped on connect/cancel/disconnect so a trust check finishing late cannot (re)connect.
-  private var connectEpoch = 0
+  @ObservationIgnored private var connectEpoch = 0
   /// Bumped per listing request and on disconnect so stale listings are dropped.
-  private var listGeneration = 0
+  @ObservationIgnored private var listGeneration = 0
   /// Queue that may still need the ephemeral Keychain secret after `disconnect()`.
-  private weak var transferQueue: SFTPTransferQueue?
+  @ObservationIgnored private weak var transferQueue: SFTPTransferQueue?
   private let trustService: NativeSSHHostTrustService
   private let repositoryOpener: @Sendable () throws -> SQLiteHostRepository
   private let passwordAuthService: SSHPasswordAuthenticationServiceProtocol
-  private var directoryListerOverride: (@Sendable (String) throws -> [SFTPFileEntry])?
+  @ObservationIgnored private var directoryListerOverride: (@Sendable (String) throws -> [SFTPFileEntry])?
 
   private final class EphemeralHolder: @unchecked Sendable {
     private let lock = NSLock()
@@ -223,9 +224,9 @@ public final class SFTPBrowserViewModel: ObservableObject {
   }
 
   public var filteredEntries: [SFTPFileEntry] {
-    let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !q.isEmpty else { return entries }
-    return entries.filter { $0.name.lowercased().contains(q) }
+    return entries.filter { $0.name.localizedStandardContains(q) }
   }
 
   public var canNavigateUp: Bool {
@@ -710,13 +711,21 @@ public final class SFTPBrowserViewModel: ObservableObject {
     }
   }
 
+  #if DEBUG
+  func setClientForTesting(_ client: NativeSFTPClient) { sftpClient = client }
+  #endif
+
   // MARK: - Queue Transfers (FR-010)
 
   public func upload(localURL: URL, queue: SFTPTransferQueue) {
     guard let client = sftpClient else { return }
     transferQueue = queue
     let remoteTarget = currentPath == "/" ? "/\(localURL.lastPathComponent)" : "\(currentPath)/\(localURL.lastPathComponent)"
-    _ = queue.enqueueUpload(client: client, localURL: localURL, remotePath: remoteTarget, overwrite: false)
+    if (try? localURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])).map({ $0.isDirectory == true && $0.isSymbolicLink != true }) == true {
+      _ = queue.enqueueFolderUpload(client: client, localURL: localURL, remotePath: remoteTarget)
+    } else {
+      _ = queue.enqueueUpload(client: client, localURL: localURL, remotePath: remoteTarget, overwrite: false)
+    }
   }
 
   public func download(entry: SFTPFileEntry, localDirectoryURL: URL, queue: SFTPTransferQueue) {

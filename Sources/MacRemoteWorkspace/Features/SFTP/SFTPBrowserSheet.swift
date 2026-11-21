@@ -4,7 +4,34 @@ import SwiftUI
 public struct SFTPBrowserSheet: View {
   let host: HostRecord
   @ObservedObject var transferQueue: SFTPTransferQueue
-  @StateObject private var viewModel: SFTPBrowserViewModel
+  @State private var viewModel: SFTPBrowserViewModel?
+
+  public init(host: HostRecord, transferQueue: SFTPTransferQueue) {
+    self.host = host
+    self.transferQueue = transferQueue
+  }
+
+  public var body: some View {
+    Group {
+      if let viewModel {
+        SFTPBrowserContent(host: host, transferQueue: transferQueue, viewModel: viewModel)
+      } else {
+        ProgressView()
+      }
+    }
+    .frame(minWidth: 460, idealWidth: 480, minHeight: 440, idealHeight: 520)
+    .task {
+      if viewModel == nil {
+        viewModel = SFTPBrowserViewModel(host: host)
+      }
+    }
+  }
+}
+
+private struct SFTPBrowserContent: View {
+  let host: HostRecord
+  @ObservedObject var transferQueue: SFTPTransferQueue
+  @Bindable var viewModel: SFTPBrowserViewModel
 
   @State private var renameText: String = ""
   @State private var confirmingRotation = false
@@ -12,13 +39,7 @@ public struct SFTPBrowserSheet: View {
   @State private var showingNewFolderDialog: Bool = false
   @State private var newFolderName: String = ""
 
-  public init(host: HostRecord, transferQueue: SFTPTransferQueue) {
-    self.host = host
-    self.transferQueue = transferQueue
-    _viewModel = StateObject(wrappedValue: SFTPBrowserViewModel(host: host))
-  }
-
-  public var body: some View {
+  var body: some View {
     Group {
       if !viewModel.isConnected {
         connectionDialog
@@ -573,21 +594,15 @@ public struct SFTPBrowserSheet: View {
   private func pickAndUploadFile() {
     let panel = NSOpenPanel()
     panel.allowsMultipleSelection = true
-    panel.canChooseDirectories = false
+    panel.canChooseDirectories = true
     panel.canChooseFiles = true
     if panel.runModal() == .OK { uploadFiles(panel.urls) }
   }
 
   private func uploadFiles(_ urls: [URL]) {
-    var rejectedFolder = false
     for url in urls where url.isFileURL {
-      if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != false {
-        rejectedFolder = true
-      } else {
-        viewModel.upload(localURL: url, queue: transferQueue)
-      }
+      viewModel.upload(localURL: url, queue: transferQueue)
     }
-    if rejectedFolder { viewModel.errorMessage = AppLocalization.string("Folder uploads are not supported yet.") }
   }
 
   private func pickAndDownloadFile(entry: SFTPFileEntry) {

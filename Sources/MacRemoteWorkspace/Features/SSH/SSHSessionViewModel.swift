@@ -1,11 +1,12 @@
 import AppCore
-import Combine
 import Foundation
+import Observation
 import SwiftUI
 
 /// View model managing an interactive native SSH session lifecycle, host trust review, and terminal I/O.
 @MainActor
-public final class SSHSessionViewModel: ObservableObject {
+@Observable
+public final class SSHSessionViewModel {
   enum TrustEndpointRole: Equatable, Sendable {
     case jumpHost
     case targetHost
@@ -32,22 +33,22 @@ public final class SSHSessionViewModel: ObservableObject {
     case password(secret: ProtectedSecret, saveToKeychain: Bool, label: String?)
   }
 
-  @Published public private(set) var status: SessionStatus = .idle
-  @Published private(set) var trustEndpointRole: TrustEndpointRole?
-  public private(set) var terminalOutput: String = ""
-  @Published public var inputBuffer: String = ""
-  @Published public private(set) var localTunnels: [NativeSSHTunnelSummary] = []
-  @Published public private(set) var tunnelError: String?
-  @Published public private(set) var newlySavedCredential: CredentialRefRecord?
+  public private(set) var status: SessionStatus = .idle
+  private(set) var trustEndpointRole: TrustEndpointRole?
+  @ObservationIgnored public private(set) var terminalOutput: String = ""
+  public var inputBuffer: String = ""
+  public private(set) var localTunnels: [NativeSSHTunnelSummary] = []
+  public private(set) var tunnelError: String?
+  public private(set) var newlySavedCredential: CredentialRefRecord?
 
   public let host: HostRecord
   var hasProxyJump: Bool { pendingConnectionTarget?.proxyJump != nil }
-  private var session: NativeSSHSession?
+  @ObservationIgnored private var session: NativeSSHSession?
   /// True while an SSH session (or connection attempt) is live; used by the quit confirmation (FR-028).
   var hasLiveSession: Bool { session != nil || status == .connecting }
 
   private let sessionCoordinator = NativeSSHSessionCoordinator()
-  private var reconnectBackoff = SSHReconnectBackoff(jitter: 0.5)
+  @ObservationIgnored private var reconnectBackoff = SSHReconnectBackoff(jitter: 0.5)
   private let passwordAuthService: SSHPasswordAuthenticationServiceProtocol
   private final class EphemeralHolder: @unchecked Sendable {
     private let lock = NSLock()
@@ -70,9 +71,9 @@ public final class SSHSessionViewModel: ObservableObject {
   private let ephemeralHolder = EphemeralHolder()
 
   // Track active pending trust challenge and target connection parameters
-  private var activeChallenge: SSHHostTrustChallenge?
-  private var activeChallengeRole: TrustEndpointRole?
-  private var pendingConnectionTarget: PendingConnectionTarget?
+  @ObservationIgnored private var activeChallenge: SSHHostTrustChallenge?
+  @ObservationIgnored private var activeChallengeRole: TrustEndpointRole?
+  @ObservationIgnored private var pendingConnectionTarget: PendingConnectionTarget?
 
   private struct PendingConnectionTarget: Sendable {
     let username: String
@@ -82,31 +83,17 @@ public final class SSHSessionViewModel: ObservableObject {
     let proxyJump: NativeSSHProxyJumpEndpoint?
   }
 
-  private var outputBuffer = SSHOutputBuffer(capacity: 102400) // 100 KB bounded buffer
+  @ObservationIgnored private var outputBuffer = SSHOutputBuffer(capacity: 102400) // 100 KB bounded buffer
   /// Raw bytes for the VT emulator; bounded (1 MiB) while no terminal view is attached.
-  private var rawBuffer = SSHOutputBuffer(capacity: 1_048_576)
+  @ObservationIgnored private var rawBuffer = SSHOutputBuffer(capacity: 1_048_576)
   /// Set by the terminal view; receives raw PTY bytes on the main actor.
-  var terminalFeed: (([UInt8]) -> Void)?
+  @ObservationIgnored var terminalFeed: (([UInt8]) -> Void)?
   /// Set by the terminal view; clears the emulator on (re)connect.
-  var terminalReset: (() -> Void)?
-  private final class DrainTimerHolder: @unchecked Sendable {
-    private var timer: Timer?
-
-    func setTimer(_ t: Timer) {
-      timer?.invalidate()
-      timer = t
-    }
-
-    func invalidate() {
-      timer?.invalidate()
-      timer = nil
-    }
-  }
-
-  private let drainTimerHolder = DrainTimerHolder()
+  @ObservationIgnored var terminalReset: (() -> Void)?
+  @ObservationIgnored private var drainTask: Task<Void, Never>?
   private let maxTerminalCharacters: Int = 100_000
-
-  private let ioQueue = DispatchQueue(label: "com.macremoteworkspace.ssh.io", qos: .userInitiated)
+  // Blocking libssh/socket calls use GCD to avoid starving Swift's cooperative pool.
+  @ObservationIgnored private let ioQueue = DispatchQueue(label: "com.macremoteworkspace.ssh.io", qos: .userInitiated)
 
   public init(
     host: HostRecord,
@@ -114,12 +101,12 @@ public final class SSHSessionViewModel: ObservableObject {
   ) {
     self.host = host
     self.passwordAuthService = passwordAuthService
-    startDrainTimer()
+    startDrainTask()
     AppLifecycle.shared.register(self)
   }
 
   deinit {
-    drainTimerHolder.invalidate()
+    drainTask?.cancel()
     let currentSession = session
     cleanupEphemeralCredential()
     if let currentSession {
@@ -134,13 +121,19 @@ public final class SSHSessionViewModel: ObservableObject {
     passwordAuthService.cleanupEphemeralCredential(ref)
   }
 
-  private func startDrainTimer() {
-    let t = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-      Task { @MainActor [weak self] in
-        self?.drainOutput()
+  private func startDrainTask() {
+    drainTask?.cancel()
+    drainTask = Task { @MainActor [weak self] in
+      while !Task.isCancelled {
+        do {
+          try await Task.sleep(for: .milliseconds(50))
+        } catch {
+          return
+        }
+        guard let self else { return }
+        self.drainOutput()
       }
     }
-    drainTimerHolder.setTimer(t)
   }
 
   private func drainOutput() {
@@ -175,6 +168,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
     // Invalidate sessionID at START of connect before closing old session or any prerequisite validation.
     let thisSessionID = sessionCoordinator.reset()
+    startDrainTask()
     self.activeChallenge = nil
     self.activeChallengeRole = nil
     self.trustEndpointRole = nil
@@ -264,11 +258,11 @@ public final class SSHSessionViewModel: ObservableObject {
           port: endpointPort,
           isCancelled: isCancelled
         )
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           self?.consumeTrustStatus(trustStatus, role: role, sessionID: sessionID)
         }
       } catch {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self, coordinator.isValid(sessionID) else { return }
           self.status = .failed(AppLocalization.format("Host key verification failed: %1$@", error.localizedDescription))
         }
@@ -315,11 +309,11 @@ public final class SSHSessionViewModel: ObservableObject {
             isCancelled: isCancelled
           )
         }
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           self?.consumeTrustStatus(trustStatus, role: .targetHost, sessionID: sessionID)
         }
       } catch {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self, coordinator.isValid(sessionID) else { return }
           self.status = .failed(AppLocalization.format("Host key verification failed: %1$@", error.localizedDescription))
         }
@@ -418,7 +412,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
         guard coordinator.isValid(thisSessionID) else { return }
 
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self = self, coordinator.isValid(thisSessionID) else { return }
           self.activeChallengeRole = nil
           if challengeRole == .jumpHost {
@@ -435,7 +429,7 @@ public final class SSHSessionViewModel: ObservableObject {
           }
         }
       } catch {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self = self, coordinator.isValid(thisSessionID) else { return }
           self.status = .failed(AppLocalization.format("Failed to persist host trust: %1$@", error.localizedDescription))
         }
@@ -468,7 +462,7 @@ public final class SSHSessionViewModel: ObservableObject {
       do {
         try trustService.rotateKnownHostKey(
           challenge, expectedHost: endpoint.host, expectedPort: endpoint.port, isCancelled: isCancelled)
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self, coordinator.isValid(sessionID) else { return }
           self.activeChallengeRole = nil
           if role == .jumpHost {
@@ -480,7 +474,7 @@ public final class SSHSessionViewModel: ObservableObject {
           }
         }
       } catch {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self, coordinator.isValid(sessionID) else { return }
           self.status = .failed(AppLocalization.format("Failed to rotate host key: %1$@", error.localizedDescription))
         }
@@ -544,7 +538,7 @@ public final class SSHSessionViewModel: ObservableObject {
         self.ephemeralHolder.set(ephemeral)
       }
       if let saved = prepared.savedRecord {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           self?.newlySavedCredential = saved
         }
       }
@@ -604,7 +598,7 @@ public final class SSHSessionViewModel: ObservableObject {
     }
 
     newSession.onStateChange = { [weak self, weak newSession] state in
-      DispatchQueue.main.async { [weak self] in
+      Task { @MainActor [weak self] in
         guard let self = self, self.sessionCoordinator.isValid(sessionID) else { return }
         let currentState = newSession?.state ?? state
         switch currentState {
@@ -643,7 +637,7 @@ public final class SSHSessionViewModel: ObservableObject {
       do {
         try newSession.start()
       } catch {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self = self, coordinator.isValid(sessionID) else { return }
           self.cleanupEphemeralCredential()
           self.reconnectBackoff.recordFailure()
@@ -655,6 +649,7 @@ public final class SSHSessionViewModel: ObservableObject {
 
   /// Disconnect and terminate the underlying session process safely off main thread.
   public func disconnect() {
+    drainTask?.cancel()
     sessionCoordinator.invalidate()
     reconnectBackoff.reset()  // explicit cancel clears throttle
     self.activeChallenge = nil
@@ -685,7 +680,7 @@ public final class SSHSessionViewModel: ObservableObject {
     self.cleanupEphemeralCredential()
     localTunnels = []
     tunnelError = nil
-    drainTimerHolder.invalidate()
+    drainTask?.cancel()
     let currentSession = session
     session = nil
     currentSession?.close()
@@ -695,32 +690,53 @@ public final class SSHSessionViewModel: ObservableObject {
 
   /// Start a strictly authenticated local forward from the active SSH session.
   public func startLocalTunnel(localPort: Int, remoteHost: String, remotePort: Int) {
+    startTunnel(configuration: .init(localPort: localPort, remoteHost: remoteHost, remotePort: remotePort))
+  }
+
+  static func dynamicTunnelConfiguration(localPort: String) throws -> NativeSSHLocalTunnelConfiguration {
+    guard let port = Int(localPort), (1024...65535).contains(port) else {
+      throw NSError(domain: "SSHTunnelForm", code: 1, userInfo: [NSLocalizedDescriptionKey:
+        AppLocalization.string("SOCKS port must be between 1024 and 65535.")])
+    }
+    return .dynamic(localPort: port)
+  }
+
+  static func tunnelSummary(_ configuration: NativeSSHLocalTunnelConfiguration) -> String {
+    if configuration.kind == .dynamic { return "SOCKS 127.0.0.1:\(configuration.localPort)" }
+    return "127.0.0.1:\(configuration.localPort) → \(configuration.remoteHost):\(configuration.remotePort)"
+  }
+
+  func clearTunnelError() { tunnelError = nil }
+
+  func startDynamicTunnel(localPort: String) {
+    do {
+      startTunnel(configuration: try Self.dynamicTunnelConfiguration(localPort: localPort))
+    } catch {
+      tunnelError = error.localizedDescription
+    }
+  }
+
+  private func startTunnel(configuration tunnelConfiguration: NativeSSHLocalTunnelConfiguration) {
     guard status == .running, let session else {
       tunnelError = AppLocalization.string("Connect to the SSH host before starting a tunnel.")
       return
     }
-
     tunnelError = nil
-    let tunnelConfiguration = NativeSSHLocalTunnelConfiguration(
-      localPort: localPort,
-      remoteHost: remoteHost,
-      remotePort: remotePort
-    )
     let currentSession = session
     ioQueue.async { [weak self, currentSession] in
       do {
         _ = try currentSession.startLocalTunnel(configuration: tunnelConfiguration) { [weak self, currentSession] _ in
-          DispatchQueue.main.async { [weak self, currentSession] in
+          Task { @MainActor [weak self, currentSession] in
             guard let self, self.session === currentSession else { return }
             self.localTunnels = currentSession.localTunnelSummaries
           }
         }
-        DispatchQueue.main.async { [weak self, currentSession] in
+        Task { @MainActor [weak self, currentSession] in
           guard let self, self.session === currentSession else { return }
           self.localTunnels = currentSession.localTunnelSummaries
         }
       } catch {
-        DispatchQueue.main.async { [weak self, currentSession] in
+        Task { @MainActor [weak self, currentSession] in
           guard let self, self.session === currentSession else { return }
           self.tunnelError = error.localizedDescription
           self.localTunnels = currentSession.localTunnelSummaries
@@ -735,7 +751,7 @@ public final class SSHSessionViewModel: ObservableObject {
     let currentSession = session
     ioQueue.async { [weak self, currentSession] in
       _ = currentSession.stopLocalTunnel(id: id)
-      DispatchQueue.main.async { [weak self, currentSession] in
+      Task { @MainActor [weak self, currentSession] in
         guard let self, self.session === currentSession else { return }
         self.localTunnels = currentSession.localTunnelSummaries
       }
@@ -758,7 +774,7 @@ public final class SSHSessionViewModel: ObservableObject {
       do {
         try session.write(string: text)
       } catch {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self = self, self.session === session else { return }
           self.appendOutput("\n[I/O error: \(terminalDiagnostic(error))]\n")
         }
@@ -775,7 +791,7 @@ public final class SSHSessionViewModel: ObservableObject {
       do {
         try session.write(data: data)
       } catch {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self = self, self.session === session else { return }
           self.appendOutput("\n[I/O error: \(terminalDiagnostic(error))]\n")
         }
@@ -794,7 +810,7 @@ public final class SSHSessionViewModel: ObservableObject {
       do {
         try session.write(data: data)
       } catch {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self = self, self.session === session else { return }
           self.appendOutput("\n[I/O error: \(terminalDiagnostic(error))]\n")
         }
@@ -810,7 +826,7 @@ public final class SSHSessionViewModel: ObservableObject {
       do {
         try session.resize(rows: rows, columns: columns)
       } catch {
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
           guard let self = self, self.session === session else { return }
           self.appendOutput("\n[Resize error: \(terminalDiagnostic(error))]\n")
         }

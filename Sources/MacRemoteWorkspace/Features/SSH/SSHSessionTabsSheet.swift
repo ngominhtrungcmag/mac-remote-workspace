@@ -1,12 +1,14 @@
 import AppCore
 import SwiftUI
+import Observation
 
 /// Explicit Open intent lives only in this process; scene restoration carries only the host ID.
 @MainActor
-final class SSHWindowOpenRequests: ObservableObject {
+@Observable
+final class SSHWindowOpenRequests {
   static let shared = SSHWindowOpenRequests()
-  @Published private(set) var revision = 0
-  private var pending: Set<String> = []
+  private(set) var revision = 0
+  @ObservationIgnored private var pending: Set<String> = []
 
   func request(hostID: String) {
     pending.insert(hostID)
@@ -28,14 +30,18 @@ struct SSHSessionTabsSheet: View {
   @State private var tabs: [Int] = [1]
   @State private var selected = 1
   @State private var nextID = 2
-  @State private var running: Set<Int> = []
-  @State private var live: Set<Int> = []
-  @State private var active: Set<Int> = []
-  @State private var usernames: [Int: String] = [:]
+  @State private var running: Set<UUID> = []
+  @State private var live: Set<UUID> = []
+  @State private var active: Set<UUID> = []
+  @State private var usernames: [UUID: String] = [:]
   @State private var pendingCloseTab: Int?
-  @State private var autoConnectTab: Int?
+  @State private var layouts: [Int: SSHPaneLayout] = [:]
+  @State private var focused: [Int: UUID] = [:]
+  @State private var restoredPanes: Set<UUID> = []
+  @State private var pendingClosePane: UUID?
+  @State private var autoConnectPane: UUID?
   @State private var autoConnectToken = 0
-  @ObservedObject private var openRequests = SSHWindowOpenRequests.shared
+  private let openRequests = SSHWindowOpenRequests.shared
 
   private static let maxTabs = 8
 
@@ -43,9 +49,14 @@ struct SSHSessionTabsSheet: View {
     self.host = host
     self.group = group
     // Restored tabs are placeholders only: unconnected, no command replay (US-014).
-    let count = Self.store.tabCount(forHost: host.id)
+    let layout = Self.store.load().first { $0.hostID == host.id }
+    let count = layout?.tabCount ?? 1
     _tabs = State(initialValue: Array(1...count))
-    _selected = State(initialValue: 1)
+    _selected = State(initialValue: (layout?.selectedTabIndex ?? 0) + 1)
+    let panes = Dictionary(uniqueKeysWithValues: (1...count).map { ($0, layout?.paneLayouts[$0 - 1] ?? SSHPaneLayout()) })
+    _layouts = State(initialValue: panes)
+    _focused = State(initialValue: panes.mapValues { $0.paneIDs[0] })
+    _restoredPanes = State(initialValue: Set(panes.values.flatMap(\.paneIDs)))
     _nextID = State(initialValue: count + 1)
   }
 
@@ -58,20 +69,8 @@ struct SSHSessionTabsSheet: View {
         Divider()
         ZStack {
           ForEach(tabs, id: \.self) { id in
-            SSHSessionSheet(
-              host: host,
-              group: group,
-              embedded: true,
-              connectOnOpenToken: id == autoConnectTab ? autoConnectToken : 0,
-              onUsernameChange: { usernames[id] = $0 },
-              onLiveChange: { isLive in
-                if isLive { live.insert(id) } else { live.remove(id) }
-              },
-              onActiveChange: { isActive in
-                if isActive { active.insert(id) } else { active.remove(id) }
-              }
-            ) { isRunning in
-              if isRunning { running.insert(id) } else { running.remove(id) }
+            SSHPaneSplitView(layout: layouts[id] ?? SSHPaneLayout()) { pane in
+              paneView(tab: id, pane: pane)
             }
             .opacity(id == selected ? 1 : 0)
             .allowsHitTesting(id == selected)
@@ -80,18 +79,48 @@ struct SSHSessionTabsSheet: View {
         }
       }
       .background(shortcuts)
-      .onReceive(openRequests.$revision) { _ in
+      .onChange(of: openRequests.revision, initial: true) { _, _ in
         // Consume even when already open: focusing a window must not queue a future connection.
         guard openRequests.consume(hostID: host.id, hasActiveSession: !active.isEmpty) else { return }
         guard let firstTab = tabs.first else { return }
-        autoConnectTab = firstTab
+        guard let pane = layouts[firstTab]?.paneIDs.first else { return }
+        restoredPanes.remove(pane)
+        autoConnectPane = pane
         autoConnectToken += 1
         selected = firstTab
       }
-      .onChange(of: tabs) { _, new in Self.store.save(hostID: host.id, tabCount: new.count) }
+      .onChange(of: tabs) { _, _ in saveLayout() }
+      .onChange(of: layouts) { _, _ in saveLayout() }
+      .onChange(of: selected) { _, _ in saveLayout() }
+      .onAppear { saveLayout() }
       .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
       .interactiveDismissDisabled(!live.isEmpty)  // Esc must not silently kill sessions
       .toolbar {
+        ToolbarItemGroup {
+          Button(AppLocalization.string("Split Right"), systemImage: "rectangle.split.2x1") { split(.horizontal) }
+            .disabled((layouts[selected]?.paneCount ?? 1) >= 4)
+            .help(AppLocalization.string("Up to 4 panes per tab"))
+          Button(AppLocalization.string("Split Down"), systemImage: "rectangle.split.1x2") { split(.vertical) }
+            .disabled((layouts[selected]?.paneCount ?? 1) >= 4)
+            .help(AppLocalization.string("Up to 4 panes per tab"))
+          Menu {
+            Button(AppLocalization.string("Split Right")) { split(.horizontal) }
+              .disabled((layouts[selected]?.paneCount ?? 1) >= 4)
+            Button(AppLocalization.string("Split Down")) { split(.vertical) }
+              .disabled((layouts[selected]?.paneCount ?? 1) >= 4)
+            Divider()
+            Button(AppLocalization.string("Next Pane")) { focusPane(1) }
+              .disabled((layouts[selected]?.paneCount ?? 1) <= 1)
+            Button(AppLocalization.string("Previous Pane")) { focusPane(-1) }
+              .disabled((layouts[selected]?.paneCount ?? 1) <= 1)
+            Divider()
+            Button(AppLocalization.string("Close Pane")) { closePane() }
+          } label: {
+            Label(AppLocalization.string("Pane"), systemImage: "rectangle.split.3x1")
+          }
+          .accessibilityLabel(AppLocalization.string("Pane"))
+          .help(AppLocalization.string("Pane actions"))
+        }
         ToolbarItem(placement: .principal) { EnvironmentBadge(environment: host.environment) }
       }
       .background(WindowCloseGuard {
@@ -117,12 +146,28 @@ struct SSHSessionTabsSheet: View {
       } message: {
         Text(AppLocalization.string("The running SSH session in this tab will end."))
       }
+      .confirmationDialog(AppLocalization.string("Close this pane?"), isPresented: Binding(
+        get: { pendingClosePane != nil }, set: { if !$0 { pendingClosePane = nil } }
+      )) {
+        Button(AppLocalization.string("Disconnect and Close Pane"), role: .destructive) {
+          if let pane = pendingClosePane { removePane(pane) }
+          pendingClosePane = nil
+        }
+        Button(AppLocalization.string("Keep Session"), role: .cancel) { pendingClosePane = nil }
+      } message: {
+        Text(AppLocalization.string("The running SSH session in this pane will end."))
+      }
     }
   }
 
   /// Hidden buttons carrying the tab shortcuts (⌘T, ⌘W, ⌘⇧[, ⌘⇧]).
   private var shortcuts: some View {
     ZStack {
+      Button(AppLocalization.string("Split Right")) { split(.horizontal) }.keyboardShortcut("d", modifiers: .command)
+      Button(AppLocalization.string("Split Down")) { split(.vertical) }.keyboardShortcut("d", modifiers: [.command, .shift])
+      Button(AppLocalization.string("Close Pane")) { closePane() }.keyboardShortcut("w", modifiers: [.command, .shift])
+      Button(AppLocalization.string("Next Pane")) { focusPane(1) }.keyboardShortcut("]", modifiers: [.command, .option])
+      Button(AppLocalization.string("Previous Pane")) { focusPane(-1) }.keyboardShortcut("[", modifiers: [.command, .option])
       Button(AppLocalization.string("New Tab")) { newTab() }.keyboardShortcut("t", modifiers: .command)
       Button(AppLocalization.string("Close Tab")) { closeTab(selected) }.keyboardShortcut("w", modifiers: .command)
       Button(AppLocalization.string("Previous Tab")) { switchTab(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
@@ -137,8 +182,8 @@ struct SSHSessionTabsSheet: View {
     ScrollView(.horizontal) {
     HStack(spacing: 4) {
       ForEach(Array(tabs.enumerated()), id: \.element) { index, id in
-        let isRunning = running.contains(id)
-        let endpoint = "\(usernames[id] ?? NSUserName())@\(host.address)"
+        let isRunning = !(Set(layouts[id]?.paneIDs ?? []).intersection(running)).isEmpty
+        let endpoint = "\(focused[id].flatMap { usernames[$0] } ?? NSUserName())@\(host.address)"
         HStack(spacing: 6) {
           Button { selected = id } label: {
             HStack(spacing: 6) {
@@ -184,8 +229,76 @@ struct SSHSessionTabsSheet: View {
     .background(.bar)
   }
 
+  private func paneView(tab: Int, pane: UUID) -> some View {
+    let ids = layouts[tab]?.paneIDs ?? [pane]
+    let isFocused = selected == tab && focused[tab] == pane
+    return SSHSessionSheet(
+      host: host, group: group, embedded: true, isFocused: isFocused,
+      connectOnOpenToken: pane == autoConnectPane ? autoConnectToken : 0,
+      onUsernameChange: { usernames[pane] = $0 },
+      onLiveChange: { if $0 { live.insert(pane) } else { live.remove(pane) } },
+      onActiveChange: { if $0 { active.insert(pane) } else { active.remove(pane) } }
+    ) { if $0 { running.insert(pane) } else { running.remove(pane) } }
+    .allowsHitTesting(!restoredPanes.contains(pane))
+    .accessibilityHidden(restoredPanes.contains(pane))
+    .overlay {
+      if restoredPanes.contains(pane) {
+        VStack(spacing: 12) {
+          Image(systemName: "bolt.horizontal.circle").font(.largeTitle).foregroundStyle(.secondary)
+          Text(AppLocalization.string("Not connected")).foregroundStyle(.secondary)
+          Button(AppLocalization.string("Reconnect")) {
+            focused[tab] = pane
+            restoredPanes.remove(pane)
+            autoConnectPane = pane
+            autoConnectToken += 1
+          }.buttonStyle(WorkspacePrimaryButtonStyle())
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(.background)
+      }
+    }
+    .clipped()
+    .overlay(RoundedRectangle(cornerRadius: 6).stroke(isFocused ? Color.accentColor : .clear, lineWidth: 2).padding(1).allowsHitTesting(false))
+    .simultaneousGesture(TapGesture().onEnded { focused[tab] = pane })
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(String(format: AppLocalization.string("Pane %d of %d"), ids.firstIndex(of: pane).map { $0 + 1 } ?? 1, ids.count) + ", " + host.displayName)
+  }
+
+  private func split(_ orientation: SSHPaneLayout.Orientation) {
+    guard let pane = focused[selected], let added = layouts[selected]?.split(pane, orientation: orientation) else { return }
+    focused[selected] = added
+  }
+
+  private func focusPane(_ offset: Int) {
+    guard let pane = focused[selected] else { return }
+    focused[selected] = layouts[selected]?.adjacent(to: pane, offset: offset)
+  }
+
+  private func closePane() {
+    guard let pane = focused[selected] else { return }
+    if live.contains(pane) { pendingClosePane = pane } else { removePane(pane) }
+  }
+
+  private func removePane(_ pane: UUID) {
+    guard let tab = tabs.first(where: { layouts[$0]?.paneIDs.contains(pane) == true }) else { return }
+    guard layouts[tab]?.paneCount != 1 else { return removeTab(tab) }
+    focused[tab] = layouts[tab]?.close(pane)
+    clearPane(pane)
+  }
+
+  private func clearPane(_ pane: UUID) {
+    running.remove(pane); live.remove(pane); active.remove(pane)
+    usernames.removeValue(forKey: pane); restoredPanes.remove(pane)
+    if autoConnectPane == pane { autoConnectPane = nil }
+  }
+
+  private func saveLayout() {
+    Self.store.save(hostID: host.id, tabCount: tabs.count, selectedTabIndex: tabs.firstIndex(of: selected) ?? 0, paneLayouts: tabs.compactMap { layouts[$0] })
+  }
+
   private func newTab() {
     guard tabs.count < Self.maxTabs else { return }
+    let layout = SSHPaneLayout()
+    layouts[nextID] = layout
+    focused[nextID] = layout.paneIDs[0]
     tabs.append(nextID)
     selected = nextID
     nextID += 1
@@ -197,18 +310,16 @@ struct SSHSessionTabsSheet: View {
   }
 
   private func closeTab(_ id: Int) {
-    if live.contains(id) { pendingCloseTab = id } else { removeTab(id) }
+    if !(Set(layouts[id]?.paneIDs ?? []).intersection(live)).isEmpty { pendingCloseTab = id } else { removeTab(id) }
   }
 
   private func removeTab(_ id: Int) {
     guard tabs.count > 1 else { return dismiss() }  // last tab closes the window
     guard let i = tabs.firstIndex(of: id) else { return }
     tabs.remove(at: i)  // removal triggers onDisappear -> disconnect
-    running.remove(id)
-    live.remove(id)
-    active.remove(id)
-    if autoConnectTab == id { autoConnectTab = nil }
-    usernames.removeValue(forKey: id)
+    for pane in layouts[id]?.paneIDs ?? [] { clearPane(pane) }
+    layouts.removeValue(forKey: id)
+    focused.removeValue(forKey: id)
     if selected == id { selected = tabs[min(i, tabs.count - 1)] }
   }
 }

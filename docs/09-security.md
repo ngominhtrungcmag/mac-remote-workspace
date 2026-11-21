@@ -20,7 +20,7 @@
 | Local database | Host inventory / operational metadata disclosure | OS file permissions, lock, optional encrypted DB future; no plaintext secrets | SEC-T07 |
 | App updates | Supply-chain compromise | signed releases, notarization, SBOM, pinned dependencies, controlled update channel | SEC-T08 |
 | Terminal output | Escape-sequence or clipboard abuse | Native text rendering; OSC/links allowlist and opt-in clipboard | SEC-T09 |
-| SSH tunnels | Unintended listening on public interface | bind loopback default, port validation, explicit user visibility | SEC-T10 |
+| SSH tunnels | Unintended public listening; server-side SOCKS reachability | Local and SOCKS bind only `127.0.0.1`; SOCKS ports 1024–65535; no custom bind; strict host verification and `ExitOnForwardFailure=yes`; visible status/stop and owner teardown. SOCKS resolves/connects from the SSH server, traffic exits there to any host it can reach; not persisted/exported. Remote `-R` deferred: server `GatewayPorts=yes` can force wildcard bind and expose Mac/LAN services to server-side users. | SEC-T10 |
 
 ## 3. Keychain and credential management
 

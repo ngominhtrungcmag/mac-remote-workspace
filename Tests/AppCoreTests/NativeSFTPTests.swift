@@ -3,6 +3,13 @@ import Foundation
 import XCTest
 @testable import AppCore
 
+private final class FolderCancelFlag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = false
+  func cancel() { lock.lock(); value = true; lock.unlock() }
+  func isCancelled() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+}
+
 final class NativeSFTPTests: XCTestCase {
   private var tempDir: URL!
 
@@ -18,6 +25,71 @@ final class NativeSFTPTests: XCTestCase {
       try? FileManager.default.removeItem(at: dir)
     }
     try super.tearDownWithError()
+  }
+
+  func testFolderUploadRoundTripAndCollisionIfFixtureAvailable() throws {
+    let (client, root) = try makeFixtureClient()
+    let folder = tempDir.appendingPathComponent("folder ü space")
+    let nested = folder.appendingPathComponent("nested")
+    try FileManager.default.createDirectory(at: nested.appendingPathComponent("empty"), withIntermediateDirectories: true)
+    try Data("hello".utf8).write(to: nested.appendingPathComponent("file ü.txt"))
+    try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("outside"), withDestinationURL: tempDir)
+    let remote = root + "/folder-" + UUID().uuidString
+    defer { try? FileManager.default.removeItem(atPath: remote) }
+    try client.uploadFolder(from: folder, to: remote, onProgress: { _, _, _, _, _ in })
+    XCTAssertEqual(try client.listDirectory(at: remote).map(\.name).sorted(), ["nested"])
+    XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: remote + "/nested/file ü.txt")), Data("hello".utf8))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: remote + "/nested/empty"))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: remote + "/outside"))
+    XCTAssertThrowsError(try client.uploadFolder(from: folder, to: remote, onProgress: { _, _, _, _, _ in })) {
+      XCTAssertEqual($0 as? SFTPError, .collision(remote))
+    }
+  }
+
+  func testFolderCancellationKeepsCompletedFileIfFixtureAvailable() throws {
+    let (client, root) = try makeFixtureClient()
+    let folder = tempDir.appendingPathComponent("cancel-folder")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try Data("one".utf8).write(to: folder.appendingPathComponent("one"))
+    try Data("two".utf8).write(to: folder.appendingPathComponent("two"))
+    let remote = root + "/cancel-" + UUID().uuidString
+    defer { try? FileManager.default.removeItem(atPath: remote) }
+    let flag = FolderCancelFlag()
+    XCTAssertThrowsError(try client.uploadFolder(from: folder, to: remote, onProgress: { done, _, _, _, _ in
+      if done == 1 { flag.cancel() }
+    }, isCancelled: { flag.isCancelled() })) { XCTAssertEqual($0 as? SFTPError, .cancelled) }
+    let entries = try client.listDirectory(at: remote)
+    XCTAssertEqual(entries.count, 1)
+    XCTAssertFalse(entries[0].name.contains(".mrw-part-"))
+  }
+
+  func testFolderCancellationDuringFileRemovesStagingIfFixtureAvailable() throws {
+    let (client, root) = try makeFixtureClient()
+    let folder = tempDir.appendingPathComponent("large-folder")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try Data(repeating: 42, count: 16 * 1024 * 1024).write(to: folder.appendingPathComponent("large"))
+    let remote = root + "/cancel-large-" + UUID().uuidString
+    defer { try? FileManager.default.removeItem(atPath: remote) }
+    let flag = FolderCancelFlag()
+    XCTAssertThrowsError(try client.uploadFolder(from: folder, to: remote, onProgress: { _, _, bytes, _, _ in
+      if bytes > 0 { flag.cancel() }
+    }, isCancelled: { flag.isCancelled() })) { XCTAssertEqual($0 as? SFTPError, .cancelled) }
+    XCTAssertTrue(try client.listDirectory(at: remote).isEmpty)
+  }
+
+  func testFolderScanSkipsSymlinksAndFinderMetadata() throws {
+    let folder = tempDir.appendingPathComponent("folder")
+    let nested = folder.appendingPathComponent("empty dir")
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    try Data("hello".utf8).write(to: folder.appendingPathComponent("hé llo"))
+    try Data("metadata".utf8).write(to: folder.appendingPathComponent(".DS_Store"))
+    try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link"), withDestinationURL: tempDir)
+    try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("file-link"), withDestinationURL: tempDir.appendingPathComponent("secret"))
+    let scan = try NativeSFTPClient.scanUploadFolder(folder, isCancelled: { false })
+    XCTAssertEqual(scan.files.count, 1)
+    XCTAssertEqual(scan.totalBytes, 5)
+    XCTAssertEqual(scan.directories.count, 1)
+    XCTAssertEqual(scan.skippedSymlinks, 2)
   }
 
   func testProxyJumpIsRejectedInsteadOfConnectingDirectly() throws {

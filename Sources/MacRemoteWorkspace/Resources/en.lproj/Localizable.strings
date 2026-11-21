@@ -1,4 +1,7 @@
 /* Native Mac Remote Workspace strings. */
+"remote desktop" = "remote desktop";
+"Remote desktop" = "Remote desktop";
+"Keyboard and pointer input is sent to the remote computer." = "Keyboard and pointer input is sent to the remote computer.";
 " and " = " and ";
 "%1$@ (%2$@) — %3$@" = "%1$@ (%2$@) — %3$@";
 "%1$@ (%2$@)%3$@" = "%1$@ (%2$@)%3$@";
@@ -325,6 +328,16 @@
 "List" = "List";
 "Load average (1/5/15 min)" = "Load average (1/5/15 min)";
 "Loading remote directory…" = "Loading remote directory…";
+"SSH Tunnels" = "SSH Tunnels";
+"Forwarding mode" = "Forwarding mode";
+"Local forward" = "Local forward";
+"SOCKS proxy" = "SOCKS proxy";
+"SOCKS local port" = "SOCKS local port";
+"SOCKS port must be between 1024 and 65535." = "SOCKS port must be between 1024 and 65535.";
+"Traffic exits from the SSH server and can reach any host the server can reach. Only apps on this Mac can use the proxy (127.0.0.1)." = "Traffic exits from the SSH server and can reach any host the server can reach. Only apps on this Mac can use the proxy (127.0.0.1).";
+"Copy proxy address" = "Copy proxy address";
+"Copy SOCKS proxy address on port %1$@" = "Copy SOCKS proxy address on port %1$@";
+"No active tunnels. Choose a forwarding mode and local port." = "No active tunnels. Choose a forwarding mode and local port.";
 "Local SSH Tunnels" = "Local SSH Tunnels";
 "Local port" = "Local port";
 "Local port must be between 1 and 65535." = "Local port must be between 1 and 65535.";
@@ -356,6 +369,18 @@
 "New SSH session tab" = "New SSH session tab";
 "New SSH session tab (⌘T)" = "New SSH session tab (⌘T)";
 "New Snippet" = "New Snippet";
+"Split Right" = "Split Right";
+"Pane" = "Pane";
+"Pane actions" = "Pane actions";
+"Split Down" = "Split Down";
+"Close Pane" = "Close Pane";
+"Next Pane" = "Next Pane";
+"Previous Pane" = "Previous Pane";
+"Pane %d of %d" = "Pane %d of %d";
+"Up to 4 panes per tab" = "Up to 4 panes per tab";
+"Close this pane?" = "Close this pane?";
+"Disconnect and Close Pane" = "Disconnect and Close Pane";
+"The running SSH session in this pane will end." = "The running SSH session in this pane will end.";
 "New Tab" = "New Tab";
 "New Workspace" = "New Workspace";
 "New command snippet" = "New command snippet";
@@ -727,6 +752,8 @@
 "Keep Window Open" = "Keep Window Open";
 "Close Window" = "Close Window";
 
+"%1$@ of %2$@ files" = "%1$@ of %2$@ files";
+"%1$@ symlinks skipped" = "%1$@ symlinks skipped";
 "Folder uploads are not supported yet." = "Folder uploads are not supported yet.";
 
 "Edit" = "Edit";
@@ -785,3 +812,8 @@
 "SSH identity must be an existing regular file." = "SSH identity must be an existing regular file.";
 "Could not create the external terminal script." = "Could not create the external terminal script.";
 "Could not open the external terminal." = "Could not open the external terminal.";
+
+"Connection lost. Reconnecting… (attempt %1$@ of %2$@)" = "Connection lost. Reconnecting… (attempt %1$@ of %2$@)";
+"Next attempt in %1$@ seconds" = "Next attempt in %1$@ seconds";
+
+"The Windows host ended the session." = "The Windows host ended the session.";

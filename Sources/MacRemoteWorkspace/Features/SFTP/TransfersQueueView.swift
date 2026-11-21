@@ -148,7 +148,7 @@ private struct TransferRow: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 10) {
-        Image(systemName: item.kind == .upload ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+        Image(systemName: item.isFolder ? "folder" : (item.kind == .upload ? "arrow.up.circle.fill" : "arrow.down.circle.fill"))
           .font(.title2)
           .foregroundStyle(item.kind == .upload ? Color.blue : Color.green)
           .accessibilityHidden(true)
@@ -184,6 +184,14 @@ private struct TransferRow: View {
               .lineLimit(2)
               .help(statusDescription)
 
+            if item.isFolder {
+              Text(AppLocalization.format("%1$@ of %2$@ files", String(item.filesDone), String(item.filesTotal)))
+                .font(.caption.monospacedDigit())
+              if item.skippedSymlinks > 0 {
+                Text(AppLocalization.format("%1$@ symlinks skipped", String(item.skippedSymlinks)))
+                  .font(.caption)
+              }
+            }
             if item.totalBytes > 0 && !isIndeterminate {
               Text("•")
                 .foregroundStyle(.tertiary)

@@ -1,11 +1,17 @@
 import AppCore
-import Combine
+import Observation
 import XCTest
 @testable import MacRemoteWorkspace
 
 final class SSHWindowOpenRequestsTests: XCTestCase {
   @MainActor
   func testRestorationHasNoOpenAuthorization() {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let store = SSHSessionRestoreStore(url: url)
+    store.save(hostID: "host", tabCount: 3, selectedTabIndex: 2)
+    let restored = store.load()
+    XCTAssertEqual(restored.first?.selectedTabIndex, 2)
     let requests = SSHWindowOpenRequests()
     XCTAssertFalse(requests.consume(hostID: "host"))
   }
@@ -37,20 +43,30 @@ final class SSHWindowOpenRequestsTests: XCTestCase {
   @MainActor
   func testRequestIsAvailableDuringNotificationAndOnWindowSubscription() {
     let requests = SSHWindowOpenRequests()
-    var consumed = false
-    let subscription = requests.$revision.sink { revision in
-      if revision > 0 { consumed = requests.consume(hostID: "host") }
+    let notification = expectation(description: "Request is available during observation notification")
+    withObservationTracking {
+      _ = requests.revision
+    } onChange: {
+      MainActor.assumeIsolated {
+        XCTAssertTrue(requests.consume(hostID: "host"))
+      }
+      notification.fulfill()
     }
     requests.request(hostID: "host")
-    XCTAssertTrue(consumed)
-    subscription.cancel()
+    wait(for: [notification], timeout: 0.1)
 
-    requests.request(hostID: "new-window")
-    let newWindowSubscription = requests.$revision.sink { _ in
-      consumed = requests.consume(hostID: "new-window")
+    // Observation is one-shot, so re-arm for the next explicit Open.
+    let secondNotification = expectation(description: "A subsequent request invalidates observation")
+    withObservationTracking {
+      _ = requests.revision
+    } onChange: {
+      secondNotification.fulfill()
     }
-    XCTAssertTrue(consumed)
-    newWindowSubscription.cancel()
+    requests.request(hostID: "new-window")
+    wait(for: [secondNotification], timeout: 0.1)
+    // onChange(initial: true) handles requests queued before a window appears.
+    XCTAssertEqual(requests.revision, 2)
+    XCTAssertTrue(requests.consume(hostID: "new-window"))
     XCTAssertFalse(requests.consume(hostID: "new-window"))
   }
 

@@ -43,7 +43,9 @@ The native UI owns terminal presentation while `NativeSSHTransport` owns the Ope
 
 ## 3. SSH tunneling (P1)
 
-Chỉ **local port forward** lúc đầu: bind `127.0.0.1`, forward TCP tới remote host/port qua SSH. Người dùng chọn local port, kiểm tra đã bị dùng, allow cancel/close, hiện endpoint rõ. `0.0.0.0` không cho default; nếu support sau này phải có elevated warning, không lộ tunnel ngoài máy ngoài ý muốn. Dynamic/remote forwarding sang P2 có threat review riêng.
+**Local port forward và dynamic SOCKS proxy** (FR-017, TC-015, SEC-T10): chỉ bind `127.0.0.1`. Local forward chuyển TCP tới remote host/port; dynamic dùng `-D 127.0.0.1:<port>`, port 1024–65535, không nhận bind address tùy chọn. SOCKS destinations được resolve và kết nối từ SSH server: traffic thoát từ server và có thể tới bất kỳ host nào server truy cập được. Người dùng chọn port, kiểm tra port bị dùng, có trạng thái và stop rõ ràng. Cả hai dùng managed child với strict host-key verification, `ExitOnForwardFailure=yes`, client-socket readiness probe và cleanup khi stop/owner session đóng. Không persist/export tunnel.
+
+**Remote forwarding (`-R`) vẫn deferred:** server `GatewayPorts=yes` có thể ép wildcard bind bất kể yêu cầu loopback từ client, làm lộ dịch vụ Mac/LAN cho người dùng phía server. Không phát sinh `-R`, `GatewayPorts`, wildcard hoặc public bind trong arguments của tunnel.
 
 ## 4. RDP external launcher (P1)
 

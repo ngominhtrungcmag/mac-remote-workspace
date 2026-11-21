@@ -67,14 +67,14 @@ final class SSHReconnectPolicyTests: XCTestCase {
   func testPlaceholderAndRestoreStoreHoldNoCommands() throws {
     let data = try JSONEncoder().encode(SSHSessionPlaceholder(hostID: "h1", tabCount: 2))
     let keys = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any]).keys
-    XCTAssertEqual(Set(keys), ["hostID", "tabCount"])
+    XCTAssertEqual(Set(keys), ["hostID", "tabCount", "selectedTabIndex", "schemaVersion", "paneLayouts"])
 
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).json")
     defer { try? FileManager.default.removeItem(at: url) }
     let store = SSHSessionRestoreStore(url: url)
     store.save(hostID: "h1", tabCount: 3)
     let obj = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [[String: Any]]
-    XCTAssertEqual(obj?.map { Set($0.keys) }, [["hostID", "tabCount"]])
+    XCTAssertEqual(obj?.map { Set($0.keys) }, [["hostID", "tabCount", "selectedTabIndex", "schemaVersion", "paneLayouts"]])
   }
 
   func testReconnectStartsFreshSessionWithNoInputHistory() throws {

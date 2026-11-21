@@ -97,7 +97,11 @@ public struct SFTPTransferItem: Sendable, Equatable, Identifiable {
   public let kind: SFTPTransferKind
   public let sourceDescription: String
   public let destinationDescription: String
-  public let totalBytes: Int64
+  public var totalBytes: Int64
+  public var isFolder = false
+  public var filesDone = 0
+  public var filesTotal = 0
+  public var skippedSymlinks = 0
   public var transferredBytes: Int64
   public var status: SFTPTransferStatus
   public let startedAt: Date
@@ -797,6 +801,103 @@ public final class NativeSFTPClient: Sendable {
   }
 
   // MARK: - Safe Upload & Download (FR-010 / TC-010)
+
+  struct FolderScan {
+    var directories: [URL] = []
+    var files: [(url: URL, size: Int64)] = []
+    var totalBytes: Int64 = 0
+    var skippedSymlinks = 0
+  }
+
+  static func scanUploadFolder(_ root: URL, isCancelled: () -> Bool) throws -> FolderScan {
+    let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey]
+    let rootValues = try root.resourceValues(forKeys: keys)
+    guard rootValues.isDirectory == true, rootValues.isSymbolicLink != true else {
+      throw SFTPError.invalidPath(root.path)
+    }
+    var scan = FolderScan()
+    var enumerationError: Error?
+    guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, error in
+      enumerationError = error
+      return false
+    }) else { throw SFTPError.fileNotFound(root.path) }
+    while let url = enumerator.nextObject() as? URL {
+      guard !isCancelled() else { throw SFTPError.cancelled }
+      let values = try url.resourceValues(forKeys: keys)
+      if values.isSymbolicLink == true {
+        scan.skippedSymlinks += 1
+      } else if url.lastPathComponent == ".DS_Store" {
+        if values.isDirectory == true { enumerator.skipDescendants() }
+      } else if values.isDirectory == true {
+        scan.directories.append(url)
+      } else if values.isRegularFile == true {
+        let size = Int64(values.fileSize ?? 0)
+        scan.files.append((url, size))
+        scan.totalBytes += size
+      }
+    }
+    if let enumerationError { throw enumerationError }
+    return scan
+  }
+
+  public func uploadFolder(
+    from localURL: URL, to remotePath: String,
+    onProgress: @escaping @Sendable (Int, Int, Int64, Int64, Int) -> Void,
+    isCancelled: @escaping @Sendable () -> Bool = { false }
+  ) throws {
+    let cleanRemote = try Self.sanitizeRemotePath(remotePath)
+    let scan = try Self.scanUploadFolder(localURL, isCancelled: isCancelled)
+    let parent = (cleanRemote as NSString).deletingLastPathComponent
+    let name = (cleanRemote as NSString).lastPathComponent
+    if try listDirectory(at: parent, isCancelled: isCancelled).contains(where: { $0.name == name }) {
+      throw SFTPError.collision(cleanRemote)
+    }
+    guard !isCancelled() else { throw SFTPError.cancelled }
+    try createDirectory(at: cleanRemote, isCancelled: isCancelled)
+    let prefix = localURL.standardizedFileURL.path + "/"
+    func remote(_ url: URL) throws -> String {
+      let path = url.standardizedFileURL.path
+      guard path.hasPrefix(prefix) else { throw SFTPError.invalidPath(path) }
+      return try Self.sanitizeRemotePath(cleanRemote + "/" + path.dropFirst(prefix.count))
+    }
+    var done = 0
+    var bytes: Int64 = 0
+    var skipped = scan.skippedSymlinks
+    onProgress(done, scan.files.count, bytes, scan.totalBytes, skipped)
+    for directory in scan.directories {
+      guard !isCancelled() else { throw SFTPError.cancelled }
+      let values = try directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+      guard values.isSymbolicLink != true, values.isDirectory == true else { throw SFTPError.invalidPath(directory.path) }
+      try createDirectory(at: remote(directory), isCancelled: isCancelled)
+    }
+    for file in scan.files {
+      guard !isCancelled() else { throw SFTPError.cancelled }
+      // shortcut: path-based re-check leaves a small TOCTOU window; upgrade to fd-based staging if the threat model changes.
+      var ancestor = (file.url.standardizedFileURL.path as NSString).deletingLastPathComponent
+      while ancestor.hasPrefix(prefix) {
+        let values = try URL(fileURLWithPath: ancestor).resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        guard values.isSymbolicLink != true, values.isDirectory == true else { throw SFTPError.invalidPath(ancestor) }
+        ancestor = (ancestor as NSString).deletingLastPathComponent
+      }
+      guard ancestor == localURL.standardizedFileURL.path else { throw SFTPError.invalidPath(ancestor) }
+      let values = try URL(fileURLWithPath: file.url.path).resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+      if values.isSymbolicLink == true {
+        skipped += 1
+        onProgress(done, scan.files.count, bytes, scan.totalBytes, skipped)
+        continue
+      }
+      guard values.isRegularFile == true else { throw SFTPError.invalidPath(file.url.path) }
+      let completedBytes = bytes
+      let completedFiles = done
+      let skippedCount = skipped
+      try uploadFile(from: file.url, to: remote(file.url), overwrite: false, onProgress: { current, _ in
+        onProgress(completedFiles, scan.files.count, completedBytes + current, scan.totalBytes, skippedCount)
+      }, isCancelled: isCancelled)
+      bytes += file.size
+      done += 1
+      onProgress(done, scan.files.count, bytes, scan.totalBytes, skipped)
+    }
+  }
 
   /// Safe upload strategy:
   /// 1. Verifies local file exists and is readable.

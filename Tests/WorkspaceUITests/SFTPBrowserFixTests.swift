@@ -77,6 +77,47 @@ final class SFTPBrowserFixTests: XCTestCase {
     )
   }
 
+  @MainActor
+  func testSearchMatchesDiacriticsAndCase() async throws {
+    let repo = try SQLiteHostRepository(databaseURL: dbURL)
+    let host = try makeHost(in: repo)
+    try repo.close()
+    let dbPath = dbURL!
+    let report = SFTPFileEntry(name: "Báo cáo.pdf", path: "/Báo cáo.pdf", isDirectory: false, isSymlink: false, size: 0, permissions: "")
+    let other = SFTPFileEntry(name: "other.txt", path: "/other.txt", isDirectory: false, isSymlink: false, size: 0, permissions: "")
+    let vm = SFTPBrowserViewModel(host: host, repositoryOpener: { try SQLiteHostRepository(databaseURL: dbPath) }, directoryLister: { _ in [report, other] })
+    await vm.openEntry(SFTPFileEntry(name: "folder", path: "/folder", isDirectory: true, isSymlink: false, size: 0, permissions: ""))
+
+    vm.searchQuery = "bao cao"
+    XCTAssertEqual(vm.filteredEntries, [report])
+    vm.searchQuery = "BÁO"
+    XCTAssertEqual(vm.filteredEntries, [report])
+  }
+
+  @MainActor
+  func testUploadRoutesFolderAsSingleTransfer() throws {
+    let repo = try SQLiteHostRepository(databaseURL: dbURL)
+    let host = try makeHost(in: repo)
+    try repo.close()
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    let socket = tempDir.appendingPathComponent("agent.sock")
+    try Data().write(to: knownHosts)
+    try Data().write(to: socket)
+    let client = try NativeSFTPClient(configuration: NativeSSHConfiguration(host: "127.0.0.1", username: "user",
+      knownHostsFileURL: knownHosts, authentication: .agent(socketURL: socket)))
+    let dbPath = dbURL!
+    let vm = SFTPBrowserViewModel(host: host, repositoryOpener: { try SQLiteHostRepository(databaseURL: dbPath) })
+    vm.setClientForTesting(client)
+    let folder = tempDir.appendingPathComponent("My Folder")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    let queue = SFTPTransferQueue()
+    vm.upload(localURL: folder, queue: queue)
+    XCTAssertEqual(queue.items.count, 1)
+    XCTAssertTrue(queue.items[0].isFolder)
+    XCTAssertEqual(queue.items[0].destinationDescription, "/My Folder")
+    queue.cancelTransfer(id: queue.items[0].id)
+  }
+
   // MARK: - SSH-05: Password connect must not overwrite saved preset auth mode
 
   @MainActor

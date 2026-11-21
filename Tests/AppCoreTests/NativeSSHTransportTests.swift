@@ -23,7 +23,7 @@ final class NativeSSHTransportTests: XCTestCase {
         knownHostsFileURL: URL(fileURLWithPath: "/dev/null"),
         authentication: .agent(socketURL: URL(fileURLWithPath: "/tmp/nonexistent-agent"))),
       proxyJumpConfigurationFile: nil,
-      tunnelConfiguration: NativeSSHLocalTunnelConfiguration(localPort: port, remoteHost: "localhost", remotePort: 22),
+      tunnelConfiguration: .dynamic(localPort: port),
       onStateChange: onStateChange)
   }
 
@@ -91,6 +91,23 @@ final class NativeSSHTransportTests: XCTestCase {
     wait(for: [failed], timeout: 3)
     XCTAssertEqual(tunnel.state, .failed(exitCode: -1))
     XCTAssertTrue(tunnel.summary.failureDetails?.contains("Timed out") == true)
+  }
+
+  func testDynamicTunnelStopDuringStartupNeverBecomesRunning() throws {
+    let starting = expectation(description: "Starting")
+    let tunnel = makeTunnel(port: try unusedLoopbackPort()) { state in
+      XCTAssertNotEqual(state, .running)
+      if state == .starting { starting.fulfill() }
+    }
+    let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data("#!/bin/sh\nexec /bin/sleep 5\n".utf8).write(to: script)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    defer { try? FileManager.default.removeItem(at: script); tunnel.stop() }
+    try tunnel.start(executableURL: script)
+    wait(for: [starting], timeout: 1)
+    tunnel.stop()
+    XCTAssertEqual(tunnel.state, .stopped)
+    XCTAssertFalse(canConnectToLoopbackPort(tunnel.configuration.localPort))
   }
 
   func testTunnelFailureIncludesRedactedStderr() throws {
@@ -385,6 +402,34 @@ final class NativeSSHTransportTests: XCTestCase {
     }
   }
 
+  func testDynamicTunnelValidationAndArgumentsAreLoopbackOnly() throws {
+    let config = NativeSSHConfiguration(host: "server.example.com", username: "deploy",
+      knownHostsFileURL: URL(fileURLWithPath: "/dev/null"),
+      authentication: .agent(socketURL: URL(fileURLWithPath: "/tmp/agent.sock")))
+    for port in [1024, 1080, 65535] {
+      let tunnel = NativeSSHLocalTunnelConfiguration.dynamic(localPort: port)
+      XCTAssertEqual(tunnel.kind, .dynamic)
+      XCTAssertNoThrow(try NativeSSHSession.validate(localTunnel: tunnel))
+      let args = NativeSSHSession.buildLocalTunnelSSHArguments(configuration: config, localTunnel: tunnel)
+      XCTAssertEqual(args[try XCTUnwrap(args.firstIndex(of: "-D")) + 1], "127.0.0.1:\(port)")
+      for required in ["-N", "-T", "ExitOnForwardFailure=yes", "StrictHostKeyChecking=yes", "ForwardAgent=no", "ForwardX11=no"] {
+        XCTAssertTrue(args.contains(required))
+      }
+      for forbidden in ["-L", "-R", "GatewayPorts", "0.0.0.0", "*"] {
+        XCTAssertFalse(args.contains { $0.contains(forbidden) })
+      }
+    }
+    for port in [0, 1023, 65536] {
+      XCTAssertThrowsError(try NativeSSHSession.validate(localTunnel: .dynamic(localPort: port))) {
+        XCTAssertEqual($0 as? NativeSSHError, .invalidDynamicTunnelPort(port))
+      }
+    }
+    // The API accepts only an Int port, with no bind-address or raw SSH argument input.
+    for text in ["abc", "127.0.0.1:1080", "0.0.0.0:1080", "*:1080"] {
+      XCTAssertNil(Int(text))
+    }
+  }
+
   // MARK: - Lifecycle and Fixture Tests
 
   func testLocalTunnelForwardsEchoAndClosesWithExplicitStopAndOwnerSession() throws {
@@ -483,6 +528,44 @@ final class NativeSSHTransportTests: XCTestCase {
     XCTAssertFalse(canConnectToLoopbackPort(ownerPort), "Owner session teardown must close its tunnel listener")
   }
 
+  func testDynamicSOCKSTrafficAndExplicitStopAndOwnerTeardownWithFixture() throws {
+    let env = ProcessInfo.processInfo.environment
+    guard let host = env["MRW_NATIVE_SSH_HOST"],
+          let sshPort = env["MRW_NATIVE_SSH_PORT"].flatMap(Int.init),
+          let username = env["MRW_NATIVE_SSH_USER"],
+          let targetPort = env["MRW_NATIVE_TUNNEL_TARGET_PORT"].flatMap(Int.init),
+          let root = env["MRW_NATIVE_FIXTURE_ROOT"] else {
+      throw XCTSkip("MRW_NATIVE_SSH fixture not configured; skipping SOCKS traffic test.")
+    }
+    let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+    let session = NativeSSHSession(configuration: NativeSSHConfiguration(host: host, port: sshPort,
+      username: username, knownHostsFileURL: rootURL.appendingPathComponent("known_hosts"),
+      authentication: .agent(socketURL: URL(fileURLWithPath: env["MRW_NATIVE_AGENT_SOCK"] ?? ""))))
+    defer { session.close() }
+    let log = rootURL.appendingPathComponent("sshd.log")
+    let offset = try Data(contentsOf: log).count
+    try session.start()
+    try waitForLogMessage("Accepted publickey", in: log, after: offset)
+    for explicitStop in [true, false] {
+      let port = try unusedLoopbackPort()
+      let ready = expectation(description: "SOCKS listener ready")
+      let tunnel = try session.startLocalTunnel(configuration: .dynamic(localPort: port)) { state in
+        if state == .running { ready.fulfill() }
+      }
+      wait(for: [ready], timeout: 5)
+      XCTAssertEqual(tunnel.state, .running)
+      let payload = Data("SOCKS-server-side-echo".utf8)
+      XCTAssertEqual(try echoThroughLoopbackPort(port, payload: payload, socksTargetPort: targetPort), payload)
+      if explicitStop {
+        XCTAssertTrue(session.stopLocalTunnel(id: tunnel.id))
+      } else {
+        session.close()
+      }
+      XCTAssertEqual(tunnel.state, .stopped)
+      XCTAssertFalse(canConnectToLoopbackPort(port), "SOCKS listener must close with its child")
+    }
+  }
+
   private func unusedLoopbackPort() throws -> Int {
     let (descriptor, port) = try makeLoopbackListener()
     Darwin.close(descriptor)
@@ -553,7 +636,7 @@ final class NativeSSHTransportTests: XCTestCase {
     throw NativeSSHError.operationTimedOut
   }
 
-  private func echoThroughLoopbackPort(_ port: Int, payload: Data) throws -> Data {
+  private func echoThroughLoopbackPort(_ port: Int, payload: Data, socksTargetPort: Int? = nil) throws -> Data {
     let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
     guard descriptor >= 0 else { throw NativeSSHError.systemCallFailed("socket", errno) }
     defer { Darwin.close(descriptor) }
@@ -574,6 +657,42 @@ final class NativeSSHTransportTests: XCTestCase {
       }
     }
     guard connectResult == 0 else { throw NativeSSHError.systemCallFailed("connect", errno) }
+
+    if let socksTargetPort {
+      func sendBytes(_ bytes: [UInt8]) throws {
+        let sent = bytes.withUnsafeBytes { Darwin.send(descriptor, $0.baseAddress!, $0.count, 0) }
+        guard sent == bytes.count else { throw NativeSSHError.systemCallFailed("SOCKS send", errno) }
+      }
+      func receiveBytes(_ count: Int) throws -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: count)
+        var received = 0
+        while received < count {
+          let result = bytes.withUnsafeMutableBytes {
+            Darwin.recv(descriptor, $0.baseAddress!.advanced(by: received), count - received, 0)
+          }
+          guard result > 0 else { throw NativeSSHError.connectionFailed(details: "Incomplete SOCKS reply") }
+          received += result
+        }
+        return bytes
+      }
+      try sendBytes([5, 1, 0])
+      XCTAssertEqual(try receiveBytes(2), [5, 0])
+      // Domain-form CONNECT makes OpenSSH resolve localhost on the server.
+      let host = Array("localhost".utf8)
+      try sendBytes([5, 1, 0, 3, UInt8(host.count)] + host
+        + [UInt8(socksTargetPort >> 8), UInt8(socksTargetPort & 255)])
+      let reply = try receiveBytes(4)
+      guard reply[0] == 5, reply[1] == 0, reply[2] == 0 else {
+        throw NativeSSHError.connectionFailed(details: "SOCKS CONNECT rejected")
+      }
+      switch reply[3] {
+      case 1: _ = try receiveBytes(4)
+      case 4: _ = try receiveBytes(16)
+      case 3: _ = try receiveBytes(Int(try receiveBytes(1)[0]))
+      default: throw NativeSSHError.connectionFailed(details: "Invalid SOCKS reply address")
+      }
+      _ = try receiveBytes(2)
+    }
 
     let bytesSent = payload.withUnsafeBytes { rawBuffer -> Int in
       guard let baseAddress = rawBuffer.baseAddress else { return 0 }

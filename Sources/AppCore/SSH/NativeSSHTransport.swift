@@ -57,16 +57,38 @@ public struct NativeSSHConfiguration: Sendable, Equatable {
   }
 }
 
-/// A managed local TCP forward owned by one SSH session.
+/// A managed loopback TCP forward or SOCKS proxy owned by one SSH session.
 public struct NativeSSHLocalTunnelConfiguration: Sendable, Equatable {
+  public enum Kind: Sendable, Equatable {
+    case local
+    case dynamic
+  }
+
+  public let kind: Kind
   public let localPort: Int
+  /// Only used for local forwards; empty for dynamic SOCKS proxies.
   public let remoteHost: String
+  /// Only used for local forwards; zero for dynamic SOCKS proxies.
   public let remotePort: Int
 
   public init(localPort: Int, remoteHost: String, remotePort: Int) {
+    self.kind = .local
     self.localPort = localPort
     self.remoteHost = remoteHost
     self.remotePort = remotePort
+  }
+
+  /// SOCKS proxy on 127.0.0.1 only (1024–65535). Destinations resolve and connect
+  /// from the SSH server. Start validates the port; no bind address is accepted.
+  public static func dynamic(localPort: Int) -> Self {
+    Self(dynamicPort: localPort)
+  }
+
+  private init(dynamicPort: Int) {
+    self.kind = .dynamic
+    self.localPort = dynamicPort
+    self.remoteHost = ""
+    self.remotePort = 0
   }
 }
 
@@ -115,6 +137,7 @@ public enum NativeSSHError: Error, Equatable, AppCoreLocalizedError {
   case ptyClosed
   case operationTimedOut
   case invalidTunnelHost
+  case invalidDynamicTunnelPort(Int)
   case tunnelLimitReached
   case invalidAskpassReference
   case askpassUnavailable
@@ -153,6 +176,8 @@ public enum NativeSSHError: Error, Equatable, AppCoreLocalizedError {
       return AppCoreLocalization.string("PTY descriptor closed.", locale: locale)
     case .operationTimedOut:
       return AppCoreLocalization.string("Operation timed out.", locale: locale)
+    case .invalidDynamicTunnelPort(let port):
+      return AppCoreLocalization.format("Invalid SOCKS port '%1$@'. Port must be between 1024 and 65535.", String(port), locale: locale)
     case .invalidTunnelHost:
       return AppCoreLocalization.string("Invalid remote tunnel target host.", locale: locale)
     case .tunnelLimitReached:
@@ -606,7 +631,7 @@ public final class NativeSSHSession: @unchecked Sendable {
     }
   }
 
-  /// Start a local forward using a separate strict OpenSSH process tied to this SSH session.
+  /// Start a local forward or dynamic SOCKS proxy using a strict child tied to this session.
   public func startLocalTunnel(
     configuration tunnelConfiguration: NativeSSHLocalTunnelConfiguration,
     onStateChange: (@Sendable (NativeSSHTunnelState) -> Void)? = nil
@@ -826,6 +851,12 @@ public final class NativeSSHSession: @unchecked Sendable {
   }
 
   public static func validate(localTunnel: NativeSSHLocalTunnelConfiguration) throws {
+    if localTunnel.kind == .dynamic {
+      guard (1024...65535).contains(localTunnel.localPort) else {
+        throw NativeSSHError.invalidDynamicTunnelPort(localTunnel.localPort)
+      }
+      return
+    }
     guard (1...65535).contains(localTunnel.localPort) else {
       throw NativeSSHError.invalidPort(localTunnel.localPort)
     }
@@ -866,7 +897,8 @@ public final class NativeSSHSession: @unchecked Sendable {
     args.append(contentsOf: [
       "-N",
       "-o", "ExitOnForwardFailure=yes",
-      "-L", localForwardArgument(localTunnel),
+      localTunnel.kind == .dynamic ? "-D" : "-L",
+      localTunnel.kind == .dynamic ? "127.0.0.1:\(localTunnel.localPort)" : localForwardArgument(localTunnel),
       "\(config.username)@\(config.host)",
     ])
     return args

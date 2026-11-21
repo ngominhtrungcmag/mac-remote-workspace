@@ -25,6 +25,11 @@
 "Certificate challenge nonce verification failed." = "Certificate challenge nonce verification failed.";
 "Strict RDP certificate verification failed: %1$@. Connection blocked to prevent potential MITM attack." = "Strict RDP certificate verification failed: %1$@. Connection blocked to prevent potential MITM attack.";
 "Failed to persist RDP host trust record: %1$@" = "Failed to persist RDP host trust record: %1$@";
+"The RDP file exceeds 64 KB." = "The RDP file exceeds 64 KB.";
+"The RDP file exceeds 512 lines." = "The RDP file exceeds 512 lines.";
+"An RDP file line exceeds 4096 bytes." = "An RDP file line exceeds 4096 bytes.";
+"The RDP file must use UTF-8 or UTF-16 with a byte order mark." = "The RDP file must use UTF-8 or UTF-16 with a byte order mark.";
+"The RDP file contains an invalid field." = "The RDP file contains an invalid field.";
 
 "Unsupported schema version %1$@. This app supports versions 1 and 2." = "Unsupported schema version %1$@. This app supports versions 1 and 2.";
 "The import file is not valid JSON." = "The import file is not valid JSON.";
@@ -144,6 +149,7 @@
 "Host or port is invalid." = "Host or port is invalid.";
 
 "Invalid host '%1$@'. Host must be a valid DNS hostname or IPv4/IPv6 address and cannot start with '-'." = "Invalid host '%1$@'. Host must be a valid DNS hostname or IPv4/IPv6 address and cannot start with '-'.";
+"Invalid SOCKS port '%1$@'. Port must be between 1024 and 65535." = "Invalid SOCKS port '%1$@'. Port must be between 1024 and 65535.";
 "Invalid port '%1$@'. Port must be between 1 and 65535." = "Invalid port '%1$@'. Port must be between 1 and 65535.";
 "Invalid username '%1$@'. Username cannot be empty, start with '-', or contain control characters." = "Invalid username '%1$@'. Username cannot be empty, start with '-', or contain control characters.";
 "Known hosts file does not exist or is not readable: %1$@" = "Known hosts file does not exist or is not readable: %1$@";

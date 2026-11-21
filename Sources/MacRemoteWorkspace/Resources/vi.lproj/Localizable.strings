@@ -1,4 +1,7 @@
 /* Native Mac Remote Workspace strings. */
+"remote desktop" = "màn hình từ xa";
+"Remote desktop" = "Màn hình từ xa";
+"Keyboard and pointer input is sent to the remote computer." = "Bàn phím và chuột được gửi tới máy tính từ xa.";
 " and " = " và ";
 "%1$@ (%2$@) — %3$@" = "%1$@ (%2$@) — %3$@";
 "%1$@ (%2$@)%3$@" = "%1$@ (%2$@)%3$@";
@@ -325,6 +328,16 @@
 "List" = "Danh sách";
 "Load average (1/5/15 min)" = "Tải trung bình (1/5/15 phút)";
 "Loading remote directory…" = "Đang tải thư mục từ xa…";
+"SSH Tunnels" = "Đường hầm SSH";
+"Forwarding mode" = "Chế độ chuyển tiếp";
+"Local forward" = "Chuyển tiếp cục bộ";
+"SOCKS proxy" = "Proxy SOCKS";
+"SOCKS local port" = "Cổng SOCKS cục bộ";
+"SOCKS port must be between 1024 and 65535." = "Cổng SOCKS phải nằm trong khoảng 1024 đến 65535.";
+"Traffic exits from the SSH server and can reach any host the server can reach. Only apps on this Mac can use the proxy (127.0.0.1)." = "Lưu lượng đi ra từ máy chủ SSH và có thể tới mọi máy mà máy chủ truy cập được. Chỉ ứng dụng trên máy Mac này mới dùng được proxy (127.0.0.1).";
+"Copy proxy address" = "Sao chép địa chỉ proxy";
+"Copy SOCKS proxy address on port %1$@" = "Sao chép địa chỉ proxy SOCKS trên cổng %1$@";
+"No active tunnels. Choose a forwarding mode and local port." = "Chưa có đường hầm đang hoạt động. Chọn chế độ chuyển tiếp và cổng cục bộ.";
 "Local SSH Tunnels" = "Đường hầm SSH cục bộ";
 "Local port" = "Cổng cục bộ";
 "Local port must be between 1 and 65535." = "Cổng cục bộ phải nằm trong khoảng từ 1 đến 65535.";
@@ -356,6 +369,18 @@
 "New SSH session tab" = "Thẻ phiên SSH mới";
 "New SSH session tab (⌘T)" = "Thẻ phiên SSH mới (⌘T)";
 "New Snippet" = "Đoạn lệnh mới";
+"Split Right" = "Chia bên phải";
+"Pane" = "Khung";
+"Pane actions" = "Thao tác với khung";
+"Split Down" = "Chia bên dưới";
+"Close Pane" = "Đóng khung";
+"Next Pane" = "Khung tiếp theo";
+"Previous Pane" = "Khung trước";
+"Pane %d of %d" = "Khung %d trên %d";
+"Up to 4 panes per tab" = "Tối đa 4 khung mỗi tab";
+"Close this pane?" = "Đóng khung này?";
+"Disconnect and Close Pane" = "Ngắt kết nối và đóng khung";
+"The running SSH session in this pane will end." = "Phiên SSH đang chạy trong khung này sẽ kết thúc.";
 "New Tab" = "Thẻ mới";
 "New Workspace" = "Không gian làm việc mới";
 "New command snippet" = "Đoạn lệnh mới";
@@ -726,6 +751,8 @@
 "Keep Window Open" = "Giữ cửa sổ mở";
 "Close Window" = "Đóng cửa sổ";
 
+"%1$@ of %2$@ files" = "%1$@ trên %2$@ tệp";
+"%1$@ symlinks skipped" = "Đã bỏ qua %1$@ liên kết tượng trưng";
 "Folder uploads are not supported yet." = "Chưa hỗ trợ tải thư mục lên.";
 
 "Edit" = "Sửa";
@@ -784,3 +811,8 @@
 "SSH identity must be an existing regular file." = "Khóa SSH phải là tệp thông thường hiện có.";
 "Could not create the external terminal script." = "Không thể tạo tập lệnh cho Terminal ngoài.";
 "Could not open the external terminal." = "Không thể mở Terminal ngoài.";
+
+"Connection lost. Reconnecting… (attempt %1$@ of %2$@)" = "Mất kết nối. Đang kết nối lại… (lần %1$@ trên %2$@)";
+"Next attempt in %1$@ seconds" = "Thử lại sau %1$@ giây";
+
+"The Windows host ended the session." = "Máy Windows đã kết thúc phiên.";

@@ -90,6 +90,44 @@ public final class SFTPTransferQueue: ObservableObject {
     return id
   }
 
+  public func enqueueFolderUpload(client: NativeSFTPClient, localURL: URL, remotePath: String) -> UUID {
+    let id = UUID()
+    var item = SFTPTransferItem(id: id, kind: .upload, sourceDescription: localURL.lastPathComponent,
+      destinationDescription: remotePath, totalBytes: 0)
+    item.isFolder = true
+    items.insert(item, at: 0)
+    let box = CancellationBox()
+    cancellationBoxes[id] = box
+    pendingOrder.append(id)
+    pendingTransfers[id] = { [weak self] in
+      await self?.executeFolderUpload(id: id, client: client, localURL: localURL,
+        remotePath: remotePath, isCancelled: { box.isCancelled })
+    }
+    processNext()
+    return id
+  }
+
+  private func executeFolderUpload(id: UUID, client: NativeSFTPClient, localURL: URL,
+    remotePath: String, isCancelled: @escaping @Sendable () -> Bool) async {
+    let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+      do {
+        try client.uploadFolder(from: localURL, to: remotePath, onProgress: { done, count, bytes, total, skipped in
+          Task { @MainActor in
+            guard let index = self.items.firstIndex(where: { $0.id == id }),
+              self.activeTransfers.contains(id), !isCancelled() else { return }
+            self.items[index].filesDone = done
+            self.items[index].filesTotal = count
+            self.items[index].skippedSymlinks = skipped
+            self.items[index].totalBytes = total
+            self.updateProgress(id: id, transferred: bytes, total: total)
+          }
+        }, isCancelled: isCancelled)
+        return .success(())
+      } catch { return .failure(error) }
+    }.value
+    finishTransfer(id: id, result: result)
+  }
+
   public func enqueueDownload(
     client: NativeSFTPClient,
     remotePath: String,
