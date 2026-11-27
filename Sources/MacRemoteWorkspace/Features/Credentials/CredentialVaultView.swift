@@ -7,26 +7,21 @@ import SwiftUI
 /// SecureField input before being written directly to the Keychain, and they
 /// are never placed in SQLite, logs, or process arguments.
 struct CredentialVaultView: View {
-  @State private var credentialRefs: [CredentialRefRecord] = []
-  @State private var repository: SQLiteHostRepository?
-  @State private var storageError: String?
+  @State private var viewModel: CredentialVaultViewModel
   @State private var isShowingCreateSheet = false
   @State private var renameTarget: CredentialRefRecord?
-  @State private var deleteTarget: CredentialRefRecord?
-  @State private var deleteUsageCount: Int = 0
-  @State private var deleteBlockedReason: String?
   @State private var selectedCredentialID: CredentialRefRecord.ID?
 
-  init(repository: SQLiteHostRepository? = nil) {
-    _repository = State(initialValue: repository)
+  init(viewModel: CredentialVaultViewModel = CredentialVaultViewModel()) {
+    _viewModel = State(initialValue: viewModel)
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      if let storageError {
+      if let storageError = viewModel.storageError {
         inlineError(storageError)
       }
-      if credentialRefs.isEmpty {
+      if viewModel.credentialRefs.isEmpty {
         emptyView
       } else {
         credentialTable
@@ -45,40 +40,40 @@ struct CredentialVaultView: View {
         .accessibilityLabel(AppLocalization.string("Add credential"))
       }
     }
-    .task { await loadCredentialRefs() }
+    .task { await viewModel.load() }
     .sheet(isPresented: $isShowingCreateSheet) {
       CredentialFormSheet { label, kind, secret in
-        try persistCredential(label: label, kind: kind, secret: secret)
+        try await viewModel.create(label: label, kind: kind, secret: secret)
       }
     }
     .sheet(item: $renameTarget) { record in
       CredentialRenameSheet(record: record) { newLabel in
-        try renameCredential(record, to: newLabel)
+        try await viewModel.rename(record, to: newLabel)
       }
     }
     .alert(AppLocalization.string("Remove credential?"), isPresented: deleteConfirmationPresented) {
       Button(AppLocalization.string("Remove from Keychain"), role: .destructive) {
-        deleteSelectedCredential()
+        Task { await viewModel.deleteSelectedCredential() }
       }
-      .disabled(deleteUsageCount > 0)
-      Button(AppLocalization.string("Cancel"), role: .cancel) { deleteTarget = nil }
+      .disabled(viewModel.deleteUsageCount > 0)
+      Button(AppLocalization.string("Cancel"), role: .cancel) { viewModel.deleteTarget = nil }
     } message: {
       Text(deleteConfirmationMessage)
     }
     .alert(AppLocalization.string("Credential unavailable"), isPresented: blockedAlertPresented) {
-      Button(AppLocalization.string("OK"), role: .cancel) { deleteBlockedReason = nil }
+      Button(AppLocalization.string("OK"), role: .cancel) { viewModel.deleteBlockedReason = nil }
     } message: {
-      Text(deleteBlockedReason ?? AppLocalization.string("The credential is still referenced by a saved connection profile."))
+      Text(viewModel.deleteBlockedReason ?? AppLocalization.string("The credential is still referenced by a saved connection profile."))
     }
   }
 
   // MARK: - Content
 
   private var credentialSubtitle: String {
-    guard !credentialRefs.isEmpty else { return "" }
+    guard !viewModel.credentialRefs.isEmpty else { return "" }
     return AppLocalization.format(
-      credentialRefs.count == 1 ? "%1$@ Keychain reference on this Mac" : "%1$@ Keychain references on this Mac",
-      String(credentialRefs.count)
+      viewModel.credentialRefs.count == 1 ? "%1$@ Keychain reference on this Mac" : "%1$@ Keychain references on this Mac",
+      String(viewModel.credentialRefs.count)
     )
   }
 
@@ -101,7 +96,7 @@ struct CredentialVaultView: View {
   }
 
   private var credentialTable: some View {
-    Table(credentialRefs, selection: $selectedCredentialID) {
+    Table(viewModel.credentialRefs, selection: $selectedCredentialID) {
       TableColumn(AppLocalization.string("Label")) { record in
         VStack(alignment: .leading, spacing: 2) {
           Text(record.label)
@@ -126,7 +121,7 @@ struct CredentialVaultView: View {
           .buttonStyle(.link)
           .accessibilityLabel(AppLocalization.format("Rename credential %1$@", String(describing: record.label)))
           Button(AppLocalization.string("Delete"), role: .destructive) {
-            requestDeletion(record)
+            Task { await viewModel.requestDeletion(record) }
           }
           .buttonStyle(.link)
           .accessibilityLabel(AppLocalization.format("Delete credential %1$@", String(describing: record.label)))
@@ -134,15 +129,15 @@ struct CredentialVaultView: View {
       }
     }
     .contextMenu(forSelectionType: CredentialRefRecord.ID.self) { ids in
-      if let record = credentialRefs.first(where: { ids.contains($0.id) }) {
+      if let record = viewModel.credentialRefs.first(where: { ids.contains($0.id) }) {
         Button(AppLocalization.string("Rename…")) { renameTarget = record }
         Divider()
-        Button(AppLocalization.string("Delete…"), role: .destructive) { requestDeletion(record) }
+        Button(AppLocalization.string("Delete…"), role: .destructive) { Task { await viewModel.requestDeletion(record) } }
       }
     }
     .onDeleteCommand {
-      if let record = credentialRefs.first(where: { $0.id == selectedCredentialID }) {
-        requestDeletion(record)
+      if let record = viewModel.credentialRefs.first(where: { $0.id == selectedCredentialID }) {
+        Task { await viewModel.requestDeletion(record) }
       }
     }
     .padding(.bottom, 8)
@@ -162,79 +157,15 @@ struct CredentialVaultView: View {
     .padding(12)
   }
 
-  // MARK: - Data
-
-  private func loadCredentialRefs() async {
-    do {
-      let repository = try openRepository()
-      credentialRefs = try repository.listCredentialRefs()
-      storageError = nil
-    } catch {
-      repository = nil
-      storageError = AppLocalization.format("Credential metadata unavailable: %1$@", error.localizedDescription)
-    }
-  }
-
-  @discardableResult
-  private func openRepository() throws -> SQLiteHostRepository {
-    if let repository {
-      return repository
-    }
-    let opened = try SQLiteHostRepository.openApplicationRepository()
-    repository = opened
-    return opened
-  }
-
-  private func persistCredential(label: String, kind: CredentialKind, secret: ProtectedSecret) throws {
-    let store = KeychainCredentialStore()
-    let reference = try store.create(secret: secret)
-    do {
-      let repository = try openRepository()
-      _ = try repository.createCredentialRef(
-        label: label, kind: kind, keychainItemID: reference.encoded)
-      try loadCredentialRefsSync()
-    } catch {
-      // Roll the orphaned Keychain item back so metadata and secrets stay in sync.
-      try? store.delete(reference)
-      throw error
-    }
-  }
-
-  private func renameCredential(_ record: CredentialRefRecord, to label: String) throws {
-    let repository = try openRepository()
-    _ = try repository.updateCredentialRef(id: record.id, expectedLabel: record.label, label: label)
-    try loadCredentialRefsSync()
-  }
-
-  private func loadCredentialRefsSync() throws {
-    let repository = try openRepository()
-    credentialRefs = try repository.listCredentialRefs()
-    storageError = nil
-  }
-
-  // MARK: - Deletion (FR-025 / TC-023)
-
-  private func requestDeletion(_ record: CredentialRefRecord) {
-    deleteTarget = record
-    deleteUsageCount = 0
-    deleteBlockedReason = nil
-    do {
-      let repository = try openRepository()
-      deleteUsageCount = try repository.credentialRefUsageCount(id: record.id)
-    } catch {
-      storageError = AppLocalization.format("Could not read credential usage: %1$@", error.localizedDescription)
-    }
-  }
-
   private var deleteConfirmationMessage: String {
-    guard let record = deleteTarget else { return "" }
-    if deleteUsageCount > 0 {
+    guard let record = viewModel.deleteTarget else { return "" }
+    if viewModel.deleteUsageCount > 0 {
       return AppLocalization.format(
-        deleteUsageCount == 1
+        viewModel.deleteUsageCount == 1
           ? "%1$@ is still referenced by %2$@ saved connection profile. Unlink it before deleting so it keeps working."
           : "%1$@ is still referenced by %2$@ saved connection profiles. Unlink it before deleting so they keep working.",
         record.label,
-        String(deleteUsageCount)
+        String(viewModel.deleteUsageCount)
       )
     }
     return AppLocalization.format(
@@ -245,49 +176,19 @@ struct CredentialVaultView: View {
 
   private var deleteConfirmationPresented: Binding<Bool> {
     Binding(
-      get: { deleteTarget != nil && deleteBlockedReason == nil },
-      set: { if !$0 { deleteTarget = nil } }
+      get: { viewModel.deleteTarget != nil && viewModel.deleteBlockedReason == nil },
+      set: { if !$0 { viewModel.deleteTarget = nil } }
     )
   }
 
   private var blockedAlertPresented: Binding<Bool> {
     Binding(
-      get: { deleteBlockedReason != nil },
-      set: { if !$0 { deleteBlockedReason = nil } }
+      get: { viewModel.deleteBlockedReason != nil },
+      set: { if !$0 { viewModel.deleteBlockedReason = nil } }
     )
   }
 
-  private func deleteSelectedCredential() {
-    guard let record = deleteTarget else { return }
-    deleteTarget = nil
-    do {
-      let repository = try openRepository()
-      let usageCount = try repository.credentialRefUsageCount(id: record.id)
-      guard usageCount == 0 else {
-        deleteBlockedReason = AppLocalization.format(
-          usageCount == 1
-            ? "%1$@ is still referenced by %2$@ saved connection profile. Unlink it before deleting."
-            : "%1$@ is still referenced by %2$@ saved connection profiles. Unlink it before deleting.",
-          record.label,
-          String(usageCount)
-        )
-        return
-      }
-      // Keychain first: a denied/locked delete must leave metadata intact so the user can retry.
-      if let reference = KeychainCredentialReference.decode(record.keychainItemID) {
-        do { try KeychainCredentialStore().delete(reference) } catch CredentialStoreError.notFound {}
-      }
-      try repository.deleteCredentialRef(id: record.id)
-      try loadCredentialRefsSync()
-    } catch let error as SQLiteRepositoryError where error == .credentialRefInUse {
-      deleteBlockedReason = AppLocalization.format(
-        "%1$@ is still referenced by a saved connection profile. Unlink it before deleting.",
-        record.label
-      )
-    } catch {
-      storageError = AppLocalization.format("Credential removal failed: %1$@", error.localizedDescription)
-    }
-  }
+
 }
 
 extension CredentialRefRecord {
@@ -301,7 +202,7 @@ extension CredentialRefRecord {
 /// Creates a new Keychain-backed credential through explicit user input.
 struct CredentialFormSheet: View {
   @Environment(\.dismiss) private var dismiss
-  var onCommit: (String, CredentialKind, ProtectedSecret) throws -> Void
+  var onCommit: (String, CredentialKind, ProtectedSecret) async throws -> Void
 
   @State private var label = ""
   @State private var kind: CredentialKind = .password
@@ -387,14 +288,16 @@ struct CredentialFormSheet: View {
       return
     }
     let protectedSecret = ProtectedSecret(bytes: Array(secret.utf8))
+    Task {
     do {
-      try onCommit(
+      try await onCommit(
         label.trimmingCharacters(in: .whitespacesAndNewlines), kind, protectedSecret)
       dismiss()
     } catch {
       operationError = error.localizedDescription
       // Best effort: nothing else retains the secret buffer.
       unknownSecretDeinitFallback()
+    }
     }
   }
 
@@ -424,12 +327,12 @@ struct CredentialRefDraft {
 struct CredentialRenameSheet: View {
   @Environment(\.dismiss) private var dismiss
   let record: CredentialRefRecord
-  var onCommit: (String) throws -> Void
+  var onCommit: (String) async throws -> Void
 
   @State private var label: String
   @State private var error: String?
 
-  init(record: CredentialRefRecord, onCommit: @escaping (String) throws -> Void) {
+  init(record: CredentialRefRecord, onCommit: @escaping (String) async throws -> Void) {
     self.record = record
     self.onCommit = onCommit
     _label = State(initialValue: record.label)
@@ -463,11 +366,13 @@ struct CredentialRenameSheet: View {
   }
 
   private func rename() {
+    Task {
     do {
-      try onCommit(label.trimmingCharacters(in: .whitespacesAndNewlines))
+      try await onCommit(label.trimmingCharacters(in: .whitespacesAndNewlines))
       dismiss()
     } catch {
       self.error = error.localizedDescription
+    }
     }
   }
 }
@@ -484,6 +389,7 @@ struct CredentialRenameSheet: View {
 #endif
 #if DEBUG
 #Preview("CredentialVaultView") {
-  CredentialVaultView(repository: try! PreviewFixtures.repository())
+  let repository = try! PreviewFixtures.repository()
+  CredentialVaultView(viewModel: CredentialVaultViewModel(openRepository: { repository }))
 }
 #endif

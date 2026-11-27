@@ -36,6 +36,18 @@ final class RemoteHostMetricsTests: XCTestCase {
     XCTAssertEqual(m.memoryUsedFraction, 1 - 11_874_520.0 / 16_314_356.0, accuracy: 1e-9)
   }
 
+  func testRejectsDarwinPageCountOverflow() {
+    for output in [
+      darwin.replacingOccurrences(of: "12000.", with: "\(UInt64.max)."),
+      darwin.replacingOccurrences(of: "380000.", with: "\(UInt64.max)."),
+      darwin.replacingOccurrences(of: "8000.", with: "\(UInt64.max)."),
+    ] {
+      XCTAssertThrowsError(try RemoteHostMetricsParser.parse(output)) {
+        XCTAssertEqual($0 as? RemoteHostMetricsError, .malformedOutput("memory available"))
+      }
+    }
+  }
+
   func testParsesDarwin() throws {
     let m = try RemoteHostMetricsParser.parse(darwin)
     XCTAssertEqual(m.operatingSystem, "Darwin")

@@ -5,6 +5,42 @@ import XCTest
 
 final class NativeSSHTransportTests: XCTestCase {
 
+  func testDiagnosticFIFOReportsAuthenticationOnceAndOnlyOutputsErrors() throws {
+    let session = NativeSSHSession(configuration: NativeSSHConfiguration(
+      host: "example.test", port: 22, username: "test",
+      knownHostsFileURL: URL(fileURLWithPath: "/dev/null"),
+      authentication: .agent(socketURL: URL(fileURLWithPath: "/tmp/nonexistent-agent"))
+    ))
+    let authenticated = expectation(description: "Authentication callback")
+    authenticated.assertForOverFulfill = true
+    let output = expectation(description: "Local error output")
+    session.onAuthenticated = { [weak session] in
+      XCTAssertEqual(session?.isAuthenticated, true)
+      authenticated.fulfill()
+    }
+    session.onOutput = { data in
+      XCTAssertEqual(String(decoding: data, as: UTF8.self), "test@example.test: Permission denied (publickey).\r\n")
+      output.fulfill()
+    }
+
+    let path = try session.setupAuthenticationReaderLocked()
+    let writer = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+    defer { try? writer.close() }
+    let report = #"Authenticated to example.test ([192.0.2.1]:22) using "publickey"."#
+    try writer.write(contentsOf: Data("""
+      debug1: Remote: \(report)
+      OpenSSH_9.9
+      Connecting to example.test [192.0.2.1] port 22.
+      Connection established.
+      Identity file /test/id type 0
+      \(report)
+      \(report)
+      test@example.test: Permission denied (publickey).
+
+      """.utf8))
+    wait(for: [authenticated, output], timeout: 2)
+  }
+
   func testZeroResizeProducesOneByOneWinsize() throws {
     var master: Int32 = -1
     var slave: Int32 = -1
@@ -285,6 +321,22 @@ final class NativeSSHTransportTests: XCTestCase {
 
   // MARK: - Argument Security Structure Tests
 
+  func testAuthenticationDiagnosticMatchesOnlyTheExpectedHostAndFormat() {
+    for endpoint in ["[192.0.2.1]:22", "[2001:db8::1]:2222", "via proxy"] {
+      XCTAssertTrue(NativeSSHSession.isAuthenticatedLogLine(
+        "Authenticated to example.test (\(endpoint)) using \"publickey\".\r\n", expectedHost: "EXAMPLE.TEST"))
+    }
+    for line in [
+      "debug1: Remote: Authenticated to example.test (via proxy) using \"publickey\".",
+      "Authenticated to other.test (via proxy) using \"publickey\".",
+      "Authenticated to example.test (via proxy) using \"\".",
+      "Authenticated to example.test ([192.0.2.1]:x) using \"publickey\".",
+      "Authenticated to example.test ([192.0.2.1]:22) using \"publickey\". extra",
+    ] {
+      XCTAssertFalse(NativeSSHSession.isAuthenticatedLogLine(line, expectedHost: "example.test"))
+    }
+  }
+
   func testBuildSSHArgumentsEnforcesStrictIsolation() {
     let knownHosts = URL(fileURLWithPath: "/var/tmp/app_known_hosts")
     let keyFile = URL(fileURLWithPath: "/var/tmp/id_ed25519")
@@ -298,6 +350,10 @@ final class NativeSSHTransportTests: XCTestCase {
     )
 
     let args = NativeSSHSession.buildSSHArguments(for: config)
+    let withDiagnostics = NativeSSHSession.buildSSHArguments(for: config, diagnosticLogPath: "/tmp/ssh-diagnostics")
+    XCTAssertFalse(args.contains("-E"))
+    XCTAssertEqual(Array(withDiagnostics.suffix(5)),
+                   ["-o", "LogLevel=VERBOSE", "-E", "/tmp/ssh-diagnostics", "deploy@server.example.com"])
 
     // Check strict host key checking arguments
     XCTAssertTrue(args.contains("-F"))
@@ -780,6 +836,7 @@ final class NativeSSHTransportTests: XCTestCase {
     let unknownLogOffset = try serverLogOffset()
     let unknownExitExpectation = expectation(description: "Unknown host key session disconnects")
     let testUnknownSession = NativeSSHSession(configuration: unknownConfig)
+    testUnknownSession.onAuthenticated = { XCTFail("Authentication reported for a rejected host key") }
     testUnknownSession.onStateChange = { state in
       if case .disconnected(let code) = state {
         XCTAssertEqual(code, 255)
@@ -802,6 +859,7 @@ final class NativeSSHTransportTests: XCTestCase {
     )
     let wrongSession = NativeSSHSession(configuration: wrongConfig)
     let wrongExitExpectation = expectation(description: "Mismatched host key session disconnects")
+    wrongSession.onAuthenticated = { XCTFail("Authentication reported for a rejected host key") }
     wrongSession.onStateChange = { state in
       if case .disconnected(let code) = state {
         XCTAssertEqual(code, 255)
@@ -812,6 +870,23 @@ final class NativeSSHTransportTests: XCTestCase {
     wait(for: [wrongExitExpectation], timeout: 5)
     wrongSession.close()
     assertNoAuthSince(mismatchLogOffset)
+
+    let rejectedSession = NativeSSHSession(configuration: NativeSSHConfiguration(
+      host: host, port: port, username: "mrw-nonexistent-\(UUID().uuidString.prefix(8))",
+      knownHostsFileURL: knownHostsURL, authentication: .agent(socketURL: agentSocketURL)
+    ))
+    defer { rejectedSession.close() }
+    let rejectedExit = expectation(description: "Rejected credentials disconnect")
+    rejectedSession.onAuthenticated = { XCTFail("Authentication reported for rejected credentials") }
+    rejectedSession.onStateChange = { state in
+      if case .disconnected(let code) = state {
+        XCTAssertEqual(code, 255)
+        rejectedExit.fulfill()
+      }
+    }
+    try rejectedSession.start()
+    wait(for: [rejectedExit], timeout: 5)
+    XCTAssertFalse(rejectedSession.isAuthenticated)
 
     // 3. Positive Test: Strict trusted host connects, receives remote-generated sentinel, resizes to 40x120, verifies remote stty, server log accepted publickey, and cleanly closes
     let positiveLogOffset = try serverLogOffset()
@@ -860,7 +935,12 @@ final class NativeSSHTransportTests: XCTestCase {
       }
     }
 
+    let authenticated = expectation(description: "OpenSSH reported successful authentication")
+    authenticated.assertForOverFulfill = true
+    trustedSession.onAuthenticated = { authenticated.fulfill() }
     try trustedSession.start()
+    wait(for: [authenticated], timeout: 5)
+    XCTAssertTrue(trustedSession.isAuthenticated)
 
     // Command uses printf with split pieces so the literal string 'SENTINEL_REMOTE_VERIFIED' never appears in input or local echo
     try trustedSession.write(string: "printf '%s_%s\\n' 'SENTINEL' 'REMOTE_VERIFIED'\n")
@@ -885,6 +965,7 @@ final class NativeSSHTransportTests: XCTestCase {
 
     // Close session gracefully
     trustedSession.close()
+    XCTAssertFalse(trustedSession.isAuthenticated)
     XCTAssertEqual(trustedSession.state, .disconnected(exitCode: nil))
   }
 
@@ -1041,6 +1122,7 @@ final class NativeSSHTransportTests: XCTestCase {
     let session = NativeSSHSession(configuration: config)
     let disconnectedExpectation = expectation(description: "Session transitions to disconnected")
     let stateCollector = ThreadSafeStateCollector()
+    session.onAuthenticated = { XCTFail("Authentication reported after a failed connection") }
 
     session.onStateChange = { state in
       stateCollector.append(state)
@@ -1053,6 +1135,7 @@ final class NativeSSHTransportTests: XCTestCase {
     wait(for: [disconnectedExpectation], timeout: 5)
 
     // Ensure session state remains disconnected
+    XCTAssertFalse(session.isAuthenticated)
     XCTAssertEqual(session.state, .disconnected(exitCode: 255))
     session.close()
     XCTAssertEqual(session.state, .disconnected(exitCode: 255))

@@ -5,6 +5,30 @@ import XCTest
 
 final class SSHWindowOpenRequestsTests: XCTestCase {
   @MainActor
+  func testSQLiteRestoredTabsRequireExplicitConnectionForEveryPane() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let repository = try SQLiteHostRepository(databaseURL: directory.appendingPathComponent("metadata.sqlite"))
+    defer { try? repository.close() }
+    let host = try repository.createHost(HostDraft(displayName: "Host", address: "host.test", environment: .staging))
+    try repository.saveRestoredSessionTabs(hostID: host.id, tabIDs: ["a", "b", "c"])
+    let restoration = SSHSessionTabRestoration(repository: repository,
+      layouts: SSHSessionRestoreStore(url: directory.appendingPathComponent("missing-layout.json")))
+    let layout = try XCTUnwrap(restoration.load(hostID: host.id))
+    XCTAssertEqual(layout.tabCount, 3)
+    let requests = SSHWindowOpenRequests()
+    XCTAssertFalse(requests.consume(hostID: host.id))
+    for _ in layout.paneLayouts.flatMap(\.paneIDs) {
+      var lifecycle = SSHSessionOpenLifecycle()
+      XCTAssertFalse(lifecycle.consume(requestToken: 0, status: .idle))
+      XCTAssertFalse(lifecycle.consume(requestToken: 0, status: .disconnected(exitCode: nil)))
+    }
+    requests.request(hostID: host.id)
+    XCTAssertTrue(requests.consume(hostID: host.id))
+    XCTAssertFalse(requests.consume(hostID: host.id))
+  }
+
+  @MainActor
   func testRestorationHasNoOpenAuthorization() {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url) }

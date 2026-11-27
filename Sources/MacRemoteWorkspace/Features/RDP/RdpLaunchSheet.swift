@@ -16,25 +16,33 @@ enum RdpLaunchMode: String, CaseIterable, Identifiable {
 /// A single background read; no filesystem or SQLite work in the SwiftUI render path.
 struct RdpLaunchPreparation: Sendable {
   let credentialRefs: [CredentialRefRecord]
-  let defaults: (port: Int, username: String, credentialRefID: String?)?
+  let defaults: (port: Int, username: String, credentialRefID: String?, sshTunnelHostID: String?)?
+  let bastionHosts: [HostRecord]
   let clientAvailable: Bool
   let sharedFolder: URL?
+
+  func shouldAutoLaunchEmbedded(mode: RdpLaunchMode, automaticallyConnect: Bool) -> Bool {
+    guard automaticallyConnect, mode == .embedded, let defaults, defaults.sshTunnelHostID == nil,
+          let ref = defaults.credentialRefID else { return false }
+    return credentialRefs.contains { $0.id == ref }
+      && !defaults.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
 
   static func load(
     hostID: String, launcher: RdpClientLaunching, sharedFolderPath: String? = nil,
     openRepository: @escaping @Sendable () throws -> SQLiteHostRepository = {
-      try SQLiteHostRepository.openApplicationRepository()
+      try AppServices.shared.openHostRepository()
     }
   ) async throws -> Self {
     let result = try await Task.detached(priority: .userInitiated) {
       let repository = try openRepository()
-      defer { try? repository.close() }
       return try Self(
         credentialRefs: repository.listCredentialRefs().sorted { a, b in
           if (a.kind == .rdpPassword) != (b.kind == .rdpPassword) { return a.kind == .rdpPassword }
           return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
         },
-        defaults: repository.rdpProfileDefaults(hostID: hostID),
+        defaults: repository.rdpProfileDetails(hostID: hostID),
+        bastionHosts: repository.listHosts().filter { $0.id != hostID && $0.protocols.contains("ssh") },
         clientAvailable: launcher.isClientAvailable(),
         sharedFolder: sharedFolderPath.flatMap { try? RdpSharedFolder.validate($0) }
       )
@@ -45,17 +53,23 @@ struct RdpLaunchPreparation: Sendable {
 }
 
 struct RdpLaunchSheet: View {
+  @Environment(\.appServices) private var services
   @Environment(\.dismiss) private var dismiss
   @Environment(\.openWindow) private var openWindow
   let host: HostRecord
   let launcher: RdpClientLaunching
+  let automaticallyConnect: Bool
 
-  @AppStorage("rdpLaunchMode") private var launchMode: RdpLaunchMode = .external
+  @AppStorage("rdpLaunchMode") private var preferredLaunchMode: RdpLaunchMode = .external
+  @State private var selectedLaunchMode: RdpLaunchMode?
+  private var launchMode: RdpLaunchMode { selectedLaunchMode ?? preferredLaunchMode }
   @State private var portString: String = "3389"
   @State private var launchState: RdpLaunchState = .idle
   @State private var copiedNotice: Bool = false
   @State private var username: String = ""
   @State private var credentialRefs: [CredentialRefRecord] = []
+  @State private var bastionHosts: [HostRecord] = []
+  @State private var selectedSSHTunnelHostID: String?
   @State private var selectedCredentialID: String?
   @State private var embeddedError: String?
   @State private var didPrepareConnection = false
@@ -65,9 +79,10 @@ struct RdpLaunchSheet: View {
   @State private var embeddedTask: Task<Void, Never>?
   @State private var externalTask: Task<Void, Never>?
 
-  init(host: HostRecord, launcher: RdpClientLaunching = RdpLauncher()) {
+  init(host: HostRecord, launcher: RdpClientLaunching = RdpLauncher(), automaticallyConnect: Bool = true) {
     self.host = host
     self.launcher = launcher
+    self.automaticallyConnect = automaticallyConnect
   }
 
   private var parsedPort: UInt16? {
@@ -100,7 +115,10 @@ struct RdpLaunchSheet: View {
             HStack { EnvironmentBadge(environment: host.environment); Spacer() }
           }
           Section(AppLocalization.string("Connection Mode")) {
-            Picker(AppLocalization.string("Mode"), selection: $launchMode) {
+            Picker(AppLocalization.string("Mode"), selection: Binding(get: { launchMode }, set: { mode in
+              selectedLaunchMode = mode
+              preferredLaunchMode = mode
+            })) {
               ForEach(RdpLaunchMode.allCases) { mode in
                 Text(mode.localizedTitle).tag(mode)
               }
@@ -108,6 +126,10 @@ struct RdpLaunchSheet: View {
             .pickerStyle(.segmented)
 
             if launchMode == .embedded {
+              Picker(AppLocalization.string("SSH Bastion Tunnel"), selection: $selectedSSHTunnelHostID) {
+                Text(AppLocalization.string("None (Direct)")).tag(nil as String?)
+                ForEach(bastionHosts) { Text($0.displayName).tag(Optional($0.id)) }
+              }
               Text(AppLocalization.string("Embedded RDP authenticates with NLA using a saved Apple Keychain credential. Use DOMAIN\\user or user@domain for domain accounts."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -344,7 +366,9 @@ struct RdpLaunchSheet: View {
           do {
             let savedFolder = UserDefaults.standard.string(forKey: sharedFolderKey)
             let preparation = try await RdpLaunchPreparation.load(
-              hostID: host.id, launcher: launcher, sharedFolderPath: savedFolder)
+              hostID: host.id, launcher: launcher, sharedFolderPath: savedFolder,
+              openRepository: services.openHostRepository)
+            bastionHosts = preparation.bastionHosts
             credentialRefs = preparation.credentialRefs
             isClientAvailable = preparation.clientAvailable
             sharedFolderPath = preparation.sharedFolder?.path
@@ -353,6 +377,8 @@ struct RdpLaunchSheet: View {
             }
             selectedCredentialID = credentialRefs.first?.id
             if let defaults = preparation.defaults {
+              selectedSSHTunnelHostID = defaults.sshTunnelHostID
+              if defaults.sshTunnelHostID != nil { selectedLaunchMode = .embedded }
               portString = String(defaults.port)
               username = defaults.username
               if let ref = defaults.credentialRefID, credentialRefs.contains(where: { $0.id == ref }) {
@@ -360,12 +386,9 @@ struct RdpLaunchSheet: View {
               }
             }
             isPreparing = false
-            if launchMode == .external {
+            if automaticallyConnect && launchMode == .external {
               submitPrimaryAction()
-            } else if let defaults = preparation.defaults,
-                      let ref = defaults.credentialRefID,
-                      credentialRefs.contains(where: { $0.id == ref }),
-                      !defaults.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            } else if preparation.shouldAutoLaunchEmbedded(mode: launchMode, automaticallyConnect: automaticallyConnect) {
               startEmbeddedSession()
             }
           } catch is CancellationError {
@@ -418,12 +441,26 @@ struct RdpLaunchSheet: View {
       do {
         let folderPath = sharedFolderPath
         let hostID = host.id
-        let (repository, validatedFolder) = try await Task.detached(priority: .userInitiated) {
+        let bastionID = selectedSSHTunnelHostID
+        let services = services
+        let (repository, validatedFolder, bastionHost, bastion) = try await Task.detached(priority: .userInitiated) {
           let folder = try folderPath.map(RdpSharedFolder.validate)
-          let repository = try SQLiteHostRepository.openApplicationRepository()
+          let repository = try services.openHostRepository()
+          var bastionHost: HostRecord?
+          var bastion: RdpSSHTunnelBastion?
+          if let bastionID {
+            guard let candidate = try repository.listHosts().first(where: { $0.id == bastionID && $0.id != hostID && $0.protocols.contains("ssh") }),
+                  let ssh = try repository.sshConnectionSettings(hostID: candidate.id),
+                  !ssh.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              throw RdpSSHTunnelError.invalidEndpoint
+            }
+            bastionHost = candidate
+            bastion = RdpSSHTunnelBastion(hostID: candidate.id, host: candidate.address, port: ssh.port,
+                                         username: ssh.username, identityFilePath: ssh.keyFilePath.isEmpty ? nil : ssh.keyFilePath)
+          }
           try repository.upsertRdpProfile(
-            hostID: hostID, port: Int(port), username: user, credentialRefID: refID)
-          return (repository, folder)
+            hostID: hostID, port: Int(port), username: user, credentialRefID: refID, sshTunnelHostID: bastionID)
+          return (repository, folder, bastionHost, bastion)
         }.value
         guard !Task.isCancelled else { return }
         embeddedError = nil
@@ -432,21 +469,33 @@ struct RdpLaunchSheet: View {
         let resolver = RdpCredentialResolver(credentialLookup: { id in refs.first { $0.id == id } })
         let address = host.address
         let options = RdpConnectionPreferences().resolved(hostID: host.id)
-        let makeSession = {
+        let makeSession: (RdpSessionTunnel.Endpoint?) -> NativeRdpSession = { endpoint in
           NativeRdpSession(
             configuration: RdpSessionConfiguration(
               host: address, port: Int(port), username: user, credentialRefID: refID,
-              sharedFolderPath: validatedFolder?.path, options: options),
+              sharedFolderPath: validatedFolder?.path, options: options,
+              transportHost: endpoint?.host, transportPort: endpoint?.port),
             certificateVerifier: verifier,
             credentialResolver: resolver
           )
         }
         let windowID = UUID().uuidString
-        RdpSessionWindowRegistry.shared.open(windowID: windowID, host: host, makeSession: makeSession)
+        if let bastion, let bastionHost {
+          RdpSessionWindowRegistry.shared.open(windowID: windowID, host: host, tunnel: RdpSessionTunnel(
+            bastion: bastion, name: bastionHost.displayName, targetHostID: hostID,
+            targetHost: address, targetPort: Int(port), options: options,
+            knownHostsURL: services.hostTrustService.knownHostsFileURL, makeSession: makeSession))
+        } else {
+          RdpSessionWindowRegistry.shared.open(windowID: windowID, host: host) { makeSession(nil) }
+        }
         openWindow(id: "rdp-session", value: windowID)
         dismiss()
       } catch {
-        embeddedError = error.localizedDescription
+        if error is RdpSSHTunnelError {
+          embeddedError = AppLocalization.string("Configure an SSH username for the selected bastion.")
+        } else {
+          embeddedError = error.localizedDescription
+        }
       }
     }
   }

@@ -17,9 +17,12 @@ for arch in $ARCHS; do arch_flags="$arch_flags --arch $arch"; done
 # shellcheck disable=SC2086
 swift build --scratch-path "$scratch" -c "$configuration" $arch_flags --product RdpSessionHelper
 # shellcheck disable=SC2086
+swift build --scratch-path "$scratch" -c "$configuration" $arch_flags --product mrw-mcp
+# shellcheck disable=SC2086
 bin_dir=$(swift build --scratch-path "$scratch" -c "$configuration" $arch_flags --show-bin-path)
 mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/MacOS" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
 cp "$bin_dir/RdpSessionHelper" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/MacOS/"
+cp "$bin_dir/mrw-mcp" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/MacOS/"
 cp -R Sources/MacRemoteWorkspace/Resources/*.lproj "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/"
 cp Resources/AppIcon.icns "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/icon.icns"
 xcrun actool --compile "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH" --platform macosx \

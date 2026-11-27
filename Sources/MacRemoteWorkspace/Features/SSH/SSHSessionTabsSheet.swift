@@ -25,6 +25,7 @@ final class SSHWindowOpenRequests {
 /// All tabs stay alive while hidden; closing a tab or the sheet disconnects its session.
 struct SSHSessionTabsSheet: View {
   @Environment(\.dismiss) private var dismiss
+  private let services: AppServices
   private let host: HostRecord
   private let group: HostGroupRecord?
   @State private var tabs: [Int] = [1]
@@ -41,15 +42,26 @@ struct SSHSessionTabsSheet: View {
   @State private var pendingClosePane: UUID?
   @State private var autoConnectPane: UUID?
   @State private var autoConnectToken = 0
+  @State private var restorationFailed = false
+  private let canSaveRestoration: Bool
   private let openRequests = SSHWindowOpenRequests.shared
 
   private static let maxTabs = 8
 
-  init(host: HostRecord, group: HostGroupRecord? = nil) {
+  init(host: HostRecord, group: HostGroupRecord? = nil, services: AppServices = .shared) {
+    self.services = services
     self.host = host
     self.group = group
     // Restored tabs are placeholders only: unconnected, no command replay (US-014).
-    let layout = Self.store.load().first { $0.hostID == host.id }
+    let layout: SSHSessionPlaceholder?
+    do {
+      layout = try services.makeTabRestoration().load(hostID: host.id)
+      canSaveRestoration = true
+    } catch {
+      layout = Self.store.load().first { $0.hostID == host.id }
+      canSaveRestoration = false
+      _restorationFailed = State(initialValue: true)
+    }
     let count = layout?.tabCount ?? 1
     _tabs = State(initialValue: Array(1...count))
     _selected = State(initialValue: (layout?.selectedTabIndex ?? 0) + 1)
@@ -93,6 +105,11 @@ struct SSHSessionTabsSheet: View {
       .onChange(of: layouts) { _, _ in saveLayout() }
       .onChange(of: selected) { _, _ in saveLayout() }
       .onAppear { saveLayout() }
+      .alert(AppLocalization.string("SSH tab restoration unavailable"), isPresented: $restorationFailed) {
+        Button(AppLocalization.string("OK"), role: .cancel) {}
+      } message: {
+        Text(AppLocalization.string("The SSH tab layout could not be restored or saved. Sessions remain disconnected until you connect."))
+      }
       .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
       .interactiveDismissDisabled(!live.isEmpty)  // Esc must not silently kill sessions
       .toolbar {
@@ -237,15 +254,18 @@ struct SSHSessionTabsSheet: View {
       connectOnOpenToken: pane == autoConnectPane ? autoConnectToken : 0,
       onUsernameChange: { usernames[pane] = $0 },
       onLiveChange: { if $0 { live.insert(pane) } else { live.remove(pane) } },
-      onActiveChange: { if $0 { active.insert(pane) } else { active.remove(pane) } }
-    ) { if $0 { running.insert(pane) } else { running.remove(pane) } }
+      onActiveChange: { if $0 { active.insert(pane) } else { active.remove(pane) } },
+      onRunningChange: { if $0 { running.insert(pane) } else { running.remove(pane) } },
+      credentialRepositoryProvider: { try services.openHostRepository() },
+      snippetRepositoryProvider: { try services.openHostRepository() }
+    )
     .allowsHitTesting(!restoredPanes.contains(pane))
     .accessibilityHidden(restoredPanes.contains(pane))
     .overlay {
       if restoredPanes.contains(pane) {
         VStack(spacing: 12) {
           Image(systemName: "bolt.horizontal.circle").font(.largeTitle).foregroundStyle(.secondary)
-          Text(AppLocalization.string("Not connected")).foregroundStyle(.secondary)
+          Text(AppLocalization.string("Restored session — disconnected")).foregroundStyle(.secondary)
           Button(AppLocalization.string("Reconnect")) {
             focused[tab] = pane
             restoredPanes.remove(pane)
@@ -291,7 +311,14 @@ struct SSHSessionTabsSheet: View {
   }
 
   private func saveLayout() {
-    Self.store.save(hostID: host.id, tabCount: tabs.count, selectedTabIndex: tabs.firstIndex(of: selected) ?? 0, paneLayouts: tabs.compactMap { layouts[$0] })
+    guard canSaveRestoration else { return }
+    do {
+      try services.makeTabRestoration().save(SSHSessionPlaceholder(
+        hostID: host.id, tabCount: tabs.count, selectedTabIndex: tabs.firstIndex(of: selected) ?? 0,
+        paneLayouts: tabs.compactMap { layouts[$0] }))
+    } catch {
+      restorationFailed = true
+    }
   }
 
   private func newTab() {

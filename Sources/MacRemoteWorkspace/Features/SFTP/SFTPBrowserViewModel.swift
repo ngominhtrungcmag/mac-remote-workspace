@@ -1,5 +1,8 @@
 import AppCore
+import AppKit
+import CryptoKit
 import Observation
+import os
 import Foundation
 import SwiftUI
 
@@ -9,6 +12,14 @@ public enum SFTPAuthMethod: String, CaseIterable, Identifiable, Sendable {
   case agent = "SSH Agent"
 
   public var id: Self { self }
+}
+
+public struct SFTPPendingRemoteEdit: Identifiable, Sendable {
+  public let id: UUID
+  public let remotePath: String
+  public let localURL: URL
+  public var baselineSHA256: SHA256.Digest
+  public var isModified: Bool
 }
 
 @MainActor
@@ -59,14 +70,26 @@ public final class SFTPBrowserViewModel {
   // Action targets
   public var entriesPendingDeletion: [SFTPFileEntry] = []
   public var entryPendingRename: SFTPFileEntry? = nil
+  public var permissionsTarget: SFTPFileEntry? = nil
   public var newFolderName: String = ""
   public var isShowingNewFolderSheet: Bool = false
 
+  let remoteEdits = SFTPRemoteEditCoordinator()
+  public var pendingRemoteEdits: [SFTPPendingRemoteEdit] { remoteEdits.edits }
+  public var hasUnsavedRemoteEdits: Bool { remoteEdits.refreshModified(); return pendingRemoteEdits.contains(where: \.isModified) }
+  public var showingUnsavedEditsDisconnectAlert = false
+  public var pendingUploadDecision: SFTPRemoteUploadDecision? { remoteEdits.pendingUploadDecision }
+  public var uploadingEditIDs: Set<UUID> { remoteEdits.uploadingEditIDs }
+  @ObservationIgnored private var proxyJump: NativeSSHProxyJumpEndpoint?
+  @ObservationIgnored private var trustIsJump = false
   @ObservationIgnored private var sftpClient: NativeSFTPClient?
   /// Bumped on connect/cancel/disconnect so a trust check finishing late cannot (re)connect.
   @ObservationIgnored private var connectEpoch = 0
   /// Bumped per listing request and on disconnect so stale listings are dropped.
   @ObservationIgnored private var listGeneration = 0
+  @ObservationIgnored private var aiPreview: (task: Task<Data, Error>, temp: SFTPRemoteEditSession)?
+  @ObservationIgnored private var directoryTask: Task<[SFTPFileEntry], Error>?
+  @ObservationIgnored private var mutationTasks: [UUID: Task<Void, Never>] = [:]
   /// Queue that may still need the ephemeral Keychain secret after `disconnect()`.
   @ObservationIgnored private weak var transferQueue: SFTPTransferQueue?
   private let trustService: NativeSSHHostTrustService
@@ -156,6 +179,8 @@ public final class SFTPBrowserViewModel {
   }
 
   deinit {
+    directoryTask?.cancel()
+    mutationTasks.values.forEach { $0.cancel() }
     cleanupEphemeralCredential()
   }
 
@@ -164,9 +189,24 @@ public final class SFTPBrowserViewModel {
     passwordAuthService.cleanupEphemeralCredential(ref)
   }
 
+  public func requestDisconnect() {
+    if hasUnsavedRemoteEdits { showingUnsavedEditsDisconnectAlert = true }
+    else { disconnect() }
+  }
+
+  public func forceDisconnectDiscardingEdits() {
+    showingUnsavedEditsDisconnectAlert = false
+    remoteEdits.discardAll()
+    disconnect()
+  }
+
   public func disconnect() {
+    guard !hasUnsavedRemoteEdits else { showingUnsavedEditsDisconnectAlert = true; return }
+    remoteEdits.discardAll()
+    cancelConfigPreview()
     connectEpoch += 1
     listGeneration += 1
+    directoryTask?.cancel()
     isConnected = false
     isConnecting = false
     isLoadingDirectory = false
@@ -260,6 +300,21 @@ public final class SFTPBrowserViewModel {
       return
     }
 
+    if let value = Self.loadSavedPreset(hostID: host.id, repositoryOpener: repositoryOpener)?.proxyJump, !value.isEmpty {
+      guard let parts = SSHConnectionFormState.jumpComponents(value, defaultUser: NSUserName()),
+            (try? SSHConnectionSettings.validateProxyJump(value)) != nil else {
+        validationError = AppLocalization.string("Invalid ProxyJump configuration.")
+        return
+      }
+      guard authMethod == .agent else {
+        validationError = AppLocalization.string("ProxyJump requires SSH agent authentication.")
+        return
+      }
+      proxyJump = NativeSSHProxyJumpEndpoint(host: parts.host, port: parts.port, username: parts.user)
+    } else {
+      proxyJump = nil
+    }
+
     switch authMethod {
     case .password:
       guard !password.isEmpty else {
@@ -286,22 +341,34 @@ public final class SFTPBrowserViewModel {
     connectEpoch += 1
     let epoch = connectEpoch
 
-    let targetHost = host.address
+    evaluateTrust(jump: proxyJump != nil, epoch: epoch)
+  }
 
+  private func evaluateTrust(jump: Bool, epoch: Int) {
+    trustIsJump = jump
+    let endpointHost = jump ? proxyJump!.host : host.address
+    let endpointPort = jump ? proxyJump!.port : port
+    let jumpEndpoint = proxyJump
+    let targetUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+    let socket = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"]
     Task.detached(priority: .userInitiated) { [trustService] in
       do {
-        let status = try trustService.evaluateEndpoint(host: targetHost, port: targetPort)
+        let status: SSHHostTrustStatus
+        if !jump, let jumpEndpoint, let socket {
+          let config = NativeSSHConfiguration(host: endpointHost, port: endpointPort, username: targetUser,
+            knownHostsFileURL: trustService.knownHostsFileURL,
+            authentication: .agent(socketURL: URL(fileURLWithPath: socket)), proxyJump: jumpEndpoint)
+          status = try NativeSSHProxyJumpProbe.evaluateTargetHost(configuration: config, trustService: trustService)
+        } else {
+          status = try trustService.evaluateEndpoint(host: endpointHost, port: endpointPort)
+        }
         await MainActor.run {
           guard epoch == self.connectEpoch else { return }
           switch status {
-          case .trusted:
-            self.proceedWithSFTPConnection()
-          case .unknown(let challenge):
-            self.isConnecting = false
-            self.trustChallenge = challenge
+          case .trusted: self.continueAfterTrust(epoch: epoch)
+          case .unknown(let challenge): self.isConnecting = false; self.trustChallenge = challenge
           case .mismatch(let recorded, let presented):
-            self.isConnecting = false
-            self.mismatchBlocked = (recorded: recorded, presented: presented)
+            self.isConnecting = false; self.mismatchBlocked = (recorded, presented)
           }
         }
       } catch {
@@ -312,6 +379,11 @@ public final class SFTPBrowserViewModel {
         }
       }
     }
+  }
+
+  private func continueAfterTrust(epoch: Int) {
+    if trustIsJump { evaluateTrust(jump: false, epoch: epoch) }
+    else { proceedWithSFTPConnection() }
   }
 
   public func approveTrustChallengeAndConnect() {
@@ -325,10 +397,11 @@ public final class SFTPBrowserViewModel {
         await MainActor.run {
           guard epoch == self.connectEpoch else { return }
           self.trustChallenge = nil
-          self.proceedWithSFTPConnection()
+          self.continueAfterTrust(epoch: epoch)
         }
       } catch {
         await MainActor.run {
+          guard epoch == self.connectEpoch else { return }
           self.isConnecting = false
           self.errorMessage = AppLocalization.format("Failed to trust host key: %1$@", error.localizedDescription)
         }
@@ -339,7 +412,7 @@ public final class SFTPBrowserViewModel {
   /// Explicit, user-confirmed replacement of the recorded key after a mismatch (audited as ssh.hostkey.rotated).
   public func rotateTrustAndConnect() {
     guard let mismatch = mismatchBlocked else { return }
-    let challenge = SSHHostTrustChallenge(host: host.address, port: port, presentedKey: mismatch.presented)
+    let challenge = SSHHostTrustChallenge(host: trustIsJump ? proxyJump!.host : host.address, port: trustIsJump ? proxyJump!.port : port, presentedKey: mismatch.presented)
     isConnecting = true
     let epoch = connectEpoch
     Task.detached(priority: .userInitiated) { [trustService] in
@@ -348,10 +421,11 @@ public final class SFTPBrowserViewModel {
         await MainActor.run {
           guard epoch == self.connectEpoch else { return }
           self.mismatchBlocked = nil
-          self.proceedWithSFTPConnection()
+          self.continueAfterTrust(epoch: epoch)
         }
       } catch {
         await MainActor.run {
+          guard epoch == self.connectEpoch else { return }
           self.isConnecting = false
           self.errorMessage = AppLocalization.format("Failed to rotate host key: %1$@", error.localizedDescription)
         }
@@ -373,7 +447,8 @@ public final class SFTPBrowserViewModel {
         port: port,
         username: username.trimmingCharacters(in: .whitespacesAndNewlines),
         knownHostsFileURL: trustService.knownHostsFileURL,
-        authentication: auth
+        authentication: auth,
+        proxyJump: proxyJump
       )
       let client = try NativeSFTPClient(configuration: config)
       self.sftpClient = client
@@ -468,6 +543,148 @@ public final class SFTPBrowserViewModel {
     }
   }
 
+  func draggableFile(_ entry: SFTPFileEntry) -> SFTPDraggableRemoteFile? {
+    guard !entry.isDirectory, !entry.isSymlink, let client = sftpClient else { return nil }
+    return SFTPDraggableRemoteFile(entry: entry, client: client)
+  }
+
+  nonisolated static func canInspectConfig(_ entry: SFTPFileEntry) -> Bool {
+    !entry.isDirectory && !entry.isSymlink && entry.permissions.first == "-"
+      && entry.size >= 0 && entry.size <= Int64(AISFTPConfigDiffService.maxFileBytes)
+  }
+
+  func cancelConfigPreview() {
+    aiPreview?.task.cancel()
+    aiPreview?.temp.cleanup()
+    aiPreview = nil
+  }
+
+  func readConfigForAI(_ entry: SFTPFileEntry) async throws -> Data {
+    guard let client = sftpClient else { throw CocoaError(.fileReadUnsupportedScheme) }
+    return try await readConfigForAI(entry, list: client.listDirectory) { directory, progress, isCancelled in
+      try client.downloadFile(from: entry.path, to: directory, filename: entry.name, overwrite: false,
+                              onProgress: progress, isCancelled: isCancelled)
+    }
+  }
+
+  func readConfigForAI(
+    _ entry: SFTPFileEntry,
+    list: @escaping @Sendable (String, @escaping @Sendable () -> Bool) throws -> [SFTPFileEntry],
+    download: @escaping @Sendable (URL, @escaping @Sendable (Int64, Int64) -> Void, @escaping @Sendable () -> Bool) throws -> URL
+  ) async throws -> Data {
+    try Task.checkCancellation()
+    cancelConfigPreview()
+    let temp = try SFTPRemoteEditSession()
+    let task = Task.detached {
+      let limit = AISFTPConfigDiffService.maxFileBytes
+      let tooLarge = AISFTPConfigDiffError.fileTooLarge(maxBytes: limit)
+      let exceededLimit = OSAllocatedUnfairLock(initialState: false)
+      let isCancelled: @Sendable () -> Bool = { Task.isCancelled || exceededLimit.withLock { $0 } }
+      let parent = (entry.path as NSString).deletingLastPathComponent
+      do {
+        try Task.checkCancellation()
+        let entries = try list(parent.isEmpty ? "/" : parent, isCancelled)
+        try Task.checkCancellation()
+        guard let fresh = entries.first(where: { $0.path == entry.path }) else {
+          throw SFTPError.fileNotFound(entry.path)
+        }
+        guard fresh.size <= Int64(limit) else { throw tooLarge }
+        guard Self.canInspectConfig(fresh) else { throw CocoaError(.fileReadUnsupportedScheme) }
+        let url = try download(temp.directoryURL, { transferred, total in
+          if max(transferred, total) > Int64(limit) {
+            exceededLimit.withLock { $0 = true }
+          }
+        }, isCancelled)
+        try Task.checkCancellation()
+        guard !exceededLimit.withLock({ $0 }) else { throw tooLarge }
+        return try Self.readDownloadedConfig(url)
+      } catch {
+        try Task.checkCancellation()
+        if exceededLimit.withLock({ $0 }) { throw tooLarge }
+        throw error
+      }
+    }
+    aiPreview = (task, temp)
+    defer {
+      temp.cleanup()
+      if aiPreview?.temp === temp { aiPreview = nil }
+    }
+    return try await withTaskCancellationHandler {
+      let data = try await task.value
+      try Task.checkCancellation()
+      guard aiPreview?.temp === temp else { throw CancellationError() }
+      return data
+    } onCancel: {
+      task.cancel()
+      temp.cleanup()
+    }
+  }
+
+  nonisolated static func downloadConfigForAI(_ entry: SFTPFileEntry, download: (URL) throws -> URL) throws -> Data {
+    guard canInspectConfig(entry) else { throw CocoaError(.fileReadUnsupportedScheme) }
+    let temp = try SFTPRemoteEditSession()
+    defer { temp.cleanup() }
+    return try readDownloadedConfig(download(temp.directoryURL))
+  }
+
+  private nonisolated static func readDownloadedConfig(_ url: URL) throws -> Data {
+    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+    guard values.isRegularFile == true, values.isSymbolicLink == false,
+          let size = values.fileSize else {
+      throw CocoaError(.fileReadUnsupportedScheme)
+    }
+    guard size <= AISFTPConfigDiffService.maxFileBytes else {
+      throw AISFTPConfigDiffError.fileTooLarge(maxBytes: AISFTPConfigDiffService.maxFileBytes)
+    }
+    let handle = try FileHandle(forReadingFrom: url)
+    defer { try? handle.close() }
+    let data = try handle.read(upToCount: AISFTPConfigDiffService.maxFileBytes + 1) ?? Data()
+    _ = try AISFTPConfigDiffService.validateTextData(data)
+    return data
+  }
+
+  public func openAndEdit(_ entry: SFTPFileEntry) {
+    guard !entry.isDirectory, !entry.isSymlink, entry.size >= 0, entry.size <= Int64(SFTPRemoteEditSession.maxSize), let client = sftpClient else {
+      errorMessage = AppLocalization.string("Only regular files up to 10 MiB can be edited.")
+      return
+    }
+    let epoch = connectEpoch
+    Task { [weak self] in
+      guard let self else { return }
+      do {
+        let session = try SFTPRemoteEditSession()
+        let url = try await Task.detached { try client.downloadFile(from: entry.path, to: session.directoryURL, filename: entry.name, overwrite: false) }.value
+        guard epoch == connectEpoch, isConnected else { session.cleanup(); return }
+        try remoteEdits.addSession(session, remotePath: entry.path, localURL: url)
+        if !NSWorkspace.shared.open(url) { errorMessage = AppLocalization.string("Could not open the downloaded file.") }
+      } catch { errorMessage = error.localizedDescription }
+    }
+  }
+
+  public func confirmUploadEditedFile(_ edit: SFTPPendingRemoteEdit) {
+    guard let client = sftpClient else { return }
+    remoteEdits.prepare(edit, client: client)
+  }
+
+  public func overwriteEditedFile(_ edit: SFTPPendingRemoteEdit) {
+    guard let client = sftpClient, pendingUploadDecision?.edit.id == edit.id else { return }
+    remoteEdits.commit(edit, path: edit.remotePath, overwrite: true, client: client)
+  }
+
+  public func saveEditedFileAs(_ edit: SFTPPendingRemoteEdit, name: String) {
+    guard let client = sftpClient, pendingUploadDecision?.edit.id == edit.id,
+      !name.isEmpty, name != ".", name != "..", name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\0\r\n")) == nil else {
+      errorMessage = AppLocalization.string("Enter a valid filename.")
+      return
+    }
+    let parent = (edit.remotePath as NSString).deletingLastPathComponent
+    remoteEdits.commit(edit, path: (parent as NSString).appendingPathComponent(name), overwrite: false, client: client)
+  }
+
+  public func cancelEditedFileUpload() { remoteEdits.pendingUploadDecision = nil }
+  public func closeEditedFile(_ edit: SFTPPendingRemoteEdit) { _ = remoteEdits.closeIfUnmodified(edit) }
+  public func discardEditedFile(_ edit: SFTPPendingRemoteEdit) { remoteEdits.discard(edit) }
+
   // MARK: - Directory Navigation
 
   private var activeDirectoryLister: (@Sendable (String) throws -> [SFTPFileEntry])? {
@@ -492,25 +709,24 @@ public final class SFTPBrowserViewModel {
     listGeneration += 1
     let generation = listGeneration
 
-    Task.detached(priority: .userInitiated) {
+    directoryTask?.cancel()
+    let task = Task.detached(priority: .userInitiated) { try lister(cleanPath) }
+    directoryTask = task
+    Task { [weak self] in
       do {
-        let loaded = try lister(cleanPath)
-        await MainActor.run {
-          guard generation == self.listGeneration, self.isConnected else { return }
-          self.currentPath = cleanPath
-          self.entries = loaded
-          self.isLoadingDirectory = false
-          self.selectedEntryIDs = []
-        }
+        let loaded = try await task.value
+        guard !task.isCancelled, let self, generation == self.listGeneration, self.isConnected else { return }
+        self.currentPath = cleanPath
+        self.entries = loaded
+        self.isLoadingDirectory = false
+        self.selectedEntryIDs = []
       } catch {
-        await MainActor.run {
-          guard generation == self.listGeneration, self.isConnected else { return }
-          self.isLoadingDirectory = false
+        guard !task.isCancelled, let self, generation == self.listGeneration, self.isConnected else { return }
+        self.isLoadingDirectory = false
+        self.errorMessage = error.localizedDescription
+        if self.entries.isEmpty && cleanPath == "/" {
+          self.disconnect()
           self.errorMessage = error.localizedDescription
-          if self.entries.isEmpty && cleanPath == "/" {
-            self.disconnect()
-            self.errorMessage = error.localizedDescription
-          }
         }
       }
     }
@@ -559,11 +775,12 @@ public final class SFTPBrowserViewModel {
       errorMessage = nil
       listGeneration += 1
       let generation = listGeneration
+      directoryTask?.cancel()
+      let task = Task.detached(priority: .userInitiated) { try lister(cleanPath) }
+      directoryTask = task
       do {
-        let loaded = try await Task.detached(priority: .userInitiated) {
-          try lister(cleanPath)
-        }.value
-        guard generation == self.listGeneration, self.isConnected else { return }
+        let loaded = try await task.value
+        guard !task.isCancelled, generation == self.listGeneration, self.isConnected else { return }
         if historyIndex < history.count - 1 {
           history.removeSubrange((historyIndex + 1)...)
         }
@@ -574,7 +791,7 @@ public final class SFTPBrowserViewModel {
         isLoadingDirectory = false
         selectedEntryIDs = []
       } catch {
-        guard generation == self.listGeneration, self.isConnected else { return }
+        guard !task.isCancelled, generation == self.listGeneration, self.isConnected else { return }
         isLoadingDirectory = false
         errorMessage = error.localizedDescription
       }
@@ -587,11 +804,12 @@ public final class SFTPBrowserViewModel {
       errorMessage = nil
       listGeneration += 1
       let generation = listGeneration
+      directoryTask?.cancel()
+      let task = Task.detached(priority: .userInitiated) { try lister(cleanPath) }
+      directoryTask = task
       do {
-        let loaded = try await Task.detached(priority: .userInitiated) {
-          try lister(cleanPath)
-        }.value
-        guard generation == self.listGeneration, self.isConnected else { return }
+        let loaded = try await task.value
+        guard !task.isCancelled, generation == self.listGeneration, self.isConnected else { return }
         if historyIndex < history.count - 1 {
           history.removeSubrange((historyIndex + 1)...)
         }
@@ -602,7 +820,7 @@ public final class SFTPBrowserViewModel {
         isLoadingDirectory = false
         selectedEntryIDs = []
       } catch {
-        guard generation == self.listGeneration, self.isConnected else { return }
+        guard !task.isCancelled, generation == self.listGeneration, self.isConnected else { return }
         isLoadingDirectory = false
         if error is CancellationError || (error as? SFTPError) == .cancelled { return }
         if case .remoteError(let details) = error as? SFTPError,
@@ -641,19 +859,71 @@ public final class SFTPBrowserViewModel {
 
   // MARK: - File Operations (FR-011)
 
+  public static func octalPermissions(from permissionsString: String?) -> String {
+    guard let value = permissionsString, value.count == 10 else { return "644" }
+    let chars = Array(value)
+    guard "-dlcbps".contains(chars[0]) else { return "644" }
+    var digits = ""
+    for group in 0..<3 {
+      var digit = 0
+      for (offset, expected) in [Character("r"), Character("w"), Character("x")].enumerated() {
+        let char = chars[1 + group * 3 + offset]
+        guard char == expected || char == "-" else { return "644" }
+        if char == expected { digit += 4 >> offset }
+      }
+      digits += String(digit)
+    }
+    return digits
+  }
+
+  public func changePermissions(for entry: SFTPFileEntry, mode: String) {
+    let validatedMode: String
+    do {
+      validatedMode = try NativeSFTPClient.validateOctalPermissions(mode)
+    } catch {
+      errorMessage = error.localizedDescription
+      return
+    }
+    guard let client = sftpClient else { return }
+    let taskID = UUID()
+    mutationTasks[taskID] = Task.detached(priority: .userInitiated) { [weak self] in
+      do {
+        try client.changePermissions(at: entry.path, mode: validatedMode, isCancelled: { Task.isCancelled })
+        await MainActor.run { [weak self] in
+          guard let self else { return }
+          self.mutationTasks[taskID] = nil
+          self.permissionsTarget = nil
+          self.loadDirectory(path: self.currentPath)
+        }
+      } catch {
+        await MainActor.run { [weak self] in
+          guard let self else { return }
+          self.mutationTasks[taskID] = nil
+          self.permissionsTarget = nil
+          self.errorMessage = error.localizedDescription
+        }
+      }
+    }
+  }
+
   public func createFolder(name: String) {
     let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanName.isEmpty, let client = sftpClient else { return }
     let target = currentPath == "/" ? "/\(cleanName)" : "\(currentPath)/\(cleanName)"
 
-    Task.detached(priority: .userInitiated) {
+    let taskID = UUID()
+    mutationTasks[taskID] = Task.detached(priority: .userInitiated) { [weak self] in
       do {
         try client.createDirectory(at: target)
-        await MainActor.run {
+        await MainActor.run { [weak self] in
+          guard let self else { return }
+          self.mutationTasks[taskID] = nil
           self.loadDirectory(path: self.currentPath)
         }
       } catch {
-        await MainActor.run {
+        await MainActor.run { [weak self] in
+          guard let self else { return }
+          self.mutationTasks[taskID] = nil
           self.errorMessage = error.localizedDescription
         }
       }
@@ -665,18 +935,26 @@ public final class SFTPBrowserViewModel {
     guard let client = sftpClient, !entriesPendingDeletion.isEmpty else { return }
     let targets = entriesPendingDeletion
     entriesPendingDeletion = []
-    Task.detached(priority: .userInitiated) {
+    let taskID = UUID()
+    mutationTasks[taskID] = Task.detached(priority: .userInitiated) { [weak self] in
       do {
         for entry in targets {
+          try Task.checkCancellation()
           if entry.isDirectory {
             try client.deleteDirectory(at: entry.path)
           } else {
             try client.deleteFile(at: entry.path)
           }
         }
-        await MainActor.run { self.loadDirectory(path: self.currentPath) }
+        await MainActor.run { [weak self] in
+          guard let self else { return }
+          self.mutationTasks[taskID] = nil
+          self.loadDirectory(path: self.currentPath)
+        }
       } catch {
-        await MainActor.run {
+        await MainActor.run { [weak self] in
+          guard let self else { return }
+          self.mutationTasks[taskID] = nil
           self.loadDirectory(path: self.currentPath)
           self.errorMessage = error.localizedDescription
         }
@@ -695,15 +973,20 @@ public final class SFTPBrowserViewModel {
       return
     }
 
-    Task.detached(priority: .userInitiated) {
+    let taskID = UUID()
+    mutationTasks[taskID] = Task.detached(priority: .userInitiated) { [weak self] in
       do {
         try client.rename(from: entry.path, to: target)
-        await MainActor.run {
+        await MainActor.run { [weak self] in
+          guard let self else { return }
+          self.mutationTasks[taskID] = nil
           self.entryPendingRename = nil
           self.loadDirectory(path: self.currentPath)
         }
       } catch {
-        await MainActor.run {
+        await MainActor.run { [weak self] in
+          guard let self else { return }
+          self.mutationTasks[taskID] = nil
           self.entryPendingRename = nil
           self.errorMessage = error.localizedDescription
         }

@@ -108,9 +108,10 @@ public enum RemoteHostMetricsParser {
     guard let memTotal, memTotal > 0 else { throw RemoteHostMetricsError.malformedOutput("memory total") }
     if os == "Darwin" {
       guard let free = pages["Pages free"] else { throw RemoteHostMetricsError.malformedOutput("vm_stat") }
-      let reclaimable = free + (pages["Pages inactive"] ?? 0) + (pages["Pages speculative"] ?? 0)
+      let (inactive, inactiveOverflow) = free.addingReportingOverflow(pages["Pages inactive"] ?? 0)
+      let (reclaimable, speculativeOverflow) = inactive.addingReportingOverflow(pages["Pages speculative"] ?? 0)
       let (bytes, overflow) = reclaimable.multipliedReportingOverflow(by: pageSize)
-      memAvailable = overflow ? nil : bytes
+      memAvailable = inactiveOverflow || speculativeOverflow || overflow ? nil : bytes
     }
     guard let memAvailable else { throw RemoteHostMetricsError.malformedOutput("memory available") }
     // POSIX df -Pk: Filesystem 1024-blocks Used Available Capacity Mounted-on

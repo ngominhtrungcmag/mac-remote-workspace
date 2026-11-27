@@ -6,6 +6,13 @@ import AppCore
 @testable import MacRemoteWorkspace
 
 final class LocalizationTests: XCTestCase {
+  func testFavoritesAndSortTranslations() {
+    XCTAssertEqual(AppLocalization.string("Favorites", locale: Locale(identifier: "en_US")), "Favorites")
+    XCTAssertEqual(AppLocalization.string("Favorites", locale: Locale(identifier: "vi_VN")), "Yêu thích")
+    XCTAssertEqual(AppLocalization.string("Sort", locale: Locale(identifier: "en_US")), "Sort")
+    XCTAssertEqual(AppLocalization.string("Sort", locale: Locale(identifier: "vi_VN")), "Sắp xếp")
+  }
+
   func testVietnameseLocaleSelectsVietnameseText() {
     XCTAssertEqual(
       AppLocalization.string("inventory.scope.all_hosts", locale: Locale(identifier: "vi_VN")),

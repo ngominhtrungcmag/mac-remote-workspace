@@ -2,6 +2,7 @@ import AppCore
 import SwiftUI
 
 struct HostEditorSheet: View {
+  @Environment(\.appServices) private var services
   @Environment(\.dismiss) private var dismiss
   @FocusState private var nameFocused: Bool
   @State private var displayName: String
@@ -208,14 +209,13 @@ struct HostEditorSheet: View {
   }
 
   private func loadCredentialRefs() {
-    guard let repository = try? SQLiteHostRepository.openApplicationRepository() else { return }
+    guard let repository = try? services.openHostRepository() else { return }
     credentialRefs = (try? repository.listCredentialRefs()) ?? []
     if let host, let profile = try? repository.rdpProfileDefaults(hostID: host.id) {
       rdpPort = String(profile.port)
       rdpUsername = profile.username
       rdpCredentialID = profile.credentialRefID
     }
-    try? repository.close()
   }
 
   private func save() {
@@ -234,9 +234,11 @@ struct HostEditorSheet: View {
     do {
       let saved = try onSave(draft)
       if rdpEnabled && !remoteUser.isEmpty {
-        let repository = try SQLiteHostRepository.openApplicationRepository()
-        defer { try? repository.close() }
-        try repository.upsertRdpProfile(hostID: saved.id, port: remotePort, username: remoteUser, credentialRefID: rdpCredentialID)
+        let repository = try services.openHostRepository()
+          let profile = try repository.rdpProfileDetails(hostID: saved.id)
+        try repository.upsertRdpProfile(
+          hostID: saved.id, port: remotePort, username: remoteUser,
+          credentialRefID: rdpCredentialID, sshTunnelHostID: profile?.sshTunnelHostID)
       }
       var preset = preset
       preset.username = username

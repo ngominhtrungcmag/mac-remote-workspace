@@ -92,7 +92,7 @@ final class RdpHelperProcessTests: XCTestCase {
       }
       XCTAssertTrue(messages.contains(marker), "Helper consumed the stream through the resize barrier")
       let start = messages.first { if case .start = $0 { return true }; return false }
-      guard case .start(_, _, let width, let height, _, _, _, let receivedOptions)? = start else {
+      guard case .start(_, _, let width, let height, _, _, _, let receivedOptions, _, _)? = start else {
         await session.disconnect()
         return XCTFail("Missing helper start")
       }

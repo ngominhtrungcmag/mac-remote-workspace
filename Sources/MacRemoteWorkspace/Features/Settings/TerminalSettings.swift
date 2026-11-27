@@ -2,6 +2,9 @@ import AppCore
 import SwiftUI
 
 struct TerminalSettings: View {
+  @Environment(\.colorScheme) private var colorScheme
+  @AppStorage("terminalColorTheme") private var colorTheme: TerminalColorTheme = .system
+  @AppStorage("terminalFontFamily") private var fontFamily: TerminalFontFamily = .system
   @AppStorage("terminalFontSize") private var fontSize = 13.0
   @AppStorage("terminalCursorStyle") private var cursorStyle: TerminalCursorStyle = .blinkBlock
   @AppStorage("terminalOptionAsMeta") private var optionAsMeta = true
@@ -9,6 +12,12 @@ struct TerminalSettings: View {
   var body: some View {
     Form {
       Section {
+        Picker(AppLocalization.string("Color theme"), selection: $colorTheme) {
+          ForEach(TerminalColorTheme.allCases) { Text($0.localizedTitle).tag($0) }
+        }
+        Picker(AppLocalization.string("Font family"), selection: $fontFamily) {
+          ForEach(TerminalFontFamily.allCases) { Text($0.localizedTitle).tag($0) }
+        }
         Stepper(value: $fontSize, in: 9...28) {
           LabeledContent(AppLocalization.string("Font size"), value: AppLocalization.format("%1$@ pt", String(describing: Int(fontSize))))
         }
@@ -24,7 +33,11 @@ struct TerminalSettings: View {
       }
       Section(AppLocalization.string("Preview")) {
         Text("user@host:~$ ls -la")
-          .font(.system(size: fontSize, design: .monospaced))
+          .font(fontFamily.swiftUIFont(size: fontSize))
+          .foregroundColor(Color(nsColor: colorTheme.foregroundColor(for: colorScheme)))
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(8)
+          .background(Color(nsColor: colorTheme.backgroundColor(for: colorScheme)))
       }
     }
     .formStyle(.grouped)

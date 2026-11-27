@@ -46,6 +46,39 @@ public struct SSHReconnectBackoff: Sendable, Equatable {
   }
 }
 
+/// SQLite restoration accepts identifiers and ordering only (US-014 / FR-012 / SEC-T07).
+public struct SSHRestoredSessionTab: Sendable, Equatable {
+  public let id: String
+  public let workspaceID: String
+  public let hostID: String
+  public let tabOrder: Int
+  public let updatedAt: String
+}
+
+/// Keeps existing pane layouts while providing a versioned, metadata-only SQLite fallback.
+public final class SSHSessionTabRestoration: Sendable {
+  private let repository: SQLiteHostRepository
+  private let layouts: SSHSessionRestoreStore
+
+  public init(repository: SQLiteHostRepository, layouts: SSHSessionRestoreStore) {
+    self.repository = repository
+    self.layouts = layouts
+  }
+
+  public func load(hostID: String) throws -> SSHSessionPlaceholder? {
+    let tabs = try repository.loadRestoredSessionTabs().filter { $0.hostID == hostID }
+    if let layout = layouts.load().first(where: { $0.hostID == hostID }) { return layout }
+    guard !tabs.isEmpty else { return nil }
+    return SSHSessionPlaceholder(hostID: hostID, tabCount: tabs.count)
+  }
+
+  public func save(_ layout: SSHSessionPlaceholder) throws {
+    try repository.saveRestoredSessionTabs(
+      hostID: layout.hostID, tabIDs: (0..<layout.tabCount).map { "\(layout.hostID):\($0)" })
+    try layouts.save(layout)
+  }
+}
+
 /// Persisted placeholder for a session tab. Holds no credentials, output or commands (FR-012).
 public struct SSHSessionPlaceholder: Codable, Sendable, Equatable {
   public let hostID: String
@@ -92,7 +125,7 @@ public struct SSHSessionPlaceholder: Codable, Sendable, Equatable {
 public final class SSHSessionRestoreStore: @unchecked Sendable {
   public static let maxTabs = 8
   private let url: URL
-  private let lock = NSLock()
+  private let lock = NSRecursiveLock()
 
   public init(url: URL) { self.url = url }
 
@@ -119,15 +152,17 @@ public final class SSHSessionRestoreStore: @unchecked Sendable {
   }
 
   public func save(hostID: String, tabCount: Int, selectedTabIndex: Int = 0, paneLayouts: [SSHPaneLayout] = []) {
-    var items = load().filter { $0.hostID != hostID }
-    let count = min(Self.maxTabs, max(1, tabCount))
-    if !hostID.isEmpty {
-      items.append(SSHSessionPlaceholder(hostID: hostID, tabCount: count, selectedTabIndex: min(count - 1, max(0, selectedTabIndex)), paneLayouts: paneLayouts))
-    }
+    try? save(SSHSessionPlaceholder(hostID: hostID, tabCount: tabCount,
+      selectedTabIndex: selectedTabIndex, paneLayouts: paneLayouts))
+  }
+
+  public func save(_ layout: SSHSessionPlaceholder) throws {
     lock.lock(); defer { lock.unlock() }
-    try? FileManager.default.createDirectory(
+    var items = load().filter { $0.hostID != layout.hostID }
+    if !layout.hostID.isEmpty { items.append(layout) }
+    try FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    if let data = try? JSONEncoder().encode(items) { try? data.write(to: url, options: .atomic) }
+    try JSONEncoder().encode(items).write(to: url, options: .atomic)
   }
 }
 

@@ -22,6 +22,7 @@ final class WorkspaceStoreRecoveryTests: XCTestCase {
     func deleteGroup(id: String, expectedVersion: Int64) throws { throw Failure.injected }
     func createHost(_ draft: HostDraft) throws -> HostRecord { throw Failure.injected }
     func updateHost(id: String, expectedVersion: Int64, draft: HostDraft) throws -> HostRecord { throw Failure.injected }
+    func setHostFavorite(id: String, isFavorite: Bool) throws -> HostRecord { throw Failure.injected }
     func moveHost(id: String, expectedVersion: Int64, toWorkspaceID: String, groupID: String?) throws -> HostRecord { throw Failure.injected }
     func deleteHost(id: String) throws { throw Failure.injected }
     func importInventory(workspaces: [ImportedWorkspaceDraft], groups: [ImportedGroupDraft], hosts: [ImportedHostDraft], conflictPolicy: ImportConflictPolicy) throws -> ImportExecutionResult { throw Failure.injected }

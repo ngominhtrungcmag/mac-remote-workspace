@@ -1,5 +1,28 @@
+import UniformTypeIdentifiers
+import CoreTransferable
 import AppCore
 import SwiftUI
+
+struct SFTPDraggableRemoteFile: Transferable {
+  let entry: SFTPFileEntry
+  let client: NativeSFTPClient
+
+  static var transferRepresentation: some TransferRepresentation {
+    FileRepresentation(exportedContentType: .data) { file in
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent("mrw-sftp-drag-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      do {
+        let url = try await Task.detached {
+          try file.client.downloadFile(from: file.entry.path, to: directory, filename: file.entry.name, overwrite: false)
+        }.value
+        return SentTransferredFile(url, allowAccessingOriginalFile: true)
+      } catch {
+        try? FileManager.default.removeItem(at: directory)
+        throw error
+      }
+    }
+  }
+}
 
 public struct SFTPBrowserSheet: View {
   let host: HostRecord
@@ -33,11 +56,16 @@ private struct SFTPBrowserContent: View {
   @ObservedObject var transferQueue: SFTPTransferQueue
   @Bindable var viewModel: SFTPBrowserViewModel
 
+  @State private var aiConfigEntry: SFTPFileEntry?
   @State private var renameText: String = ""
+  @State private var permissionsMode = "644"
+  @State private var showingPermissionsDialog = false
   @State private var confirmingRotation = false
   @State private var showingRenameDialog: Bool = false
   @State private var showingNewFolderDialog: Bool = false
   @State private var newFolderName: String = ""
+  @State private var saveAsName = ""
+  @State private var saveAsEdit: SFTPPendingRemoteEdit?
 
   var body: some View {
     Group {
@@ -69,20 +97,82 @@ private struct SFTPBrowserContent: View {
     } message: {
       Text(viewModel.entriesPendingDeletion.map { NativeSFTPClient.deleteConfirmationMessage(for: $0) }.joined(separator: "\n"))
     }
+    .sheet(item: $aiConfigEntry, onDismiss: viewModel.cancelConfigPreview) { entry in
+      SFTPConfigAISheet(host: host, fileName: entry.name) { try await viewModel.readConfigForAI(entry) }
+    }
+    .sheet(isPresented: $showingPermissionsDialog) {
+      permissionsSheet
+    }
     .sheet(isPresented: $showingRenameDialog) {
       renameSheet
     }
     .sheet(isPresented: $showingNewFolderDialog) {
       newFolderSheet
     }
+    .alert(AppLocalization.string("Discard local edits and disconnect?"), isPresented: $viewModel.showingUnsavedEditsDisconnectAlert) {
+      Button(AppLocalization.string("Discard"), role: .destructive) { viewModel.forceDisconnectDiscardingEdits() }
+      Button(AppLocalization.string("Cancel"), role: .cancel) { }
+    } message: { Text(AppLocalization.string("Modified local files will be deleted.")) }
+    .alert(AppLocalization.string("Save As New Remote File"), isPresented: Binding(
+      get: { saveAsEdit != nil }, set: { if !$0 { saveAsEdit = nil } }
+    )) {
+      TextField(AppLocalization.string("Filename"), text: $saveAsName)
+      Button(AppLocalization.string("Save")) {
+        if let edit = saveAsEdit { viewModel.saveEditedFileAs(edit, name: saveAsName) }
+        saveAsEdit = nil
+      }
+      Button(AppLocalization.string("Cancel"), role: .cancel) { saveAsEdit = nil; viewModel.cancelEditedFileUpload() }
+    }
+    .confirmationDialog(
+      viewModel.pendingUploadDecision.map { decision in
+        if case .remoteChangedConflict = decision { return AppLocalization.string("Remote File Changed") }
+        if case .remoteDeletedConflict = decision { return AppLocalization.string("Remote File Deleted") }
+        return AppLocalization.string("Overwrite Remote File?")
+      } ?? "", isPresented: Binding(
+        get: { viewModel.pendingUploadDecision != nil && saveAsEdit == nil },
+        set: { if !$0 && saveAsEdit == nil { viewModel.cancelEditedFileUpload() } }
+      ), titleVisibility: .visible
+    ) {
+      if let edit = viewModel.pendingUploadDecision?.edit {
+        Button(AppLocalization.string("Save As New Remote File")) { saveAsName = edit.localURL.lastPathComponent; saveAsEdit = edit }
+        if case .remoteDeletedConflict = viewModel.pendingUploadDecision {
+          Button(AppLocalization.string("Upload to Original Path")) { viewModel.overwriteEditedFile(edit) }
+        } else {
+          Button(AppLocalization.string("Overwrite Remote"), role: .destructive) { viewModel.overwriteEditedFile(edit) }
+        }
+        Button(AppLocalization.string("Keep Local / Cancel"), role: .cancel) { viewModel.cancelEditedFileUpload() }
+      }
+    } message: {
+      if case .remoteDeletedConflict = viewModel.pendingUploadDecision {
+        Text(AppLocalization.string("The remote file was deleted. If another writer creates a file at the original path, the upload will stop."))
+      } else {
+        Text(AppLocalization.string("SFTP cannot prevent another writer from changing the remote file during upload. Overwriting may lose those changes."))
+      }
+    }
+    .alert(AppLocalization.string("SFTP Error"), isPresented: Binding(
+      get: { viewModel.remoteEdits.errorMessage != nil },
+      set: { if !$0 { viewModel.remoteEdits.errorMessage = nil } }
+    )) { Button(AppLocalization.string("OK"), role: .cancel) { viewModel.remoteEdits.errorMessage = nil } }
+    message: { Text(viewModel.remoteEdits.errorMessage ?? "") }
     .background(WindowCloseGuard {
-      guard transferQueue.hasActiveTransfers else { return true }
-      let alert = NSAlert()
-      alert.messageText = AppLocalization.string("Close SFTP window with active transfers?")
-      alert.informativeText = AppLocalization.string("Closing may interrupt transfers.")
-      alert.addButton(withTitle: AppLocalization.string("Keep Window Open"))
-      alert.addButton(withTitle: AppLocalization.string("Close Window"))
-      return alert.runModal() == .alertSecondButtonReturn
+      if transferQueue.hasActiveTransfers {
+        let alert = NSAlert()
+        alert.messageText = AppLocalization.string("Close SFTP window with active transfers?")
+        alert.informativeText = AppLocalization.string("Closing may interrupt transfers.")
+        alert.addButton(withTitle: AppLocalization.string("Keep Window Open"))
+        alert.addButton(withTitle: AppLocalization.string("Close Window"))
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+      }
+      if viewModel.hasUnsavedRemoteEdits {
+        let alert = NSAlert()
+        alert.messageText = AppLocalization.string("Discard local edits and close?")
+        alert.informativeText = AppLocalization.string("Modified local files will be deleted.")
+        alert.addButton(withTitle: AppLocalization.string("Keep Window Open"))
+        alert.addButton(withTitle: AppLocalization.string("Discard"))
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        viewModel.forceDisconnectDiscardingEdits()
+      }
+      return true
     })
     .onDisappear {
       viewModel.disconnect()
@@ -129,7 +219,7 @@ private struct SFTPBrowserContent: View {
 
       if viewModel.isConnected {
         Button(AppLocalization.string("Disconnect")) {
-          viewModel.disconnect()
+          viewModel.requestDisconnect()
         }
         .buttonStyle(WorkspaceSecondaryButtonStyle())
       }
@@ -390,6 +480,18 @@ private struct SFTPBrowserContent: View {
   private var browserContentView: some View {
     VStack(spacing: 0) {
       navigationToolbar
+      ForEach(viewModel.pendingRemoteEdits) { edit in
+        HStack {
+          Text(edit.isModified ? AppLocalization.format("%1$@ was modified locally", edit.localURL.lastPathComponent) : edit.localURL.lastPathComponent)
+          Spacer()
+          if edit.isModified { Button(AppLocalization.string("Upload Changes")) { viewModel.confirmUploadEditedFile(edit) } }
+          Button(AppLocalization.string(edit.isModified ? "Discard" : "Close")) {
+            if edit.isModified { viewModel.discardEditedFile(edit) }
+            else { viewModel.closeEditedFile(edit) }
+          }
+            .disabled(viewModel.uploadingEditIDs.contains(edit.id))
+        }.padding(12)
+      }
       Divider()
 
       if viewModel.isLoadingDirectory && viewModel.entries.isEmpty {
@@ -508,6 +610,7 @@ private struct SFTPBrowserContent: View {
           }
         }
         .contentShape(Rectangle())
+        .modifier(SFTPDragModifier(file: viewModel.draggableFile(entry)))
         .accessibilityActions {
           if entry.isDirectory || entry.isSymlink {
             Button(AppLocalization.string("Open Folder")) {
@@ -556,8 +659,19 @@ private struct SFTPBrowserContent: View {
             }
           }
         }
+        if !entry.isDirectory && !entry.isSymlink {
+          Button(AppLocalization.string("Open & Edit…")) { viewModel.openAndEdit(entry) }
+          if SFTPBrowserViewModel.canInspectConfig(entry) {
+            Button(AppLocalization.string("Explain / Diff with AI")) { aiConfigEntry = entry }
+          }
+        }
         if !entry.isDirectory {
           Button(AppLocalization.string("Download…")) { pickAndDownloadFile(entry: entry) }
+        }
+        Button(AppLocalization.string("Permissions…")) {
+          permissionsMode = SFTPBrowserViewModel.octalPermissions(from: entry.permissions)
+          viewModel.permissionsTarget = entry
+          showingPermissionsDialog = true
         }
         Button(AppLocalization.string("Rename…")) {
           renameText = entry.name
@@ -618,6 +732,61 @@ private struct SFTPBrowserContent: View {
   }
 
   // MARK: - Dialogs
+
+  private var permissionsSheet: some View {
+    let valid = (try? NativeSFTPClient.validateOctalPermissions(permissionsMode)) != nil
+    return VStack(alignment: .leading, spacing: 14) {
+      Text(AppLocalization.string("Permissions")).font(.headline)
+      if let target = viewModel.permissionsTarget {
+        Text(target.name).lineLimit(1).textSelection(.enabled)
+      }
+      TextField(AppLocalization.string("Octal mode"), text: $permissionsMode)
+        .textFieldStyle(.roundedBorder)
+      if !valid {
+        Text(AppLocalization.string("Enter 3 or 4 octal digits (0–7)."))
+          .foregroundStyle(.red).font(.caption)
+      }
+      ForEach(Array(["Owner", "Group", "Others"].enumerated()), id: \.offset) { index, title in
+        HStack {
+          Text(AppLocalization.string(title)).frame(width: 70, alignment: .leading)
+          ForEach(Array(["Read", "Write", "Execute"].enumerated()), id: \.offset) { bit, label in
+            Toggle(AppLocalization.string(label), isOn: permissionBinding(group: index, bit: 4 >> bit))
+              .toggleStyle(.checkbox).disabled(!valid)
+          }
+        }
+      }
+      HStack {
+        Spacer()
+        Button(AppLocalization.string("Cancel")) {
+          showingPermissionsDialog = false
+          viewModel.permissionsTarget = nil
+        }.keyboardShortcut(.cancelAction)
+        Button(AppLocalization.string("Apply")) {
+          if let target = viewModel.permissionsTarget {
+            viewModel.changePermissions(for: target, mode: permissionsMode)
+          }
+          showingPermissionsDialog = false
+        }.keyboardShortcut(.defaultAction).disabled(!valid)
+      }
+    }.padding(20).frame(width: 420)
+  }
+
+  private func permissionBinding(group: Int, bit: Int) -> Binding<Bool> {
+    Binding(
+      get: {
+        guard let mode = try? NativeSFTPClient.validateOctalPermissions(permissionsMode),
+              let value = Int(mode, radix: 8) else { return false }
+        return value & (bit << ((2 - group) * 3)) != 0
+      },
+      set: { enabled in
+        guard let mode = try? NativeSFTPClient.validateOctalPermissions(permissionsMode),
+              var value = Int(mode, radix: 8) else { return }
+        let mask = bit << ((2 - group) * 3)
+        if enabled { value |= mask } else { value &= ~mask }
+        permissionsMode = String(format: mode.count == 4 ? "%04o" : "%03o", value)
+      }
+    )
+  }
 
   private var renameSheet: some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -704,3 +873,119 @@ private struct SFTPBrowserContent: View {
   SFTPBrowserSheet(host: PreviewFixtures.host, transferQueue: SFTPTransferQueue())
 }
 #endif
+
+private struct SFTPDragModifier: ViewModifier {
+  let file: SFTPDraggableRemoteFile?
+  @ViewBuilder func body(content: Content) -> some View {
+    if let file { content.draggable(file) }
+    else { content }
+  }
+}
+
+private struct SFTPConfigAISheet: View {
+  @Environment(\.dismiss) private var dismiss
+  let host: HostRecord
+  let fileName: String
+  let read: () async throws -> Data
+
+  @State private var proposesDiff = false
+  @State private var goal = ""
+  @State private var payload: AISFTPConfigPayload?
+  @State private var result: String?
+  @State private var error: String?
+  @State private var working = false
+  @State private var allowCloud = false
+  @State private var task: Task<Void, Never>?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(fileName).font(.headline)
+      Form {
+        Picker(AppLocalization.string("Mode"), selection: $proposesDiff) {
+          Text(AppLocalization.string("Explain")).tag(false)
+          Text(AppLocalization.string("Propose Diff")).tag(true)
+        }.pickerStyle(.segmented)
+        if proposesDiff { TextField(AppLocalization.string("Change Goal"), text: $goal) }
+        Button(AppLocalization.string("Preview Payload")) { prepare() }
+          .disabled(proposesDiff && goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        if let payload {
+          if payload.hadRedactions {
+            Label(AppLocalization.string("Secrets redacted"), systemImage: "shield")
+          }
+          ScrollView { Text(payload.sanitizedPrompt).monospaced().textSelection(.enabled) }.frame(height: 130)
+          if let warning = AIEnvironmentPolicy(environment: host.environment, tags: host.tags).securityWarning {
+            Text(AppLocalization.string(warning)).font(.caption).foregroundStyle(.secondary)
+            Toggle(AppLocalization.string("Allow cloud AI for this request"), isOn: $allowCloud)
+          }
+          Button(AppLocalization.string("Generate Draft")) { generate(payload) }
+        }
+      }.disabled(working)
+      if working { ProgressView() }
+      if let error { Text(error).foregroundStyle(.red) }
+      if let result {
+        ScrollView { Text(result).monospaced().textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+        Button(AppLocalization.string("Copy")) {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(result, forType: .string)
+        }
+      }
+      Button(AppLocalization.string("Close")) { dismiss() }.keyboardShortcut(.cancelAction)
+    }
+    .padding()
+    .frame(width: 620, height: 560)
+    .onChange(of: goal) { _, _ in reset() }
+    .onChange(of: proposesDiff) { _, _ in reset() }
+    .onDisappear { task?.cancel() }
+  }
+
+  private func reset() {
+    payload = nil
+    result = nil
+    error = nil
+    allowCloud = false
+  }
+
+  private func prepare() {
+    reset()
+    working = true
+    task = Task {
+      defer { working = false }
+      do {
+        let data = try await read()
+        try Task.checkCancellation()
+        payload = try proposesDiff
+          ? AISFTPConfigDiffService.buildDiffPayload(fileName: fileName, data: data, goal: goal)
+          : AISFTPConfigDiffService.buildExplainPayload(fileName: fileName, data: data)
+      } catch is CancellationError {
+      } catch {
+        self.error = AppLocalization.string("Could not read a regular UTF-8 file up to 64 KiB.")
+      }
+    }
+  }
+
+  private func generate(_ payload: AISFTPConfigPayload) {
+    let policy = AIEnvironmentPolicy(environment: host.environment, tags: host.tags, allowCloudAIOnProduction: allowCloud)
+    allowCloud = false
+    working = true
+    error = nil
+    result = nil
+    task = Task {
+      defer { working = false }
+      do {
+        let response = try await generateReviewedAIPayload(payload.sanitizedPrompt, policy: policy)
+        try Task.checkCancellation()
+        if proposesDiff {
+          let proposal = AIRedactionFilter.preview(AISFTPConfigDiffService.extractProposedFileContent(from: response))
+          let diff = AISFTPConfigDiffService.computeUnifiedDiff(original: payload.redactedContent, proposed: proposal, fileName: payload.fileName)
+          result = diff.isEmpty ? AppLocalization.string("No changes proposed.") : diff
+        } else {
+          result = AIRedactionFilter.preview(response)
+        }
+      } catch is CancellationError {
+      } catch {
+        self.error = (error as? AIReviewedPayloadError)?.errorDescription
+          ?? AppLocalization.string("Could not generate a valid AI draft. Check the provider and review cloud access.")
+      }
+    }
+  }
+}

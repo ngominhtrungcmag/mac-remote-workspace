@@ -2,14 +2,49 @@ import AppCore
 import SwiftUI
 import Network
 
+struct RdpSessionTunnel {
+  typealias Endpoint = (host: String, port: Int)
+
+  let bastion: RdpSSHTunnelBastion
+  let name: String
+  let targetHostID: String
+  let targetHost: String
+  let targetPort: Int
+  let options: RdpConnectionOptions
+  let knownHostsURL: URL
+  var coordinator: any RdpSSHTunnelCoordinating = RdpSSHTunnelCoordinator()
+  let makeSession: (Endpoint?) -> NativeRdpSession
+}
+
 @MainActor
 final class RdpSessionWindowRegistry: ObservableObject {
   static let shared = RdpSessionWindowRegistry()
 
   struct Entry {
     let host: HostRecord
-    let session: NativeRdpSession
-    let makeSession: () -> NativeRdpSession
+    let mcpRegistration: MCPLiveSessionRegistration
+    let directSession: NativeRdpSession?
+    let makeSession: (() -> NativeRdpSession)?
+    let id: UUID
+
+    @MainActor
+    init(host: HostRecord, session: NativeRdpSession? = nil, makeSession: (() -> NativeRdpSession)? = nil,
+         tunnel: RdpSessionTunnel? = nil, renderer: RdpMetalRenderer? = nil, model: RdpEmbeddedSessionModel? = nil,
+         id: UUID = UUID()) {
+      self.host = host
+      mcpRegistration = MCPLiveSessionRegistration(
+        registry: AppLifecycle.shared.mcpAgentService.registry, protocolKind: .rdp, environment: host.environment
+      )
+      self.directSession = session
+      self.makeSession = makeSession
+      self.id = session?.id ?? id
+      self.tunnel = tunnel
+      self.renderer = renderer
+      self.model = model
+    }
+    var tunnel: RdpSessionTunnel?
+    var renderer: RdpMetalRenderer?
+    var model: RdpEmbeddedSessionModel?
     var attempts = 0
     var hadConnected = false
     var connectedAt: Date?
@@ -62,12 +97,38 @@ final class RdpSessionWindowRegistry: ObservableObject {
 
   func open(windowID: String, host: HostRecord, makeSession: @escaping () -> NativeRdpSession) {
     cancelRetry(windowID: windowID)
+    entries[windowID]?.mcpRegistration.close()
     let session = makeSession()
     entries[windowID] = Entry(host: host, session: session, makeSession: makeSession)
     AppLifecycle.shared.register(session)
   }
 
-  func entry(for windowID: String) -> Entry? { entries[windowID] }
+  func open(windowID: String, host: HostRecord, tunnel: RdpSessionTunnel) {
+    cancelRetry(windowID: windowID)
+    entries[windowID]?.mcpRegistration.close()
+    entries[windowID]?.model?.stop()
+    entries[windowID] = makeTunnelEntry(windowID: windowID, host: host, tunnel: tunnel)
+  }
+
+  private func makeTunnelEntry(windowID: String, host: HostRecord, tunnel: RdpSessionTunnel) -> Entry {
+    let renderer = RdpMetalRenderer()
+    let id = UUID()
+    let model = RdpEmbeddedSessionModel(renderer: renderer, onSessionState: { [weak self] state in
+      self?.stateChanged(windowID: windowID, sessionID: id, state: state)
+    }, tunnel: tunnel)
+    return Entry(host: host, tunnel: tunnel, renderer: renderer, model: model, id: id)
+  }
+
+  struct ActiveEntry {
+    let session: NativeRdpSession
+    let attempts: Int
+    let retry: Retry?
+  }
+
+  func entry(for windowID: String) -> ActiveEntry? {
+    guard let entry = entries[windowID], let session = entry.directSession ?? entry.model?.session else { return nil }
+    return ActiveEntry(session: session, attempts: entry.attempts, retry: entry.retry)
+  }
 
   func reconnect(windowID: String) {
     cancelRetry(windowID: windowID)
@@ -82,19 +143,27 @@ final class RdpSessionWindowRegistry: ObservableObject {
 
   private func replaceSession(windowID: String) {
     guard let previous = entries[windowID], !quitting else { return }
-    let session = previous.makeSession()
-    var replacement = Entry(host: previous.host, session: session, makeSession: previous.makeSession)
+    var replacement: Entry
+    if let tunnel = previous.tunnel {
+      replacement = makeTunnelEntry(windowID: windowID, host: previous.host, tunnel: tunnel)
+    } else if let makeSession = previous.makeSession {
+      let session = makeSession()
+      replacement = Entry(host: previous.host, session: session, makeSession: makeSession)
+      AppLifecycle.shared.register(session)
+    } else { return }
     replacement.attempts = previous.attempts
     replacement.hadConnected = previous.hadConnected
     replacement.retry = previous.retry.map { Retry(attempt: $0.attempt, secondsRemaining: 0) }
+    previous.mcpRegistration.close()
     entries[windowID] = replacement
-    AppLifecycle.shared.register(session)
-    Task { await previous.session.disconnect() }
+    if let model = previous.model { model.stop() }
+    else if let session = previous.directSession { Task { await session.disconnect() } }
   }
 
   func cancelRetry(windowID: String) {
     if let entry = entries[windowID], entry.retry != nil {
-      Task { await entry.session.disconnect() }
+      if let model = entry.model { model.stop() }
+      else if let session = entry.directSession { Task { await session.disconnect() } }
     }
     tasks.removeValue(forKey: windowID)?.cancel()
     entries[windowID]?.retry = nil
@@ -103,11 +172,25 @@ final class RdpSessionWindowRegistry: ObservableObject {
 
   func cancelAll() {
     quitting = true
-    for id in Array(entries.keys) { cancelRetry(windowID: id) }
+    for id in Array(entries.keys) {
+      cancelRetry(windowID: id)
+      entries[id]?.mcpRegistration.close()
+      entries[id]?.model?.stop()
+    }
   }
 
   func stateChanged(windowID: String, sessionID: UUID, state: NativeRdpSessionState) {
-    guard var entry = entries[windowID], entry.session.id == sessionID, !quitting else { return }
+    guard var entry = entries[windowID], entry.id == sessionID, !quitting else { return }
+    let isViewOnly = entry.model?.isViewOnly ?? entry.directSession?.isViewOnly ?? false
+    switch state {
+    case .connected:
+      let session = entry.directSession?.state == .connected ? entry.directSession : entry.model?.connectedSession
+      entry.mcpRegistration.updateState(.connected, isViewOnly: isViewOnly, rdpSession: session)
+    case .resolving, .connecting, .verifyingCertificate, .authenticating:
+      entry.mcpRegistration.updateState(.connecting, isViewOnly: isViewOnly)
+    default:
+      entry.mcpRegistration.updateState(.disconnected)
+    }
     if state == .connected {
       tasks.removeValue(forKey: windowID)?.cancel()
       entry.hadConnected = true
@@ -174,9 +257,11 @@ final class RdpSessionWindowRegistry: ObservableObject {
   }
 
   func close(windowID: String, sessionID: UUID) {
-    guard entries[windowID]?.session.id == sessionID else { return }
+    guard entries[windowID]?.id == sessionID else { return }
     cancelRetry(windowID: windowID)
-    entries.removeValue(forKey: windowID)
+    let entry = entries.removeValue(forKey: windowID)
+    entry?.mcpRegistration.close()
+    entry?.model?.stop()
   }
 }
 
@@ -186,17 +271,28 @@ struct RdpSessionWindowView: View {
 
   var body: some View {
     Group {
-      if let entry = registry.entry(for: windowID) {
+      if let entry = registry.entries[windowID] {
         RdpEmbeddedSessionView(
           host: entry.host,
-          session: entry.session,
+          session: entry.directSession,
+          renderer: entry.renderer ?? RdpMetalRenderer(),
           onReconnect: { registry.reconnect(windowID: windowID) },
+          onRevokeTrustedCertificate: {
+            let resources = QuickConnectRdpSessionResources()
+            let trustService = NativeRdpCertificateTrustService(repository: resources)
+            if let tunnel = entry.tunnel {
+              try await trustService.revokeTrust(host: tunnel.targetHost, port: tunnel.targetPort)
+            } else if let session = entry.directSession {
+              try await trustService.revokeTrust(host: session.configuration.host, port: session.configuration.port)
+            }
+          },
           autoReconnect: entry.retry,
           onCancelReconnect: { registry.cancelRetry(windowID: windowID) },
-          onSessionState: { registry.stateChanged(windowID: windowID, sessionID: entry.session.id, state: $0) }
+          onSessionState: { registry.stateChanged(windowID: windowID, sessionID: entry.id, state: $0) },
+          model: entry.model, tunnel: entry.tunnel, mcpRegistration: entry.mcpRegistration
         )
-        .id(entry.session.id)
-        .onDisappear { registry.close(windowID: windowID, sessionID: entry.session.id) }
+        .id(entry.id)
+        .onDisappear { registry.close(windowID: windowID, sessionID: entry.id) }
       } else {
         UnavailableSessionView(title: AppLocalization.string("Remote desktop session ended"), symbol: "display")
       }

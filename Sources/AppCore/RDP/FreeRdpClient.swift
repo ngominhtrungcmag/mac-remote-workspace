@@ -156,6 +156,8 @@ final class FreeRdpClient: @unchecked Sendable {
 
   private let host: String
   private let port: Int
+  private let transportHost: String?
+  private let transportPort: Int?
   private let options: RdpConnectionOptions
   private let resolution: RdpDisplayResolution
   private let sharedFolder: URL?
@@ -172,10 +174,13 @@ final class FreeRdpClient: @unchecked Sendable {
 
   init(
     host: String, port: Int, resolution: RdpDisplayResolution, clipboardDirectory: URL? = nil,
-    sharedFolder: URL? = nil, options: RdpConnectionOptions = RdpConnectionOptions(), callbacks: Callbacks
+    sharedFolder: URL? = nil, options: RdpConnectionOptions = RdpConnectionOptions(),
+    transportHost: String? = nil, transportPort: Int? = nil, callbacks: Callbacks
   ) {
     self.host = host
     self.port = port
+    self.transportHost = transportHost
+    self.transportPort = transportPort
     self.options = options
     self.resolution = options.initialResolution(resolution)
     // Defense in depth: an invalid folder is dropped, so the session runs without sharing.
@@ -334,8 +339,12 @@ final class FreeRdpClient: @unchecked Sendable {
 
   private func configure(_ inst: UnsafeMutablePointer<freerdp>, configPath: String) -> Bool {
     guard let s = inst.pointee.context?.pointee.settings else { return false }
-    var ok = freerdp_settings_set_string(s, FreeRDP_ServerHostname, host)
-    ok = freerdp_settings_set_uint32(s, FreeRDP_ServerPort, UInt32(port)) && ok
+    var ok = freerdp_settings_set_string(s, FreeRDP_ServerHostname, transportHost ?? host)
+    ok = freerdp_settings_set_uint32(s, FreeRDP_ServerPort, UInt32(transportPort ?? port)) && ok
+    if transportHost != nil {
+      ok = freerdp_settings_set_string(s, FreeRDP_CertificateName, host) && ok
+      ok = freerdp_settings_set_uint32(s, FreeRDP_ProxyType, UInt32(PROXY_TYPE_IGNORE)) && ok
+    }
     ok = freerdp_settings_set_uint32(s, FreeRDP_DesktopWidth, resolution.width) && ok
     ok = freerdp_settings_set_uint32(s, FreeRDP_DesktopHeight, resolution.height) && ok
     ok = Self.configureNetwork(s, profile: options.networkProfile) && ok

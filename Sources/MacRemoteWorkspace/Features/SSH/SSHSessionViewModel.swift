@@ -33,7 +33,20 @@ public final class SSHSessionViewModel {
     case password(secret: ProtectedSecret, saveToKeychain: Bool, label: String?)
   }
 
-  public private(set) var status: SessionStatus = .idle
+  public private(set) var status: SessionStatus = .idle {
+    didSet {
+      switch status {
+      case .idle, .disconnected, .failed, .hostKeyMismatch:
+        mcpRegistration.updateState(.disconnected)
+        resetPendingTypedInput()
+      case .running:
+        mcpRegistration.updateState(session?.isAuthenticated == true ? .connected : .connecting)
+      case .connecting, .verifyingHost, .hostTrustRequired:
+        mcpRegistration.updateState(.connecting)
+      }
+    }
+  }
+  let mcpRegistration: MCPLiveSessionRegistration
   private(set) var trustEndpointRole: TrustEndpointRole?
   @ObservationIgnored public private(set) var terminalOutput: String = ""
   public var inputBuffer: String = ""
@@ -43,7 +56,11 @@ public final class SSHSessionViewModel {
 
   public let host: HostRecord
   var hasProxyJump: Bool { pendingConnectionTarget?.proxyJump != nil }
-  @ObservationIgnored private var session: NativeSSHSession?
+  @ObservationIgnored private var session: NativeSSHSession? {
+    didSet {
+      if oldValue !== session { resetPendingTypedInput() }
+    }
+  }
   /// True while an SSH session (or connection attempt) is live; used by the quit confirmation (FR-028).
   var hasLiveSession: Bool { session != nil || status == .connecting }
 
@@ -90,16 +107,68 @@ public final class SSHSessionViewModel {
   @ObservationIgnored var terminalFeed: (([UInt8]) -> Void)?
   /// Set by the terminal view; clears the emulator on (re)connect.
   @ObservationIgnored var terminalReset: (() -> Void)?
+  @ObservationIgnored var terminalBufferText: (() -> String)?
+  @ObservationIgnored var terminalScrollToPosition: ((Double) -> Void)?
+  var isSearchPresented = false
+  var searchQuery = ""
+  private(set) var searchMatches: [TerminalSearchMatch] = []
+  private(set) var currentSearchMatchIndex: Int?
+  private(set) var searchTotalLines = 0
+
+  func openSearch() {
+    isSearchPresented = true
+    updateSearchQuery(searchQuery)
+  }
+
+  func closeSearch() { isSearchPresented = false }
+
+  func updateSearchQuery(_ query: String) {
+    searchQuery = query
+    let result = TerminalBufferSearch.findMatches(in: terminalBufferText?() ?? "", query: query)
+    searchMatches = result.matches
+    searchTotalLines = result.totalLines
+    currentSearchMatchIndex = nil
+    findNextMatch()
+  }
+
+  func findNextMatch() { navigateSearch(forward: true) }
+  func findPreviousMatch() { navigateSearch(forward: false) }
+
+  private func navigateSearch(forward: Bool) {
+    currentSearchMatchIndex = TerminalBufferSearch.nextIndex(current: currentSearchMatchIndex, count: searchMatches.count, forward: forward)
+    guard let index = currentSearchMatchIndex else { return }
+    terminalScrollToPosition?(TerminalBufferSearch.scrollPosition(forLine: searchMatches[index].lineIndex, totalLines: searchTotalLines))
+  }
   @ObservationIgnored private var drainTask: Task<Void, Never>?
   private let maxTerminalCharacters: Int = 100_000
   // Blocking libssh/socket calls use GCD to avoid starving Swift's cooperative pool.
   @ObservationIgnored private let ioQueue = DispatchQueue(label: "com.macremoteworkspace.ssh.io", qos: .userInitiated)
+  // All reads and writes are serialized with PTY input on ioQueue.
+  @ObservationIgnored nonisolated(unsafe) private var typedInput = SSHShellInput()
+  private nonisolated var hasPendingTypedInput: Bool { typedInput.isPending }
 
-  public init(
+  private func resetPendingTypedInput() {
+    ioQueue.async { [weak self] in self?.typedInput = SSHShellInput() }
+  }
+
+
+  public convenience init(
     host: HostRecord,
     passwordAuthService: SSHPasswordAuthenticationServiceProtocol = SSHPasswordAuthenticationService()
   ) {
+    self.init(host: host, passwordAuthService: passwordAuthService,
+              mcpRegistry: AppLifecycle.shared.mcpAgentService.registry)
+  }
+
+  init(
+    host: HostRecord,
+    passwordAuthService: SSHPasswordAuthenticationServiceProtocol = SSHPasswordAuthenticationService(),
+    mcpRegistry: MCPLiveSessionRegistry
+  ) {
     self.host = host
+    mcpRegistration = MCPLiveSessionRegistration(
+      registry: mcpRegistry, protocolKind: .ssh, environment: host.environment
+    )
     self.passwordAuthService = passwordAuthService
     startDrainTask()
     AppLifecycle.shared.register(self)
@@ -586,7 +655,12 @@ public final class SSHSessionViewModel {
       return
     }
 
-    let newSession = NativeSSHSession(configuration: config)
+    startSSHSession(configuration: config, sessionID: sessionID)
+  }
+
+  func startSSHSession(configuration: NativeSSHConfiguration, sessionID: UUID? = nil) {
+    let sessionID = sessionID ?? sessionCoordinator.reset()
+    let newSession = NativeSSHSession(configuration: configuration)
     self.session = newSession
     self.status = .connecting
 
@@ -595,6 +669,14 @@ public final class SSHSessionViewModel {
     newSession.onOutput = { data in
       buf.append(data)
       raw.append(data)
+    }
+
+    newSession.onAuthenticated = { [weak self, weak newSession] in
+      Task { @MainActor in
+        guard let self, let newSession, self.session === newSession, self.status == .running,
+              newSession.isAuthenticated else { return }
+        self.mcpRegistration.updateState(.connected)
+      }
     }
 
     newSession.onStateChange = { [weak self, weak newSession] state in
@@ -649,6 +731,7 @@ public final class SSHSessionViewModel {
 
   /// Disconnect and terminate the underlying session process safely off main thread.
   public func disconnect() {
+    mcpRegistration.updateState(.disconnected)
     drainTask?.cancel()
     sessionCoordinator.invalidate()
     reconnectBackoff.reset()  // explicit cancel clears throttle
@@ -672,6 +755,7 @@ public final class SSHSessionViewModel {
 
   /// Synchronous bounded close for application termination ONLY (caller is NSApplication.willTerminateNotification).
   public func terminateSync() {
+    mcpRegistration.updateState(.disconnected)
     sessionCoordinator.invalidate()
     self.activeChallenge = nil
     self.activeChallengeRole = nil
@@ -766,52 +850,84 @@ public final class SSHSessionViewModel {
     send(toSend)
   }
 
-  /// Send raw string to the PTY serially with error handling.
-  public func send(_ text: String) {
-    guard let session = session else { return }
-    ioQueue.async { [weak self, weak session] in
-      guard let session = session else { return }
-      do {
-        try session.write(string: text)
-      } catch {
-        Task { @MainActor [weak self] in
-          guard let self = self, self.session === session else { return }
-          self.appendOutput("\n[I/O error: \(terminalDiagnostic(error))]\n")
+  /// Capture only the authenticated PTY that belongs to the reviewed epoch.
+  func prepareApprovedProposalSend(
+    sessionID: UUID, expectedEpoch: UUID
+  ) -> (@Sendable (String, MCPSSHProposalAuthorization) async -> MCPSSHProposalSendResult)? {
+    guard status == .running, let session, session.isAuthenticated,
+          mcpRegistration.id == sessionID, mcpRegistration.currentEpoch == expectedEpoch,
+          let epochIsLive = mcpRegistration.epochIsLive else { return nil }
+    return { [ioQueue, weak self] payload, authorize in
+      let result: MCPSSHProposalSendResult = await withCheckedContinuation { continuation in
+        ioQueue.async { [weak self] in
+          guard let self else {
+            continuation.resume(returning: .cancelled)
+            return
+          }
+          guard !self.hasPendingTypedInput else {
+            continuation.resume(returning: .unfinishedLine)
+            return
+          }
+          let result = session.writeApprovedProposal(payload) { write in
+            authorize.withFirstWriteFence(epochIsLive: epochIsLive, write)
+          }
+          continuation.resume(returning: result)
         }
       }
+      if result == .partialWriteDisconnected {
+        await self?.finishPartialProposalDisconnect(session: session)
+      }
+      return result
     }
+  }
+
+  private func finishPartialProposalDisconnect(session: NativeSSHSession) {
+    guard self.session === session else { return }
+    disconnect()
+  }
+
+  #if DEBUG
+  func installTestSSHSession(_ session: NativeSSHSession) {
+    self.session = session
+    status = .running
+  }
+
+  func enqueueTestIO(_ work: @escaping @Sendable () -> Void) {
+    ioQueue.async(execute: work)
+  }
+  #endif
+
+  /// Send raw string to the PTY serially with error handling.
+  public func send(_ text: String) {
+    enqueueTerminalInput(Data(text.utf8))
   }
 
   /// Send raw emulator-generated bytes (keystrokes, escape replies) to the PTY.
   func sendRaw(_ bytes: ArraySlice<UInt8>) {
-    guard let session = session, !bytes.isEmpty else { return }
-    let data = Data(bytes)
-    ioQueue.async { [weak self, weak session] in
-      guard let session = session else { return }
-      do {
-        try session.write(data: data)
-      } catch {
-        Task { @MainActor [weak self] in
-          guard let self = self, self.session === session else { return }
-          self.appendOutput("\n[I/O error: \(terminalDiagnostic(error))]\n")
-        }
-      }
-    }
+    enqueueTerminalInput(Data(bytes), mayContainDeviceReplies: true)
   }
 
   /// Send common control characters serially with error handling.
   public func sendControlCharacter(_ char: Character) {
     guard let ascii = char.asciiValue else { return }
-    let ctrlCode = ascii & 0x1F
-    let data = Data([ctrlCode])
-    guard let session = session else { return }
+    enqueueTerminalInput(Data([ascii & 0x1F]))
+  }
+
+  private func enqueueTerminalInput(_ data: Data, mayContainDeviceReplies: Bool = false) {
+    guard let session, !data.isEmpty else { return }
     ioQueue.async { [weak self, weak session] in
-      guard let session = session else { return }
+      guard let self, let session else { return }
+      let isDeviceReply = mayContainDeviceReplies && data.first == 0x1B &&
+        String(decoding: data, as: UTF8.self).wholeMatch(
+          of: #/(?:\x1B\[(?:[?>][0-9;]*c|[0-9]+;[0-9]+R)|\x1B\][^\x00-\x1F\x7F]*(?:\x07|\x1B\\))+/#
+        ) != nil
       do {
         try session.write(data: data)
+        if !isDeviceReply { self.typedInput.consume(data) }
       } catch {
+        if !isDeviceReply { self.typedInput.markOpaque() }
         Task { @MainActor [weak self] in
-          guard let self = self, self.session === session else { return }
+          guard let self, self.session === session else { return }
           self.appendOutput("\n[I/O error: \(terminalDiagnostic(error))]\n")
         }
       }
@@ -854,5 +970,216 @@ public final class SSHSessionViewModel {
     default:
       return false
     }
+  }
+}
+
+// shortcut: recognize common POSIX shell continuations, require an interrupt after ambiguous input.
+private struct SSHShellInput {
+  private static let limit = 8 * 1024
+  private var line: [UInt8] = []
+  private var quote: UInt8?
+  private var resumeDoubleQuote = false
+  private var groups: [(closer: UInt8, resumeQuote: UInt8?)] = []
+  private var compounds: [String] = []
+  private var heredocs: [(delimiter: String, stripTabs: Bool)] = []
+  private var readingHeredoc = false
+  private var trailingEscape = false
+  private var trailingOperator = false
+  private var commandPosition = true
+  private var expectingFunctionName = false
+  private var awaitingFunctionBody = false
+  private var opaque = false
+  private var previousWasCR = false
+  private var continuationBytes = 0
+
+  var isPending: Bool {
+    opaque || !line.isEmpty || quote != nil || !groups.isEmpty || !compounds.isEmpty ||
+      !heredocs.isEmpty || trailingEscape || trailingOperator || expectingFunctionName || awaitingFunctionBody
+  }
+
+  mutating func markOpaque() {
+    self = Self()
+    opaque = true
+  }
+
+  mutating func consume(_ data: Data) {
+    for byte in data {
+      if byte == 3 {
+        self = Self()
+        continue
+      }
+      guard !opaque else { continue }
+      let isCRLF = byte == 10 && previousWasCR
+      previousWasCR = byte == 13
+      if isCRLF { continue }
+      if byte == 10 || byte == 13 {
+        let beforeLine = self
+        finishLine()
+        if trailingEscape && !opaque {
+          self = beforeLine
+          line.removeLast()
+          trailingEscape = true
+        }
+        if !isPending { continuationBytes = 0 }
+      } else if (byte < 32 && !(byte == 9 && readingHeredoc)) || byte == 127 || continuationBytes == Self.limit {
+        markOpaque()
+      } else {
+        continuationBytes += 1
+        line.append(byte)
+      }
+    }
+  }
+
+  private mutating func finishLine() {
+    defer { line.removeAll(keepingCapacity: true) }
+    if readingHeredoc {
+      let heredoc = heredocs[0]
+      let text = String(decoding: line, as: UTF8.self)
+      let candidate = heredoc.stripTabs ? text.drop(while: { $0 == "\t" }) : text[...]
+      if candidate.utf8.elementsEqual(heredoc.delimiter.utf8) {
+        heredocs.removeFirst()
+        readingHeredoc = !heredocs.isEmpty
+      }
+      return
+    }
+
+    trailingEscape = false
+    var index = 0
+    var wordStart = 0
+    var plainWord = true
+    var lastWordInCommandPosition = false
+    while index < line.count {
+      let byte = line[index]
+      if let activeQuote = quote {
+        if byte == activeQuote {
+          quote = activeQuote == 96 && resumeDoubleQuote ? 34 : nil
+          if activeQuote == 96 { resumeDoubleQuote = false }
+        } else if byte == 92 && activeQuote != 39 {
+          index += 1
+          trailingEscape = index == line.count
+        } else if activeQuote == 34 && byte == 36 && line.dropFirst(index + 1).first == 40 {
+          groups.append((41, activeQuote))
+          quote = nil
+          commandPosition = true
+          index += 2
+          wordStart = index
+          plainWord = true
+          continue
+        } else if activeQuote == 34 && byte == 96 {
+          quote = 96
+          resumeDoubleQuote = true
+        }
+        index += 1
+        continue
+      }
+
+      switch byte {
+      case 34, 39, 96:
+        quote = byte
+        plainWord = false
+      case 92:
+        plainWord = false
+        index += 1
+        trailingEscape = index == line.count
+      case 35 where index == wordStart:
+        wordStart = line.count
+        index = line.count
+        continue
+      case 9, 32, 38, 40, 41, 59, 60, 62, 124:
+        if wordStart < index {
+          lastWordInCommandPosition = finishWord(wordStart..<index, plain: plainWord)
+        }
+        let next = line.dropFirst(index + 1).first
+        switch byte {
+        case 38, 124, 59:
+          trailingOperator = byte == 124 || (byte == 38 && next == 38)
+          commandPosition = true
+          if (next == byte && byte != 59) || (byte == 124 && next == 38) { index += 1 }
+        case 40:
+          if lastWordInCommandPosition,
+             let closing = line[(index + 1)...].firstIndex(where: { $0 != 32 && $0 != 9 }),
+             line[closing] == 41 {
+            awaitingFunctionBody = true
+            index = closing
+          } else {
+            awaitingFunctionBody = false
+            groups.append((41, nil))
+          }
+          commandPosition = true
+          trailingOperator = false
+        case 41:
+          if groups.last?.closer == 41 && compounds.last != "esac" {
+            quote = groups.removeLast().resumeQuote
+          }
+          trailingOperator = false
+          commandPosition = true
+        case 60 where next == 60:
+          index += 2
+          if line.dropFirst(index).first == 60 {
+            trailingOperator = true
+          } else {
+            let suffix = String(decoding: line[index...], as: UTF8.self)
+            guard let match = suffix.prefixMatch(
+              of: #/(-?)[ \t]*(?:'([^']*)'|"([^"\\]*)"|\\?([a-zA-Z0-9_./-]+))(?=$|[ \t;&|<>()])/#
+            ) else { markOpaque(); return }
+            let delimiter = match.2 ?? match.3 ?? match.4 ?? ""
+            heredocs.append((String(delimiter), match.1 == "-"))
+            index += match.0.utf8.count - 1
+            trailingOperator = false
+          }
+        case 60, 62:
+          if next == byte { index += 1 }
+          trailingOperator = true
+        default: break
+        }
+        if byte != 9 && byte != 32 { lastWordInCommandPosition = false }
+        wordStart = index + 1
+        plainWord = true
+      default: break
+      }
+      index += 1
+    }
+    if quote == nil && !trailingEscape {
+      finishWord(wordStart..<index, plain: plainWord)
+      readingHeredoc = !heredocs.isEmpty && !trailingOperator
+      if !trailingOperator { commandPosition = true }
+    }
+  }
+
+  @discardableResult
+  private mutating func finishWord(_ range: Range<Int>, plain: Bool) -> Bool {
+    guard !range.isEmpty else { return false }
+    let word = plain ? String(decoding: line[range], as: UTF8.self) : ""
+    trailingOperator = false
+    guard commandPosition else { return false }
+    if expectingFunctionName {
+      guard plain else { return false }
+      expectingFunctionName = false
+      awaitingFunctionBody = true
+      return true
+    }
+    awaitingFunctionBody = false
+    switch word {
+    case "function":
+      expectingFunctionName = true
+      return false
+    case "if": compounds.append("fi")
+    case "for", "while", "until", "select": compounds.append("done")
+    case "case": compounds.append("esac")
+    case "fi", "done", "esac":
+      if compounds.last == word { compounds.removeLast() }
+    case "{":
+      groups.append((125, nil))
+      return false
+    case "}":
+      if groups.last?.closer == 125 { groups.removeLast() }
+    case "then", "do", "else", "elif", "!":
+      return false
+    default:
+      commandPosition = false
+      return plain
+    }
+    commandPosition = false
+    return false
   }
 }

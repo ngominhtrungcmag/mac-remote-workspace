@@ -49,6 +49,7 @@ public final class HostMetricsViewModel: ObservableObject {
   private let trustService: NativeSSHHostTrustService
   private let evaluateEndpoint: @Sendable (String, Int, @escaping @Sendable () -> Bool) throws -> SSHHostTrustStatus
   private let fetchMetrics: @Sendable (NativeSSHConfiguration, @escaping @Sendable () -> Bool) throws -> RemoteHostMetrics
+  private let sleep: @Sendable (UInt64) async throws -> Void
   private var pollTask: Task<Void, Never>?
   private var fetchTask: Task<Void, Never>?
   private let workCoordinator = NativeSSHSessionCoordinator()
@@ -61,7 +62,8 @@ public final class HostMetricsViewModel: ObservableObject {
     evaluateEndpoint: (@Sendable (String, Int, @escaping @Sendable () -> Bool) throws -> SSHHostTrustStatus)? = nil,
     fetchMetrics: @escaping @Sendable (NativeSSHConfiguration, @escaping @Sendable () -> Bool) throws -> RemoteHostMetrics = { config, isCancelled in
       try NativeSSHMetricsClient(configuration: config).fetch(isCancelled: isCancelled)
-    }
+    },
+    sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
   ) {
     self.host = host
     self.trustService = trustService
@@ -69,6 +71,7 @@ public final class HostMetricsViewModel: ObservableObject {
       try trustService.evaluateEndpoint(host: host, port: port, isCancelled: isCancelled)
     }
     self.fetchMetrics = fetchMetrics
+    self.sleep = sleep
     if let preset = SSHConnectionPreset.load(hostID: host.id) {
       username = preset.username
       portString = String(preset.port)
@@ -200,9 +203,11 @@ public final class HostMetricsViewModel: ObservableObject {
     stopPolling()
     guard pollInterval != .off else { return }
     let seconds = max(15, pollInterval.rawValue)
+    let sleep = self.sleep
     pollTask = Task { [weak self] in
       while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+        do { try await sleep(UInt64(seconds) * 1_000_000_000) }
+        catch { return }
         guard !Task.isCancelled, let self else { return }
         // Polling only runs against an already-trusted endpoint; unknown/mismatch stops it.
         if self.trustChallenge == nil { self.refresh() } else { return }

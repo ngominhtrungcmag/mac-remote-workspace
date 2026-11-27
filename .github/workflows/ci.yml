@@ -21,6 +21,7 @@ jobs:
         run: ./scripts/build-freerdp-macos.sh
       - run: swift build
       - run: swift test
+      - run: ./run-ssh-fixture.sh
       - run: ./bundle-app.sh
       - name: Verify bundle
         run: |

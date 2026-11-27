@@ -1,6 +1,23 @@
 import Darwin
 import Foundation
 
+private final class LockedDecisionBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var message: RdpHelperMessage?
+
+  func set(_ message: RdpHelperMessage) {
+    lock.lock()
+    defer { lock.unlock() }
+    self.message = message
+  }
+
+  func get() -> RdpHelperMessage? {
+    lock.lock()
+    defer { lock.unlock() }
+    return message
+  }
+}
+
 /// Entry point of the `RdpSessionHelper` executable: runs FreeRDP out of process so a FreeRDP
 /// crash cannot take the app down. The socket arrives as stdin; stdio is then pointed at /dev/null
 /// so nothing (logs included) can leak. Exits on socket EOF, i.e. when the parent dies.
@@ -19,16 +36,18 @@ public enum RdpHelperMain {
     guard ctrl >= 0 else { exit(2) }
     let channel = RdpHelperChannel(fd: ctrl)
 
-    guard case .start(let host, let port, let w, let h, let scale, let clipboardDirectory, let sharedFolder, let options)? = try? channel.receive() else { exit(2) }
+    guard case .start(let host, let port, let w, let h, let scale, let clipboardDirectory, let sharedFolder, let options, let transportHost, let transportPort)? = try? channel.receive(),
+          !host.isEmpty, (1...65535).contains(port),
+          RdpSessionConfiguration.isValidTransport(host: transportHost, port: transportPort) else { exit(2) }
 
-    let decisionLock = NSLock()
+    let decision = LockedDecisionBox()
     let decisionReady = DispatchSemaphore(value: 0)
-    nonisolated(unsafe) var decision: RdpHelperMessage?
 
     let client = FreeRdpClient(
       host: host, port: port, resolution: RdpDisplayResolution(width: w, height: h, scaleFactor: scale),
       clipboardDirectory: clipboardDirectory.map { URL(fileURLWithPath: $0) },
       sharedFolder: sharedFolder.map { URL(fileURLWithPath: $0) }, options: options ?? RdpConnectionOptions(),
+      transportHost: transportHost, transportPort: transportPort,
       callbacks: .init(
         verifyCertificate: { cert, changed in
           channel.send(
@@ -36,9 +55,7 @@ public enum RdpHelperMain {
               host: cert.host, port: cert.port, sha256: cert.sha256Fingerprint,
               subjectCN: cert.subjectCN, issuerCN: cert.issuerCN, changed: changed))
           decisionReady.wait()
-          decisionLock.lock()
-          defer { decisionLock.unlock() }
-          guard case .trustDecision(true, let user?, let domain, let password?)? = decision else { return nil }
+          guard case .trustDecision(true, let user?, let domain, let password?)? = decision.get() else { return nil }
           return RdpTrustDecision(credentials: RdpResolvedCredentials(username: user, domain: domain, password: password))
         },
         onConnected: { channel.send(.connected) },
@@ -59,9 +76,7 @@ public enum RdpHelperMain {
       }
       switch message {
       case .trustDecision:
-        decisionLock.lock()
-        decision = message
-        decisionLock.unlock()
+        decision.set(message)
         decisionReady.signal()
       case .key(let code, let ext, let up):
         client.sendKey(RdpKeyboardEvent(scancode: code, isExtended: ext, isKeyUp: up))

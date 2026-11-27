@@ -4,6 +4,17 @@ import XCTest
 @testable import AppCore
 
 final class CommandSnippetTests: XCTestCase {
+  func testPrefixedCredentialLiterals() throws {
+    for command in ["export DB_PASSWORD=hunter2", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI", "MY_API_TOKEN=secret123", "STRIPE_SECRET_KEY=123"] {
+      XCTAssertThrowsError(try CommandSnippetDraft(title: "Check", commandText: command, scope: .host("host-a")).validated()) {
+        XCTAssertEqual($0 as? CommandSnippetValidationError, .possibleSecret)
+      }
+    }
+    for command in ["export DB_PASSWORD=$DB_PASSWORD", "echo DB_PASSWORD"] {
+      XCTAssertNoThrow(try CommandSnippetDraft(title: "Check", commandText: command, scope: .host("host-a")).validated())
+    }
+  }
+
   func testValidationPreservesCommandTextAndRejectsEmptyOrControlInput() throws {
     let command = "  printf 'ready'\nwhoami\t\n"
     let validated = try CommandSnippetDraft(

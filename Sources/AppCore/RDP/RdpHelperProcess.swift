@@ -49,14 +49,14 @@ final class RdpHelperProcess: @unchecked Sendable {
 
   init(
     helperURL: URL, host: String, port: Int, resolution: RdpDisplayResolution, sharedFolder: String? = nil, options: RdpConnectionOptions = RdpConnectionOptions(),
-    callbacks: Callbacks
+    transportHost: String? = nil, transportPort: Int? = nil, callbacks: Callbacks
   ) {
     self.helperURL = helperURL
     self.callbacks = callbacks
     startMessage = .start(
       host: host, port: port, width: resolution.width, height: resolution.height,
       scaleFactor: resolution.scaleFactor, clipboardDirectory: clipboardDirectory.path,
-      sharedFolder: sharedFolder, options: options)
+      sharedFolder: sharedFolder, options: options, transportHost: transportHost, transportPort: transportPort)
   }
 
   deinit {

@@ -7,8 +7,23 @@ import AppKit
 final class AppLifecycle {
   static let shared = AppLifecycle()
 
+  let mcpAgentService = MCPAgentService()
+  private(set) lazy var mcpAgentViewModel = MCPAgentViewModel(service: mcpAgentService)
+
   let transferQueue = SFTPTransferQueue()
   private var sessions: [WeakSession] = []
+
+  private lazy var tabRestoration: Result<SSHSessionTabRestoration, Error> = Result {
+    try AppServices.shared.makeTabRestoration()
+  }
+
+  func restoredSSHLayout(hostID: String) throws -> SSHSessionPlaceholder? {
+    try tabRestoration.get().load(hostID: hostID)
+  }
+
+  func saveSSHLayout(_ layout: SSHSessionPlaceholder) throws {
+    try tabRestoration.get().save(layout)
+  }
 
   private var rdpSessions: [WeakRdp] = []
 
@@ -42,28 +57,30 @@ final class AppLifecycle {
     let transfers = transferQueue.hasActiveTransfers
     let live = liveSessions
     let rdp = liveRdpSessions
-    guard transfers || !live.isEmpty || !rdp.isEmpty else { return .terminateNow }
 
-    var parts: [String] = []
-    if transfers { parts.append(AppLocalization.string("active SFTP transfers")) }
-    if !live.isEmpty {
-      parts.append(AppLocalization.format(live.count == 1 ? "%1$@ live SSH session" : "%1$@ live SSH sessions", String(live.count)))
+    if transfers || !live.isEmpty || !rdp.isEmpty {
+      var parts: [String] = []
+      if transfers { parts.append(AppLocalization.string("active SFTP transfers")) }
+      if !live.isEmpty {
+        parts.append(AppLocalization.format(live.count == 1 ? "%1$@ live SSH session" : "%1$@ live SSH sessions", String(live.count)))
+      }
+      if !rdp.isEmpty {
+        parts.append(AppLocalization.format(rdp.count == 1 ? "%1$@ live RDP session" : "%1$@ live RDP sessions", String(rdp.count)))
+      }
+      let alert = NSAlert()
+      alert.messageText = AppLocalization.string("Quit Mac Remote Workspace?")
+      alert.informativeText = AppLocalization.format(
+        "Quitting will cancel %1$@. Unfinished transfers are discarded.",
+        parts.joined(separator: AppLocalization.string(" and "))
+      )
+      alert.addButton(withTitle: AppLocalization.string("Keep Running"))
+      alert.addButton(withTitle: AppLocalization.string("Quit"))
+      let confirm = UserDefaults.standard.object(forKey: "confirmQuit") as? Bool ?? true
+      guard !confirm || alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
     }
-    if !rdp.isEmpty {
-      parts.append(AppLocalization.format(rdp.count == 1 ? "%1$@ live RDP session" : "%1$@ live RDP sessions", String(rdp.count)))
-    }
-    let alert = NSAlert()
-    alert.messageText = AppLocalization.string("Quit Mac Remote Workspace?")
-    alert.informativeText = AppLocalization.format(
-      "Quitting will cancel %1$@. Unfinished transfers are discarded.",
-      parts.joined(separator: AppLocalization.string(" and "))
-    )
-    alert.addButton(withTitle: AppLocalization.string("Keep Running"))
-    alert.addButton(withTitle: AppLocalization.string("Quit"))
-    let confirm = UserDefaults.standard.object(forKey: "confirmQuit") as? Bool ?? true
-    guard !confirm || alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
 
     Task { @MainActor in
+      await mcpAgentViewModel.shutdown()
       await transferQueue.cancelAllAndWait()
       live.forEach { $0.terminateSync() }
       for session in rdp { await session.disconnect() }
@@ -77,6 +94,7 @@ final class AppLifecycle {
 final class AppDelegate: NSObject, NSApplicationDelegate {
   @MainActor
   func applicationDidFinishLaunching(_ notification: Notification) {
+    Task { await AppLifecycle.shared.mcpAgentViewModel.launch() }
     try? SSHPasswordAuthenticationService.purgeEphemeralCredentials()
     (UserDefaults.standard.string(forKey: "appearance").flatMap(AppAppearance.init) ?? .system).apply()
   }

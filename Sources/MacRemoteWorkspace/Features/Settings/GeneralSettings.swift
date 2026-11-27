@@ -16,6 +16,13 @@ struct GeneralSettings: View {
         ForEach(AppLanguage.allCases) { Text($0.localizedTitle).tag($0) }
       }
       .pickerStyle(.menu)
+      Toggle(isOn: .constant(SparkleSecurityPolicy.automaticUpdatesEnabledByDefault)) {
+        Text(AppLocalization.string("Automatic Updates"))
+        Text(AppLocalization.string("Disabled for ad-hoc builds. Requires Developer ID signing, hardened runtime, and a verified signed appcast. Updates are currently installed manually."))
+      }
+      .disabled(true)
+      .accessibilityLabel(AppLocalization.string("Automatic Updates"))
+      .accessibilityHint(AppLocalization.string("Unavailable until signed update release gates pass."))
       Toggle(isOn: $confirmQuit) {
         Text(AppLocalization.string("Confirm before quitting"))
         Text(AppLocalization.string("Ask when SSH/RDP sessions or SFTP transfers are still active."))

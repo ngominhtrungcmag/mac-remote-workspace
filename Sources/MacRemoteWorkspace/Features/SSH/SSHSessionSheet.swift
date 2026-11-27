@@ -4,6 +4,8 @@ import SwiftUI
 /// Sheet providing interactive terminal view, honest connection state, host trust verification dialogs, and lifecycle controls.
 struct SSHSessionSheet: View {
   @State private var viewModel: SSHSessionViewModel?
+  private let credentialRepositoryProvider: (() throws -> SQLiteHostRepository)?
+  private let snippetRepositoryProvider: (() throws -> any CommandSnippetRepository)?
   private let host: HostRecord
   private let group: HostGroupRecord?
   private let embedded: Bool
@@ -24,8 +26,12 @@ struct SSHSessionSheet: View {
     onUsernameChange: ((String) -> Void)? = nil,
     onLiveChange: ((Bool) -> Void)? = nil,
     onActiveChange: ((Bool) -> Void)? = nil,
-    onRunningChange: ((Bool) -> Void)? = nil
+    onRunningChange: ((Bool) -> Void)? = nil,
+    credentialRepositoryProvider: (() throws -> SQLiteHostRepository)? = SQLiteHostRepository.openApplicationRepository,
+    snippetRepositoryProvider: (() throws -> any CommandSnippetRepository)? = { try SQLiteHostRepository.openApplicationRepository() }
   ) {
+    self.credentialRepositoryProvider = credentialRepositoryProvider
+    self.snippetRepositoryProvider = snippetRepositoryProvider
     self.embedded = embedded
     self.isFocused = isFocused
     self.connectOnOpenToken = connectOnOpenToken ?? (connectOnOpen ? 1 : 0)
@@ -49,7 +55,9 @@ struct SSHSessionSheet: View {
           onRunningChange: onRunningChange,
           onLiveChange: onLiveChange,
           onActiveChange: onActiveChange,
-          onUsernameChange: onUsernameChange
+          onUsernameChange: onUsernameChange,
+          credentialRepositoryProvider: credentialRepositoryProvider,
+          snippetRepositoryProvider: snippetRepositoryProvider
         )
       } else {
         ProgressView()
@@ -81,6 +89,7 @@ private struct SSHSessionContent: View {
   let onUsernameChange: ((String) -> Void)?
 
   @State private var form = SSHConnectionFormState()
+  @FocusState private var searchFocused: Bool
   @State private var confirmingRotation = false
   @State private var localPortString = "5432"
   @State private var tunnelRemoteHost = "127.0.0.1"
@@ -88,9 +97,14 @@ private struct SSHSessionContent: View {
   @State private var tunnelValidationError: String?
   @State private var isDiagnosingConnection = false
   @State private var diagnosticsReport: SSHConnectionDiagnosticReport?
-  @State private var credentialRepository: SQLiteHostRepository?
-  @State private var snippetRepository: SQLiteHostRepository?
+  let credentialRepositoryProvider: (() throws -> SQLiteHostRepository)?
+  let snippetRepositoryProvider: (() throws -> any CommandSnippetRepository)?
+  @State private var snippetRepository: (any CommandSnippetRepository)?
   @State private var isShowingCommandSnippets = false
+  @State private var isShowingAI = false
+  @State private var aiDiagnosticContext: String?
+  @State private var aiSidebarWidth: CGFloat = 380
+  @State private var aiSessionID = UUID().uuidString
   @State private var snippetStorageError: String?
   @State private var showConnectionSettings = false
   @State private var confirmClose = false
@@ -139,10 +153,14 @@ private struct SSHSessionContent: View {
                 if isRunning { confirmClose = true } else { dismiss() }
               }
             }
-            ToolbarItem(placement: .primaryAction) { snippetsButton }
+            ToolbarItem(placement: .primaryAction) { HStack { aiButton; snippetsButton } }
           }
       }
     }
+  }
+
+  private var aiButton: some View {
+    Button(AppLocalization.string("AI assistant"), systemImage: "sparkles") { isShowingAI.toggle() }
   }
 
   private var snippetsButton: some View {
@@ -151,6 +169,9 @@ private struct SSHSessionContent: View {
       .accessibilityLabel(AppLocalization.format("Command snippets for %1$@", String(describing: viewModel.host.displayName)))
       .disabled(isShowingCommandSnippets)
   }
+
+  @State private var proposalSendFailed = false
+  @State private var proposalSendFailureMessage = ""
 
   private var sessionContent: some View {
       VStack(spacing: 0) {
@@ -182,9 +203,42 @@ private struct SSHSessionContent: View {
           }
         }
         if isDiagnosingConnection || diagnosticsReport != nil {
-          SSHConnectionDiagnosticsPanel(isRunning: isDiagnosingConnection, report: diagnosticsReport)
+          SSHConnectionDiagnosticsPanel(isRunning: isDiagnosingConnection, report: diagnosticsReport, onExplainWithAI: { report in
+            aiDiagnosticContext = report.aiSummaryText(fallbackHost: viewModel.host.address, fallbackPort: parsedPort)
+            isShowingAI = true
+          })
         }
         Divider()
+
+        if let id = viewModel.mcpRegistration.id, isRunning {
+          let model = AppLifecycle.shared.mcpAgentViewModel
+          MCPSessionStatusBadge(model: model, sessionID: id)
+            .padding(.horizontal, 12)
+          if let epoch = viewModel.mcpRegistration.currentEpoch,
+             let proposal = model.pendingProposal(sessionID: id, epoch: epoch) {
+            MCPSSHProposalBannerView(proposal: proposal, host: viewModel.host) {
+              let result = await model.approveProposal(proposal, session: viewModel)
+              switch result {
+              case .unfinishedLine:
+                proposalSendFailureMessage = AppLocalization.string(
+                  "Press Enter or Ctrl-C before sending a proposed SSH command."
+                )
+              case .partialWriteDisconnected:
+                proposalSendFailureMessage = AppLocalization.string(
+                  "SSH disconnected because the approved command could only be sent partially."
+                )
+              case .cancelled, .failed:
+                proposalSendFailureMessage = AppLocalization.string("SSH proposal send could not be completed")
+              case .sent:
+                break
+              }
+              proposalSendFailed = result != .sent
+            } reject: {
+              await model.rejectProposal(proposal)
+            }
+            .id(proposal.id)
+          }
+        }
 
         // Status header
         SessionStatusBar(viewModel: viewModel, username: form.username, portString: form.portString, isAuthRejectionOutput: isAuthRejectionOutput)
@@ -196,10 +250,25 @@ private struct SSHSessionContent: View {
         }
 
         // Main content area: host trust challenge, host key mismatch, or terminal
-        mainContentView
+        HStack(spacing: 0) {
+          mainContentView
+          if isShowingAI {
+            AISidebarResizeDivider(width: $aiSidebarWidth)
+            AIAssistantPanelView(targetName: viewModel.host.displayName, sessionID: isRunning ? aiSessionID : nil, host: viewModel.host, terminalContextProvider: { viewModel.terminalOutput }, diagnosticContext: aiDiagnosticContext, onClose: { isShowingAI = false; aiDiagnosticContext = nil }, send: { text in
+              guard isRunning else { return }
+              viewModel.send(text)
+            }).frame(width: aiSidebarWidth)
+          }
+        }
         Divider()
 
-        if embedded { snippetsButton.padding(10) }
+        if embedded { HStack { aiButton; snippetsButton }.padding(10) }
+      }
+      .alert(proposalSendFailureMessage, isPresented: $proposalSendFailed) {
+        Button(AppLocalization.string("OK"), role: .cancel) {}
+      }
+      .onChange(of: viewModel.isSearchPresented) { _, presented in
+        searchFocused = presented
       }
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
         viewModel.terminateSync()
@@ -207,6 +276,7 @@ private struct SSHSessionContent: View {
       .onChange(of: form.username, initial: true) { _, value in onUsernameChange?(value) }
       .onChange(of: viewModel.status) { _, _ in
         let running = isRunning
+        aiSessionID = UUID().uuidString
         if running { showConnectionSettings = false }
         onRunningChange?(running)
         onLiveChange?(viewModel.hasLiveSession)
@@ -221,8 +291,8 @@ private struct SSHSessionContent: View {
       .onDisappear {
         form.password = ""
         viewModel.disconnect()
+        viewModel.mcpRegistration.close()
         closeSnippetRepository()
-        closeCredentialRepository()
       }
       .sheet(isPresented: $isShowingCommandSnippets, onDismiss: closeSnippetRepository) {
         if let repository = snippetRepository {
@@ -451,7 +521,7 @@ private struct SSHSessionContent: View {
 
   private func openCommandSnippets() {
     do {
-      snippetRepository = try SQLiteHostRepository.openApplicationRepository()
+      snippetRepository = try snippetRepositoryProvider?()
       isShowingCommandSnippets = true
     } catch {
       snippetRepository = nil
@@ -460,13 +530,7 @@ private struct SSHSessionContent: View {
   }
 
   private func closeSnippetRepository() {
-    guard let repository = snippetRepository else { return }
     snippetRepository = nil
-    do {
-      try repository.close()
-    } catch {
-      snippetStorageError = error.localizedDescription
-    }
   }
 
   // MARK: - Credential Metadata (US-005)
@@ -492,7 +556,7 @@ private struct SSHSessionContent: View {
   private func applyPreset() {
     let saved: SSHConnectionSettings?
     do {
-      saved = try openCredentialRepository().sshConnectionSettings(hostID: viewModel.host.id)
+      saved = try credentialRepositoryProvider?().sshConnectionSettings(hostID: viewModel.host.id)
     } catch {
       form.validationError = error.localizedDescription
       return
@@ -525,37 +589,15 @@ private struct SSHSessionContent: View {
 
   private func loadCredentialRefs() {
     do {
-      let repository = try openCredentialRepository()
-      form.credentialRefs = try repository.listCredentialRefs()
+      form.credentialRefs = try credentialRepositoryProvider?().listCredentialRefs() ?? []
       if form.selectedCredentialID == nil {
         form.selectedCredentialID = form.credentialRefs.first?.id
       }
     } catch {
       form.credentialRefs = []
-      credentialRepository = nil
       if form.authenticationMode == .keychainCredential {
         form.validationError = AppLocalization.format("Credential metadata unavailable: %1$@", error.localizedDescription)
       }
-    }
-  }
-
-  @discardableResult
-  private func openCredentialRepository() throws -> SQLiteHostRepository {
-    if let credentialRepository {
-      return credentialRepository
-    }
-    let opened = try SQLiteHostRepository.openApplicationRepository()
-    credentialRepository = opened
-    return opened
-  }
-
-  private func closeCredentialRepository() {
-    guard let repository = credentialRepository else { return }
-    credentialRepository = nil
-    do {
-      try repository.close()
-    } catch {
-      snippetStorageError = error.localizedDescription
     }
   }
 
@@ -578,9 +620,43 @@ private struct SSHSessionContent: View {
   // MARK: - Terminal Area
 
   private var terminalArea: some View {
-    VStack(spacing: 0) {
-      SSHTerminalView(viewModel: viewModel, isActive: isRunning && isFocused)
-    }
+    SSHTerminalView(viewModel: viewModel, isActive: isRunning && isFocused)
+      .overlay(alignment: .topTrailing) {
+        if viewModel.isSearchPresented {
+          HStack(spacing: 8) {
+            TextField(AppLocalization.string("Find in terminal"), text: Binding(
+              get: { viewModel.searchQuery },
+              set: { viewModel.updateSearchQuery($0) }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .focused($searchFocused)
+            .onSubmit { viewModel.findNextMatch() }
+            .frame(width: 180)
+            Text(viewModel.currentSearchMatchIndex.map { "\($0 + 1) / \(viewModel.searchMatches.count)" } ?? AppLocalization.string("No matches"))
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            Button(action: viewModel.findPreviousMatch) { Image(systemName: "chevron.up") }
+              .accessibilityLabel(AppLocalization.string("Previous match"))
+              .disabled(viewModel.searchMatches.isEmpty)
+            Button(action: viewModel.findNextMatch) { Image(systemName: "chevron.down") }
+              .accessibilityLabel(AppLocalization.string("Next match"))
+              .disabled(viewModel.searchMatches.isEmpty)
+            Button(action: viewModel.closeSearch) { Image(systemName: "xmark") }
+              .accessibilityLabel(AppLocalization.string("Close search"))
+              .keyboardShortcut(.cancelAction)
+          }
+          .buttonStyle(.borderless)
+          .padding(8)
+          .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+          .padding(8)
+        } else {
+          Button(action: viewModel.openSearch) { Image(systemName: "magnifyingglass") }
+            .accessibilityLabel(AppLocalization.string("Find in terminal"))
+            .help(AppLocalization.string("Find in terminal"))
+            .keyboardShortcut("f", modifiers: .command)
+            .padding(8)
+        }
+      }
   }
 
   private var isVerifying: Bool {

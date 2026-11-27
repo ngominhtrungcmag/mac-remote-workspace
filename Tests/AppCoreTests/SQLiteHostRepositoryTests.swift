@@ -5,6 +5,60 @@ import XCTest
 @testable import AppCore
 
 final class SQLiteHostRepositoryTests: XCTestCase {
+  func testFavoritePersistsAndMissingHostThrows() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("metadata.sqlite")
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    let host = try repository.createHost(HostDraft(displayName: "Host", address: "host.test", environment: .staging, tags: ["tag"], protocols: ["ssh"]))
+    let favorite = try repository.setHostFavorite(id: host.id, isFavorite: true)
+    XCTAssertTrue(favorite.isFavorite)
+    XCTAssertEqual(favorite.tags, ["tag"])
+    XCTAssertEqual(favorite.protocols, ["ssh"])
+    try repository.close()
+    let reopened = try SQLiteHostRepository(databaseURL: url)
+    defer { try? reopened.close() }
+    XCTAssertTrue(try XCTUnwrap(reopened.listHosts().first).isFavorite)
+    XCTAssertFalse(try reopened.setHostFavorite(id: host.id, isFavorite: false).isFavorite)
+    XCTAssertThrowsError(try reopened.setHostFavorite(id: "missing", isFavorite: true)) {
+      XCTAssertEqual($0 as? SQLiteRepositoryError, .hostNotFound)
+    }
+  }
+
+  func testVersionEightMigrationPreservesHostAsNonFavorite() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("metadata.sqlite")
+    let initial = try SQLiteHostRepository(databaseURL: url)
+    let host = try initial.createHost(HostDraft(displayName: "Host", address: "host.test", environment: .staging))
+    try initial.close()
+    try execute("DROP INDEX idx_hosts_favorite; ALTER TABLE hosts DROP COLUMN is_favorite; DROP TABLE ai_provider_profiles; DROP TABLE restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; PRAGMA user_version = 8;", at: url)
+    let upgraded = try SQLiteHostRepository(databaseURL: url)
+    defer { try? upgraded.close() }
+    XCTAssertEqual(try upgraded.schemaVersion, 13)
+    XCTAssertEqual(try upgraded.listHosts(), [host])
+    XCTAssertFalse(try XCTUnwrap(upgraded.listHosts().first).isFavorite)
+  }
+
+  func testConcurrentTransactionsAndReads() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let repository = try SQLiteHostRepository(databaseURL: directory.appendingPathComponent("metadata.sqlite"))
+    defer { try? repository.close() }
+    let workspace = try repository.createWorkspace(name: "Concurrent")
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      for index in 0..<100 {
+        group.addTask {
+          _ = try repository.createGroup(workspaceID: workspace.id, name: "Group \(index)")
+          _ = try repository.listGroups(workspaceID: workspace.id)
+          _ = try repository.listHosts()
+        }
+      }
+      try await group.waitForAll()
+    }
+    XCTAssertEqual(try repository.listGroups(workspaceID: workspace.id).count, 100)
+  }
+
   func testDatabaseAndSidecarsArePrivate() throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -165,7 +219,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     try createFixture(at: url, version: 5)
     let initial = try SQLiteHostRepository(databaseURL: url)
     try initial.close()
-    try execute("DROP TRIGGER host_protocols_after_host_insert; DROP TABLE host_protocols; PRAGMA user_version = 7;", at: url)
+    try execute("DROP INDEX idx_hosts_favorite; ALTER TABLE hosts DROP COLUMN is_favorite; DROP TRIGGER host_protocols_after_host_insert; DROP TABLE host_protocols; DROP TABLE ai_provider_profiles; DROP TABLE restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; PRAGMA user_version = 7;", at: url)
     let repository = try SQLiteHostRepository(databaseURL: url)
     defer { try? repository.close() }
     let host = try XCTUnwrap(repository.listHosts().first)
@@ -188,10 +242,10 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     let settings = SSHConnectionSettings(username: "user", port: 22)
     try initial.upsertSSHConnectionSettings(hostID: host.id, settings: settings)
     try initial.close()
-    try execute("DROP TRIGGER host_protocols_after_host_insert; DROP TABLE host_protocols; ALTER TABLE host_connection_settings DROP COLUMN proxy_jump; PRAGMA user_version = 6;", at: url)
+    try execute("DROP INDEX idx_hosts_favorite; ALTER TABLE hosts DROP COLUMN is_favorite; DROP TRIGGER host_protocols_after_host_insert; DROP TABLE host_protocols; ALTER TABLE host_connection_settings DROP COLUMN proxy_jump; DROP TABLE ai_provider_profiles; DROP TABLE restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; PRAGMA user_version = 6;", at: url)
     let upgraded = try SQLiteHostRepository(databaseURL: url)
     defer { try? upgraded.close() }
-    XCTAssertEqual(try upgraded.schemaVersion, 8)
+    XCTAssertEqual(try upgraded.schemaVersion, 13)
     XCTAssertEqual(try upgraded.sshConnectionSettings(hostID: host.id), settings)
     var changed = settings
     changed.proxyJump = "jumpuser@jump.example:2222"
@@ -220,7 +274,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     let repository = try SQLiteHostRepository(databaseURL: url)
     defer { try? repository.close() }
     try repository.importLegacySSHConnectionSettings(from: defaults)
-    XCTAssertEqual(try repository.schemaVersion, 8)
+    XCTAssertEqual(try repository.schemaVersion, 13)
     XCTAssertEqual(try repository.listHosts().first?.displayName, "Existing host")
     XCTAssertEqual(try repository.sshConnectionSettings(hostID: "legacy-host"), settings)
     XCTAssertNil(defaults.object(forKey: key))
@@ -254,7 +308,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 8)
+    XCTAssertEqual(try repository.schemaVersion, 13)
     XCTAssertEqual(try repository.listHosts().first?.displayName, "Existing host")
     XCTAssertEqual(try repository.listWorkspaces().first?.id, "legacy-workspace")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
@@ -276,7 +330,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 8)
+    XCTAssertEqual(try repository.schemaVersion, 13)
     XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM recent_sessions", at: databaseURL), 1)
@@ -301,7 +355,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 8)
+    XCTAssertEqual(try repository.schemaVersion, 13)
     XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM rdp_host_trust", at: databaseURL), 0)
@@ -335,7 +389,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 8)
+    XCTAssertEqual(try repository.schemaVersion, 13)
     XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
     XCTAssertTrue(
@@ -354,6 +408,54 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let listed = try repository.listCredentialRefs()
     XCTAssertTrue(listed.contains { $0.id == rdpCred.id && $0.kind == .rdpPassword })
+  }
+
+  func testVersionElevenRdpProfileBastionMigrationAndDeletion() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("metadata.sqlite")
+    let initial = try SQLiteHostRepository(databaseURL: url)
+    let target = try initial.createHost(HostDraft(displayName: "Windows", address: "win.test", environment: .development))
+    let bastion = try initial.createHost(HostDraft(displayName: "Bastion", address: "ssh.test", environment: .development))
+    try initial.upsertRdpProfile(hostID: target.id, port: 3389, username: "alice", credentialRefID: nil)
+    try initial.close()
+    try execute("ALTER TABLE ai_provider_profiles DROP COLUMN cli_executable_path; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; PRAGMA user_version = 11;", at: url)
+
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    defer { try? repository.close() }
+    XCTAssertEqual(try repository.schemaVersion, 13)
+    XCTAssertNil(try repository.rdpProfileDetails(hostID: target.id)?.sshTunnelHostID)
+    try repository.upsertRdpProfile(
+      hostID: target.id, port: 3389, username: "alice", credentialRefID: nil, sshTunnelHostID: bastion.id
+    )
+    XCTAssertEqual(try repository.rdpProfileDetails(hostID: target.id)?.sshTunnelHostID, bastion.id)
+    try repository.deleteHost(id: bastion.id)
+    let profile = try XCTUnwrap(repository.rdpProfileDetails(hostID: target.id))
+    XCTAssertNil(profile.sshTunnelHostID)
+    XCTAssertEqual(profile.username, "alice")
+  }
+
+  func testVersionTwelvePreservesProviderProfilesAndAddsCLIPath() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("metadata.sqlite")
+    try createFixture(at: url, version: 12)
+    try execute("INSERT INTO ai_provider_profiles (id, name, kind) VALUES ('apple', 'Apple', 'appleFoundationModels');", at: url)
+
+    let inventory = try SQLiteHostRepository(databaseURL: url)
+    defer { try? inventory.close() }
+    XCTAssertEqual(try inventory.schemaVersion, 13)
+    let repository = try AIProviderSettingsRepository(databaseURL: url)
+    let legacy = AIProviderProfile(id: "apple", name: "Apple", kind: .appleFoundationModels)
+    XCTAssertEqual(try repository.listProfiles(), [legacy])
+
+    for kind in [AIProviderKind.claudeAgent, .codexCLI] {
+      let profile = AIProviderProfile(name: kind.rawValue, kind: kind, cliExecutablePath: "/opt/agents/\(kind.rawValue)")
+      try repository.saveProfile(profile)
+      XCTAssertTrue(try repository.listProfiles().contains(profile))
+    }
+    XCTAssertThrowsError(try repository.saveProfile(.init(name: "Unsafe", kind: .codexCLI, modelName: "--help")))
+    XCTAssertThrowsError(try repository.saveProfile(.init(name: "Unsafe", kind: .claudeAgent, cliExecutablePath: "/opt/../tmp/claude")))
   }
 
   func testRdpProfileDefaultsReturnsUsernameAndCredentialRef() throws {
@@ -464,14 +566,14 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: directory) }
     let databaseURL = directory.appendingPathComponent("metadata.sqlite")
     try execute(
-      "CREATE TABLE keep_me (value TEXT); INSERT INTO keep_me VALUES ('preserved'); PRAGMA user_version = 9;",
+      "CREATE TABLE keep_me (value TEXT); INSERT INTO keep_me VALUES ('preserved'); PRAGMA user_version = 99;",
       at: databaseURL
     )
 
     XCTAssertThrowsError(try SQLiteHostRepository(databaseURL: databaseURL)) { error in
-      XCTAssertEqual(error as? SQLiteRepositoryError, .unsupportedSchemaVersion(9))
+      XCTAssertEqual(error as? SQLiteRepositoryError, .unsupportedSchemaVersion(99))
     }
-    XCTAssertEqual(try scalar("PRAGMA user_version", at: databaseURL), 9)
+    XCTAssertEqual(try scalar("PRAGMA user_version", at: databaseURL), 99)
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM keep_me", at: databaseURL), 1)
   }
 
@@ -647,6 +749,62 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
   }
 
+  func testConcurrentMigrationsFromVersion1AndVersion8() throws {
+    for version in [1, 8] {
+      let directory = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let url = directory.appendingPathComponent("metadata.sqlite")
+      try createFixture(at: url, version: version, includeGroup: true)
+
+      DispatchQueue.concurrentPerform(iterations: 16) { index in
+        do {
+          let repository = try SQLiteHostRepository(databaseURL: url)
+          XCTAssertEqual(try repository.schemaVersion, 13)
+        } catch {
+          XCTFail("v\(version) opener \(index): \(error)")
+        }
+      }
+
+      let backups = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        .filter { $0.hasPrefix("metadata.sqlite.bak-v") }
+      XCTAssertEqual(backups.count, 1)
+      let backup = directory.appendingPathComponent(try XCTUnwrap(backups.first))
+      XCTAssertEqual(try scalar("PRAGMA user_version", at: backup), version)
+      XCTAssertEqual(try scalar("PRAGMA user_version", at: url), 13)
+      XCTAssertEqual(try scalar("SELECT COUNT(*) FROM pragma_foreign_key_check", at: url), 0)
+      XCTAssertEqual(try scalar("SELECT COUNT(*) FROM hosts WHERE group_id = 'legacy-group'", at: url), 1)
+      XCTAssertEqual(try scalar("SELECT COUNT(*) FROM transfer_jobs WHERE id = 'transfer'", at: url), 1)
+    }
+  }
+
+  func testPreMigrationBackupIncludesCommittedWALRowsWithPinnedReader() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("metadata.sqlite")
+    try createFixture(at: url, version: 8)
+    var connection: OpaquePointer?
+    let status = sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READWRITE, nil)
+    defer { if let connection { sqlite3_close_v2(connection) } }
+    XCTAssertEqual(status, SQLITE_OK)
+    let reader = try XCTUnwrap(connection)
+    try execute("PRAGMA journal_mode = WAL; BEGIN; SELECT id FROM hosts;", on: reader)
+    try execute("INSERT INTO workspaces (id, name) VALUES ('wal-workspace', 'WAL workspace')", at: url)
+    let wal = try Data(contentsOf: URL(fileURLWithPath: url.path + "-wal"))
+    XCTAssertGreaterThan(wal.count, 32)
+
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    XCTAssertEqual(try repository.schemaVersion, 13)
+    let backups = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+      .filter { $0.hasPrefix("metadata.sqlite.bak-v8-") }
+    XCTAssertEqual(backups.count, 1)
+    let backup = directory.appendingPathComponent(try XCTUnwrap(backups.first))
+    let permissions = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: backup.path)[.posixPermissions] as? NSNumber)
+    XCTAssertEqual(permissions.intValue & 0o777, 0o600)
+    XCTAssertEqual(try scalar("PRAGMA user_version", at: backup), 8)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM workspaces WHERE id = 'wal-workspace'", at: backup), 1)
+    XCTAssertEqual(try scalar("SELECT COUNT(*) FROM pragma_foreign_key_check", at: backup), 0)
+  }
+
   private func temporaryDirectory() throws -> URL {
     let directory = FileManager.default.temporaryDirectory
       .appendingPathComponent("mrw-native-hosts-\(UUID().uuidString)")
@@ -656,16 +814,12 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
   private func createFixture(at url: URL, version: Int, includeGroup: Bool = false) throws {
     let migrationDirectory = try SQLiteHostRepository.migrationDirectory
-    let initial = try String(
-      contentsOf: migrationDirectory.appendingPathComponent("0001_initial.sql"), encoding: .utf8)
-    let rdpProfiles = try String(
-      contentsOf: migrationDirectory.appendingPathComponent("0002_rdp_profiles.sql"), encoding: .utf8)
-    let commandSnippets = try String(
-      contentsOf: migrationDirectory.appendingPathComponent("0003_command_snippets.sql"), encoding: .utf8)
-    let rdpHostTrust = try String(
-      contentsOf: migrationDirectory.appendingPathComponent("0004_rdp_embedded_and_host_trust.sql"), encoding: .utf8)
-    let rdpCredentialKind = try String(
-      contentsOf: migrationDirectory.appendingPathComponent("0005_rdp_credential_kind.sql"), encoding: .utf8)
+    let filenames = try FileManager.default.contentsOfDirectory(atPath: migrationDirectory.path)
+      .filter { $0.hasSuffix(".sql") }
+      .sorted()
+    let migrations = try filenames.prefix(version).map {
+      try String(contentsOf: migrationDirectory.appendingPathComponent($0), encoding: .utf8)
+    }
     let groupSeed = includeGroup
       ? "INSERT INTO host_groups (id, workspace_id, name) VALUES ('legacy-group', 'legacy-workspace', 'Legacy group');\n"
       : ""
@@ -687,14 +841,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
         VALUES ('transfer', 'profile', 'upload', '/tmp/local-fixture', '/tmp/remote-fixture', 'skip', 'completed');
       PRAGMA user_version = \(version);
       """
-    let sql = switch version {
-    case 1: "\(initial)\n\(seed)"
-    case 2: "\(initial)\n\(rdpProfiles)\n\(seed)"
-    case 3: "\(initial)\n\(rdpProfiles)\n\(commandSnippets)\n\(seed)"
-    case 4: "\(initial)\n\(rdpProfiles)\n\(commandSnippets)\n\(rdpHostTrust)\n\(seed)"
-    default: "\(initial)\n\(rdpProfiles)\n\(commandSnippets)\n\(rdpHostTrust)\n\(rdpCredentialKind)\n\(seed)"
-    }
-    try execute(sql, at: url)
+    try execute((migrations + [seed]).joined(separator: "\n"), at: url)
   }
 
   private func execute(_ sql: String, at url: URL) throws {
@@ -705,6 +852,10 @@ final class SQLiteHostRepositoryTests: XCTestCase {
       throw NSError(domain: "SQLiteHostRepositoryTests", code: 1)
     }
     defer { sqlite3_close_v2(database) }
+    try execute(sql, on: database)
+  }
+
+  private func execute(_ sql: String, on database: OpaquePointer) throws {
     var message: UnsafeMutablePointer<CChar>?
     let status = sql.withCString { sqlite3_exec(database, $0, nil, nil, &message) }
     guard status == SQLITE_OK else {

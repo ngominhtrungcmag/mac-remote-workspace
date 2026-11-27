@@ -27,6 +27,7 @@ mkdir -p "$app_bundle/Contents/Resources"
 
 cp "$bin_dir/MacRemoteWorkspace" "$app_bundle/Contents/MacOS/MacRemoteWorkspace"
 cp "$bin_dir/RdpSessionHelper" "$app_bundle/Contents/MacOS/RdpSessionHelper"
+cp "$bin_dir/mrw-mcp" "$app_bundle/Contents/MacOS/mrw-mcp"
 cp -R "$bin_dir/MacRemoteWorkspace_AppCore.bundle" "$app_bundle/Contents/Resources/"
 cp -R "$bin_dir/MacRemoteWorkspace_MacRemoteWorkspace.bundle" "$app_bundle/Contents/Resources/"
 
@@ -80,6 +81,7 @@ cat << EOF > "$app_bundle/Contents/Info.plist"
 EOF
 
 codesign --force -s - "$app_bundle/Contents/MacOS/RdpSessionHelper"
+codesign --force -s - "$app_bundle/Contents/MacOS/mrw-mcp"
 codesign --force -s - "$app_bundle"
 echo "==> Application bundle successfully built at: $app_bundle"
 

@@ -26,6 +26,16 @@ final class HostCardLayoutTests: XCTestCase {
   }
 
   @MainActor
+  func testFavoriteCardFitsNarrowColumn() {
+    let host = HostRecord(id: "favorite", workspaceID: "workspace", groupID: nil,
+      displayName: "Favorite", address: "localhost", environment: .development, version: 1, isFavorite: true)
+    let view = NSHostingView(rootView: HostCardView(host: host, workspaceName: "Workspace", isSelected: false,
+      onSelect: {}, onToggleFavorite: {}) { EmptyView() }.frame(width: 250))
+    XCTAssertEqual(view.fittingSize.width, 250, accuracy: 1)
+    XCTAssertGreaterThan(view.fittingSize.height, 100)
+  }
+
+  @MainActor
   private func cardHeight(name: String, address: String) -> CGFloat {
     NSHostingView(rootView: card(name: name, address: address).frame(width: 250)).fittingSize.height
   }

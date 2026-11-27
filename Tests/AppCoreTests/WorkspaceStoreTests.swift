@@ -22,6 +22,9 @@ final class WorkspaceStoreTests: XCTestCase {
     XCTAssertEqual(store.workspaces, [first])
     XCTAssertEqual(store.groups, [group])
     XCTAssertEqual(store.hosts, [host])
+    let favorite = try store.setHostFavorite(id: host.id, isFavorite: true)
+    XCTAssertTrue(favorite.isFavorite)
+    XCTAssertEqual(store.hosts, [favorite])
 
     let second = try store.createWorkspace(name: "Operations")
     let moved = try store.moveHost(

@@ -8,7 +8,8 @@ enum ShellDestination: Hashable, Identifiable {
   case security(AppDestination)
 
   init?(storedID: String) {
-    if storedID == "inventory-all" { self = .inventory(.all) }
+    if storedID == "inventory-favorites" { self = .inventory(.favorites) }
+    else if storedID == "inventory-all" { self = .inventory(.all) }
     else if storedID.hasPrefix("inventory-workspace-") { self = .inventory(.workspace(String(storedID.dropFirst("inventory-workspace-".count)))) }
     else if storedID.hasPrefix("inventory-group-") { self = .inventory(.group(String(storedID.dropFirst("inventory-group-".count)))) }
     else if storedID.hasPrefix("security-"), let destination = AppDestination(rawValue: String(storedID.dropFirst("security-".count))), destination != .hosts { self = .security(destination) }
@@ -38,6 +39,7 @@ enum ShellDestination: Hashable, Identifiable {
 /// Scope within inventory: All Hosts, a specific Workspace, or a specific Group.
 enum InventoryScope: Hashable, Identifiable {
   case all
+  case favorites
   case workspace(String)
   case group(String)
 
@@ -45,6 +47,8 @@ enum InventoryScope: Hashable, Identifiable {
     switch self {
     case .all:
       return "all"
+    case .favorites:
+      return "favorites"
     case .workspace(let id):
       return "workspace-\(id)"
     case .group(let id):

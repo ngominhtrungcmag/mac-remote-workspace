@@ -5,6 +5,7 @@ import SwiftUI
 /// Contains the searchable, selectable table and the collapsible host detail inspector.
 /// Scope and destination are owned by the shell sidebar.
 struct NativeInventoryView: View {
+  @Environment(\.appServices) private var services
   @Environment(\.openWindow) private var openWindow
   @ObservedObject var store: WorkspaceStore
   let selectedScope: InventoryScope
@@ -14,18 +15,22 @@ struct NativeInventoryView: View {
   @Binding var operationError: String?
 
   @State private var showSSHConfigImport = false
+  @State private var showSmartBuilder = false
   @State private var showQuickConnect = false
   @State private var selectedHostID: String?
   @State private var searchText: String = ""
   @State private var tagFilter: String?
   @State private var protocolFilter: String?
   @State private var isInspectorPresented: Bool = true
+  @State private var collapsedSectionIDs: Set<String> = []
+  @AppStorage("inventorySortOrder") private var sortOrder: HostSortOrder = .name
+  @AppStorage("inventorySortAscending") private var sortAscending = true
   @AppStorage("sshLaunchMode") private var sshLaunchMode: SSHLaunchMode = .builtIn
   @AppStorage("inventoryGridView") private var showsGrid = false
 
   private var selectedWorkspace: WorkspaceRecord? {
     switch selectedScope {
-    case .all:
+    case .all, .favorites:
       return nil
     case .workspace(let id):
       return store.workspaces.first { $0.id == id }
@@ -42,6 +47,8 @@ struct NativeInventoryView: View {
 
   private var scopedHosts: [HostRecord] {
     switch selectedScope {
+    case .favorites:
+      return store.hosts.filter(\.isFavorite)
     case .all:
       return store.hosts
     case .workspace(let id):
@@ -54,9 +61,10 @@ struct NativeInventoryView: View {
   private var visibleHosts: [HostRecord] {
     let wsNames = Dictionary(store.workspaces.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
     let grpNames = Dictionary(store.groups.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-    return HostSearch.filter(
+    let filtered = HostSearch.filter(
       scopedHosts, query: searchText, tag: tagFilter, protocolName: protocolFilter,
       workspaceNames: wsNames, groupNames: grpNames)
+    return HostSearch.sort(filtered, by: sortOrder, ascending: sortAscending)
   }
 
   private var availableTags: [String] {
@@ -73,6 +81,8 @@ struct NativeInventoryView: View {
     switch selectedScope {
     case .all:
       return AppLocalization.string("inventory.scope.all_hosts")
+    case .favorites:
+      return AppLocalization.string("Favorites")
     case .workspace(let id):
       return store.workspaces.first(where: { $0.id == id })?.name ?? AppLocalization.string("Workspace")
     case .group(let id):
@@ -125,6 +135,9 @@ struct NativeInventoryView: View {
     .sheet(isPresented: $showSSHConfigImport) {
       SSHConfigImportSheet(store: store)
     }
+    .sheet(isPresented: $showSmartBuilder) {
+      AISmartBuilderSheet(store: store, host: selectedHost, workspaceID: selectedWorkspace?.id, groupID: selectedGroup?.id)
+    }
     .sheet(isPresented: $showQuickConnect) {
       QuickConnectSheet()
     }
@@ -145,22 +158,29 @@ struct NativeInventoryView: View {
     )
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
-        Button {
-          showQuickConnect = true
-        } label: {
-          Label(quickConnectText("Quick Connect"), systemImage: "bolt.horizontal")
-        }
-        .buttonStyle(WorkspaceSecondaryButtonStyle())
-        .help(quickConnectText("Quick Connect without saving host"))
-        .accessibilityLabel(quickConnectText("Quick Connect"))
-      }
-      ToolbarItem(placement: .primaryAction) {
-        Button(action: addHost) {
-          Label(AppLocalization.string("Add Host"), systemImage: "plus")
-        }
-        .buttonStyle(WorkspacePrimaryButtonStyle())
-        .help(AppLocalization.string("Add a saved host"))
+        Menu {
+          Button(AppLocalization.string("Add Host…"), action: addHost)
+          Button(AppLocalization.string("Smart AI Builder")) { showSmartBuilder = true }
+          Button(AppLocalization.string("Quick Connect…")) { showQuickConnect = true }
+          Button(AppLocalization.string("Import from ~/.ssh/config…")) { showSSHConfigImport = true }
+          Divider()
+          Button(AppLocalization.string("New Workspace…")) { activeSheet = .organization(.createWorkspace) }
+        } label: { Label(AppLocalization.string("Add"), systemImage: "plus") }
         .disabled(store.storageError != nil)
+      }
+      ToolbarItem {
+        Menu {
+          Picker(AppLocalization.string("Sort"), selection: $sortOrder) {
+            Text(AppLocalization.string("Name")).tag(HostSortOrder.name)
+            Text(AppLocalization.string("Address")).tag(HostSortOrder.address)
+            Text(AppLocalization.string("Environment")).tag(HostSortOrder.environment)
+          }
+          Divider()
+          Picker(AppLocalization.string("Sort direction"), selection: $sortAscending) {
+            Text(AppLocalization.string("Ascending")).tag(true)
+            Text(AppLocalization.string("Descending")).tag(false)
+          }
+        } label: { Label(AppLocalization.string("Sort"), systemImage: "arrow.up.arrow.down") }
       }
       ToolbarItem {
         Menu {
@@ -189,8 +209,8 @@ struct NativeInventoryView: View {
         .pickerStyle(.segmented)
         .help(AppLocalization.string("Switch between host grid and list"))
       }
-      ToolbarItem {
-        organizationMenu
+      if selectedWorkspace != nil || selectedGroup != nil {
+        ToolbarItem { organizationMenu }
       }
       ToolbarItem {
         Button {
@@ -225,7 +245,9 @@ struct NativeInventoryView: View {
 
   private var inventoryMainContent: some View {
     VStack(spacing: 0) {
-      if store.hosts.isEmpty {
+      if selectedScope == .favorites && scopedHosts.isEmpty {
+        emptyFavoritesState
+      } else if store.hosts.isEmpty {
         emptyAllHostsState
       } else if scopedHosts.isEmpty {
         emptyScopeState
@@ -233,16 +255,26 @@ struct NativeInventoryView: View {
         noSearchResultsState
       } else if showsGrid {
         ScrollView {
-          LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 20)], alignment: .leading, spacing: 20) {
-            ForEach(visibleHosts) { host in
-              HostCardView(
-                host: host,
-      workspaceName: store.workspaces.first(where: { $0.id == host.workspaceID })?.name ?? AppLocalization.string("Unknown"),
-                isSelected: selectedHostID == host.id,
-                onSelect: { selectedHostID = host.id; isInspectorPresented = true },
-                onConnect: { connectDefault(host) }
-              ) {
-                hostActions(for: host)
+          VStack(alignment: .leading, spacing: 20) {
+            ForEach(gridSections, id: \.id) { section in
+              DisclosureGroup(isExpanded: Binding(
+                get: { !collapsedSectionIDs.contains(section.id) },
+                set: { expanded in
+                  if expanded { collapsedSectionIDs.remove(section.id) } else { collapsedSectionIDs.insert(section.id) }
+                }
+              )) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 16)], alignment: .leading, spacing: 16) {
+                  ForEach(section.hosts) { host in
+                    HostCardView(host: host,
+                      workspaceName: store.workspaces.first(where: { $0.id == host.workspaceID })?.name ?? AppLocalization.string("Unknown"),
+                      isSelected: selectedHostID == host.id,
+                      onSelect: { selectedHostID = host.id; isInspectorPresented = true },
+                      onConnect: { connectDefault(host) },
+                      onToggleFavorite: { toggleFavorite(host) }) { hostActions(for: host) }
+                  }
+                }.padding(.top, 12)
+              } label: {
+                HStack { Text(section.title).font(.headline); Text(section.hosts.count.formatted()).foregroundStyle(.secondary) }
               }
             }
           }
@@ -259,7 +291,10 @@ struct NativeInventoryView: View {
     Table(visibleHosts, selection: $selectedHostID) {
       TableColumn(AppLocalization.string("Host")) { host in
         VStack(alignment: .leading, spacing: 3) {
-          Text(host.displayName).font(.headline).lineLimit(1).truncationMode(.middle)
+          HStack {
+            if host.isFavorite { Image(systemName: "star.fill").foregroundStyle(.yellow).accessibilityLabel(AppLocalization.string("Favorite")) }
+            Text(host.displayName).font(.headline).lineLimit(1).truncationMode(.middle)
+          }
           Text(host.address).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
         }
         .padding(.vertical, 4)
@@ -303,9 +338,7 @@ struct NativeInventoryView: View {
     Task {
       do {
         let settings = SSHConnectionPreset.load(hostID: host.id) ?? SSHConnectionPreset()
-        let trustService = NativeSSHHostTrustService(
-          knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL,
-          audit: NativeSSHHostTrustService.appAuditSink)
+        let trustService = services.hostTrustService
         @MainActor func requireTrust(_ status: SSHHostTrustStatus) async throws -> Bool {
           switch status {
           case .trusted: return true
@@ -412,6 +445,9 @@ struct NativeInventoryView: View {
     }
 
     Divider()
+    Button { toggleFavorite(host) } label: {
+      Label(AppLocalization.string(host.isFavorite ? "Remove from Favorites" : "Add to Favorites"), systemImage: host.isFavorite ? "star.slash" : "star")
+    }
 
     Button {
       activeSheet = .editHost(host)
@@ -427,6 +463,49 @@ struct NativeInventoryView: View {
       deleteTarget = .host(host)
     } label: {
       Label(AppLocalization.string("Delete…"), systemImage: "trash")
+    }
+  }
+
+  private struct GridSection {
+    let id: String
+    let title: String
+    let hosts: [HostRecord]
+  }
+
+  private var gridSections: [GridSection] {
+    if selectedScope == .all && store.workspaces.count > 1 {
+      return store.workspaces.compactMap { workspace in
+        let hosts = visibleHosts.filter { $0.workspaceID == workspace.id }
+        return hosts.isEmpty ? nil : GridSection(id: "workspace-\(workspace.id)", title: workspace.name, hosts: hosts)
+      }
+    }
+    if case .workspace(let id) = selectedScope {
+      let groups = store.groups.filter { $0.workspaceID == id }
+      if !groups.isEmpty {
+        var sections = groups.compactMap { group -> GridSection? in
+          let hosts = visibleHosts.filter { $0.groupID == group.id }
+          return hosts.isEmpty ? nil : GridSection(id: "group-\(group.id)", title: group.name, hosts: hosts)
+        }
+        let ungrouped = visibleHosts.filter { $0.groupID == nil }
+        if !ungrouped.isEmpty { sections.append(GridSection(id: "ungrouped", title: AppLocalization.string("Ungrouped"), hosts: ungrouped)) }
+        return sections
+      }
+    }
+    return [GridSection(id: "saved", title: AppLocalization.string("Saved Hosts"), hosts: visibleHosts)]
+  }
+
+  private func toggleFavorite(_ host: HostRecord) {
+    do { try store.setHostFavorite(id: host.id, isFavorite: !host.isFavorite) }
+    catch { operationError = error.localizedDescription }
+  }
+
+  private var emptyFavoritesState: some View {
+    ContentUnavailableView {
+      Label(AppLocalization.string("No favorite hosts"), systemImage: "star")
+    } description: {
+      Text(AppLocalization.string("Star a host to pin it here for quick access."))
+    } actions: {
+      Button(AppLocalization.string("Add Host"), action: addHost)
     }
   }
 

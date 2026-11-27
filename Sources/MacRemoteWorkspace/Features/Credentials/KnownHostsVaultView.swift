@@ -11,10 +11,10 @@ public struct KnownHostsVaultView: View {
 
   public var body: some View {
     VStack(spacing: 0) {
-      if viewModel.isLoading && viewModel.entries.isEmpty {
+      if viewModel.isLoading && viewModel.entries.isEmpty && viewModel.rdpCertificates.isEmpty {
         ProgressView(AppLocalization.string("Reading known_hosts…"))
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else if viewModel.entries.isEmpty {
+      } else if viewModel.entries.isEmpty && viewModel.rdpCertificates.isEmpty {
         emptyStateView
       } else {
         contentList
@@ -31,7 +31,7 @@ public struct KnownHostsVaultView: View {
         .help(AppLocalization.string("Reload known_hosts file"))
       }
     }
-    .searchable(text: $viewModel.searchQuery, prompt: AppLocalization.string("Search host, algorithm, or fingerprint"))
+    .searchable(text: $viewModel.searchQuery, prompt: AppLocalization.string("Search SSH host keys and RDP certificates"))
     .onAppear {
       viewModel.loadEntries()
     }
@@ -59,6 +59,20 @@ public struct KnownHostsVaultView: View {
         Text(AppLocalization.format("Remove host key for '%1$@'?\n\nFuture connections will treat this host as unknown and require verifying its fingerprint. This also allows resolving host key mismatches after a server key rotation.", String(describing: target.hostPattern)))
       }
     }
+    .confirmationDialog(AppLocalization.string("Revoke RDP certificate?"), isPresented: Binding(
+      get: { viewModel.rdpCertificatePendingRevocation != nil },
+      set: { if !$0 { viewModel.rdpCertificatePendingRevocation = nil } }
+    ), titleVisibility: .visible) {
+      if let target = viewModel.rdpCertificatePendingRevocation {
+        Button(AppLocalization.string("Revoke Certificate"), role: .destructive) { viewModel.revokeRdpCertificate(target) }
+      }
+      Button(AppLocalization.string("Cancel"), role: .cancel) { viewModel.rdpCertificatePendingRevocation = nil }
+    } message: {
+      if let target = viewModel.rdpCertificatePendingRevocation {
+        let address = "\(target.host):\(target.port)"
+        Text(AppLocalization.format("Future RDP connections to %1$@ will require inspecting and trusting its SHA-256 fingerprint again. This also resolves mismatches after a legitimate certificate rotation.", address))
+      }
+    }
     .alert(AppLocalization.string("Known Hosts Error"), isPresented: Binding(
       get: { viewModel.errorMessage != nil },
       set: { if !$0 { viewModel.errorMessage = nil } }
@@ -74,16 +88,18 @@ public struct KnownHostsVaultView: View {
   // MARK: - Subviews
 
   private var emptyStateView: some View {
-    ContentUnavailableView(AppLocalization.string("No trusted host keys yet"), systemImage: "checkmark.shield",
-      description: Text(AppLocalization.string("Connect to an SSH host and verify its fingerprint to save its public key on this Mac.")))
+    ContentUnavailableView(AppLocalization.string("No trusted hosts or certificates yet"), systemImage: "checkmark.shield",
+      description: Text(AppLocalization.string("Connect to an SSH or RDP host and verify its fingerprint to save its identity on this Mac.")))
   }
 
   private var contentList: some View {
     Group {
-      if viewModel.filteredEntries.isEmpty {
+      if viewModel.filteredEntries.isEmpty && viewModel.filteredRdpCertificates.isEmpty {
         ContentUnavailableView.search
       } else {
         List(selection: $viewModel.selectedEntry) {
+          if !viewModel.filteredEntries.isEmpty {
+          Section(AppLocalization.string("SSH Host Keys")) {
           ForEach(viewModel.filteredEntries) { entry in
             KnownHostRow(
               entry: entry,
@@ -96,11 +112,48 @@ public struct KnownHostsVaultView: View {
             )
             .tag(entry)
           }
+          }
+          }
+          if !viewModel.filteredRdpCertificates.isEmpty {
+            Section(AppLocalization.string("RDP Certificates")) {
+              ForEach(viewModel.filteredRdpCertificates) { cert in
+                RdpTrustedCertificateRow(cert: cert) { viewModel.confirmRevocation(for: cert) }
+              }
+            }
+          }
         }
         .onDeleteCommand { if let entry = viewModel.selectedEntry { viewModel.confirmRemoval(for: entry) } }
         .listStyle(.inset(alternatesRowBackgrounds: true))
       }
     }
+  }
+}
+
+private struct RdpTrustedCertificateRow: View {
+  let cert: RdpCertificateRecord
+  let onRevoke: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Image(systemName: "lock.shield").foregroundStyle(.tint).accessibilityHidden(true)
+        Text("\(cert.host):\(cert.port)").font(.headline)
+        Text("RDP").font(.caption.weight(.medium)).padding(4).background(Color.secondary.opacity(0.15)).clipShape(RoundedRectangle(cornerRadius: 4))
+        Spacer()
+        Button(AppLocalization.string("Revoke"), role: .destructive, action: onRevoke).buttonStyle(.borderless)
+      }
+      Text(AppLocalization.format("Subject: %1$@ · Issuer: %2$@", cert.subjectCN, cert.issuerCN)).font(.caption).foregroundStyle(.secondary)
+      HStack {
+        Text(cert.formattedFingerprint).font(.caption.monospaced()).textSelection(.enabled)
+        Button {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(cert.formattedFingerprint, forType: .string)
+        } label: { Image(systemName: "doc.on.doc") }
+          .buttonStyle(.borderless)
+          .help(AppLocalization.string("Copy fingerprint"))
+          .accessibilityLabel(AppLocalization.string("Copy fingerprint"))
+      }
+    }.padding(.vertical, 4)
   }
 }
 

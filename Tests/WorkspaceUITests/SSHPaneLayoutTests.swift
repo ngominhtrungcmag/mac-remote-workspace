@@ -79,6 +79,15 @@ private struct PaneMountHarness: View {
 
 extension SSHPaneLayoutTests {
   @MainActor
+  private func waitForMount(_ id: UUID, in probe: PaneMountProbe) async throws {
+    for _ in 0..<200 {
+      if probe.mounted[id] != nil { return }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTFail("Timed out waiting for pane to mount")
+  }
+
+  @MainActor
   func testSplitKeepsExistingPaneMounted() async throws {
     let probe = PaneMountProbe()
     let first = probe.layout.paneIDs[0]
@@ -90,11 +99,11 @@ extension SSHPaneLayoutTests {
     window.contentView = view
     window.orderFront(nil)
     defer { window.close() }
-    try await Task.sleep(for: .milliseconds(100))
+    try await waitForMount(first, in: probe)
     let second = try XCTUnwrap(probe.layout.split(first, orientation: .horizontal))
-    try await Task.sleep(for: .milliseconds(100))
-    _ = probe.layout.split(second, orientation: .vertical)
-    try await Task.sleep(for: .milliseconds(100))
+    try await waitForMount(second, in: probe)
+    let third = try XCTUnwrap(probe.layout.split(second, orientation: .vertical))
+    try await waitForMount(third, in: probe)
     XCTAssertEqual(probe.mounted[first], 1)
     XCTAssertEqual(probe.mounted[second], 1)
     XCTAssertTrue(probe.unmounted.isEmpty, "Splitting must preserve the existing terminal views")

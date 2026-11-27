@@ -58,53 +58,6 @@ public struct NativeSSHConfiguration: Sendable, Equatable {
 }
 
 /// A managed loopback TCP forward or SOCKS proxy owned by one SSH session.
-public struct NativeSSHLocalTunnelConfiguration: Sendable, Equatable {
-  public enum Kind: Sendable, Equatable {
-    case local
-    case dynamic
-  }
-
-  public let kind: Kind
-  public let localPort: Int
-  /// Only used for local forwards; empty for dynamic SOCKS proxies.
-  public let remoteHost: String
-  /// Only used for local forwards; zero for dynamic SOCKS proxies.
-  public let remotePort: Int
-
-  public init(localPort: Int, remoteHost: String, remotePort: Int) {
-    self.kind = .local
-    self.localPort = localPort
-    self.remoteHost = remoteHost
-    self.remotePort = remotePort
-  }
-
-  /// SOCKS proxy on 127.0.0.1 only (1024–65535). Destinations resolve and connect
-  /// from the SSH server. Start validates the port; no bind address is accepted.
-  public static func dynamic(localPort: Int) -> Self {
-    Self(dynamicPort: localPort)
-  }
-
-  private init(dynamicPort: Int) {
-    self.kind = .dynamic
-    self.localPort = dynamicPort
-    self.remoteHost = ""
-    self.remotePort = 0
-  }
-}
-
-public enum NativeSSHTunnelState: Sendable, Equatable {
-  case starting
-  case running
-  case failed(exitCode: Int32)
-  case stopped
-}
-
-public struct NativeSSHTunnelSummary: Sendable, Equatable, Identifiable {
-  public let id: UUID
-  public let configuration: NativeSSHLocalTunnelConfiguration
-  public let state: NativeSSHTunnelState
-  public let failureDetails: String?
-}
 
 /// High-level session lifecycle state.
 public enum NativeSSHSessionState: Sendable, Equatable {
@@ -195,14 +148,20 @@ public final class NativeSSHSession: @unchecked Sendable {
   public let id: UUID
   public let configuration: NativeSSHConfiguration
 
-  private let lock = NSRecursiveLock()
+  private let lock = NSLock()
   private var _state: NativeSSHSessionState = .idle
   private var process: Process?
   private var proxyJumpConfigurationFile: NativeSSHProxyJumpConfigurationFile?
   private var askpassHelper: KeychainAskpassHelper?
   private var masterFD: Int32 = -1
   private var readSource: DispatchSourceRead?
-  private var tunnels: [UUID: NativeSSHTunnel] = [:]
+  private var diagnosticSource: DispatchSourceRead?
+  private var diagnosticBootstrapFD: Int32 = -1
+  private var diagnosticLine = [UInt8]()
+  private var discardingDiagnosticLine = false
+  private var authenticated = false
+  private var authenticatedCallback: (@Sendable () -> Void)?
+  private var tunnelController = SSHTunnelController()
   private var isClosed = false
   private var terminationStatus: Int32?
 
@@ -210,6 +169,15 @@ public final class NativeSSHSession: @unchecked Sendable {
 
   public var onOutput: (@Sendable (Data) -> Void)?
   public var onStateChange: (@Sendable (NativeSSHSessionState) -> Void)?
+
+  public var onAuthenticated: (@Sendable () -> Void)? {
+    get { lock.withLock { authenticatedCallback } }
+    set { lock.withLock { authenticatedCallback = newValue } }
+  }
+
+  public var isAuthenticated: Bool {
+    lock.withLock { authenticated }
+  }
 
   public var state: NativeSSHSessionState {
     lock.lock()
@@ -220,8 +188,68 @@ public final class NativeSSHSession: @unchecked Sendable {
   public var localTunnelSummaries: [NativeSSHTunnelSummary] {
     lock.lock()
     defer { lock.unlock() }
-    return tunnels.values.map(\.summary).sorted { $0.id.uuidString < $1.id.uuidString }
+    return tunnelController.summaries
   }
+
+  /// Start a local forward or dynamic SOCKS proxy using a strict child tied to this session.
+  public func startLocalTunnel(
+    configuration tunnelConfiguration: NativeSSHLocalTunnelConfiguration,
+    onStateChange: (@Sendable (NativeSSHTunnelState) -> Void)? = nil
+  ) throws -> NativeSSHTunnel {
+    try Self.validate(localTunnel: tunnelConfiguration)
+
+    lock.lock()
+    guard _state == .running, !isClosed else {
+      lock.unlock()
+      throw NativeSSHError.sessionNotRunning
+    }
+    let tunnel: NativeSSHTunnel
+    do {
+      tunnel = try tunnelController.register(
+        configuration: configuration,
+        proxyJumpConfigurationFile: proxyJumpConfigurationFile,
+        tunnelConfiguration: tunnelConfiguration,
+        onStateChange: onStateChange
+      )
+    } catch {
+      lock.unlock()
+      throw error
+    }
+    lock.unlock()
+
+    do {
+      try tunnel.start()
+      return tunnel
+    } catch {
+      lock.lock()
+      tunnelController.remove(id: tunnel.id)
+      lock.unlock()
+      throw error
+    }
+  }
+
+  /// Stop and forget one tunnel. Returns false when the tunnel is already absent.
+  @discardableResult
+  public func stopLocalTunnel(id: UUID) -> Bool {
+    lock.lock()
+    let tunnel = tunnelController.remove(id: id)
+    lock.unlock()
+
+    guard let tunnel else { return false }
+    tunnel.stop()
+    return true
+  }
+
+  #if DEBUG
+  package convenience init(testWriteFD: Int32) {
+    self.init(configuration: .init(host: "localhost", port: 22, username: "test",
+                                  knownHostsFileURL: URL(fileURLWithPath: "/dev/null"),
+                                  authentication: .agent(socketURL: URL(fileURLWithPath: "/dev/null"))))
+    masterFD = testWriteFD
+    _state = .running
+    authenticated = true
+  }
+  #endif
 
   public init(id: UUID = UUID(), configuration: NativeSSHConfiguration) {
     self.id = id
@@ -230,102 +258,6 @@ public final class NativeSSHSession: @unchecked Sendable {
 
   deinit {
     close()
-  }
-
-  // MARK: - Validation
-
-  public static func validate(configuration: NativeSSHConfiguration) throws {
-    // Validate host: disallow untrimmed whitespace, empty, leading '-', control chars (incl NUL), '@', or shell metacharacters
-    let rawHost = configuration.host
-    guard !rawHost.isEmpty,
-          rawHost == rawHost.trimmingCharacters(in: .whitespacesAndNewlines),
-          !rawHost.hasPrefix("-") else {
-      throw NativeSSHError.invalidHost(rawHost)
-    }
-    let disallowedHostCharacters = CharacterSet.whitespacesAndNewlines
-      .union(.controlCharacters)
-      .union(CharacterSet(charactersIn: "\0@\";'`$|&<>{}()[]"))
-    guard rawHost.rangeOfCharacter(from: disallowedHostCharacters) == nil else {
-      throw NativeSSHError.invalidHost(rawHost)
-    }
-
-    // Validate port
-    guard configuration.port >= 1 && configuration.port <= 65535 else {
-      throw NativeSSHError.invalidPort(configuration.port)
-    }
-
-    // Validate username: disallow untrimmed whitespace, empty, leading '-', control chars (incl NUL), '@', or dangerous metacharacters
-    let rawUser = configuration.username
-    guard !rawUser.isEmpty,
-          rawUser == rawUser.trimmingCharacters(in: .whitespacesAndNewlines),
-          !rawUser.hasPrefix("-") else {
-      throw NativeSSHError.invalidUsername(rawUser)
-    }
-    let disallowedUserCharacters = CharacterSet.whitespacesAndNewlines
-      .union(.controlCharacters)
-      .union(CharacterSet(charactersIn: "\0@\";'`$|&<>{}()[]:"))
-    guard rawUser.rangeOfCharacter(from: disallowedUserCharacters) == nil else {
-      throw NativeSSHError.invalidUsername(rawUser)
-    }
-
-    if let proxyJump = configuration.proxyJump {
-      try validateProxyJump(proxyJump)
-    }
-
-    // Validate known_hosts file
-    let knownHostsPath = configuration.knownHostsFileURL.path
-    var isDir: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: knownHostsPath, isDirectory: &isDir), !isDir.boolValue else {
-      throw NativeSSHError.missingKnownHostsFile(knownHostsPath)
-    }
-
-    // Validate authentication prerequisites
-    switch configuration.authentication {
-    case .agent(let socketURL):
-      let socketPath = socketURL.path
-      guard FileManager.default.fileExists(atPath: socketPath) else {
-        throw NativeSSHError.missingAgentSocket(socketPath)
-      }
-    case .identityFile(let fileURL):
-      let filePath = fileURL.path
-      var isFileDir: ObjCBool = false
-      guard FileManager.default.fileExists(atPath: filePath, isDirectory: &isFileDir), !isFileDir.boolValue else {
-        throw NativeSSHError.missingIdentityFile(filePath)
-      }
-    case .keychainAskpass(let service, let account, let identityFile):
-      guard KeychainAskpassHelper.isValidReference(service: service, account: account) else {
-        throw NativeSSHError.invalidAskpassReference
-      }
-      if let identityFile {
-        let filePath = identityFile.path
-        var isFileDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: filePath, isDirectory: &isFileDir), !isFileDir.boolValue else {
-          throw NativeSSHError.missingIdentityFile(filePath)
-        }
-      }
-    }
-  }
-
-  static func validateProxyJump(_ endpoint: NativeSSHProxyJumpEndpoint) throws {
-    do {
-      try NativeSSHHostTrustService.validateEndpoint(host: endpoint.host, port: endpoint.port)
-    } catch SSHHostTrustError.invalidPort(let port) {
-      throw NativeSSHError.invalidPort(port)
-    } catch {
-      throw NativeSSHError.invalidHost(endpoint.host)
-    }
-    let rawUser = endpoint.username
-    guard !rawUser.isEmpty,
-          rawUser == rawUser.trimmingCharacters(in: .whitespacesAndNewlines),
-          !rawUser.hasPrefix("-") else {
-      throw NativeSSHError.invalidUsername(rawUser)
-    }
-    let disallowedUserCharacters = CharacterSet.whitespacesAndNewlines
-      .union(.controlCharacters)
-      .union(CharacterSet(charactersIn: "\0@\";'`$|&<>{}()[]:"))
-    guard rawUser.rangeOfCharacter(from: disallowedUserCharacters) == nil else {
-      throw NativeSSHError.invalidUsername(rawUser)
-    }
   }
 
   // MARK: - Lifecycle
@@ -376,12 +308,6 @@ public final class NativeSSHSession: @unchecked Sendable {
     let slaveHandle = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-    proc.arguments = Self.buildSSHArguments(
-      for: configuration,
-      proxyJumpConfigURL: proxyConfigFile?.fileURL,
-      jumpAlias: proxyConfigFile?.jumpAlias
-    )
-
     var env: [String: String] = [
       "PATH": "/usr/bin:/bin",
       "LC_ALL": "C",
@@ -445,8 +371,16 @@ public final class NativeSSHSession: @unchecked Sendable {
     // Keep launch and reader registration atomic with close().
 
     do {
+      let diagnosticPath = try setupAuthenticationReaderLocked()
+      proc.arguments = Self.buildSSHArguments(
+        for: configuration,
+        proxyJumpConfigURL: proxyConfigFile?.fileURL,
+        jumpAlias: proxyConfigFile?.jumpAlias,
+        diagnosticLogPath: diagnosticPath
+      )
       try proc.run()
     } catch {
+      stopAuthenticationReaderLocked()
       Darwin.close(master)
       Darwin.close(slave)
       self.process = nil
@@ -494,6 +428,138 @@ public final class NativeSSHSession: @unchecked Sendable {
     }
   }
 
+  static func isAuthenticatedLogLine(_ line: String, expectedHost: String) -> Bool {
+    let host = expectedHost.lowercased()
+    let prefix = "Authenticated to \(host) ("
+    let line = line.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+    guard line.hasPrefix(prefix), line.hasSuffix("\".") else { return false }
+    let fields = line.dropFirst(prefix.count).dropLast(2).components(separatedBy: ") using \"")
+    guard fields.count == 2, !fields[1].isEmpty,
+          fields[1].rangeOfCharacter(from: .controlCharacters) == nil,
+          !fields[1].contains("\"") else { return false }
+    if fields[0] == "via proxy" { return true }
+    let endpoint = fields[0].components(separatedBy: "]:")
+    guard endpoint.count == 2, endpoint[0].hasPrefix("["),
+          !endpoint[1].isEmpty, endpoint[1].utf8.allSatisfy({ (48...57).contains($0) }) else { return false }
+    let address = String(endpoint[0].dropFirst())
+    var ipv4 = in_addr()
+    var ipv6 = in6_addr()
+    return !address.contains("\0")
+      && (inet_pton(AF_INET, address, &ipv4) == 1
+        || inet_pton(AF_INET6, String(address.prefix(while: { $0 != "%" })), &ipv6) == 1)
+  }
+
+  func setupAuthenticationReaderLocked() throws -> String {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("mrw-ssh-log-\(UUID().uuidString)", isDirectory: true).path
+    guard mkdir(directory, 0o700) == 0 else { throw NativeSSHError.systemCallFailed("mkdir", errno) }
+    let path = directory + "/diagnostics"
+    do {
+      guard mkfifo(path, 0o600) == 0 else { throw NativeSSHError.systemCallFailed("mkfifo", errno) }
+      let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+      guard fd >= 0 else { throw NativeSSHError.systemCallFailed("open SSH diagnostic FIFO", errno) }
+      // Keep the reader alive until OpenSSH opens its writer.
+      let writerFD = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+      guard writerFD >= 0 else {
+        let code = errno
+        Darwin.close(fd)
+        throw NativeSSHError.systemCallFailed("open SSH diagnostic FIFO writer", code)
+      }
+      diagnosticBootstrapFD = writerFD
+      let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .utility))
+      source.setEventHandler { [weak self] in
+        self?.readAuthenticationDiagnostics(fd: fd)
+      }
+      source.setCancelHandler {
+        Darwin.close(fd)
+        _ = unlink(path)
+        _ = rmdir(directory)
+      }
+      diagnosticSource = source
+      source.resume()
+      return path
+    } catch {
+      _ = unlink(path)
+      _ = rmdir(directory)
+      throw error
+    }
+  }
+
+  private static let verboseDiagnosticPrefixes = [
+    "debug1:", "debug2:", "debug3:", "OpenSSH_", "Connecting to ", "Connection established.",
+    "identity file ", "Executing proxy command:", "Executing implicit proxy command:",
+    "Local version string ", "Remote protocol version ", "Authenticating to ", "Authenticated to ",
+    "Transferred:", "Bytes per second:", "Exit status ",
+  ]
+
+  private func readAuthenticationDiagnostics(fd: Int32) {
+    lock.lock()
+    guard diagnosticSource != nil, !isClosed else {
+      lock.unlock()
+      return
+    }
+
+    var bytes = [UInt8](repeating: 0, count: 4096)
+    let count = Darwin.read(fd, &bytes, bytes.count)
+    guard count > 0 else {
+      if count == 0 || (errno != EINTR && errno != EAGAIN) {
+        stopAuthenticationReaderLocked()
+      }
+      lock.unlock()
+      return
+    }
+    closeDiagnosticBootstrapWriterLocked()
+    var callback: (@Sendable () -> Void)?
+    var terminalDiagnostics = Data()
+    for byte in bytes.prefix(count) {
+      if byte == 10 {
+        if !discardingDiagnosticLine {
+          let line = String(decoding: diagnosticLine, as: UTF8.self)
+          if Self.isAuthenticatedLogLine(line, expectedHost: configuration.host) {
+            if !authenticated {
+              authenticated = true
+              callback = authenticatedCallback
+            }
+          } else if !line.isEmpty,
+                    !Self.verboseDiagnosticPrefixes.contains(where: { line.hasPrefix($0) }),
+                    !(line.hasPrefix("Identity file ") && line.contains(" type ")) {
+            // Preserve local SSH errors and warnings redirected away from the PTY.
+            terminalDiagnostics.append(contentsOf: diagnosticLine)
+            terminalDiagnostics.append(contentsOf: [13, 10])
+          }
+        }
+        diagnosticLine.removeAll(keepingCapacity: true)
+        discardingDiagnosticLine = false
+      } else if !discardingDiagnosticLine {
+        if diagnosticLine.count == 4096 {
+          discardingDiagnosticLine = true
+        } else {
+          diagnosticLine.append(byte)
+        }
+      }
+    }
+    let outputCallback = onOutput
+    lock.unlock()
+
+    if !terminalDiagnostics.isEmpty { outputCallback?(terminalDiagnostics) }
+    callback?()
+  }
+
+  private func closeDiagnosticBootstrapWriterLocked() {
+    if diagnosticBootstrapFD >= 0 {
+      Darwin.close(diagnosticBootstrapFD)
+      diagnosticBootstrapFD = -1
+    }
+  }
+
+  private func stopAuthenticationReaderLocked() {
+    closeDiagnosticBootstrapWriterLocked()
+    diagnosticSource?.cancel()
+    diagnosticSource = nil
+    diagnosticLine.removeAll()
+    discardingDiagnosticLine = false
+  }
+
   private func setupReadSourceLocked(for fd: Int32) {
     // Called while holding `lock`
     let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: DispatchQueue.global(qos: .userInitiated))
@@ -539,8 +605,37 @@ public final class NativeSSHSession: @unchecked Sendable {
 
   // MARK: - Interactive I/O
 
+  public typealias FirstWriteFence = (_ write: () -> Int?) -> Int?
+
+  public func writeApprovedProposal(
+    _ payload: String, withFirstWriteFence: @escaping FirstWriteFence
+  ) -> MCPSSHProposalSendResult {
+    writeApprovedProposal(Data(payload.utf8), timeout: 5, withFirstWriteFence: withFirstWriteFence)
+  }
+
+  func writeApprovedProposal(
+    _ data: Data, timeout: TimeInterval, withFirstWriteFence: @escaping FirstWriteFence
+  ) -> MCPSSHProposalSendResult {
+    var offset = 0
+    do {
+      let sent = try write(data: data, timeout: timeout, offset: &offset, withFirstWriteFence: withFirstWriteFence)
+      return sent ? .sent : .cancelled
+    } catch {
+      guard offset > 0 else { return .failed }
+      close()
+      return .partialWriteDisconnected
+    }
+  }
+
   /// Write interactive bytes into the PTY master descriptor with bounded retry and deadline.
   public func write(data: Data, timeout: TimeInterval = 5.0) throws {
+    var offset = 0
+    _ = try write(data: data, timeout: timeout, offset: &offset, withFirstWriteFence: nil)
+  }
+
+  private func write(
+    data: Data, timeout: TimeInterval, offset: inout Int, withFirstWriteFence: FirstWriteFence?
+  ) throws -> Bool {
     lock.lock()
     guard (_state == .running || _state == .connecting), masterFD >= 0, !isClosed else {
       lock.unlock()
@@ -557,33 +652,47 @@ public final class NativeSSHSession: @unchecked Sendable {
       Darwin.close(writeFD)
     }
 
-    let deadline = Date().addingTimeInterval(timeout)
+    let deadline = ContinuousClock.now + .seconds(timeout)
 
-    try data.withUnsafeBytes { rawBuffer in
-      guard let base = rawBuffer.baseAddress else { return }
-      var offset = 0
+    return try data.withUnsafeBytes { rawBuffer in
+      guard let base = rawBuffer.baseAddress else { return true }
       while offset < rawBuffer.count {
-        self.lock.lock()
-        let isStillRunning = (self._state == .running || self._state == .connecting) && !self.isClosed
-        self.lock.unlock()
-        guard isStillRunning else {
-          throw NativeSSHError.sessionNotRunning
+        if withFirstWriteFence != nil, ContinuousClock.now >= deadline {
+          throw NativeSSHError.operationTimedOut
         }
-
-        let count = Darwin.write(writeFD, base.advanced(by: offset), rawBuffer.count - offset)
+        let address = base.advanced(by: offset)
+        let remaining = rawBuffer.count - offset
+        let count: Int
+        var writeError: Int32 = 0
+        if offset == 0, let withFirstWriteFence {
+          let result = lock.withLock {
+            withFirstWriteFence {
+              guard self.authenticated, !self.isClosed, self._state == .running else { return nil }
+              let count = Darwin.write(writeFD, address, remaining)
+              if count < 0 { writeError = errno }
+              return count
+            }
+          }
+          guard let firstCount = result else { return false }
+          count = firstCount
+        } else {
+          let isStillRunning = lock.withLock { (_state == .running || _state == .connecting) && !isClosed }
+          guard isStillRunning else { throw NativeSSHError.sessionNotRunning }
+          count = Darwin.write(writeFD, address, remaining)
+          if count < 0 { writeError = errno }
+        }
         if count > 0 {
           offset += count
-        } else if errno == EINTR {
+        } else if writeError == EINTR {
           continue
-        } else if errno == EAGAIN || errno == EWOULDBLOCK {
-          guard Date() < deadline else {
-            throw NativeSSHError.operationTimedOut
-          }
-          usleep(1000) // 1ms
+        } else if count == 0 || writeError == EAGAIN || writeError == EWOULDBLOCK {
+          guard ContinuousClock.now < deadline else { throw NativeSSHError.operationTimedOut }
+          usleep(1000)
         } else {
-          throw NativeSSHError.systemCallFailed("write", errno)
+          throw NativeSSHError.systemCallFailed("write", writeError)
         }
       }
+      return true
     }
   }
 
@@ -631,60 +740,6 @@ public final class NativeSSHSession: @unchecked Sendable {
     }
   }
 
-  /// Start a local forward or dynamic SOCKS proxy using a strict child tied to this session.
-  public func startLocalTunnel(
-    configuration tunnelConfiguration: NativeSSHLocalTunnelConfiguration,
-    onStateChange: (@Sendable (NativeSSHTunnelState) -> Void)? = nil
-  ) throws -> NativeSSHTunnel {
-    try Self.validate(localTunnel: tunnelConfiguration)
-
-    lock.lock()
-    guard _state == .running, !isClosed else {
-      lock.unlock()
-      throw NativeSSHError.sessionNotRunning
-    }
-    let activeTunnelCount = tunnels.values.reduce(into: 0) { count, tunnel in
-      if tunnel.state == .starting || tunnel.state == .running {
-        count += 1
-      }
-    }
-    guard activeTunnelCount < Self.maximumLocalTunnels else {
-      lock.unlock()
-      throw NativeSSHError.tunnelLimitReached
-    }
-
-    let tunnel = NativeSSHTunnel(
-      sshConfiguration: configuration,
-      proxyJumpConfigurationFile: proxyJumpConfigurationFile,
-      tunnelConfiguration: tunnelConfiguration,
-      onStateChange: onStateChange
-    )
-    tunnels[tunnel.id] = tunnel
-    lock.unlock()
-
-    do {
-      try tunnel.start()
-      return tunnel
-    } catch {
-      lock.lock()
-      tunnels.removeValue(forKey: tunnel.id)
-      lock.unlock()
-      throw error
-    }
-  }
-
-  /// Stop and forget one tunnel. Returns false when the tunnel is already absent.
-  @discardableResult
-  public func stopLocalTunnel(id: UUID) -> Bool {
-    lock.lock()
-    let tunnel = tunnels.removeValue(forKey: id)
-    lock.unlock()
-
-    guard let tunnel else { return false }
-    tunnel.stop()
-    return true
-  }
-
   /// Close and cleanup the session gracefully and terminate process if active.
   public func close() {
     lock.lock()
@@ -693,6 +748,7 @@ public final class NativeSSHSession: @unchecked Sendable {
       return
     }
     isClosed = true
+    authenticated = false
     let proc = process
     process = nil
     let proxyConfigFile = proxyJumpConfigurationFile
@@ -700,8 +756,7 @@ public final class NativeSSHSession: @unchecked Sendable {
     let askpassCleanup = askpassHelper
     askpassHelper = nil
 
-    let activeTunnels = Array(tunnels.values)
-    tunnels.removeAll()
+    let activeTunnels = tunnelController.drain()
 
     let readSrc = readSource
     readSource = nil
@@ -731,6 +786,7 @@ public final class NativeSSHSession: @unchecked Sendable {
     if let proc = proc {
       Self.terminateProcess(proc)
     }
+    lock.withLock { stopAuthenticationReaderLocked() }
     if let askpassCleanup { askpassCleanup.cleanup() }
     withExtendedLifetime(proxyConfigFile) {}
 
@@ -745,16 +801,16 @@ public final class NativeSSHSession: @unchecked Sendable {
   private func handleTermination(status: Int32) {
     lock.lock()
     self.terminationStatus = status
-    let hasReader = readSource != nil
+    closeDiagnosticBootstrapWriterLocked()
+    let hasReader = readSource != nil || diagnosticSource != nil
     lock.unlock()
 
-    // Drain the PTY to EOF (bounded) so final ssh error lines are not lost; the reader
-    // clears masterFD on EOF/EIO.
+    // Drain both readers to EOF (bounded) so final ssh output and diagnostics are delivered.
     if hasReader {
       let deadline = Date().addingTimeInterval(0.5)
       while Date() < deadline {
         lock.lock()
-        let drained = masterFD < 0 || isClosed
+        let drained = (masterFD < 0 && diagnosticSource == nil) || isClosed
         lock.unlock()
         if drained { break }
         usleep(10_000)
@@ -766,6 +822,8 @@ public final class NativeSSHSession: @unchecked Sendable {
       lock.unlock()
       return
     }
+    authenticated = false
+    stopAuthenticationReaderLocked()
     _state = .disconnected(exitCode: status)
     RedactedLogger.shared.info("ssh", "closed \(configuration.host):\(configuration.port) exit=\(status)")
     let callback = self.onStateChange
@@ -774,8 +832,7 @@ public final class NativeSSHSession: @unchecked Sendable {
     let askpassCleanup = askpassHelper
     askpassHelper = nil
 
-    let activeTunnels = Array(tunnels.values)
-    tunnels.removeAll()
+    let activeTunnels = tunnelController.drain()
 
     let readSrc = readSource
     readSource = nil
@@ -802,7 +859,7 @@ public final class NativeSSHSession: @unchecked Sendable {
     withExtendedLifetime(proxyConfigFile) {}
   }
 
-  fileprivate static func terminateProcess(_ proc: Process) {
+  static func terminateProcess(_ proc: Process) {
     guard proc.isRunning else {
       proc.waitUntilExit()
       return
@@ -817,591 +874,4 @@ public final class NativeSSHSession: @unchecked Sendable {
     }
     proc.waitUntilExit()
   }
-
-  // MARK: - Command Line Argument Construction (Strict Security)
-
-  /// Builds command line options enforcing strict security:
-  /// - StrictHostKeyChecking=yes
-  /// - GlobalKnownHostsFile=/dev/null
-  /// - UserKnownHostsFile=<explicit known_hosts>
-  /// - UpdateHostKeys=no
-  /// - CheckHostIP=no
-  /// - BatchMode=yes
-  /// - No password / keyboard-interactive fallback
-  /// - Explicit host / port
-  public static func buildSSHArguments(for config: NativeSSHConfiguration) -> [String] {
-    precondition(config.proxyJump == nil, "ProxyJump sessions require their private generated SSH config.")
-    return buildSSHArguments(for: config, proxyJumpConfigURL: nil, jumpAlias: nil)
-  }
-
-  static func buildSSHArguments(
-    for config: NativeSSHConfiguration,
-    proxyJumpConfigURL: URL?,
-    jumpAlias: String?
-  ) -> [String] {
-    var args = strictSSHArguments(
-      for: config,
-      allocateTerminal: true,
-      clearAllForwardings: true,
-      proxyJumpConfigURL: proxyJumpConfigURL,
-      jumpAlias: jumpAlias
-    )
-    args.append("\(config.username)@\(config.host)")
-    return args
-  }
-
-  public static func validate(localTunnel: NativeSSHLocalTunnelConfiguration) throws {
-    if localTunnel.kind == .dynamic {
-      guard (1024...65535).contains(localTunnel.localPort) else {
-        throw NativeSSHError.invalidDynamicTunnelPort(localTunnel.localPort)
-      }
-      return
-    }
-    guard (1...65535).contains(localTunnel.localPort) else {
-      throw NativeSSHError.invalidPort(localTunnel.localPort)
-    }
-    guard (1...65535).contains(localTunnel.remotePort) else {
-      throw NativeSSHError.invalidPort(localTunnel.remotePort)
-    }
-    guard isValidTunnelTargetHost(localTunnel.remoteHost) else {
-      throw NativeSSHError.invalidTunnelHost
-    }
-  }
-
-  public static func buildLocalTunnelSSHArguments(
-    configuration config: NativeSSHConfiguration,
-    localTunnel: NativeSSHLocalTunnelConfiguration
-  ) -> [String] {
-    precondition(config.proxyJump == nil, "ProxyJump tunnels require their session's private generated SSH config.")
-    return buildLocalTunnelSSHArguments(
-      configuration: config,
-      localTunnel: localTunnel,
-      proxyJumpConfigURL: nil,
-      jumpAlias: nil
-    )
-  }
-
-  static func buildLocalTunnelSSHArguments(
-    configuration config: NativeSSHConfiguration,
-    localTunnel: NativeSSHLocalTunnelConfiguration,
-    proxyJumpConfigURL: URL?,
-    jumpAlias: String?
-  ) -> [String] {
-    var args = strictSSHArguments(
-      for: config,
-      allocateTerminal: false,
-      clearAllForwardings: false,
-      proxyJumpConfigURL: proxyJumpConfigURL,
-      jumpAlias: jumpAlias
-    )
-    args.append(contentsOf: [
-      "-N",
-      "-o", "ExitOnForwardFailure=yes",
-      localTunnel.kind == .dynamic ? "-D" : "-L",
-      localTunnel.kind == .dynamic ? "127.0.0.1:\(localTunnel.localPort)" : localForwardArgument(localTunnel),
-      "\(config.username)@\(config.host)",
-    ])
-    return args
-  }
-
-  /// Arguments for one fixed, non-interactive, read-only metrics command (FR-023).
-  /// Same strict trust policy as sessions; no PTY, no forwardings. ProxyJump is unsupported.
-  static func buildMetricsSSHArguments(for config: NativeSSHConfiguration) -> [String] {
-    precondition(config.proxyJump == nil, "Metrics do not support ProxyJump.")
-    var args = strictSSHArguments(
-      for: config, allocateTerminal: false, clearAllForwardings: true,
-      proxyJumpConfigURL: nil, jumpAlias: nil)
-    args.append(contentsOf: ["\(config.username)@\(config.host)", RemoteHostMetricsParser.command])
-    return args
-  }
-
-  private static func strictSSHArguments(
-    for config: NativeSSHConfiguration,
-    allocateTerminal: Bool,
-    clearAllForwardings: Bool,
-    proxyJumpConfigURL: URL?,
-    jumpAlias: String?
-  ) -> [String] {
-    let hasProxyJumpConfig = proxyJumpConfigURL != nil && jumpAlias != nil
-    precondition((proxyJumpConfigURL == nil) == (jumpAlias == nil), "ProxyJump config URL and alias must be supplied together.")
-    precondition((config.proxyJump != nil) == hasProxyJumpConfig, "ProxyJump must use its private generated SSH config.")
-
-    let usesAskpassCredential: Bool
-    if case .keychainAskpass = config.authentication {
-      usesAskpassCredential = true
-    } else {
-      usesAskpassCredential = false
-    }
-
-    var args = [allocateTerminal ? "-tt" : "-T"]
-    if let proxyJumpConfigURL, let jumpAlias {
-      args.append(contentsOf: ["-F", proxyJumpConfigURL.path, "-J", jumpAlias])
-    } else {
-      args.append(contentsOf: ["-F", "/dev/null"])
-    }
-    args.append(contentsOf: [
-      "-p", String(config.port),
-    ])
-    if !usesAskpassCredential {
-      // BatchMode suppresses all interaction; keep it only for agent/identity auth.
-      args.append(contentsOf: ["-o", "BatchMode=yes"])
-    }
-    args.append(contentsOf: [
-      "-o", "StrictHostKeyChecking=yes",
-      "-o", "UserKnownHostsFile=\(config.knownHostsFileURL.path)",
-      "-o", "GlobalKnownHostsFile=/dev/null",
-      "-o", "UpdateHostKeys=no",
-      "-o", "CheckHostIP=no",
-      "-o", "ConnectTimeout=10",
-      "-o", "ServerAliveInterval=30",
-      "-o", "ServerAliveCountMax=3",
-      "-o", "EscapeChar=none",
-      "-o", "ForwardAgent=no",
-      "-o", "ForwardX11=no",
-    ])
-
-    if clearAllForwardings {
-      args.append(contentsOf: ["-o", "ClearAllForwardings=yes"])
-    }
-
-    switch config.authentication {
-    case .agent(let socketURL):
-      args.append(contentsOf: [
-        "-o", "PasswordAuthentication=no",
-        "-o", "KbdInteractiveAuthentication=no",
-        "-o", "PreferredAuthentications=publickey",
-        "-o", "IdentityFile=none",
-        "-o", "IdentitiesOnly=no",
-        "-o", "IdentityAgent=\(socketURL.path)",
-      ])
-    case .identityFile(let fileURL):
-      args.append(contentsOf: [
-        "-o", "PasswordAuthentication=no",
-        "-o", "KbdInteractiveAuthentication=no",
-        "-o", "PreferredAuthentications=publickey",
-        "-i", fileURL.path,
-        "-o", "IdentitiesOnly=yes",
-        "-o", "IdentityAgent=none",
-      ])
-    case .keychainAskpass:
-      // Credential-based authentication: one prompt attempt, delivered only
-      // through the askpass helper (never argv, never the PTY).
-      args.append(contentsOf: [
-        "-o", "PasswordAuthentication=yes",
-        "-o", "KbdInteractiveAuthentication=yes",
-        "-o", "PreferredAuthentications=publickey,password,keyboard-interactive",
-        "-o", "NumberOfPasswordPrompts=1",
-      ])
-      if case .keychainAskpass(_, _, let identityFile) = config.authentication, let identityFile {
-        args.append(contentsOf: [
-          "-i", identityFile.path,
-          "-o", "IdentitiesOnly=yes",
-          "-o", "IdentityAgent=none",
-        ])
-      } else {
-        args.append(contentsOf: [
-          "-o", "IdentityFile=none",
-          "-o", "IdentitiesOnly=no",
-          "-o", "IdentityAgent=none",
-        ])
-      }
-    }
-
-    return args
-  }
-
-  private static func localForwardArgument(_ configuration: NativeSSHLocalTunnelConfiguration) -> String {
-    let remoteHost = configuration.remoteHost.contains(":")
-      ? "[\(configuration.remoteHost)]"
-      : configuration.remoteHost
-    return "127.0.0.1:\(configuration.localPort):\(remoteHost):\(configuration.remotePort)"
-  }
-
-  private static func isValidTunnelTargetHost(_ host: String) -> Bool {
-    guard !host.isEmpty,
-          host.utf8.count <= 253,
-          host == host.trimmingCharacters(in: .whitespacesAndNewlines),
-          !host.hasPrefix("-") else {
-      return false
-    }
-
-    let forbidden = CharacterSet.whitespacesAndNewlines
-      .union(.controlCharacters)
-      .union(CharacterSet(charactersIn: "\0@\";'`$|&<>{}()[]"))
-    guard host.rangeOfCharacter(from: forbidden) == nil else { return false }
-
-    if host.contains(":") {
-      var address = in6_addr()
-      return host.withCString { inet_pton(AF_INET6, $0, &address) == 1 }
-    }
-
-    let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-    guard !labels.isEmpty, labels.count <= 127 else { return false }
-    return labels.allSatisfy { label in
-      guard !label.isEmpty, label.count <= 63,
-            label.first?.isASCIIAlphanumeric == true,
-            label.last?.isASCIIAlphanumeric == true else {
-        return false
-      }
-      return label.allSatisfy { $0.isASCIIAlphanumeric || $0 == "-" }
-    }
-  }
-}
-
-/// Owns the OpenSSH process and loopback listener for one local tunnel.
-public final class NativeSSHTunnel: @unchecked Sendable {
-  public let id = UUID()
-  public let configuration: NativeSSHLocalTunnelConfiguration
-
-  private let sshConfiguration: NativeSSHConfiguration
-  private let proxyJumpConfigurationFile: NativeSSHProxyJumpConfigurationFile?
-  private let lock = NSLock()
-  private var _state: NativeSSHTunnelState = .starting
-  private var process: Process?
-  private var isStopping = false
-  private var askpassHelper: KeychainAskpassHelper?
-  private var failureDetails: String?
-  private let stateCallback: (@Sendable (NativeSSHTunnelState) -> Void)?
-
-  public var state: NativeSSHTunnelState {
-    lock.lock()
-    defer { lock.unlock() }
-    return _state
-  }
-
-  public var summary: NativeSSHTunnelSummary {
-    lock.lock()
-    defer { lock.unlock() }
-    return NativeSSHTunnelSummary(id: id, configuration: configuration, state: _state, failureDetails: failureDetails)
-  }
-
-  init(
-    sshConfiguration: NativeSSHConfiguration,
-    proxyJumpConfigurationFile: NativeSSHProxyJumpConfigurationFile?,
-    tunnelConfiguration: NativeSSHLocalTunnelConfiguration,
-    onStateChange: (@Sendable (NativeSSHTunnelState) -> Void)?
-  ) {
-    self.sshConfiguration = sshConfiguration
-    self.proxyJumpConfigurationFile = proxyJumpConfigurationFile
-    self.configuration = tunnelConfiguration
-    self.stateCallback = onStateChange
-  }
-
-  deinit {
-    stop()
-  }
-
-  func start(executableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh"), readinessTimeout: TimeInterval = 10) throws {
-    try NativeSSHSession.validate(localTunnel: configuration)
-    let reservation = try loopbackSocket()
-    guard withLoopbackAddress({ Darwin.bind(reservation, $0, $1) }) == 0 else {
-      Darwin.close(reservation)
-      throw NativeSSHError.connectionFailed(details: AppCoreLocalization.format("Local port in use: %1$@", String(configuration.localPort)))
-    }
-    Darwin.close(reservation)
-    let tunnelProcess = Process()
-    tunnelProcess.executableURL = executableURL
-    tunnelProcess.arguments = NativeSSHSession.buildLocalTunnelSSHArguments(
-      configuration: sshConfiguration,
-      localTunnel: configuration,
-      proxyJumpConfigURL: proxyJumpConfigurationFile?.fileURL,
-      jumpAlias: proxyJumpConfigurationFile?.jumpAlias
-    )
-    tunnelProcess.environment = [
-      "PATH": "/usr/bin:/bin",
-      "LC_ALL": "C",
-      "HOME": NSHomeDirectory(),
-    ]
-    switch sshConfiguration.authentication {
-    case .agent(let socketURL):
-      tunnelProcess.environment?["SSH_AUTH_SOCK"] = socketURL.path
-    case .identityFile:
-      tunnelProcess.environment?["SSH_AUTH_SOCK"] = ""
-    case .keychainAskpass:
-      // Tunnels reuse the owner session's strict configuration; the askpass
-      // helper is inherited because forwarding uses no terminal prompts and
-      // any credential error fails the tunnel child immediately.
-      let helper = try KeychainAskpassHelper.install(for: sshConfiguration)
-      askpassHelper = helper
-      for (key, value) in helper.childEnvironment(for: sshConfiguration.authentication) {
-        tunnelProcess.environment?[key] = value
-      }
-      tunnelProcess.environment?["SSH_ASKPASS_REQUIRE"] = "force"
-    }
-    tunnelProcess.standardInput = FileHandle.nullDevice
-    tunnelProcess.standardOutput = FileHandle.nullDevice
-    let stderr = Pipe()
-    tunnelProcess.standardError = stderr
-
-    lock.lock()
-    guard _state == .starting, !isStopping else {
-      lock.unlock()
-      throw NativeSSHError.sessionNotRunning
-    }
-    process = tunnelProcess
-    do {
-      try tunnelProcess.run()
-    } catch {
-      process = nil
-      _state = .failed(exitCode: -1)
-      lock.unlock()
-      throw NativeSSHError.connectionFailed(details: error.localizedDescription)
-    }
-    lock.unlock()
-    stateCallback?(.starting)
-    let drained = DispatchGroup()
-    drained.enter()
-    DispatchQueue.global(qos: .utility).async { [weak self] in
-      defer { drained.leave() }
-      var captured = Data()
-      while let data = try? stderr.fileHandleForReading.read(upToCount: 4096), !data.isEmpty {
-        captured.append(data.prefix(max(0, 8192 - captured.count)))
-      }
-      guard let self else { return }
-      self.lock.lock()
-      self.failureDetails = RedactedLogger.redact(String(decoding: captured, as: UTF8.self))
-      self.lock.unlock()
-    }
-    DispatchQueue.global(qos: .utility).async { [weak self] in
-      let deadline = Date().addingTimeInterval(readinessTimeout)
-      while tunnelProcess.isRunning {
-        guard let self else { return }
-        self.lock.lock()
-        let starting = self._state == .starting && !self.isStopping
-        self.lock.unlock()
-        if starting {
-          if self.isListening() {
-            self.lock.lock()
-            let ready = self._state == .starting && !self.isStopping && tunnelProcess.isRunning
-            if ready { self._state = .running }
-            self.lock.unlock()
-            if ready {
-              self.stateCallback?(.running)
-              tunnelProcess.waitUntilExit()
-              break
-            }
-          } else if Date() >= deadline {
-            NativeSSHSession.terminateProcess(tunnelProcess)
-            drained.wait()
-            self.handleTermination(status: -1, fallback: AppCoreLocalization.string("Timed out waiting for local tunnel."))
-            return
-          }
-        }
-        Thread.sleep(forTimeInterval: 0.05)
-      }
-      drained.wait()
-      self?.handleTermination(status: tunnelProcess.terminationStatus)
-    }
-  }
-
-  private func loopbackSocket() throws -> Int32 {
-    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-    guard fd >= 0 else { throw NativeSSHError.systemCallFailed("socket", errno) }
-    return fd
-  }
-
-  private func withLoopbackAddress(_ operation: (UnsafePointer<sockaddr>, socklen_t) -> Int32) -> Int32 {
-    var address = sockaddr_in()
-    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    address.sin_family = sa_family_t(AF_INET)
-    address.sin_port = UInt16(configuration.localPort).bigEndian
-    address.sin_addr.s_addr = inet_addr("127.0.0.1")
-    return withUnsafePointer(to: &address) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { operation($0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-    }
-  }
-
-  private func isListening() -> Bool {
-    guard let fd = try? loopbackSocket() else { return false }
-    defer { Darwin.close(fd) }
-    guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
-    if withLoopbackAddress({ Darwin.connect(fd, $0, $1) }) == 0 { return true }
-    guard errno == EINPROGRESS else { return false }
-    var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-    guard poll(&descriptor, 1, 50) > 0 else { return false }
-    var error: Int32 = 0
-    var length = socklen_t(MemoryLayout<Int32>.size)
-    return getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0
-  }
-
-  public func stop() {
-    lock.lock()
-    guard _state != .stopped, !isStopping else {
-      lock.unlock()
-      return
-    }
-    isStopping = true
-    let tunnelProcess = process
-    process = nil
-    let helperCleanup = askpassHelper
-    askpassHelper = nil
-    lock.unlock()
-
-    if let tunnelProcess {
-      NativeSSHSession.terminateProcess(tunnelProcess)
-    }
-    if let helperCleanup { helperCleanup.cleanup() }
-
-    lock.lock()
-    _state = .stopped
-    isStopping = false
-    lock.unlock()
-    stateCallback?(.stopped)
-  }
-
-  private func handleTermination(status: Int32, fallback: String? = nil) {
-    lock.lock()
-    guard !isStopping, _state != .stopped else {
-      lock.unlock()
-      return
-    }
-    process = nil
-    let helperCleanup = askpassHelper
-    askpassHelper = nil
-    if let fallback { failureDetails = fallback + " " + (failureDetails ?? "") }
-    let finalState: NativeSSHTunnelState = status == 0 && _state == .running ? .stopped : .failed(exitCode: status)
-    _state = finalState
-    lock.unlock()
-    if let helperCleanup { helperCleanup.cleanup() }
-    stateCallback?(finalState)
-  }
-}
-
-private extension Character {
-  var isASCIIAlphanumeric: Bool {
-    isASCII && (isLetter || isNumber)
-  }
-}
-
-/// Delivers a Keychain secret once through a private FIFO, never through argv or environment.
-public final class KeychainAskpassHelper: @unchecked Sendable {
-  static let scriptContents = """
-    #!/bin/sh
-    exec /bin/cat "$MRW_ASKPASS_FIFO"
-    """
-
-  private let directoryURL: URL
-  private let scriptURL: URL
-  private let fifoURL: URL
-  private let lock = NSLock()
-  private var cancelled = false
-
-  static func isValidReference(service: String, account: String) -> Bool {
-    KeychainCredentialReference.isValid(service: service, account: account)
-  }
-
-  static func install(
-    for configuration: NativeSSHConfiguration,
-    isCancelled: @escaping @Sendable () -> Bool = { false }
-  ) throws -> KeychainAskpassHelper {
-    guard case .keychainAskpass(let service, let account, _) = configuration.authentication,
-      configuration.proxyJump == nil else { throw NativeSSHError.askpassUnavailable }
-    guard !isCancelled() else { throw NativeSSHError.sessionNotRunning }
-    let trust = NativeSSHHostTrustService(knownHostsFileURL: configuration.knownHostsFileURL)
-    guard case .trusted = try trust.evaluateEndpoint(host: configuration.host, port: configuration.port, isCancelled: isCancelled),
-      !isCancelled() else {
-      throw NativeSSHError.hostVerificationFailed(details: "Host key is not trusted.")
-    }
-    return try install {
-      guard !isCancelled() else { throw NativeSSHError.sessionNotRunning }
-      return try KeychainCredentialStore().read(.init(service: service, account: account))
-    }
-  }
-
-  static func install(secret: ProtectedSecret) throws -> KeychainAskpassHelper {
-    try install { secret }
-  }
-
-  static func install(readSecret: @escaping @Sendable () throws -> ProtectedSecret) throws -> KeychainAskpassHelper {
-    let directory = FileManager.default.temporaryDirectory
-      .appendingPathComponent("mrw-askpass-\(UUID().uuidString)", isDirectory: true)
-    guard mkdir(directory.path, 0o700) == 0 else { throw NativeSSHError.askpassUnavailable }
-    let script = directory.appendingPathComponent("mrw-askpass.sh")
-    let fifo = directory.appendingPathComponent("secret.fifo")
-    do {
-      guard mkfifo(fifo.path, 0o600) == 0 else { throw NativeSSHError.askpassUnavailable }
-      let fd = open(script.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o700)
-      guard fd >= 0 else { throw NativeSSHError.askpassUnavailable }
-      let bytes = Array(scriptContents.utf8)
-      var offset = 0
-      while offset < bytes.count {
-        let n = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), bytes.count - offset) }
-        if n < 0 && errno == EINTR { continue }
-        if n <= 0 { break }
-        offset += n
-      }
-      Darwin.close(fd)
-      guard offset == bytes.count else { throw NativeSSHError.askpassUnavailable }
-      let helper = KeychainAskpassHelper(directory: directory, script: script, fifo: fifo)
-      DispatchQueue.global(qos: .userInitiated).async { helper.deliver(readSecret: readSecret) }
-      return helper
-    } catch {
-      _ = unlink(script.path)
-      _ = unlink(fifo.path)
-      _ = rmdir(directory.path)
-      throw error
-    }
-  }
-
-  private init(directory: URL, script: URL, fifo: URL) {
-    directoryURL = directory
-    scriptURL = script
-    fifoURL = fifo
-  }
-
-  private func deliver(readSecret: @escaping @Sendable () throws -> ProtectedSecret) {
-    defer { _ = unlink(fifoURL.path) }
-    // ssh opens the FIFO only after connect + key exchange (ConnectTimeout=10), so the wait for the reader
-    // gets its own window; the write deadline starts when the reader actually opens. Still one-shot.
-    let openDeadline = DispatchTime.now().uptimeNanoseconds + 60_000_000_000
-    var deadline = openDeadline
-    while DispatchTime.now().uptimeNanoseconds < openDeadline {
-      lock.lock()
-      let shouldStop = cancelled
-      lock.unlock()
-      if shouldStop { return }
-      let fd = open(fifoURL.path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW)
-      if fd >= 0 {
-        defer { Darwin.close(fd) }
-        deadline = DispatchTime.now().uptimeNanoseconds + 30_000_000_000
-        guard fcntl(fd, F_SETNOSIGPIPE, 1) != -1 else { return }
-        lock.lock()
-        let shouldStop = cancelled
-        lock.unlock()
-        guard !shouldStop, let secret = try? readSecret() else { return }
-        var bytes = secret.withBytes { $0 } ?? []
-        defer { for index in bytes.indices { bytes[index] = 0 } }
-        var offset = 0
-        while offset < bytes.count {
-          lock.lock()
-          let shouldStop = cancelled
-          lock.unlock()
-          if shouldStop || DispatchTime.now().uptimeNanoseconds >= deadline { return }
-          let n = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), bytes.count - offset) }
-          if n > 0 { offset += n }
-          else if n < 0 && (errno == EINTR || errno == EAGAIN) { usleep(20_000) }
-          else { return }
-        }
-        return
-      }
-      if errno != ENXIO && errno != EINTR { return }
-      usleep(20_000)
-    }
-  }
-
-  func childEnvironment(for authentication: NativeSSHAuthentication) -> [String: String] {
-    guard case .keychainAskpass = authentication else { return [:] }
-    return ["SSH_ASKPASS": scriptURL.path, "SSH_ASKPASS_REQUIRE": "force", "MRW_ASKPASS_FIFO": fifoURL.path]
-  }
-
-  public func cleanup() {
-    lock.lock()
-    cancelled = true
-    _ = unlink(fifoURL.path)
-    _ = unlink(scriptURL.path)
-    _ = rmdir(directoryURL.path)
-    lock.unlock()
-  }
-
-  deinit { cleanup() }
 }

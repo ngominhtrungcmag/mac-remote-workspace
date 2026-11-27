@@ -51,14 +51,17 @@ final class HostMetricsViewModelTests: XCTestCase {
   func testHostVerificationFailureStopsPolling() async throws {
     try await withAgentSocket {
       let fake = MetricsFake(error: NativeSSHError.hostVerificationFailed(details: "fixture mismatch"))
-      let model = HostMetricsViewModel(host: Self.host(), evaluateEndpoint: Self.trusted, fetchMetrics: fake.fetch)
+      let sleeper = PollSleepFake()
+      let model = HostMetricsViewModel(host: Self.host(), evaluateEndpoint: Self.trusted, fetchMetrics: fake.fetch, sleep: sleeper.sleep)
       defer { model.stop() }
       model.pollInterval = .seconds15
+      try await waitUntil { sleeper.interval != nil }
+      XCTAssertEqual(sleeper.interval, 15_000_000_000)
       model.refresh()
       try await waitUntil { !model.isLoading }
       XCTAssertNotNil(model.errorMessage)
       XCTAssertEqual(fake.calls, 1)
-      try await Task.sleep(nanoseconds: 15_200_000_000)
+      try await waitUntil { sleeper.cancelled }
       XCTAssertEqual(fake.calls, 1)
       XCTAssertNil(model.metrics)
     }
@@ -180,5 +183,24 @@ private final class MetricsFake: @unchecked Sendable {
     }
     if let error { throw error }
     return try HostMetricsViewModelTests.success(config, cancelled)
+  }
+}
+
+private final class PollSleepFake: @unchecked Sendable {
+  private let lock = NSLock()
+  private var recordedInterval: UInt64?
+  private var wasCancelled = false
+
+  var interval: UInt64? { lock.withLock { recordedInterval } }
+  var cancelled: Bool { lock.withLock { wasCancelled } }
+
+  func sleep(_ nanoseconds: UInt64) async throws {
+    lock.withLock { recordedInterval = nanoseconds }
+    do {
+      try await Task.sleep(nanoseconds: nanoseconds)
+    } catch {
+      lock.withLock { wasCancelled = true }
+      throw error
+    }
   }
 }

@@ -92,7 +92,7 @@ final class NativeSFTPTests: XCTestCase {
     XCTAssertEqual(scan.skippedSymlinks, 2)
   }
 
-  func testProxyJumpIsRejectedInsteadOfConnectingDirectly() throws {
+  func testProxyJumpUsesPrivateConfigurationWithAgentAuthentication() throws {
     let knownHosts = tempDir.appendingPathComponent("known_hosts")
     let agent = tempDir.appendingPathComponent("agent.sock")
     try Data().write(to: knownHosts)
@@ -101,8 +101,29 @@ final class NativeSFTPTests: XCTestCase {
       host: "target.example", username: "user", knownHostsFileURL: knownHosts,
       authentication: .agent(socketURL: agent),
       proxyJump: NativeSSHProxyJumpEndpoint(host: "jump.example", username: "user"))
-    XCTAssertThrowsError(try NativeSFTPClient(configuration: config)) { error in
-      guard case SFTPError.connectionFailed = error else { return XCTFail("Unexpected error: \(error)") }
+    XCTAssertNoThrow(try NativeSFTPClient(configuration: config))
+    let jumpConfig = try NativeSSHProxyJumpConfigurationFile.create(for: config)
+    let args = NativeSFTPClient.buildBaseArguments(for: config, proxyJumpConfig: jumpConfig, verbose: false)
+    XCTAssertEqual(Array(args.prefix(4)), ["-F", jumpConfig.fileURL.path, "-o", "ProxyJump=\(jumpConfig.jumpAlias)"])
+    XCTAssertFalse(args.contains("/dev/null"))
+    XCTAssertFalse(args.contains("StrictHostKeyChecking=no"))
+    XCTAssertTrue(args.contains("StrictHostKeyChecking=yes"))
+    XCTAssertTrue(args.contains("UserKnownHostsFile=\(knownHosts.path)"))
+    XCTAssertTrue(args.contains("GlobalKnownHostsFile=/dev/null"))
+  }
+
+  func testProxyJumpRejectsNonAgentAuthentication() throws {
+    let knownHosts = tempDir.appendingPathComponent("known_hosts")
+    let identity = tempDir.appendingPathComponent("identity")
+    try Data().write(to: knownHosts)
+    try Data().write(to: identity)
+    for authentication in [NativeSSHAuthentication.identityFile(identity),
+                           .keychainAskpass(service: "test", account: "test", identityFile: nil)] {
+      let config = NativeSSHConfiguration(
+        host: "target.example", username: "user", knownHostsFileURL: knownHosts,
+        authentication: authentication,
+        proxyJump: NativeSSHProxyJumpEndpoint(host: "jump.example", username: "user"))
+      XCTAssertThrowsError(try NativeSFTPClient(configuration: config))
     }
   }
 
@@ -330,6 +351,21 @@ final class NativeSFTPTests: XCTestCase {
     }
   }
 
+  func testNoReplaceUploadCommitFailureRequiresDestinationEvidence() {
+    let path = "/remote/file"
+    XCTAssertEqual(NativeSFTPClient.noReplaceUploadError(stderr: "Failure", path: path) { true },
+      .collision(path))
+    let generic = SFTPError.remoteError(
+      "Upload could not safely create the destination; it may already exist or the server may not support hard links. Failure")
+    XCTAssertEqual(NativeSFTPClient.noReplaceUploadError(stderr: "Failure", path: path) { false }, generic)
+    XCTAssertEqual(NativeSFTPClient.noReplaceUploadError(stderr: "Failure", path: path) {
+      throw SFTPError.permissionDenied("/remote")
+    }, generic)
+    XCTAssertEqual(NativeSFTPClient.noReplaceUploadError(stderr: "Failure", path: path) {
+      throw SFTPError.cancelled
+    }, .cancelled)
+  }
+
   func testUploadPropagatesDirectoryListingFailure() throws {
     let knownHosts = tempDir.appendingPathComponent("known_hosts")
     let agent = tempDir.appendingPathComponent("agent.sock")
@@ -528,7 +564,9 @@ final class NativeSFTPTests: XCTestCase {
     XCTAssertThrowsError(try client.uploadFile(from: localFile, to: racedPath, overwrite: false,
       onProgress: { transferred, _ in
         if transferred == 0 { try? "other writer".write(toFile: racedPath, atomically: true, encoding: .utf8) }
-      }))
+      })) { error in
+      XCTAssertEqual(error as? SFTPError, .collision(racedPath))
+    }
     XCTAssertEqual(try String(contentsOfFile: racedPath, encoding: .utf8), "other writer")
     try client.deleteFile(at: racedPath)
 
@@ -547,6 +585,11 @@ final class NativeSFTPTests: XCTestCase {
       filename: "downloaded.txt",
       overwrite: false
     )
+
+    let missingRemote = "\(remoteTestDir)/missing.txt"
+    XCTAssertThrowsError(try client.downloadFile(from: missingRemote, to: downloadDest, filename: "missing.txt", overwrite: false)) { error in
+      XCTAssertEqual(error as? SFTPError, .fileNotFound(missingRemote))
+    }
 
     let downloadedContent = try String(contentsOf: downloadedURL, encoding: .utf8)
     XCTAssertEqual(downloadedContent, payload)
@@ -579,15 +622,69 @@ final class NativeSFTPTests: XCTestCase {
 
   // MARK: - Delete / Rename (FR-011 / US-013)
 
-  func testDeleteAndRenameCommandBuildingQuotesPaths() {
+  func testOctalPermissionsValidation() throws {
+    for mode in ["644", "755", "0755", "4755", "000", "7777"] {
+      XCTAssertEqual(try NativeSFTPClient.validateOctalPermissions(mode), mode)
+    }
+    XCTAssertEqual(try NativeSFTPClient.validateOctalPermissions(" 755 "), "755")
+    for mode in ["", "888", "-755", "u+x", "755; rm -rf /", "755\n", "755\r", "75", "12345", "7\n55"] {
+      XCTAssertThrowsError(try NativeSFTPClient.validateOctalPermissions(mode), mode)
+    }
+  }
+
+  func testChmodCommandQuotesPath() {
+    XCTAssertEqual(NativeSFTPClient.chmodCommand(mode: "0755", path: "/a b/\"x\""), "chmod 0755 \"/a b/\\\"x\\\"\"")
+  }
+
+  func testDeleteCommandBuildingQuotesPaths() {
     XCTAssertEqual(NativeSFTPClient.deleteFileCommand("/a b/\"x\".txt"), "rm \"/a b/\\\"x\\\".txt\"")
     XCTAssertEqual(NativeSFTPClient.deleteDirectoryCommand("/tmp/d"), "rmdir \"/tmp/d\"")
-    XCTAssertEqual(NativeSFTPClient.renameCommand(from: "/a", to: "/b c"), "rename \"/a\" \"/b c\"")
+  }
+
+  func testRenamePacketFraming() throws {
+    XCTAssertEqual(NativeSFTPClient.renameInitPacket, Data([0, 0, 0, 5, 1, 0, 0, 0, 3]))
+    XCTAssertEqual(
+      try NativeSFTPClient.renamePacket(from: "/a", to: "/é"),
+      Data([0, 0, 0, 18, 18, 0, 0, 0, 1, 0, 0, 0, 2, 47, 97, 0, 0, 0, 3, 47, 195, 169])
+    )
+  }
+
+  func testRenameStatusFailsClosed() throws {
+    func frame(_ code: UInt8, message: String = "") -> Data {
+      Data([0, 0, 0, UInt8(17 + message.utf8.count), 101, 0, 0, 0, 1, 0, 0, 0, code,
+            0, 0, 0, UInt8(message.utf8.count)] + Array(message.utf8) + [0, 0, 0, 0])
+    }
+
+    func check(_ packet: Data, destinationExists: Bool = false) throws {
+      try NativeSFTPClient.checkRenameStatus(packet, from: "/a", to: "/b") { destinationExists }
+    }
+
+    try check(frame(0))
+    try check((Data([0]) + frame(0)).dropFirst())
+    for (packet, exists, expected) in [
+      (frame(2), false, SFTPError.fileNotFound("/a")),
+      (frame(3), false, .permissionDenied("/a")),
+      (frame(4), true, .collision("/b")),
+      (frame(4, message: "File exists"), false, .collision("/b")),
+      (frame(11), false, .collision("/b")),
+    ] {
+      XCTAssertThrowsError(try check(packet, destinationExists: exists)) {
+        XCTAssertEqual($0 as? SFTPError, expected)
+      }
+    }
+    var wrongID = frame(0)
+    wrongID[8] = 2
+    var wrongMessageLength = frame(0)
+    wrongMessageLength[16] = 1
+    for invalid in [frame(4), frame(8), Data(frame(0).dropLast()), wrongID, wrongMessageLength, Data([0, 1, 0, 1])] {
+      XCTAssertThrowsError(try check(invalid))
+    }
   }
 
   func testRemoteErrorMapping() {
     XCTAssertEqual(NativeSFTPClient.mapRemoteError(stderr: "Couldn't remove: Permission denied", path: "/p", fallback: "f"), .permissionDenied("/p"))
     XCTAssertEqual(NativeSFTPClient.mapRemoteError(stderr: "Couldn't stat: No such file or directory", path: "/p", fallback: "f"), .fileNotFound("/p"))
+    XCTAssertEqual(NativeSFTPClient.mapRemoteError(stderr: "File \"/foo\" not found.", path: "/foo", fallback: "f"), .fileNotFound("/foo"))
     XCTAssertEqual(NativeSFTPClient.mapRemoteError(stderr: "  \n", path: "/p", fallback: "fallback"), .remoteError("fallback"))
     XCTAssertEqual(NativeSFTPClient.mapRemoteError(stderr: "Failure", path: "/p", fallback: "f"), .remoteError("Failure"))
   }
@@ -615,6 +712,9 @@ final class NativeSFTPTests: XCTestCase {
     XCTAssertThrowsError(try client.deleteDirectory(at: "/a\nb")) { guard case SFTPError.invalidPath = $0 else { return XCTFail() } }
     XCTAssertThrowsError(try client.rename(from: "/a", to: "")) { XCTAssertEqual($0 as? SFTPError, .invalidPath("")) }
     XCTAssertThrowsError(try client.deleteFile(at: "/x", isCancelled: { true })) { XCTAssertEqual($0 as? SFTPError, .cancelled) }
+    XCTAssertThrowsError(try client.rename(from: "/a", to: "/b", isCancelled: { true })) {
+      XCTAssertEqual($0 as? SFTPError, .cancelled)
+    }
   }
 
   private func makeDummyClient() throws -> NativeSFTPClient {
@@ -659,6 +759,11 @@ final class NativeSFTPTests: XCTestCase {
       XCTAssertEqual(err as? SFTPError, .collision("\(dir)/b.txt"))
     }
     XCTAssertEqual(try client.listDirectory(at: dir).map(\.name).sorted(), ["a.txt", "b.txt"])
+
+    let preserved = try client.downloadFile(
+      from: "\(dir)/b.txt", to: tempDir, filename: "preserved.txt", overwrite: false
+    )
+    XCTAssertEqual(try Data(contentsOf: preserved), Data("b.txt".utf8))
 
     // Successful rename.
     try client.rename(from: "\(dir)/a.txt", to: "\(dir)/c.txt")

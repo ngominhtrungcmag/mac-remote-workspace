@@ -78,6 +78,28 @@ final class SFTPBrowserFixTests: XCTestCase {
   }
 
   @MainActor
+  func testOctalPermissionsParsing() {
+    XCTAssertEqual(SFTPBrowserViewModel.octalPermissions(from: "-rwxr-xr-x"), "755")
+    XCTAssertEqual(SFTPBrowserViewModel.octalPermissions(from: "drwxr-x---"), "750")
+    XCTAssertEqual(SFTPBrowserViewModel.octalPermissions(from: "-rw-r--r--"), "644")
+    XCTAssertEqual(SFTPBrowserViewModel.octalPermissions(from: nil), "644")
+    XCTAssertEqual(SFTPBrowserViewModel.octalPermissions(from: "malformed"), "644")
+  }
+
+  @MainActor
+  func testChangePermissionsRejectsInvalidMode() throws {
+    let repo = try SQLiteHostRepository(databaseURL: dbURL)
+    let host = try makeHost(in: repo)
+    try repo.close()
+    let vm = SFTPBrowserViewModel(host: host)
+    let entry = SFTPFileEntry(name: "file", path: "/file", isDirectory: false, isSymlink: false, size: 0, permissions: "-rw-r--r--")
+    vm.permissionsTarget = entry
+    vm.changePermissions(for: entry, mode: "888")
+    XCTAssertNotNil(vm.errorMessage)
+    XCTAssertEqual(vm.permissionsTarget, entry)
+  }
+
+  @MainActor
   func testSearchMatchesDiacriticsAndCase() async throws {
     let repo = try SQLiteHostRepository(databaseURL: dbURL)
     let host = try makeHost(in: repo)
@@ -92,6 +114,33 @@ final class SFTPBrowserFixTests: XCTestCase {
     XCTAssertEqual(vm.filteredEntries, [report])
     vm.searchQuery = "BÁO"
     XCTAssertEqual(vm.filteredEntries, [report])
+  }
+
+  @MainActor
+  func testNewDirectoryLoadWinsOverSlowPreviousLoad() async throws {
+    let repo = try SQLiteHostRepository(databaseURL: dbURL)
+    let host = try makeHost(in: repo)
+    try repo.close()
+    let dbPath = dbURL!
+    let started = expectation(description: "first listing started")
+    let release = DispatchSemaphore(value: 0)
+    let vm = SFTPBrowserViewModel(host: host, repositoryOpener: { try SQLiteHostRepository(databaseURL: dbPath) }, directoryLister: { path in
+      if path == "/slow" { started.fulfill(); release.wait() }
+      return [SFTPFileEntry(name: path, path: path, isDirectory: false, isSymlink: false, size: 0, permissions: "")]
+    })
+    vm.loadDirectory(path: "/slow")
+    await fulfillment(of: [started], timeout: 5)
+    vm.loadDirectory(path: "/fast")
+    release.signal()
+    for _ in 0..<100 where vm.isLoadingDirectory { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(vm.currentPath, "/fast")
+    XCTAssertEqual(vm.entries.map(\.name), ["/fast"])
+  }
+
+  func testPaletteSearchMatchesDiacritics() {
+    let workspace = WorkspaceRecord(id: "w", name: "Báo cáo")
+    let results = PaletteResult.buildResults(hosts: [], workspaces: [workspace], groups: [], query: "bao cao")
+    XCTAssertEqual(results.map(\.id), ["workspace:w"])
   }
 
   @MainActor
@@ -448,4 +497,358 @@ private final class RepositoryTracker: @unchecked Sendable {
   var repositories: [SQLiteHostRepository] = []
   func record(_ repo: SQLiteHostRepository) { repositories.append(repo) }
   var isEmpty: Bool { repositories.isEmpty }
+}
+
+extension SFTPBrowserFixTests {
+  @MainActor
+  func testProxyJumpRejectsPasswordAuthentication() throws {
+    let repo = try SQLiteHostRepository(databaseURL: dbURL)
+    let host = try makeHost(in: repo)
+    try repo.upsertSSHConnectionSettings(hostID: host.id, settings: SSHConnectionSettings(username: "user", port: 22, auth: .password, proxyJump: "jump.example"))
+    try repo.close()
+    let dbPath = dbURL!
+    let vm = SFTPBrowserViewModel(host: host, repositoryOpener: { try SQLiteHostRepository(databaseURL: dbPath) })
+    vm.password = "test"
+    vm.connect()
+    XCTAssertEqual(vm.validationError, AppLocalization.string("ProxyJump requires SSH agent authentication."))
+    XCTAssertFalse(vm.isConnecting)
+  }
+
+  func testRemoteEditDigestAndCleanup() throws {
+    let session = try SFTPRemoteEditSession()
+    let directory = session.directoryURL
+    let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+    XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+    let file = directory.appendingPathComponent("file")
+    try Data("before".utf8).write(to: file)
+    let baseline = try SFTPRemoteEditSession.digest(file)
+    try Data("after".utf8).write(to: file, options: .atomic)
+    XCTAssertNotEqual(try SFTPRemoteEditSession.digest(file), baseline)
+    session.cleanup()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+  }
+
+  func testRemoteEditRejectsDirectoriesSymlinksAndLargeFiles() throws {
+    let session = try SFTPRemoteEditSession()
+    defer { session.cleanup() }
+    XCTAssertThrowsError(try SFTPRemoteEditSession.digest(session.directoryURL))
+    let file = session.directoryURL.appendingPathComponent("large")
+    try Data(count: SFTPRemoteEditSession.maxSize + 1).write(to: file)
+    XCTAssertThrowsError(try SFTPRemoteEditSession.digest(file))
+    let link = session.directoryURL.appendingPathComponent("link")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+    XCTAssertThrowsError(try SFTPRemoteEditSession.digest(link))
+  }
+}
+
+
+extension SFTPBrowserFixTests {
+  func testRemoteEditWatchesInPlaceAndReplacementWrites() throws {
+    let session = try SFTPRemoteEditSession()
+    defer { session.cleanup() }
+    let file = session.directoryURL.appendingPathComponent("file")
+    try Data("before".utf8).write(to: file)
+    let first = expectation(description: "in-place edit")
+    let replaced = expectation(description: "atomic replacement")
+    let last = expectation(description: "in-place edit on replacement")
+    for expectation in [first, replaced, last] { expectation.assertForOverFulfill = false }
+    try session.watch(file) {
+      guard let text = try? String(contentsOf: file, encoding: .utf8) else { return }
+      switch text {
+      case "edit-1": first.fulfill()
+      case "atomic": replaced.fulfill()
+      case "edit-2": last.fulfill()
+      default: break
+      }
+    }
+    func writeInPlace(_ text: String) throws {
+      let handle = try FileHandle(forWritingTo: file)
+      defer { try? handle.close() }
+      try handle.write(contentsOf: Data(text.utf8))
+    }
+    try writeInPlace("edit-1")
+    wait(for: [first], timeout: 3)
+    try Data("atomic".utf8).write(to: file, options: .atomic)
+    wait(for: [replaced], timeout: 3)
+    try writeInPlace("edit-2")
+    wait(for: [last], timeout: 3)
+  }
+}
+
+extension SFTPBrowserFixTests {
+  @MainActor
+  func testRemoteEditDisconnectRequiresDiscard() throws {
+    let repo = try SQLiteHostRepository(databaseURL: dbURL)
+    let host = try makeHost(in: repo)
+    try repo.close()
+    let vm = SFTPBrowserViewModel(host: host)
+    let session = try SFTPRemoteEditSession()
+    let file = session.directoryURL.appendingPathComponent("edit")
+    try Data("before".utf8).write(to: file)
+    try vm.remoteEdits.addSession(session, remotePath: "/edit", localURL: file)
+    try Data("after".utf8).write(to: file)
+    XCTAssertFalse(try XCTUnwrap(vm.pendingRemoteEdits.first).isModified)
+    vm.requestDisconnect()
+    XCTAssertTrue(vm.showingUnsavedEditsDisconnectAlert)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    XCTAssertEqual(try Data(contentsOf: file), Data("after".utf8))
+    vm.forceDisconnectDiscardingEdits()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+  }
+  @MainActor
+  func testUnmodifiedRemoteEditCanBeClosed() throws {
+    let repo = try SQLiteHostRepository(databaseURL: dbURL)
+    let host = try makeHost(in: repo)
+    try repo.close()
+    let vm = SFTPBrowserViewModel(host: host)
+    let session = try SFTPRemoteEditSession()
+    let file = session.directoryURL.appendingPathComponent("edit")
+    try Data("before".utf8).write(to: file)
+    try vm.remoteEdits.addSession(session, remotePath: "/edit", localURL: file)
+    let edit = try XCTUnwrap(vm.pendingRemoteEdits.first)
+    XCTAssertFalse(edit.isModified)
+    vm.closeEditedFile(edit)
+    XCTAssertTrue(vm.pendingRemoteEdits.isEmpty)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+  }
+
+  @MainActor
+  func testCloseRefreshesModifiedRemoteEditBeforeDiscard() throws {
+    let repo = try SQLiteHostRepository(databaseURL: dbURL)
+    let host = try makeHost(in: repo)
+    try repo.close()
+    let vm = SFTPBrowserViewModel(host: host)
+    let session = try SFTPRemoteEditSession()
+    let file = session.directoryURL.appendingPathComponent("edit")
+    try Data("before".utf8).write(to: file)
+    try vm.remoteEdits.addSession(session, remotePath: "/edit", localURL: file)
+    let edit = try XCTUnwrap(vm.pendingRemoteEdits.first)
+    try Data("after".utf8).write(to: file)
+    XCTAssertFalse(try XCTUnwrap(vm.pendingRemoteEdits.first).isModified)
+    vm.closeEditedFile(edit)
+    XCTAssertEqual(try Data(contentsOf: file), Data("after".utf8))
+    let modified = try XCTUnwrap(vm.pendingRemoteEdits.first)
+    XCTAssertTrue(modified.isModified)
+    vm.discardEditedFile(modified)
+    XCTAssertTrue(vm.pendingRemoteEdits.isEmpty)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+  }
+
+}
+
+extension SFTPBrowserFixTests {
+  @MainActor
+  private func editFixture() throws -> (SFTPRemoteEditCoordinator, SFTPPendingRemoteEdit, URL) {
+    let remote = tempDir.appendingPathComponent("remote")
+    try Data("original".utf8).write(to: remote)
+    let session = try SFTPRemoteEditSession()
+    let local = session.directoryURL.appendingPathComponent("edit")
+    try Data(contentsOf: remote).write(to: local)
+    let coordinator = SFTPRemoteEditCoordinator()
+    try coordinator.addSession(session, remotePath: "/remote", localURL: local)
+    try Data("local edit".utf8).write(to: local)
+    coordinator.refreshModified()
+    return (coordinator, try XCTUnwrap(coordinator.edits.first), remote)
+  }
+
+  @MainActor
+  private func waitForEdit(_ coordinator: SFTPRemoteEditCoordinator) async throws {
+    for _ in 0..<500 {
+      if coordinator.uploadingEditIDs.isEmpty { return }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTFail("Remote edit operation did not finish")
+  }
+
+  @MainActor
+  func testMatchingRemoteRequiresConsentAndCancelPreservesBothFiles() async throws {
+    let (coordinator, edit, remote) = try editFixture()
+    defer { coordinator.discardAll() }
+    let upload: @Sendable (URL, String, Bool) throws -> Void = { local, _, _ in
+      try Data(contentsOf: local).write(to: remote)
+    }
+    coordinator.commit(edit, path: edit.remotePath, overwrite: true, upload: upload)
+    XCTAssertTrue(coordinator.uploadingEditIDs.isEmpty)
+    coordinator.prepare(edit) { _, directory in
+      let destination = directory.appendingPathComponent("remote")
+      try FileManager.default.copyItem(at: remote, to: destination)
+      return destination
+    }
+    try await waitForEdit(coordinator)
+    guard case .confirmOverwrite = coordinator.pendingUploadDecision else { return XCTFail("Expected overwrite confirmation") }
+    XCTAssertTrue(AppLocalization.string("SFTP cannot prevent another writer from changing the remote file during upload. Overwriting may lose those changes.").contains("SFTP"))
+    coordinator.pendingUploadDecision = nil
+    coordinator.commit(edit, path: edit.remotePath, overwrite: true, upload: upload)
+    XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), "original")
+    XCTAssertEqual(try String(contentsOf: edit.localURL, encoding: .utf8), "local edit")
+  }
+
+  @MainActor
+  func testConcurrentRemoteChangeRequiresConflictDecisionAndPreservesFiles() async throws {
+    let (coordinator, edit, remote) = try editFixture()
+    defer { coordinator.discardAll() }
+    try Data("concurrent revision".utf8).write(to: remote)
+    coordinator.prepare(edit) { _, directory in
+      let destination = directory.appendingPathComponent("remote")
+      try FileManager.default.copyItem(at: remote, to: destination)
+      return destination
+    }
+    try await waitForEdit(coordinator)
+    guard case .remoteChangedConflict = coordinator.pendingUploadDecision else { return XCTFail("Expected conflict") }
+    coordinator.pendingUploadDecision = nil
+    coordinator.commit(edit, path: edit.remotePath, overwrite: true) { local, _, _ in
+      try Data(contentsOf: local).write(to: remote)
+    }
+    XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), "concurrent revision")
+    XCTAssertEqual(try String(contentsOf: edit.localURL, encoding: .utf8), "local edit")
+  }
+
+  @MainActor
+  func testDeletedRemoteOffersSaveAsAndPreservesLocalEdit() async throws {
+    let (coordinator, edit, _) = try editFixture()
+    defer { coordinator.discardAll() }
+    coordinator.prepare(edit) { path, _ in throw SFTPError.fileNotFound(path) }
+    try await waitForEdit(coordinator)
+    guard case .remoteDeletedConflict = coordinator.pendingUploadDecision else { return XCTFail("Expected deleted-file recovery") }
+    XCTAssertNil(coordinator.errorMessage)
+    XCTAssertEqual(try String(contentsOf: edit.localURL, encoding: .utf8), "local edit")
+    let target = tempDir.appendingPathComponent("new")
+    coordinator.commit(edit, path: "/new", overwrite: false) { local, path, overwrite in
+      guard path == "/new", !overwrite else { throw SFTPError.remoteError("unsafe upload") }
+      try FileManager.default.copyItem(at: local, to: target)
+    }
+    try await waitForEdit(coordinator)
+    XCTAssertNil(coordinator.errorMessage)
+    XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "local edit")
+    XCTAssertEqual(try String(contentsOf: edit.localURL, encoding: .utf8), "local edit")
+  }
+
+  @MainActor
+  func testDeletedOriginalUploadCollisionRefreshesConflict() async throws {
+    let (coordinator, edit, remote) = try editFixture()
+    defer { coordinator.discardAll() }
+    try FileManager.default.removeItem(at: remote)
+    let download: @Sendable (String, URL) throws -> URL = { path, directory in
+      guard FileManager.default.fileExists(atPath: remote.path) else { throw SFTPError.fileNotFound(path) }
+      let destination = directory.appendingPathComponent("remote")
+      try FileManager.default.copyItem(at: remote, to: destination)
+      return destination
+    }
+    coordinator.prepare(edit, download: download)
+    try await waitForEdit(coordinator)
+    guard case .remoteDeletedConflict = coordinator.pendingUploadDecision else { return XCTFail("Expected deleted conflict") }
+    coordinator.commit(edit, path: edit.remotePath, overwrite: true, download: download) { _, path, overwrite in
+      try Data("concurrent revision".utf8).write(to: remote)
+      guard !overwrite else { throw SFTPError.remoteError("Upload attempted overwrite") }
+      throw SFTPError.collision(path)
+    }
+    try await waitForEdit(coordinator)
+    guard case .remoteChangedConflict = coordinator.pendingUploadDecision else { return XCTFail("Expected refreshed conflict") }
+    XCTAssertNil(coordinator.errorMessage)
+    XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), "concurrent revision")
+    XCTAssertEqual(try String(contentsOf: edit.localURL, encoding: .utf8), "local edit")
+  }
+
+  @MainActor
+  func testSaveAsUsesNoOverwriteAndPreservesOriginal() async throws {
+    let (coordinator, edit, remote) = try editFixture()
+    defer { coordinator.discardAll() }
+    let target = tempDir.appendingPathComponent("new")
+    coordinator.commit(edit, path: "/new", overwrite: false) { local, path, overwrite in
+      guard path == "/new", !overwrite else { throw SFTPError.remoteError("unsafe upload") }
+      try FileManager.default.copyItem(at: local, to: target)
+    }
+    try await waitForEdit(coordinator)
+    XCTAssertNil(coordinator.errorMessage)
+    XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "local edit")
+    XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), "original")
+  }
+
+  @MainActor
+  func testOverwriteRechecksRevisionReviewedInDialog() async throws {
+    let (coordinator, edit, remote) = try editFixture()
+    defer { coordinator.discardAll() }
+    let download: @Sendable (String, URL) throws -> URL = { _, directory in
+      let destination = directory.appendingPathComponent("remote")
+      try FileManager.default.copyItem(at: remote, to: destination)
+      return destination
+    }
+    let upload: @Sendable (URL, String, Bool) throws -> Void = { local, _, _ in
+      try Data(contentsOf: local).write(to: remote)
+    }
+    coordinator.prepare(edit, download: download)
+    try await waitForEdit(coordinator)
+    guard case .confirmOverwrite = coordinator.pendingUploadDecision else { return XCTFail("Expected confirmation") }
+    try Data("newer revision".utf8).write(to: remote)
+    coordinator.commit(edit, path: edit.remotePath, overwrite: true, download: download, upload: upload)
+    try await waitForEdit(coordinator)
+    XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), "newer revision")
+    XCTAssertEqual(try String(contentsOf: edit.localURL, encoding: .utf8), "local edit")
+    guard case .remoteChangedConflict = coordinator.pendingUploadDecision else { return XCTFail("Expected refreshed conflict") }
+    coordinator.commit(edit, path: edit.remotePath, overwrite: true, download: download, upload: upload)
+    try await waitForEdit(coordinator)
+    XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), "local edit")
+  }
+
+  @MainActor
+  func testOverwriteRefreshesDecisionWhenRemoteIsDeleted() async throws {
+    let (coordinator, edit, remote) = try editFixture()
+    defer { coordinator.discardAll() }
+    let download: @Sendable (String, URL) throws -> URL = { path, directory in
+      guard FileManager.default.fileExists(atPath: remote.path) else { throw SFTPError.fileNotFound(path) }
+      let destination = directory.appendingPathComponent("remote")
+      try FileManager.default.copyItem(at: remote, to: destination)
+      return destination
+    }
+    coordinator.prepare(edit, download: download)
+    try await waitForEdit(coordinator)
+    try FileManager.default.removeItem(at: remote)
+    coordinator.commit(edit, path: edit.remotePath, overwrite: true, download: download) { local, _, _ in
+      try Data(contentsOf: local).write(to: remote)
+    }
+    try await waitForEdit(coordinator)
+    guard case .remoteDeletedConflict = coordinator.pendingUploadDecision else { return XCTFail("Expected deleted conflict") }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: remote.path))
+    XCTAssertEqual(try String(contentsOf: edit.localURL, encoding: .utf8), "local edit")
+  }
+
+  @MainActor
+  func testExplicitOverwriteUpdatesRemoteAndBaseline() async throws {
+    let (coordinator, edit, remote) = try editFixture()
+    defer { coordinator.discardAll() }
+    coordinator.prepare(edit) { _, directory in
+      let destination = directory.appendingPathComponent("remote")
+      try FileManager.default.copyItem(at: remote, to: destination)
+      return destination
+    }
+    try await waitForEdit(coordinator)
+    guard case .confirmOverwrite = coordinator.pendingUploadDecision else { return XCTFail("Expected confirmation") }
+    coordinator.commit(edit, path: edit.remotePath, overwrite: true, download: { _, directory in
+      let destination = directory.appendingPathComponent("remote")
+      try FileManager.default.copyItem(at: remote, to: destination)
+      return destination
+    }) { local, path, overwrite in
+      guard path == "/remote", overwrite else { throw SFTPError.remoteError("wrong upload") }
+      try Data(contentsOf: local).write(to: remote)
+    }
+    try await waitForEdit(coordinator)
+    XCTAssertNil(coordinator.errorMessage)
+    XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), "local edit")
+    XCTAssertEqual(coordinator.edits.first?.baselineSHA256, try SFTPRemoteEditSession.digest(edit.localURL))
+    XCTAssertFalse(try XCTUnwrap(coordinator.edits.first).isModified)
+  }
+
+  @MainActor
+  func testUploadFailureAndCancellationRetainLocalEditAndClearUploading() async throws {
+    for error in [SFTPError.remoteError("failure"), .cancelled] {
+      let (coordinator, edit, remote) = try editFixture()
+      coordinator.commit(edit, path: "/new", overwrite: false) { _, _, _ in throw error }
+      try await waitForEdit(coordinator)
+      XCTAssertTrue(coordinator.uploadingEditIDs.isEmpty)
+      XCTAssertEqual(try String(contentsOf: edit.localURL, encoding: .utf8), "local edit")
+      XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), "original")
+      coordinator.discardAll()
+      try FileManager.default.removeItem(at: remote)
+    }
+  }
 }

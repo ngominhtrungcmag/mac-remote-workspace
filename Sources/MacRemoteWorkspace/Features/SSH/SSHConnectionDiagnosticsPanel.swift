@@ -4,6 +4,7 @@ import SwiftUI
 struct SSHConnectionDiagnosticsPanel: View {
   let isRunning: Bool
   let report: SSHConnectionDiagnosticReport?
+  var onExplainWithAI: ((SSHConnectionDiagnosticReport) -> Void)? = nil
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -14,6 +15,7 @@ struct SSHConnectionDiagnosticsPanel: View {
         ProgressView(AppLocalization.string("Checking DNS, TCP, and SSH negotiation…"))
           .accessibilityLabel(AppLocalization.string("Connection diagnostics running"))
       } else if let report {
+        if let onExplainWithAI { Button(AppLocalization.string("Explain with AI")) { onExplainWithAI(report) } }
         stageRow("DNS", report.dnsResolution)
         stageRow("TCP", report.tcpConnection)
         stageRow(AppLocalization.string("SSH handshake"), report.sshHandshake)

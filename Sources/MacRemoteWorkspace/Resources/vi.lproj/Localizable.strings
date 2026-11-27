@@ -816,3 +816,479 @@
 "Next attempt in %1$@ seconds" = "Thử lại sau %1$@ giây";
 
 "The Windows host ended the session." = "Máy Windows đã kết thúc phiên.";
+
+"Color theme" = "Chủ đề màu";
+"Font family" = "Họ phông chữ";
+"Solarized Dark" = "Solarized Dark";
+"Solarized Light" = "Solarized Light";
+"Dracula" = "Dracula";
+"Nord" = "Nord";
+"One Dark" = "One Dark";
+"Gruvbox Dark" = "Gruvbox Dark";
+
+"Permissions…" = "Quyền truy cập…";
+"Octal mode" = "Chế độ bát phân";
+"Enter 3 or 4 octal digits (0–7)." = "Nhập 3 hoặc 4 chữ số bát phân (0–7).";
+"Owner" = "Chủ sở hữu";
+"Others" = "Người khác";
+"Read" = "Đọc";
+"Write" = "Ghi";
+"Execute" = "Thực thi";
+"Apply" = "Áp dụng";
+
+"Find in terminal" = "Tìm trong cửa sổ dòng lệnh";
+"No matches" = "Không có kết quả";
+"Previous match" = "Kết quả trước";
+"Next match" = "Kết quả tiếp theo";
+"Close search" = "Đóng tìm kiếm";
+
+"Invalid ProxyJump configuration." = "Cấu hình ProxyJump không hợp lệ.";
+
+"Only regular files up to 10 MiB can be edited." = "Chỉ có thể sửa tệp thông thường tối đa 10 MiB.";
+
+"Could not open the downloaded file." = "Không thể mở tệp đã tải xuống.";
+
+"%1$@ was modified locally" = "%1$@ đã được sửa trên máy này";
+
+"Upload Changes" = "Tải lên thay đổi";
+
+"Discard" = "Bỏ thay đổi";
+
+"Open & Edit…" = "Mở và sửa…";
+
+"Favorites" = "Yêu thích";
+"Favorite" = "Yêu thích";
+"Not a favorite" = "Chưa yêu thích";
+"No favorite hosts" = "Chưa có máy chủ yêu thích";
+"Star a host to pin it here for quick access." = "Đánh dấu sao máy chủ để ghim tại đây và truy cập nhanh.";
+"Saved Hosts" = "Máy chủ đã lưu";
+"Sort" = "Sắp xếp";
+"Sort direction" = "Thứ tự sắp xếp";
+"Ascending" = "Tăng dần";
+"Descending" = "Giảm dần";
+"Add to Favorites" = "Thêm vào Yêu thích";
+"Remove from Favorites" = "Xóa khỏi Yêu thích";
+"Add" = "Thêm";
+"Add Host…" = "Thêm máy chủ…";
+"Import from ~/.ssh/config…" = "Nhập từ ~/.ssh/config…";
+"New Workspace…" = "Không gian làm việc mới…";
+
+// SSH tab restoration (US-014)
+"Restored session — disconnected" = "Phiên được khôi phục — đã ngắt kết nối";
+"SSH tab restoration unavailable" = "Không thể khôi phục thẻ SSH";
+"The SSH tab layout could not be restored or saved. Sessions remain disconnected until you connect." = "Không thể khôi phục hoặc lưu bố cục thẻ SSH. Các phiên vẫn ngắt kết nối cho đến khi bạn kết nối.";
+
+/* Draft-only AI assistant */
+"AI assistant" = "Trợ lý AI";
+"On-device" = "Trên thiết bị";
+"Local" = "Cục bộ";
+"Default local provider" = "Nhà cung cấp cục bộ mặc định";
+"Endpoint URL" = "URL điểm cuối";
+"Model name" = "Tên mô hình";
+"Only HTTP localhost or 127.0.0.1 endpoints are allowed." = "Chỉ cho phép điểm cuối HTTP localhost hoặc 127.0.0.1.";
+"AI drafts stay in memory and are never executed automatically." = "Bản nháp AI chỉ nằm trong bộ nhớ và không bao giờ tự động thực thi.";
+"AI settings saved." = "Đã lưu cài đặt AI.";
+"AI settings unavailable." = "Không thể mở cài đặt AI.";
+"Could not save AI settings. Check the loopback URL and model name." = "Không thể lưu cài đặt AI. Kiểm tra URL cục bộ và tên mô hình.";
+"Draft generation failed. Check provider availability and settings." = "Tạo bản nháp thất bại. Kiểm tra trạng thái và cài đặt nhà cung cấp.";
+"Paste selected terminal text or an error log. Review the sanitized payload before sending." = "Dán văn bản terminal đã chọn hoặc nhật ký lỗi. Xem lại nội dung đã ẩn thông tin nhạy cảm trước khi gửi.";
+"Prompt or selected error" = "Yêu cầu hoặc lỗi đã chọn";
+"Preview sanitized payload" = "Xem trước nội dung đã ẩn thông tin nhạy cảm";
+"Sanitized payload" = "Nội dung đã ẩn thông tin nhạy cảm";
+"Generate draft" = "Tạo bản nháp";
+"Editable command draft" = "Bản nháp lệnh có thể chỉnh sửa";
+"Potentially destructive command. Review carefully." = "Lệnh có thể gây mất dữ liệu. Hãy kiểm tra kỹ.";
+"I confirm terminal is at shell prompt" = "Tôi xác nhận terminal đang ở dấu nhắc shell";
+"Insert without Enter" = "Chèn không nhấn Enter";
+"Insertion rejected. Confirm the target shell prompt and use a single command without control characters." = "Từ chối chèn. Xác nhận dấu nhắc shell đích và dùng một lệnh không chứa ký tự điều khiển.";
+"Target: %1$@" = "Đích: %1$@";
+
+// Automatic update release policy
+"Automatic Updates" = "Cập nhật tự động";
+"Disabled for ad-hoc builds. Requires Developer ID signing, hardened runtime, and a verified signed appcast. Updates are currently installed manually." = "Tắt đối với bản dựng ký ad-hoc. Yêu cầu chữ ký Developer ID, hardened runtime và appcast có chữ ký đã được xác minh. Hiện tại cần cài đặt bản cập nhật thủ công.";
+"Unavailable until signed update release gates pass." = "Chưa khả dụng cho đến khi bản phát hành cập nhật có chữ ký vượt qua các bước kiểm tra.";
+
+// Cloud AI provider settings and production approval
+"Default AI provider" = "Nhà cung cấp AI mặc định";
+"API key from credential vault" = "Khóa API từ kho thông tin xác thực";
+"Select credential" = "Chọn thông tin xác thực";
+"Add your API key in the credential vault. Only its Keychain reference is saved here. Cloud requests require a sanitized payload preview; production hosts require explicit approval." = "Thêm khóa API vào kho thông tin xác thực. Ở đây chỉ lưu tham chiếu Keychain. Yêu cầu AI đám mây cần xem trước nội dung đã lọc; máy chủ production cần được cho phép rõ ràng.";
+"Allow cloud AI for this production payload" = "Cho phép AI đám mây với nội dung production này";
+"Could not save AI settings. Check the provider, credential, URL and model name." = "Không thể lưu cài đặt AI. Kiểm tra nhà cung cấp, thông tin xác thực, URL và tên mô hình.";
+"Cloud AI sends production host data to an external provider. Review the redacted payload before explicitly allowing access." = "AI đám mây gửi dữ liệu máy chủ production đến nhà cung cấp bên ngoài. Xem lại nội dung đã che thông tin nhạy cảm trước khi cho phép truy cập.";
+
+"Search SSH host keys and RDP certificates" = "Tìm khóa máy chủ SSH và chứng chỉ RDP";
+"No trusted hosts or certificates yet" = "Chưa có máy chủ hoặc chứng chỉ đáng tin cậy";
+"Connect to an SSH or RDP host and verify its fingerprint to save its identity on this Mac." = "Kết nối tới máy chủ SSH hoặc RDP và xác minh dấu vân tay để lưu danh tính trên máy Mac này.";
+"Revoke RDP certificate?" = "Thu hồi chứng chỉ RDP?";
+"Revoke Certificate" = "Thu hồi chứng chỉ";
+"Future RDP connections to %1$@ will require inspecting and trusting its SHA-256 fingerprint again. This also resolves mismatches after a legitimate certificate rotation." = "Các kết nối RDP tới %1$@ sau này sẽ yêu cầu kiểm tra và tin cậy lại dấu vân tay SHA-256. Việc này cũng giải quyết sự không khớp sau khi chứng chỉ được thay đổi hợp lệ.";
+"SSH Host Keys" = "Khóa máy chủ SSH";
+"RDP Certificates" = "Chứng chỉ RDP";
+"Revoke" = "Thu hồi";
+"Subject: %1$@ · Issuer: %2$@" = "Chủ thể: %1$@ · Tổ chức phát hành: %2$@";
+"Server Certificate Changed" = "Chứng chỉ máy chủ đã thay đổi";
+"The connection was blocked before sending credentials because the server certificate does not match the previously trusted fingerprint." = "Kết nối đã bị chặn trước khi gửi thông tin đăng nhập vì chứng chỉ máy chủ không khớp với dấu vân tay đã tin cậy trước đó.";
+"Revoke Old Certificate…" = "Thu hồi chứng chỉ cũ…";
+"Revoke & Reconnect" = "Thu hồi và kết nối lại";
+"Only revoke if your server administrator has verified that the certificate legitimately changed. Revoking deletes the old pin so you can inspect and approve the new certificate on reconnect." = "Chỉ thu hồi khi quản trị viên máy chủ đã xác nhận chứng chỉ được thay đổi hợp lệ. Việc thu hồi xóa chứng chỉ đã ghim để bạn có thể kiểm tra và phê duyệt chứng chỉ mới khi kết nối lại.";
+
+"Explain Error" = "Giải thích lỗi";
+
+"Write Command" = "Viết lệnh";
+
+"Fix Command" = "Sửa lệnh";
+
+"Terminal output:" = "Đầu ra terminal:";
+
+"Connection failed. Check provider availability and credentials." = "Kết nối thất bại. Kiểm tra nhà cung cấp và thông tin xác thực.";
+
+"PRODUCTION" = "PRODUCTION";
+
+"Clear" = "Xóa";
+
+"Attach Terminal Context" = "Đính kèm ngữ cảnh terminal";
+
+"Conversation (memory only)" = "Hội thoại (chỉ trong bộ nhớ)";
+
+"Generating…" = "Đang tạo…";
+
+"Copied" = "Đã sao chép";
+
+"Copy Draft" = "Sao chép bản nháp";
+
+"Saved Profiles" = "Hồ sơ đã lưu";
+
+"New profile" = "Hồ sơ mới";
+
+"New" = "Mới";
+
+"Model Presets" = "Mô hình có sẵn";
+
+"Test Connection" = "Kiểm tra kết nối";
+
+"Connected in %1$@ ms" = "Đã kết nối trong %1$@ ms";
+
+"%1$@ models" = "%1$@ mô hình";
+
+"Memory only" = "Chỉ lưu trong bộ nhớ";
+"Ask about this SSH session." = "Hỏi về phiên SSH này.";
+"Ask for help with this Windows session." = "Hỏi trợ giúp về phiên Windows này.";
+"RDP assistant is copy-only and never sends keyboard or mouse input automatically." = "Trợ lý RDP chỉ cho phép sao chép và không tự động gửi thao tác bàn phím hoặc chuột.";
+"command" = "lệnh";
+"Use as Draft" = "Dùng làm bản nháp";
+"Command Draft & Insert" = "Bản nháp lệnh và chèn";
+"Sanitized payload ready" = "Nội dung đã làm sạch sẵn sàng";
+"Sensitive data redacted" = "Đã ẩn dữ liệu nhạy cảm";
+"Ask about this SSH session…" = "Hỏi về phiên SSH này…";
+"Ask for PowerShell or Windows help…" = "Hỏi về PowerShell hoặc Windows…";
+"Clipboard" = "Bảng nhớ tạm";
+"Paste Error from Clipboard" = "Dán lỗi từ bảng nhớ tạm";
+"Quick Actions" = "Thao tác nhanh";
+"Generate" = "Tạo";
+"Resize AI sidebar" = "Thay đổi kích thước thanh bên AI";
+"AI" = "AI";
+"Toggle AI Assistant" = "Bật hoặc tắt trợ lý AI";
+"AI Assistant" = "Trợ lý AI";
+"PowerShell Command" = "Lệnh PowerShell";
+"Explain Windows Error" = "Giải thích lỗi Windows";
+"Troubleshoot Service" = "Khắc phục sự cố dịch vụ";
+
+"Command" = "Lệnh";
+
+
+
+"Read-only" = "Chỉ đọc";
+"State-changing" = "Thay đổi trạng thái";
+"Destructive" = "Phá hủy";
+"I acknowledge the elevated command risk" = "Tôi xác nhận rủi ro cao của lệnh";
+"Acknowledge the elevated command risk before inserting." = "Hãy xác nhận rủi ro cao của lệnh trước khi chèn.";
+"Explain with AI" = "Giải thích bằng AI";
+"Explain this connection failure." = "Giải thích lỗi kết nối này.";
+"Capture Screen Text (OCR)" = "Trích xuất văn bản màn hình (OCR)";
+"Capturing screen text…" = "Đang trích xuất văn bản màn hình…";
+"No screen text found." = "Không tìm thấy văn bản trên màn hình.";
+"No screen frame available." = "Chưa có khung hình màn hình.";
+"Could not capture screen text." = "Không thể trích xuất văn bản màn hình.";
+"Destructive command" = "Lệnh phá hủy";
+"Downloaded script piped to shell" = "Tập lệnh tải xuống được chuyển vào shell";
+"Broad permission or ownership change" = "Thay đổi quyền hoặc chủ sở hữu trên diện rộng";
+"Security or service disruption" = "Gián đoạn bảo mật hoặc dịch vụ";
+"Sensitive system file overwrite" = "Ghi đè tệp hệ thống nhạy cảm";
+"Sensitive system file mutation" = "Thay đổi tệp hệ thống nhạy cảm";
+"Package or service mutation" = "Thay đổi gói hoặc dịch vụ";
+"Container or cluster mutation" = "Thay đổi container hoặc cụm";
+"File, account or shell mutation" = "Thay đổi tệp, tài khoản hoặc shell";
+
+"Allow cloud AI for this request" = "Cho phép AI đám mây cho yêu cầu này";
+"Change Goal" = "Mục tiêu thay đổi";
+"Command Snippet" = "Đoạn lệnh";
+"Could not generate a valid AI draft. Check the provider and review cloud access." = "Không thể tạo bản nháp AI hợp lệ. Hãy kiểm tra nhà cung cấp và quyền truy cập đám mây.";
+"Could not prepare AI payload." = "Không thể chuẩn bị dữ liệu gửi cho AI.";
+"Could not read a regular UTF-8 file up to 64 KiB." = "Không thể đọc tệp UTF-8 thông thường có dung lượng tối đa 64 KiB.";
+"Could not save the complete host draft. Check the inventory and review the fields." = "Không thể lưu đầy đủ bản nháp máy chủ. Hãy kiểm tra danh sách máy chủ và các trường.";
+"Could not save the snippet. Review its fields and scope." = "Không thể lưu đoạn lệnh. Hãy kiểm tra các trường và phạm vi.";
+"Describe the draft" = "Mô tả bản nháp";
+"Explain" = "Giải thích";
+"Explain / Diff with AI" = "Giải thích hoặc so sánh bằng AI";
+"Generate Draft" = "Tạo bản nháp";
+"Group: %@" = "Nhóm: %@";
+"Host: %@" = "Máy chủ: %@";
+"No changes proposed." = "Không có thay đổi được đề xuất.";
+"Preview Payload" = "Xem trước dữ liệu gửi";
+"Propose Diff" = "Đề xuất thay đổi";
+"Review Draft" = "Xem lại bản nháp";
+"SSH Port" = "Cổng SSH";
+"SSH Username" = "Tên người dùng SSH";
+"Save Host" = "Lưu máy chủ";
+"Save Snippet" = "Lưu đoạn lệnh";
+"Secrets redacted" = "Đã che dữ liệu bí mật";
+"Select Scope" = "Chọn phạm vi";
+"Smart AI Builder" = "Tạo bản nháp bằng AI";
+"Tags" = "Thẻ";
+"Title" = "Tiêu đề";
+"Read-only command" = "Lệnh chỉ đọc";
+"State-changing command" = "Lệnh thay đổi trạng thái";
+"SSH Bastion Tunnel" = "Đường hầm SSH qua máy trung chuyển";
+"None (Direct)" = "Không có (kết nối trực tiếp)";
+"Tunneled via %@" = "Qua đường hầm SSH trên %@";
+"Could not start or connect through the SSH bastion." = "Không thể khởi tạo hoặc kết nối qua máy trung chuyển SSH.";
+"Configure an SSH username for the selected bastion." = "Hãy cấu hình tên người dùng SSH cho máy trung chuyển đã chọn.";
+
+"Discard local edits and disconnect?" = "Hủy các chỉnh sửa cục bộ và ngắt kết nối?";
+"Modified local files will be deleted." = "Các tệp cục bộ đã chỉnh sửa sẽ bị xóa.";
+"Save As New Remote File" = "Lưu thành tệp từ xa mới";
+"Remote File Changed" = "Tệp từ xa đã thay đổi";
+"Overwrite Remote File?" = "Ghi đè tệp từ xa?";
+"Overwrite Remote" = "Ghi đè tệp từ xa";
+"Keep Local / Cancel" = "Giữ tệp cục bộ / Hủy";
+"SFTP cannot prevent another writer from changing the remote file during upload. Overwriting may lose those changes." = "SFTP không thể ngăn người khác thay đổi tệp từ xa trong khi tải lên. Ghi đè có thể làm mất các thay đổi đó.";
+"Discard local edits and close?" = "Hủy các chỉnh sửa cục bộ và đóng?";
+
+
+"Remote File Deleted" = "Tệp từ xa đã bị xóa";
+"Upload to Original Path" = "Tải lên đường dẫn ban đầu";
+"The remote file was deleted. Uploading to the original path may overwrite a file created there by another writer during upload." = "Tệp từ xa đã bị xóa. Tải lên đường dẫn ban đầu có thể ghi đè tệp do người khác tạo tại đó trong khi tải lên.";
+
+"The remote file was deleted. If another writer creates a file at the original path, the upload will stop." = "Tệp từ xa đã bị xóa. Nếu người khác tạo tệp tại đường dẫn ban đầu, quá trình tải lên sẽ dừng.";
+
+/* AI Agents */
+"AI Agents" = "Tác nhân AI";
+"AI Agent Active" = "Tác nhân AI đang hoạt động";
+"AI Agents are disabled." = "Đã tắt tác nhân AI.";
+"AI Agents have been stopped." = "Đã dừng tác nhân AI.";
+"AI client apps" = "Ứng dụng khách AI";
+"Active connections" = "Kết nối đang hoạt động";
+"Allow an AI agent to connect?" = "Cho phép tác nhân AI kết nối?";
+"Allow for this connection" = "Cho phép lần kết nối này";
+"Allowed" = "Đã cho phép";
+"Checking AI client apps" = "Đang kiểm tra ứng dụng khách AI";
+"Choose an approved AI agent" = "Chọn tác nhân AI đã được duyệt";
+"Client not detected" = "Không phát hiện ứng dụng";
+"Configuration needs repair" = "Cấu hình cần sửa";
+"Configuration unavailable" = "Không đọc được cấu hình";
+"Configured" = "Đã cấu hình";
+"Confirm" = "Xác nhận";
+"Connected agents" = "Tác nhân đã kết nối";
+"Connection not approved" = "Kết nối chưa được duyệt";
+"Could not share the session" = "Không thể chia sẻ phiên";
+"Check that the session and agent are still connected, then review sharing again." = "Kiểm tra phiên và tác nhân còn kết nối, sau đó xem lại yêu cầu chia sẻ.";
+"Denied" = "Đã từ chối";
+"Don't allow" = "Không cho phép";
+"Enable AI Agents" = "Bật tác nhân AI";
+"If the file exists, a .mrw-backup copy is made with 0600 permissions. Changes made after this review and symbolic links cause the edit to be refused." = "Nếu tệp đã tồn tại, ứng dụng tạo bản sao .mrw-backup với quyền 0600. Ứng dụng từ chối sửa nếu tệp thay đổi sau khi xem xét hoặc nếu gặp liên kết tượng trưng.";
+"Listening for local connections" = "Đang chờ kết nối cục bộ";
+"Local socket" = "Socket cục bộ";
+"Manual setup" = "Thiết lập thủ công";
+"No connected agents" = "Chưa có tác nhân kết nối";
+"No live sessions" = "Không có phiên đang hoạt động";
+"No recent activity" = "Chưa có hoạt động gần đây";
+"Program: %1$@" = "Chương trình: %1$@";
+"Ready to configure" = "Sẵn sàng cấu hình";
+"Recent Activity" = "Hoạt động gần đây";
+"Remove AI agent configuration?" = "Gỡ cấu hình tác nhân AI?";
+"Repair" = "Sửa";
+"Resume AI Agents" = "Tiếp tục dùng tác nhân AI";
+"Session ID: %1$@" = "ID phiên: %1$@";
+"Share %1$@ with %2$@ for up to 15 minutes." = "Chia sẻ %1$@ với %2$@ trong tối đa 15 phút.";
+"Share session metadata?" = "Chia sẻ siêu dữ liệu của phiên?";
+"Share session with AI agent" = "Chia sẻ phiên với tác nhân AI";
+"Starting AI Agents" = "Đang khởi động tác nhân AI";
+"Stop all AI agents" = "Dừng tất cả tác nhân AI";
+"Stop sharing this session" = "Dừng chia sẻ phiên này";
+"The program path is a local display label. The app verifies the helper’s code signature and CDHash. Session access requires a separate approval." = "Đường dẫn chương trình là nhãn hiển thị cục bộ. Ứng dụng xác minh chữ ký mã và CDHash của trình trợ giúp. Truy cập phiên cần được duyệt riêng.";
+"This is a production session. Share its metadata only with an agent you trust." = "Đây là phiên trên môi trường sản xuất. Chỉ chia sẻ siêu dữ liệu với tác nhân bạn tin cậy.";
+"Update AI agent configuration?" = "Cập nhật cấu hình tác nhân AI?";
+"%1$@ configuration for %2$@" = "%1$@ cấu hình cho %2$@";
+"%1$@ session (%2$@)" = "Phiên %1$@ (%2$@)";
+"Error" = "Lỗi";
+"AI agent sharing is unavailable for this SSH connection." = "Không thể chia sẻ kết nối SSH này với tác nhân AI.";
+
+"Allow SSH command proposals" = "Cho phép đề xuất lệnh SSH";
+"SSH command proposals" = "Đề xuất lệnh SSH";
+"Share metadata only" = "Chỉ chia sẻ siêu dữ liệu";
+"Share and allow SSH proposals" = "Chia sẻ và cho phép đề xuất lệnh SSH";
+"This is a production session. Review every proposed command carefully before sending." = "Đây là phiên trên môi trường sản xuất. Hãy xem kỹ từng lệnh được đề xuất trước khi gửi.";
+"Proposed SSH command" = "Lệnh SSH được đề xuất";
+"Likely read-only" = "Có thể chỉ đọc";
+"May change state" = "Có thể thay đổi trạng thái";
+"Potentially destructive" = "Có thể gây phá hủy";
+"Reject" = "Từ chối";
+"Send Once" = "Gửi một lần";
+"Press Enter or Ctrl-C before sending a proposed SSH command." = "Nhấn Enter hoặc Ctrl-C trước khi gửi lệnh SSH được đề xuất.";
+"SSH proposal send could not be completed" = "Không thể hoàn tất việc gửi lệnh SSH được đề xuất";
+"SSH disconnected because the approved command could only be sent partially." = "Phiên SSH đã ngắt kết nối vì chỉ gửi được một phần lệnh đã duyệt.";
+"Send only at an empty shell prompt." = "Chỉ gửi khi dấu nhắc shell không có lệnh đang nhập.";
+
+"Allow RDP screenshots" = "Cho phép chụp ảnh màn hình RDP";
+"RDP screenshots" = "Ảnh chụp màn hình RDP";
+"Share and allow RDP screenshots" = "Chia sẻ và cho phép chụp ảnh màn hình RDP";
+"This is a production session. Screenshots may reveal sensitive information." = "Đây là phiên sản xuất. Ảnh chụp màn hình có thể tiết lộ thông tin nhạy cảm.";
+"Enter a valid filename." = "Nhập tên tệp hợp lệ.";
+"Filename" = "Tên tệp";
+
+/* RDP AI assistant */
+"%@ lines" = "%@ dòng";
+"%@ row" = "%@ hàng";
+"%@ rows" = "%@ hàng";
+"%@ table" = "%@ bảng";
+"%@ tables" = "%@ bảng";
+"%@ · %@" = "%@ · %@";
+"%@×%@ px" = "%@×%@ px";
+"%@×%@ px · %@ KB" = "%@×%@ px · %@ KB";
+"/screen reads the screen. /table extracts tables. /count counts matching rows. /explain explains an error. /powershell drafts a command for review." = "/screen đọc màn hình. /table trích xuất bảng. /count đếm các hàng khớp. /explain giải thích lỗi. /powershell soạn lệnh để bạn xem lại.";
+"AI access is disabled for this host." = "Quyền truy cập AI đã tắt cho máy này.";
+"Allow" = "Cho phép";
+"Allow AI access to this host?" = "Cho phép AI truy cập máy này?";
+"Always allow" = "Luôn cho phép";
+"Ask about the screen or type / for commands…" = "Hỏi về màn hình hoặc gõ / để xem các lệnh…";
+"Ask about the screen, for example “How many rows match this department?”" = "Hỏi về nội dung màn hình, ví dụ “Có bao nhiêu hàng thuộc khoa này?”";
+"Ask each time" = "Hỏi mỗi lần";
+"Auto-capture screen on send" = "Tự chụp màn hình khi gửi";
+"Capture RDP screen" = "Chụp màn hình RDP";
+"Capture Screen" = "Chụp màn hình";
+"Capture screen context before using this command." = "Hãy chụp màn hình trước khi dùng lệnh này.";
+"Clear Crop" = "Xóa vùng chọn";
+"Clipboard text attached." = "Đã đính kèm văn bản từ bảng nhớ tạm.";
+"Cloud AI opens a preview before sending." = "Khi dùng AI đám mây, bạn sẽ được xem trước dữ liệu trước khi gửi.";
+"Copy CSV" = "Sao chép CSV";
+"Copy Markdown" = "Sao chép Markdown";
+"Copy Table" = "Sao chép bảng";
+"Could not complete the RDP AI request." = "Không thể hoàn tất yêu cầu AI cho phiên RDP.";
+"Count Screen Data" = "Đếm dữ liệu trên màn hình";
+"Count rows matching a term" = "Đếm số hàng khớp từ khóa";
+"Crop" = "Vùng cắt";
+"Diagnostics" = "Chẩn đoán";
+"Don’t Allow" = "Không cho phép";
+"Draft a PowerShell command" = "Soạn lệnh PowerShell";
+"Draft a PowerShell command for explicit review." = "Soạn lệnh PowerShell để người dùng xem lại.";
+"Drag to select screen region for AI · Esc to cancel" = "Kéo để chọn vùng màn hình cho AI · Nhấn Esc để hủy";
+"Enter a search term after /count." = "Nhập từ khóa tìm kiếm sau /count.";
+"Explain a Windows error" = "Giải thích lỗi Windows";
+"Explain what is visible on the screen." = "Giải thích nội dung đang hiển thị trên màn hình.";
+"Extract Table" = "Trích xuất bảng";
+"Extract screen tables" = "Trích xuất các bảng trên màn hình";
+"Extract tables" = "Trích xuất bảng";
+"Extract the visible tables as Markdown." = "Trích xuất các bảng đang hiển thị sang Markdown.";
+"Host access policy" = "Quyền truy cập máy";
+"Include screenshot image (Vision)" = "Đính kèm ảnh chụp màn hình (Vision)";
+"Initial cloud send" = "Lần gửi đầu tiên lên đám mây";
+"Mask screen PII (best-effort text only)" = "Che thông tin cá nhân trong văn bản (trong khả năng nhận diện)";
+"Never" = "Không bao giờ";
+"No clipboard text found." = "Bảng nhớ tạm không có văn bản.";
+"No screen tables found." = "Không tìm thấy bảng trên màn hình.";
+"On-device AI could not answer" = "AI trên thiết bị không thể trả lời";
+"On-device fallback" = "Chuyển từ AI trên thiết bị";
+"Options" = "Tùy chọn";
+"Query RDP table" = "Truy vấn bảng trên màn hình RDP";
+"Read Screen" = "Đọc màn hình";
+"Read and summarize the visible screen." = "Đọc và tóm tắt nội dung đang hiển thị.";
+"Read the current screen" = "Đọc màn hình hiện tại";
+"Screen PII masked in text (best effort)" = "Đã che thông tin cá nhân nhận diện được trong văn bản";
+"Screen context" = "Ngữ cảnh màn hình";
+"Screen image" = "Ảnh màn hình";
+"Screen text truncated" = "Văn bản màn hình đã bị cắt bớt";
+"Select Region" = "Chọn vùng";
+"Selecting region" = "Đang chọn vùng";
+"Send with %@" = "Gửi bằng %@";
+"Session info" = "Thông tin phiên";
+"Show available commands" = "Hiện các lệnh có sẵn";
+"Table %@" = "Bảng %@";
+"Table %@: %@ of %@ rows matched" = "Bảng %@: Khớp %@ trong tổng số %@ hàng";
+"Text PII masking is best-effort and does not mask pixels in screenshots." = "Thông tin cá nhân chỉ được che trong phần văn bản nhận diện được. Ảnh chụp màn hình vẫn giữ nguyên.";
+"The AI assistant can read the current remote desktop screen and attached context for this host." = "Trợ lý AI có thể đọc màn hình máy tính từ xa hiện tại và ngữ cảnh đính kèm cho máy này.";
+"The screen tool round limit was reached." = "Đã đạt giới hạn số lượt dùng công cụ đọc màn hình.";
+"This model accepts text only." = "Mô hình này chỉ hỗ trợ văn bản.";
+"Tool" = "Công cụ";
+"Tool continuation (new screen data)" = "Tiếp tục dùng công cụ (có dữ liệu màn hình mới)";
+"Tool failed" = "Công cụ gặp lỗi";
+"Use Region" = "Dùng vùng đã chọn";
+"Use arrow keys to move the region and Shift with arrow keys to resize." = "Dùng phím mũi tên để di chuyển vùng chọn và giữ Shift khi bấm phím mũi tên để đổi kích thước.";
+"Inspect outbound image" = "Xem ảnh sẽ gửi";
+"The AI request exceeds the model’s context window." = "Yêu cầu AI vượt quá giới hạn ngữ cảnh của mô hình.";
+"This model does not accept image attachments." = "Mô hình này không hỗ trợ ảnh đính kèm.";
+
+/* AI provider settings */
+"Loading providers…" = "Đang tải danh sách nhà cung cấp…";
+"No providers configured" = "Chưa cấu hình nhà cung cấp";
+"Choose Add Provider to get started. Apple Foundation Models requires no provider setup on a compatible Mac with macOS 26 or later." = "Chọn Thêm nhà cung cấp để bắt đầu. Apple Foundation Models dùng được ngay trên máy Mac tương thích chạy macOS 26 trở lên.";
+"Providers" = "Nhà cung cấp";
+"Add Provider" = "Thêm nhà cung cấp";
+"Remove Provider?" = "Xóa nhà cung cấp?";
+"Could not remove the provider." = "Không thể xóa nhà cung cấp.";
+"Remove %@ from the configured providers?" = "Xóa %@ khỏi danh sách nhà cung cấp đã cấu hình?";
+"Runs on this Mac" = "Chạy trên máy Mac này";
+"Set Active" = "Đặt làm nhà cung cấp hiện tại";
+"Actions for %@" = "Thao tác với %@";
+"Custom executable" = "Tệp thực thi tùy chỉnh";
+"API Key" = "Khóa API";
+"On This Mac" = "Trên máy Mac này";
+"Custom Local Server" = "Máy chủ cục bộ tùy chỉnh";
+"Display Name" = "Tên hiển thị";
+"Available" = "Khả dụng";
+"Unavailable" = "Không khả dụng";
+"Requires macOS 26 or later and Apple Intelligence turned on. No configuration is needed." = "Cần macOS 26 trở lên và bật Apple Intelligence. Không cần cấu hình thêm.";
+"Add %@" = "Thêm %@";
+"Edit %@" = "Chỉnh sửa %@";
+"Uses your local CLI sign-in" = "Dùng tài khoản bạn đã đăng nhập trong CLI";
+"Uses an API key from Credential Vault" = "Dùng khóa API từ Kho thông tin xác thực";
+"CLI Sign-In" = "Đăng nhập CLI";
+"Test the custom executable to check its status." = "Kiểm tra kết nối để xem trạng thái của tệp thực thi tùy chỉnh.";
+"Sign in from Terminal" = "Đăng nhập trong Terminal";
+"Custom Executable Path" = "Đường dẫn tệp thực thi tùy chỉnh";
+"Executable path" = "Đường dẫn tệp thực thi";
+"I trust this custom executable path" = "Tôi tin cậy tệp thực thi tại đường dẫn này";
+"Privacy & Tradeoffs" = "Quyền riêng tư và giới hạn";
+"Copy sign-in command" = "Sao chép lệnh đăng nhập";
+"Local Server" = "Máy chủ cục bộ";
+"Fetch Models" = "Tải danh sách mô hình";
+"Account default" = "Mặc định của tài khoản";
+"Choose Model" = "Chọn mô hình";
+"Checking provider…" = "Đang kiểm tra nhà cung cấp…";
+"Could not fetch models from the local server." = "Không thể tải danh sách mô hình từ máy chủ cục bộ.";
+"Could not save the provider. Check its configuration." = "Không thể lưu nhà cung cấp. Hãy kiểm tra lại cấu hình.";
+"Checking CLI status…" = "Đang kiểm tra trạng thái CLI…";
+"Not installed or could not be verified" = "Chưa cài đặt hoặc không thể xác minh";
+"Installed and signed in" = "Đã cài đặt và đăng nhập";
+"Installed · Sign-in required" = "Đã cài đặt · Cần đăng nhập";
+"Blocked for safety" = "Đã chặn vì lý do an toàn";
+"Text" = "Văn bản";
+"Vision" = "Hình ảnh";
+"Tools" = "Công cụ";
+"Apple Foundation Models" = "Apple Foundation Models";
+"Claude Code" = "Claude Code";
+"Codex CLI" = "Codex CLI";
+"OpenAI" = "OpenAI";
+"Anthropic" = "Anthropic";
+"Google Gemini" = "Google Gemini";
+"OpenRouter" = "OpenRouter";
+"Ollama" = "Ollama";
+"LM Studio" = "LM Studio";
+"MLX VLM / llama.cpp" = "MLX VLM / llama.cpp";
+"Approved text is sent to the provider using your existing CLI sign-in." = "Văn bản đã duyệt được gửi đến nhà cung cấp qua tài khoản bạn đã đăng nhập trong CLI.";
+"Text only. Sign in to Claude Code in Terminal. Team and Enterprise accounts remain subject to organization-managed policies and hooks; use an API key, Ollama, or Apple Foundation Models for strict hook-free isolation." = "Chỉ hỗ trợ văn bản. Hãy đăng nhập Claude Code trong Terminal. Tài khoản Team và Enterprise vẫn chịu sự chi phối của các chính sách và hook do tổ chức quản lý. Để bảo đảm cách ly hoàn toàn khỏi các hook, hãy dùng khóa API, Ollama hoặc Apple Foundation Models.";
+"Text only. Requires a verified Codex CLI release." = "Chỉ hỗ trợ văn bản. Cần phiên bản Codex CLI đã được xác minh.";
+"Sign in to the CLI in Terminal." = "Hãy đăng nhập vào CLI trong Terminal.";
+"Codex CLI 0.172.0 cannot disable local execution tools (unified_exec); blocked for safety." = "Đã chặn Codex CLI 0.172.0 vì phiên bản này không thể tắt công cụ thực thi cục bộ (unified_exec).";
+"Codex CLI %@ has not been verified for text-only execution." = "Codex CLI phiên bản %@ chưa được xác minh để chạy ở chế độ chỉ văn bản.";
+"CLI AI agents are supported in the SSH and RDP AI sidebar. Select an API-key, Local, or On-device provider instead." = "Tác nhân AI qua CLI dùng được trong thanh bên AI của SSH và RDP. Hãy chọn nhà cung cấp dùng khóa API, máy chủ cục bộ hoặc mô hình trên thiết bị.";

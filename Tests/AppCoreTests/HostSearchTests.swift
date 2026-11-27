@@ -8,6 +8,19 @@ final class HostSearchTests: XCTestCase {
                version: 1, tags: tags, protocols: protocols)
   }
 
+  func testSortOrdersAndTieBreaks() {
+    let hosts = [host(3, name: "Same", addr: "b", env: .production),
+                 host(2, name: "Same", addr: "a", env: .staging),
+                 host(1, name: "Same", addr: "a", env: .development),
+                 host(4, name: "Alpha", addr: "b", env: .development)]
+    for (order, expected) in [(HostSortOrder.name, ["h4", "h1", "h2", "h3"]),
+                              (.address, ["h1", "h2", "h4", "h3"]),
+                              (.environment, ["h4", "h1", "h2", "h3"])] {
+      XCTAssertEqual(HostSearch.sort(hosts, by: order).map(\.id), expected)
+      XCTAssertEqual(HostSearch.sort(hosts, by: order, ascending: false).map(\.id), expected.reversed())
+    }
+  }
+
   func testCorrectness() {
     let hosts = [
       host(1, name: "Web-Prod", addr: "web.example.com", env: .production, tags: ["Frontend"]),

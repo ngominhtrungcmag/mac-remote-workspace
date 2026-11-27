@@ -4,7 +4,7 @@ import SwiftUI
 @main
 struct MacRemoteWorkspaceApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-  @StateObject private var store = WorkspaceStore()
+  @StateObject private var store = WorkspaceStore(repositoryProvider: { try AppServices.shared.openHostRepository() })
   @AppStorage(AppLanguage.preferenceKey) private var language: AppLanguage = .system
 
   private var appLocale: Locale { language.locale ?? Locale.current }
@@ -14,6 +14,8 @@ struct MacRemoteWorkspaceApp: App {
       WorkspaceShellView(store: store)
         .id(language)
         .frame(minWidth: 780, minHeight: 480)
+        .modifier(MCPApprovalDialogModifier(model: AppLifecycle.shared.mcpAgentViewModel))
+        .environment(\.appServices, AppServices.shared)
         .environment(\.locale, appLocale)
     }
     .defaultSize(width: 1100, height: 700)
@@ -24,50 +26,67 @@ struct MacRemoteWorkspaceApp: App {
 
     // SSH sessions open in their own movable/resizable window instead of a sheet.
     WindowGroup(AppLocalization.string("SSH Session"), id: "ssh-session", for: String.self) { $hostID in
-      if let host = store.hosts.first(where: { $0.id == hostID }) {
-        SSHSessionTabsSheet(
-          host: host,
-          group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
-        )
-        .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
-        .environment(\.locale, appLocale)
-      } else {
-        UnavailableSessionView(title: AppLocalization.string("SSH session unavailable"), symbol: "terminal")
+      Group {
+        if let host = store.hosts.first(where: { $0.id == hostID }) {
+          SSHSessionTabsSheet(
+            host: host,
+            group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
+          )
+          .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
+        } else {
+          UnavailableSessionView(title: AppLocalization.string("SSH session unavailable"), symbol: "terminal")
+        }
       }
+      .modifier(MCPApprovalDialogModifier(model: AppLifecycle.shared.mcpAgentViewModel))
+      .environment(\.appServices, AppServices.shared)
+        .environment(\.locale, appLocale)
     }
     .defaultSize(width: 1000, height: 720)
 
     WindowGroup(AppLocalization.string("SFTP Session"), id: "sftp-session", for: String.self) { $hostID in
-      if let host = store.hosts.first(where: { $0.id == hostID }) {
-        SFTPBrowserSheet(host: host, transferQueue: AppLifecycle.shared.transferQueue)
-          .navigationTitle(AppLocalization.format("SFTP — %1$@", host.displayName))
-          .environment(\.locale, appLocale)
-      } else {
-        UnavailableSessionView(title: AppLocalization.string("SFTP session unavailable"), symbol: "folder")
+      Group {
+        if let host = store.hosts.first(where: { $0.id == hostID }) {
+          SFTPBrowserSheet(host: host, transferQueue: AppLifecycle.shared.transferQueue)
+            .navigationTitle(AppLocalization.format("SFTP — %1$@", host.displayName))
+        } else {
+          UnavailableSessionView(title: AppLocalization.string("SFTP session unavailable"), symbol: "folder")
+        }
       }
+      .modifier(MCPApprovalDialogModifier(model: AppLifecycle.shared.mcpAgentViewModel))
+      .environment(\.appServices, AppServices.shared)
+        .environment(\.locale, appLocale)
     }
     .defaultSize(width: 1000, height: 720)
 
     WindowGroup(AppLocalization.string("Remote Desktop"), id: "rdp-session", for: String.self) { $windowID in
-      if let windowID {
-        RdpSessionWindowView(windowID: windowID)
-          .environment(\.locale, appLocale)
+      Group {
+        if let windowID {
+          RdpSessionWindowView(windowID: windowID)
+        }
       }
+      .modifier(MCPApprovalDialogModifier(model: AppLifecycle.shared.mcpAgentViewModel))
+      .environment(\.appServices, AppServices.shared)
+        .environment(\.locale, appLocale)
     }
     .defaultSize(width: 1280, height: 800)
 
     WindowGroup(AppLocalization.string("SSH Session"), id: "quick-connect-ssh-session", for: String.self) { $windowID in
-      if let windowID {
-        QuickConnectSSHSessionWindowView(windowID: windowID)
-          .environment(\.locale, appLocale)
-      } else {
-        UnavailableSessionView(title: AppLocalization.string("SSH session unavailable"), symbol: "terminal")
+      Group {
+        if let windowID {
+          QuickConnectSSHSessionWindowView(windowID: windowID)
+        } else {
+          UnavailableSessionView(title: AppLocalization.string("SSH session unavailable"), symbol: "terminal")
+        }
       }
+      .modifier(MCPApprovalDialogModifier(model: AppLifecycle.shared.mcpAgentViewModel))
+      .environment(\.appServices, AppServices.shared)
+        .environment(\.locale, appLocale)
     }
     .defaultSize(width: 1000, height: 720)
 
     Settings {
       NativeSettingsView()
+        .environment(\.appServices, AppServices.shared)
         .environment(\.locale, appLocale)
     }
   }
@@ -88,41 +107,6 @@ struct UnavailableSessionView: View {
   }
 }
 
-struct PaletteResult: Identifiable, Equatable {
-  let id: String
-  let title: String
-
-  static func buildResults(
-    hosts: [HostRecord],
-    workspaces: [WorkspaceRecord],
-    groups: [HostGroupRecord],
-    query: String,
-    quickConnectTitle: String = quickConnectText("Quick Connect…"),
-    allHostsTitle: String = AppLocalization.string("All Hosts")
-  ) -> [PaletteResult] {
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    let workspaceNames = Dictionary(workspaces.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-    let groupNames = Dictionary(groups.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-    let filteredHosts = HostSearch.filter(hosts, query: query, workspaceNames: workspaceNames, groupNames: groupNames)
-      .map { PaletteResult(id: "host:" + $0.id, title: $0.displayName) }
-    let filteredWorkspaces = workspaces.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
-      .map { PaletteResult(id: "workspace:" + $0.id, title: $0.name) }
-    let quickConnectItem = PaletteResult(id: "quick-connect", title: quickConnectTitle)
-
-    if trimmed.isEmpty {
-      return [
-        quickConnectItem,
-        PaletteResult(id: "all", title: allHostsTitle),
-      ] + filteredWorkspaces + filteredHosts
-    }
-
-    let matchesQuickConnect = quickConnectTitle.localizedCaseInsensitiveContains(trimmed)
-      || "quick connect".localizedCaseInsensitiveContains(trimmed)
-    let prefix = matchesQuickConnect ? [quickConnectItem] : []
-    return prefix + filteredHosts + filteredWorkspaces
-  }
-}
-
 private struct WorkspaceShellView: View {
   @ObservedObject var store: WorkspaceStore
   @ObservedObject private var transferQueue = AppLifecycle.shared.transferQueue
@@ -135,7 +119,6 @@ private struct WorkspaceShellView: View {
   @State private var pendingPaletteRdpHost: HostRecord?
   @State private var pendingPaletteQuickConnect = false
   @State private var showQuickConnect = false
-  @FocusState private var paletteFocused: Bool
 
   // Sheets and alerts managed at shell level
   @State private var activeSheet: InventorySheet?
@@ -189,32 +172,8 @@ private struct WorkspaceShellView: View {
       if let host = pendingPaletteRdpHost { activeSheet = .launchRdp(host); pendingPaletteRdpHost = nil }
       if pendingPaletteQuickConnect { showQuickConnect = true; pendingPaletteQuickConnect = false }
     }) {
-      VStack(alignment: .leading, spacing: 12) {
-        Text(AppLocalization.string("Search hosts and workspaces")).font(.headline)
-        TextField(AppLocalization.string("Search hosts and workspaces"), text: $paletteQuery)
-          .focused($paletteFocused)
-          .onSubmit { openPaletteResult() }
-          .onKeyPress(.downArrow) { movePaletteSelection(1); return .handled }
-          .onKeyPress(.upArrow) { movePaletteSelection(-1); return .handled }
-        if paletteResults.isEmpty {
-          Text(AppLocalization.string("No results"))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-          List(Array(paletteResults.enumerated()), id: \.element.id) { index, result in
-            Button(result.title) { paletteIndex = index; openPaletteResult() }
-              .buttonStyle(.plain)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .accessibilityAddTraits(index == paletteIndex ? .isSelected : [])
-              .listRowBackground(index == paletteIndex ? Color.accentColor.opacity(0.2) : Color.clear)
-          }
-        }
-        Button(AppLocalization.string("Close")) { showPalette = false }.keyboardShortcut(.cancelAction)
-      }
-      .padding()
-      .frame(minWidth: 420, idealWidth: 420, minHeight: 360, idealHeight: 360)
-      .onAppear { paletteIndex = 0; paletteFocused = true }
-      .onChange(of: paletteQuery) { _, _ in paletteIndex = 0 }
-      .onDisappear { paletteQuery = "" }
+      CommandPaletteView(query: $paletteQuery, index: $paletteIndex, results: paletteResults,
+        open: openPaletteResult, move: movePaletteSelection, close: { showPalette = false })
     }
     .onAppear { restoreSidebarSelection() }
     .onChange(of: selection) { _, value in savedSelection = value.id }
@@ -289,8 +248,17 @@ private struct WorkspaceShellView: View {
   // MARK: - Sidebar
 
   private var sidebarList: some View {
-    List(selection: optionalSelection) {
-      Section(AppLocalization.string("Workspace")) {
+    let counts = store.hosts.reduce(into: (workspaces: [String: Int](), groups: [String: Int]())) { counts, host in
+      counts.workspaces[host.workspaceID, default: 0] += 1
+      if let groupID = host.groupID { counts.groups[groupID, default: 0] += 1 }
+    }
+    let workspaceHostCounts = counts.workspaces
+    let groupHostCounts = counts.groups
+    return List(selection: optionalSelection) {
+      Section {
+        NavigationLink(value: ShellDestination.inventory(.favorites)) {
+          scopeRow(AppLocalization.string("Favorites"), symbol: "star", count: store.hosts.filter(\.isFavorite).count)
+        }
         NavigationLink(value: ShellDestination.inventory(.all)) {
           scopeRow(AppLocalization.string("All Hosts"), symbol: "server.rack", count: store.hosts.count)
         }
@@ -306,7 +274,7 @@ private struct WorkspaceShellView: View {
       if !store.workspaces.isEmpty {
         Section(AppLocalization.string("Workspaces")) {
           ForEach(store.workspaces) { workspace in
-            let hostCount = store.hosts.filter { $0.workspaceID == workspace.id }.count
+            let hostCount = workspaceHostCounts[workspace.id, default: 0]
             NavigationLink(value: ShellDestination.inventory(.workspace(workspace.id))) {
               scopeRow(
                 workspace.name,
@@ -322,7 +290,7 @@ private struct WorkspaceShellView: View {
             }
 
             ForEach(groups(in: workspace.id)) { group in
-              let groupHostCount = store.hosts.filter { $0.groupID == group.id }.count
+              let groupHostCount = groupHostCounts[group.id, default: 0]
               NavigationLink(value: ShellDestination.inventory(.group(group.id))) {
                 scopeRow(
                   group.name,
@@ -424,7 +392,7 @@ private struct WorkspaceShellView: View {
     switch selection {
     case .inventory(let scope):
       switch scope {
-      case .all:
+      case .all, .favorites:
         break
       case .workspace(let id):
         if !store.workspaces.contains(where: { $0.id == id }) {
@@ -464,7 +432,7 @@ private struct WorkspaceShellView: View {
         let scopeBelongsToWorkspace: Bool
         if case .inventory(let scope) = selection {
           switch scope {
-          case .all:
+          case .all, .favorites:
             scopeBelongsToWorkspace = false
           case .workspace(let id):
             scopeBelongsToWorkspace = id == workspace.id

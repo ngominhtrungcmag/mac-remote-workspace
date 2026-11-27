@@ -67,7 +67,7 @@ public struct CommandSnippetDraft: Equatable, Sendable {
 
   private static func containsLikelyCredentialLiteral(_ commandText: String) -> Bool {
     let patterns = [
-      #"(?i)\b(?:password|passwd|(?:api[_-]?)?token|api[_-]?key|secret|client[_-]?secret|access[_-]?key)\s*[:=]\s*['\"]?([^\s'\"]+)"#,
+      #"(?i)\b[A-Za-z0-9_-]*(?:password|passwd|(?:api[_-]?)?token|api[_-]?key|secret|client[_-]?secret|access[_-]?key)[A-Za-z0-9_-]*\s*[:=]\s*['\"]?([^\s'\"]+)"#,
       #"(?i)\b(?:proxy-)?authorization\s*:\s*(?:bearer|basic)\s+([^\s'\"]+)"#,
       #"(?i)--(?:password|passwd|token|secret|api-key)(?:=|\s+)([^\s]+)"#,
       #"(?:https?|ssh)://[^/\s:@]+:[^@\s/]+@"#,

@@ -11,6 +11,8 @@ struct SSHTerminalView: NSViewRepresentable {
   var isActive = false
   @Environment(\.colorScheme) private var colorScheme
   @AppStorage("terminalFontSize") private var fontSize = 13.0
+  @AppStorage("terminalColorTheme") private var colorTheme: TerminalColorTheme = .system
+  @AppStorage("terminalFontFamily") private var fontFamily: TerminalFontFamily = .system
   @AppStorage("terminalCursorStyle") private var cursorStyle: TerminalCursorStyle = .blinkBlock
   @AppStorage("terminalOptionAsMeta") private var optionAsMeta = true
 
@@ -19,24 +21,45 @@ struct SSHTerminalView: NSViewRepresentable {
   func makeNSView(context: Context) -> TerminalView {
     let view = TerminalView(frame: .zero)
     view.terminalDelegate = context.coordinator
-    view.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
     view.setAccessibilityLabel(AppLocalization.format("SSH terminal for %1$@", String(describing: viewModel.host.displayName)))
     viewModel.terminalFeed = { [weak view] bytes in view?.feed(byteArray: bytes[...]) }
     viewModel.terminalReset = { [weak view] in view?.getTerminal().resetToInitialState() }
+    viewModel.terminalBufferText = { [weak view] in
+      guard let view else { return "" }
+      return String(decoding: view.getTerminal().getBufferAsData(), as: UTF8.self)
+    }
+    viewModel.terminalScrollToPosition = { [weak view] position in
+      guard let view else { return }
+      let terminal = view.getTerminal()
+      let data = terminal.getBufferAsData()
+      let lineCount = data.reduce(0) { $0 + ($1 == 10 ? 1 : 0) }
+      let maxScroll = max(0, lineCount - terminal.rows)
+      let adjusted = maxScroll > 0 ? min(1, position * Double(max(0, lineCount - 1)) / Double(maxScroll)) : 0
+      view.scroll(toPosition: adjusted)
+    }
     return view
   }
 
   func updateNSView(_ nsView: TerminalView, context: Context) {
-    // Follow system light/dark (colorScheme read above triggers this update on change).
-    nsView.nativeBackgroundColor = .textBackgroundColor
-    nsView.nativeForegroundColor = .textColor
+    if context.coordinator.colorTheme != colorTheme || context.coordinator.colorScheme != colorScheme {
+      if let palette = colorTheme.ansiPalette { nsView.installColors(palette) }
+      else if context.coordinator.colorTheme != nil && context.coordinator.colorTheme != .system {
+        nsView.installColors(TerminalColorTheme.defaultPalette)
+      }
+      nsView.nativeBackgroundColor = colorTheme.backgroundColor(for: colorScheme)
+      nsView.nativeForegroundColor = colorTheme.foregroundColor(for: colorScheme)
+      nsView.caretColor = colorTheme.caretColor(for: colorScheme)
+      context.coordinator.colorTheme = colorTheme
+      context.coordinator.colorScheme = colorScheme
+    }
     nsView.optionAsMetaKey = optionAsMeta
     if context.coordinator.cursorStyle != cursorStyle {
       context.coordinator.cursorStyle = cursorStyle
       nsView.getTerminal().setCursorStyle(cursorStyle.swiftTerm)
     }
-    if nsView.font.pointSize != fontSize {
-      nsView.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+    if context.coordinator.fontFamily != fontFamily || nsView.font.pointSize != fontSize {
+      nsView.font = fontFamily.nsFont(size: fontSize)
+      context.coordinator.fontFamily = fontFamily
     }
     if isActive && !context.coordinator.didFocus {
       context.coordinator.didFocus = true
@@ -44,7 +67,6 @@ struct SSHTerminalView: NSViewRepresentable {
     } else if !isActive {
       context.coordinator.didFocus = false
     }
-    _ = colorScheme
   }
 
   static func dismantleNSView(_ nsView: TerminalView, coordinator: Coordinator) {
@@ -52,6 +74,8 @@ struct SSHTerminalView: NSViewRepresentable {
     Task { @MainActor in
       vm.terminalFeed = nil
       vm.terminalReset = nil
+      vm.terminalBufferText = nil
+      vm.terminalScrollToPosition = nil
     }
   }
 
@@ -59,6 +83,9 @@ struct SSHTerminalView: NSViewRepresentable {
   final class Coordinator: NSObject, @preconcurrency TerminalViewDelegate {
     let viewModel: SSHSessionViewModel
     var didFocus = false
+    var colorTheme: TerminalColorTheme?
+    var colorScheme: ColorScheme?
+    var fontFamily: TerminalFontFamily?
     var cursorStyle: TerminalCursorStyle?
     init(viewModel: SSHSessionViewModel) { self.viewModel = viewModel }
 

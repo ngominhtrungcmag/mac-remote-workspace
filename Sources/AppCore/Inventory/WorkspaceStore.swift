@@ -9,29 +9,39 @@ public final class WorkspaceStore: ObservableObject {
   @Published public private(set) var storageError: String?
 
   private var repository: HostRepository?
+  private let repositoryProvider: () throws -> HostRepository
 
   public init() {
+    self.repositoryProvider = {
+      guard let supportDirectory = FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+      ).first else {
+        throw CocoaError(.fileNoSuchFile)
+      }
+      return try SQLiteHostRepository(
+        databaseURL: SQLiteHostRepository.applicationDatabaseURL(
+          applicationSupportDirectory: supportDirectory
+        )
+      )
+    }
     retry()
   }
 
   public init(repository: HostRepository) {
     self.repository = repository
+    self.repositoryProvider = { repository }
+    retry()
+  }
+
+  public init(repositoryProvider: @escaping () throws -> HostRepository) {
+    self.repositoryProvider = repositoryProvider
     retry()
   }
 
   public func retry() {
     do {
       if repository == nil {
-        guard let supportDirectory = FileManager.default.urls(
-          for: .applicationSupportDirectory, in: .userDomainMask
-        ).first else {
-          throw CocoaError(.fileNoSuchFile)
-        }
-        repository = try SQLiteHostRepository(
-          databaseURL: SQLiteHostRepository.applicationDatabaseURL(
-            applicationSupportDirectory: supportDirectory
-          )
-        )
+        repository = try repositoryProvider()
       }
       try reload()
     } catch {
@@ -101,6 +111,13 @@ public final class WorkspaceStore: ObservableObject {
   @discardableResult
   public func updateHost(id: String, expectedVersion: Int64, draft: HostDraft) throws -> HostRecord {
     let host = try requiredRepository().updateHost(id: id, expectedVersion: expectedVersion, draft: draft)
+    try reload()
+    return host
+  }
+
+  @discardableResult
+  public func setHostFavorite(id: String, isFavorite: Bool) throws -> HostRecord {
+    let host = try requiredRepository().setHostFavorite(id: id, isFavorite: isFavorite)
     try reload()
     return host
   }

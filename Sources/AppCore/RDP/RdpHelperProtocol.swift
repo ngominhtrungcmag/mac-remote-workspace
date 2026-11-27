@@ -9,7 +9,7 @@ import Foundation
 /// Secrets (`trustDecision` credentials) only ever travel over this socket, after the app's trust decision.
 enum RdpHelperMessage: Equatable, Sendable, Codable {
   // app -> helper
-  case start(host: String, port: Int, width: UInt32, height: UInt32, scaleFactor: UInt32, clipboardDirectory: String? = nil, sharedFolder: String? = nil, options: RdpConnectionOptions? = nil)
+  case start(host: String, port: Int, width: UInt32, height: UInt32, scaleFactor: UInt32, clipboardDirectory: String? = nil, sharedFolder: String? = nil, options: RdpConnectionOptions? = nil, transportHost: String? = nil, transportPort: Int? = nil)
   case trustDecision(accepted: Bool, username: String?, domain: String?, password: String?)
   case key(scancode: UInt16, isExtended: Bool, isKeyUp: Bool)
   case pointer(x: UInt16, y: UInt16, buttonFlags: UInt16)

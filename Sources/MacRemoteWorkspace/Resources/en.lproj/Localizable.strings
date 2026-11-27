@@ -817,3 +817,478 @@
 "Next attempt in %1$@ seconds" = "Next attempt in %1$@ seconds";
 
 "The Windows host ended the session." = "The Windows host ended the session.";
+
+"Color theme" = "Color theme";
+"Font family" = "Font family";
+"Solarized Dark" = "Solarized Dark";
+"Solarized Light" = "Solarized Light";
+"Dracula" = "Dracula";
+"Nord" = "Nord";
+"One Dark" = "One Dark";
+"Gruvbox Dark" = "Gruvbox Dark";
+
+"Permissions…" = "Permissions…";
+"Octal mode" = "Octal mode";
+"Enter 3 or 4 octal digits (0–7)." = "Enter 3 or 4 octal digits (0–7).";
+"Owner" = "Owner";
+"Others" = "Others";
+"Read" = "Read";
+"Write" = "Write";
+"Execute" = "Execute";
+"Apply" = "Apply";
+
+"Find in terminal" = "Find in terminal";
+"No matches" = "No matches";
+"Previous match" = "Previous match";
+"Next match" = "Next match";
+"Close search" = "Close search";
+
+"Invalid ProxyJump configuration." = "Invalid ProxyJump configuration.";
+
+"Only regular files up to 10 MiB can be edited." = "Only regular files up to 10 MiB can be edited.";
+
+"Could not open the downloaded file." = "Could not open the downloaded file.";
+
+"%1$@ was modified locally" = "%1$@ was modified locally";
+
+"Upload Changes" = "Upload Changes";
+
+"Discard" = "Discard";
+
+"Open & Edit…" = "Open & Edit…";
+
+"Favorites" = "Favorites";
+"Favorite" = "Favorite";
+"Not a favorite" = "Not a favorite";
+"No favorite hosts" = "No favorite hosts";
+"Star a host to pin it here for quick access." = "Star a host to pin it here for quick access.";
+"Saved Hosts" = "Saved Hosts";
+"Sort" = "Sort";
+"Sort direction" = "Sort direction";
+"Ascending" = "Ascending";
+"Descending" = "Descending";
+"Add to Favorites" = "Add to Favorites";
+"Remove from Favorites" = "Remove from Favorites";
+"Add" = "Add";
+"Add Host…" = "Add Host…";
+"Import from ~/.ssh/config…" = "Import from ~/.ssh/config…";
+"New Workspace…" = "New Workspace…";
+
+// SSH tab restoration (US-014)
+"Restored session — disconnected" = "Restored session — disconnected";
+"SSH tab restoration unavailable" = "SSH tab restoration unavailable";
+"The SSH tab layout could not be restored or saved. Sessions remain disconnected until you connect." = "The SSH tab layout could not be restored or saved. Sessions remain disconnected until you connect.";
+
+/* Draft-only AI assistant */
+"AI assistant" = "AI assistant";
+"On-device" = "On-device";
+"Local" = "Local";
+"Default local provider" = "Default local provider";
+"Endpoint URL" = "Endpoint URL";
+"Model name" = "Model name";
+"Only HTTP localhost or 127.0.0.1 endpoints are allowed." = "Only HTTP localhost or 127.0.0.1 endpoints are allowed.";
+"AI drafts stay in memory and are never executed automatically." = "AI drafts stay in memory and are never executed automatically.";
+"AI settings saved." = "AI settings saved.";
+"AI settings unavailable." = "AI settings unavailable.";
+"Could not save AI settings. Check the loopback URL and model name." = "Could not save AI settings. Check the loopback URL and model name.";
+"Draft generation failed. Check provider availability and settings." = "Draft generation failed. Check provider availability and settings.";
+"Paste selected terminal text or an error log. Review the sanitized payload before sending." = "Paste selected terminal text or an error log. Review the sanitized payload before sending.";
+"Prompt or selected error" = "Prompt or selected error";
+"Preview sanitized payload" = "Preview sanitized payload";
+"Sanitized payload" = "Sanitized payload";
+"Generate draft" = "Generate draft";
+"Editable command draft" = "Editable command draft";
+"Potentially destructive command. Review carefully." = "Potentially destructive command. Review carefully.";
+"I confirm terminal is at shell prompt" = "I confirm terminal is at shell prompt";
+"Insert without Enter" = "Insert without Enter";
+"Insertion rejected. Confirm the target shell prompt and use a single command without control characters." = "Insertion rejected. Confirm the target shell prompt and use a single command without control characters.";
+"Target: %1$@" = "Target: %1$@";
+
+// Automatic update release policy
+"Automatic Updates" = "Automatic Updates";
+"Disabled for ad-hoc builds. Requires Developer ID signing, hardened runtime, and a verified signed appcast. Updates are currently installed manually." = "Disabled for ad-hoc builds. Requires Developer ID signing, hardened runtime, and a verified signed appcast. Updates are currently installed manually.";
+"Unavailable until signed update release gates pass." = "Unavailable until signed update release gates pass.";
+
+// Cloud AI provider settings and production approval
+"Default AI provider" = "Default AI provider";
+"API key from credential vault" = "API key from credential vault";
+"Select credential" = "Select credential";
+"Add your API key in the credential vault. Only its Keychain reference is saved here. Cloud requests require a sanitized payload preview; production hosts require explicit approval." = "Add your API key in the credential vault. Only its Keychain reference is saved here. Cloud requests require a sanitized payload preview; production hosts require explicit approval.";
+"Allow cloud AI for this production payload" = "Allow cloud AI for this production payload";
+"Could not save AI settings. Check the provider, credential, URL and model name." = "Could not save AI settings. Check the provider, credential, URL and model name.";
+"Cloud AI sends production host data to an external provider. Review the redacted payload before explicitly allowing access." = "Cloud AI sends production host data to an external provider. Review the redacted payload before explicitly allowing access.";
+
+"Search SSH host keys and RDP certificates" = "Search SSH host keys and RDP certificates";
+"No trusted hosts or certificates yet" = "No trusted hosts or certificates yet";
+"Connect to an SSH or RDP host and verify its fingerprint to save its identity on this Mac." = "Connect to an SSH or RDP host and verify its fingerprint to save its identity on this Mac.";
+"Revoke RDP certificate?" = "Revoke RDP certificate?";
+"Revoke Certificate" = "Revoke Certificate";
+"Future RDP connections to %1$@ will require inspecting and trusting its SHA-256 fingerprint again. This also resolves mismatches after a legitimate certificate rotation." = "Future RDP connections to %1$@ will require inspecting and trusting its SHA-256 fingerprint again. This also resolves mismatches after a legitimate certificate rotation.";
+"SSH Host Keys" = "SSH Host Keys";
+"RDP Certificates" = "RDP Certificates";
+"Revoke" = "Revoke";
+"Subject: %1$@ · Issuer: %2$@" = "Subject: %1$@ · Issuer: %2$@";
+"Server Certificate Changed" = "Server Certificate Changed";
+"The connection was blocked before sending credentials because the server certificate does not match the previously trusted fingerprint." = "The connection was blocked before sending credentials because the server certificate does not match the previously trusted fingerprint.";
+"Revoke Old Certificate…" = "Revoke Old Certificate…";
+"Revoke & Reconnect" = "Revoke & Reconnect";
+"Only revoke if your server administrator has verified that the certificate legitimately changed. Revoking deletes the old pin so you can inspect and approve the new certificate on reconnect." = "Only revoke if your server administrator has verified that the certificate legitimately changed. Revoking deletes the old pin so you can inspect and approve the new certificate on reconnect.";
+
+"Explain Error" = "Explain Error";
+
+"Write Command" = "Write Command";
+
+"Fix Command" = "Fix Command";
+
+"Terminal output:" = "Terminal output:";
+
+"Connection failed. Check provider availability and credentials." = "Connection failed. Check provider availability and credentials.";
+
+"PRODUCTION" = "PRODUCTION";
+
+"Clear" = "Clear";
+
+"Attach Terminal Context" = "Attach Terminal Context";
+
+"Conversation (memory only)" = "Conversation (memory only)";
+
+"Generating…" = "Generating…";
+
+"Copied" = "Copied";
+
+"Copy Draft" = "Copy Draft";
+
+"Saved Profiles" = "Saved Profiles";
+
+"New profile" = "New profile";
+
+"New" = "New";
+
+"Model Presets" = "Model Presets";
+
+"Test Connection" = "Test Connection";
+
+"Connected in %1$@ ms" = "Connected in %1$@ ms";
+
+"%1$@ models" = "%1$@ models";
+
+"Memory only" = "Memory only";
+"Ask about this SSH session." = "Ask about this SSH session.";
+"Ask for help with this Windows session." = "Ask for help with this Windows session.";
+"RDP assistant is copy-only and never sends keyboard or mouse input automatically." = "RDP assistant is copy-only and never sends keyboard or mouse input automatically.";
+"command" = "command";
+"Use as Draft" = "Use as Draft";
+"Command Draft & Insert" = "Command Draft & Insert";
+"Sanitized payload ready" = "Sanitized payload ready";
+"Sensitive data redacted" = "Sensitive data redacted";
+"Ask about this SSH session…" = "Ask about this SSH session…";
+"Ask for PowerShell or Windows help…" = "Ask for PowerShell or Windows help…";
+"Clipboard" = "Clipboard";
+"Paste Error from Clipboard" = "Paste Error from Clipboard";
+"Quick Actions" = "Quick Actions";
+"Generate" = "Generate";
+"Resize AI sidebar" = "Resize AI sidebar";
+"AI" = "AI";
+"Toggle AI Assistant" = "Toggle AI Assistant";
+"AI Assistant" = "AI Assistant";
+"PowerShell Command" = "PowerShell Command";
+"Explain Windows Error" = "Explain Windows Error";
+"Troubleshoot Service" = "Troubleshoot Service";
+
+"Command" = "Command";
+
+
+
+"Read-only" = "Read-only";
+"State-changing" = "State-changing";
+"Destructive" = "Destructive";
+"I acknowledge the elevated command risk" = "I acknowledge the elevated command risk";
+"Acknowledge the elevated command risk before inserting." = "Acknowledge the elevated command risk before inserting.";
+"Explain with AI" = "Explain with AI";
+"Explain this connection failure." = "Explain this connection failure.";
+"Capture Screen Text (OCR)" = "Capture Screen Text (OCR)";
+"Capturing screen text…" = "Capturing screen text…";
+"No screen text found." = "No screen text found.";
+"No screen frame available." = "No screen frame available.";
+"Could not capture screen text." = "Could not capture screen text.";
+"Destructive command" = "Destructive command";
+"Downloaded script piped to shell" = "Downloaded script piped to shell";
+"Broad permission or ownership change" = "Broad permission or ownership change";
+"Security or service disruption" = "Security or service disruption";
+"Sensitive system file overwrite" = "Sensitive system file overwrite";
+"Sensitive system file mutation" = "Sensitive system file mutation";
+"Package or service mutation" = "Package or service mutation";
+"Container or cluster mutation" = "Container or cluster mutation";
+"File, account or shell mutation" = "File, account or shell mutation";
+
+"Allow cloud AI for this request" = "Allow cloud AI for this request";
+"Change Goal" = "Change Goal";
+"Command Snippet" = "Command Snippet";
+"Could not generate a valid AI draft. Check the provider and review cloud access." = "Could not generate a valid AI draft. Check the provider and review cloud access.";
+"Could not prepare AI payload." = "Could not prepare AI payload.";
+"Could not read a regular UTF-8 file up to 64 KiB." = "Could not read a regular UTF-8 file up to 64 KiB.";
+"Could not save the complete host draft. Check the inventory and review the fields." = "Could not save the complete host draft. Check the inventory and review the fields.";
+"Could not save the snippet. Review its fields and scope." = "Could not save the snippet. Review its fields and scope.";
+"Describe the draft" = "Describe the draft";
+"Explain" = "Explain";
+"Explain / Diff with AI" = "Explain / Diff with AI";
+"Generate Draft" = "Generate Draft";
+"Group: %@" = "Group: %@";
+"Host: %@" = "Host: %@";
+"No changes proposed." = "No changes proposed.";
+"Preview Payload" = "Preview Payload";
+"Propose Diff" = "Propose Diff";
+"Review Draft" = "Review Draft";
+"SSH Port" = "SSH Port";
+"SSH Username" = "SSH Username";
+"Save Host" = "Save Host";
+"Save Snippet" = "Save Snippet";
+"Secrets redacted" = "Secrets redacted";
+"Select Scope" = "Select Scope";
+"Smart AI Builder" = "Smart AI Builder";
+"Tags" = "Tags";
+"Title" = "Title";
+"Read-only command" = "Read-only command";
+"State-changing command" = "State-changing command";
+"SSH Bastion Tunnel" = "SSH Bastion Tunnel";
+"None (Direct)" = "None (Direct)";
+"Tunneled via %@" = "Tunneled via %@";
+"Could not start or connect through the SSH bastion." = "Could not start or connect through the SSH bastion.";
+"Configure an SSH username for the selected bastion." = "Configure an SSH username for the selected bastion.";
+
+"Discard local edits and disconnect?" = "Discard local edits and disconnect?";
+"Modified local files will be deleted." = "Modified local files will be deleted.";
+"Save As New Remote File" = "Save As New Remote File";
+"Remote File Changed" = "Remote File Changed";
+"Overwrite Remote File?" = "Overwrite Remote File?";
+"Overwrite Remote" = "Overwrite Remote";
+"Keep Local / Cancel" = "Keep Local / Cancel";
+"SFTP cannot prevent another writer from changing the remote file during upload. Overwriting may lose those changes." = "SFTP cannot prevent another writer from changing the remote file during upload. Overwriting may lose those changes.";
+"Discard local edits and close?" = "Discard local edits and close?";
+
+"Remote File Deleted" = "Remote File Deleted";
+"Upload to Original Path" = "Upload to Original Path";
+"The remote file was deleted. Uploading to the original path may overwrite a file created there by another writer during upload." = "The remote file was deleted. Uploading to the original path may overwrite a file created there by another writer during upload.";
+
+"The remote file was deleted. If another writer creates a file at the original path, the upload will stop." = "The remote file was deleted. If another writer creates a file at the original path, the upload will stop.";
+
+/* AI Agents */
+"AI Agents" = "AI Agents";
+"AI Agent Active" = "AI Agent Active";
+"AI Agents are disabled." = "AI Agents are disabled.";
+"AI Agents have been stopped." = "AI Agents have been stopped.";
+"AI client apps" = "AI client apps";
+"Active connections" = "Active connections";
+"Allow an AI agent to connect?" = "Allow an AI agent to connect?";
+"Allow for this connection" = "Allow for this connection";
+"Allowed" = "Allowed";
+"Checking AI client apps" = "Checking AI client apps";
+"Choose an approved AI agent" = "Choose an approved AI agent";
+"Client not detected" = "Client not detected";
+"Configuration needs repair" = "Configuration needs repair";
+"Configuration unavailable" = "Configuration unavailable";
+"Configured" = "Configured";
+"Confirm" = "Confirm";
+"Connected agents" = "Connected agents";
+"Connection not approved" = "Connection not approved";
+"Could not share the session" = "Could not share the session";
+"Check that the session and agent are still connected, then review sharing again." = "Check that the session and agent are still connected, then review sharing again.";
+"Denied" = "Denied";
+"Don't allow" = "Don't allow";
+"Enable AI Agents" = "Enable AI Agents";
+"If the file exists, a .mrw-backup copy is made with 0600 permissions. Changes made after this review and symbolic links cause the edit to be refused." = "If the file exists, a .mrw-backup copy is made with 0600 permissions. Changes made after this review and symbolic links cause the edit to be refused.";
+"Listening for local connections" = "Listening for local connections";
+"Local socket" = "Local socket";
+"Manual setup" = "Manual setup";
+"No connected agents" = "No connected agents";
+"No live sessions" = "No live sessions";
+"No recent activity" = "No recent activity";
+"Program: %1$@" = "Program: %1$@";
+"Ready to configure" = "Ready to configure";
+"Recent Activity" = "Recent Activity";
+"Remove AI agent configuration?" = "Remove AI agent configuration?";
+"Repair" = "Repair";
+"Resume AI Agents" = "Resume AI Agents";
+"Session ID: %1$@" = "Session ID: %1$@";
+"Share %1$@ with %2$@ for up to 15 minutes." = "Share %1$@ with %2$@ for up to 15 minutes.";
+"Share session metadata?" = "Share session metadata?";
+"Share session with AI agent" = "Share session with AI agent";
+"Starting AI Agents" = "Starting AI Agents";
+"Stop all AI agents" = "Stop all AI agents";
+"Stop sharing this session" = "Stop sharing this session";
+"The program path is a local display label. The app verifies the helper’s code signature and CDHash. Session access requires a separate approval." = "The program path is a local display label. The app verifies the helper’s code signature and CDHash. Session access requires a separate approval.";
+"This is a production session. Share its metadata only with an agent you trust." = "This is a production session. Share its metadata only with an agent you trust.";
+"Update AI agent configuration?" = "Update AI agent configuration?";
+"%1$@ configuration for %2$@" = "%1$@ configuration for %2$@";
+"%1$@ session (%2$@)" = "%1$@ session (%2$@)";
+"Error" = "Error";
+"AI agent sharing is unavailable for this SSH connection." = "AI agent sharing is unavailable for this SSH connection.";
+
+"Allow SSH command proposals" = "Allow SSH command proposals";
+"SSH command proposals" = "SSH command proposals";
+"Share metadata only" = "Share metadata only";
+"Share and allow SSH proposals" = "Share and allow SSH proposals";
+"This is a production session. Review every proposed command carefully before sending." = "This is a production session. Review every proposed command carefully before sending.";
+"Proposed SSH command" = "Proposed SSH command";
+"Likely read-only" = "Likely read-only";
+"May change state" = "May change state";
+"Potentially destructive" = "Potentially destructive";
+"Reject" = "Reject";
+"Send Once" = "Send Once";
+"Press Enter or Ctrl-C before sending a proposed SSH command." = "Press Enter or Ctrl-C before sending a proposed SSH command.";
+"SSH proposal send could not be completed" = "SSH proposal send could not be completed";
+"SSH disconnected because the approved command could only be sent partially." = "SSH disconnected because the approved command could only be sent partially.";
+"Send only at an empty shell prompt." = "Send only at an empty shell prompt.";
+
+"Allow RDP screenshots" = "Allow RDP screenshots";
+"RDP screenshots" = "RDP screenshots";
+"Share and allow RDP screenshots" = "Share and allow RDP screenshots";
+"This is a production session. Screenshots may reveal sensitive information." = "This is a production session. Screenshots may reveal sensitive information.";
+"Enter a valid filename." = "Enter a valid filename.";
+"Filename" = "Filename";
+
+/* RDP AI assistant */
+"%@ lines" = "%@ lines";
+"%@ row" = "%@ row";
+"%@ rows" = "%@ rows";
+"%@ table" = "%@ table";
+"%@ tables" = "%@ tables";
+"%@ · %@" = "%@ · %@";
+"%@×%@ px" = "%@×%@ px";
+"%@×%@ px · %@ KB" = "%@×%@ px · %@ KB";
+"/screen reads the screen. /table extracts tables. /count counts matching rows. /explain explains an error. /powershell drafts a command for review." = "/screen reads the screen. /table extracts tables. /count counts matching rows. /explain explains an error. /powershell drafts a command for review.";
+"AI access is disabled for this host." = "AI access is disabled for this host.";
+"Allow" = "Allow";
+"Allow AI access to this host?" = "Allow AI access to this host?";
+"Always allow" = "Always allow";
+"Ask about the screen or type / for commands…" = "Ask about the screen or type / for commands…";
+"Ask about the screen, for example “How many rows match this department?”" = "Ask about the screen, for example “How many rows match this department?”";
+"Ask each time" = "Ask each time";
+"Auto-capture screen on send" = "Auto-capture screen on send";
+"Capture RDP screen" = "Capture RDP screen";
+"Capture Screen" = "Capture Screen";
+"Capture screen context before using this command." = "Capture screen context before using this command.";
+"Clear Crop" = "Clear Crop";
+"Clipboard text attached." = "Clipboard text attached.";
+"Cloud AI opens a preview before sending." = "Cloud AI opens a preview before sending.";
+"Copy CSV" = "Copy CSV";
+"Copy Markdown" = "Copy Markdown";
+"Copy Table" = "Copy Table";
+"Could not complete the RDP AI request." = "Could not complete the RDP AI request.";
+"Count Screen Data" = "Count Screen Data";
+"Count rows matching a term" = "Count rows matching a term";
+"Crop" = "Crop";
+"Diagnostics" = "Diagnostics";
+"Don’t Allow" = "Don’t Allow";
+"Draft a PowerShell command" = "Draft a PowerShell command";
+"Draft a PowerShell command for explicit review." = "Draft a PowerShell command for explicit review.";
+"Drag to select screen region for AI · Esc to cancel" = "Drag to select screen region for AI · Esc to cancel";
+"Enter a search term after /count." = "Enter a search term after /count.";
+"Explain a Windows error" = "Explain a Windows error";
+"Explain what is visible on the screen." = "Explain what is visible on the screen.";
+"Extract Table" = "Extract Table";
+"Extract screen tables" = "Extract screen tables";
+"Extract tables" = "Extract tables";
+"Extract the visible tables as Markdown." = "Extract the visible tables as Markdown.";
+"Host access policy" = "Host access policy";
+"Include screenshot image (Vision)" = "Include screenshot image (Vision)";
+"Initial cloud send" = "Initial cloud send";
+"Mask screen PII (best-effort text only)" = "Mask screen PII (best-effort text only)";
+"Never" = "Never";
+"No clipboard text found." = "No clipboard text found.";
+"No screen tables found." = "No screen tables found.";
+"On-device AI could not answer" = "On-device AI could not answer";
+"On-device fallback" = "On-device fallback";
+"Options" = "Options";
+"Query RDP table" = "Query RDP table";
+"Read Screen" = "Read Screen";
+"Read and summarize the visible screen." = "Read and summarize the visible screen.";
+"Read the current screen" = "Read the current screen";
+"Screen PII masked in text (best effort)" = "Screen PII masked in text (best effort)";
+"Screen context" = "Screen context";
+"Screen image" = "Screen image";
+"Screen text truncated" = "Screen text truncated";
+"Select Region" = "Select Region";
+"Selecting region" = "Selecting region";
+"Send with %@" = "Send with %@";
+"Session info" = "Session info";
+"Show available commands" = "Show available commands";
+"Table %@" = "Table %@";
+"Table %@: %@ of %@ rows matched" = "Table %@: %@ of %@ rows matched";
+"Text PII masking is best-effort and does not mask pixels in screenshots." = "Text PII masking is best-effort and does not mask pixels in screenshots.";
+"The AI assistant can read the current remote desktop screen and attached context for this host." = "The AI assistant can read the current remote desktop screen and attached context for this host.";
+"The screen tool round limit was reached." = "The screen tool round limit was reached.";
+"This model accepts text only." = "This model accepts text only.";
+"Tool" = "Tool";
+"Tool continuation (new screen data)" = "Tool continuation (new screen data)";
+"Tool failed" = "Tool failed";
+"Use Region" = "Use Region";
+"Use arrow keys to move the region and Shift with arrow keys to resize." = "Use arrow keys to move the region and Shift with arrow keys to resize.";
+"Inspect outbound image" = "Inspect outbound image";
+"The AI request exceeds the model’s context window." = "The AI request exceeds the model’s context window.";
+"This model does not accept image attachments." = "This model does not accept image attachments.";
+
+/* AI provider settings */
+"Loading providers…" = "Loading providers…";
+"No providers configured" = "No providers configured";
+"Choose Add Provider to get started. Apple Foundation Models requires no provider setup on a compatible Mac with macOS 26 or later." = "Choose Add Provider to get started. Apple Foundation Models requires no provider setup on a compatible Mac with macOS 26 or later.";
+"Providers" = "Providers";
+"Add Provider" = "Add Provider";
+"Remove Provider?" = "Remove Provider?";
+"Could not remove the provider." = "Could not remove the provider.";
+"Remove %@ from the configured providers?" = "Remove %@ from the configured providers?";
+"Runs on this Mac" = "Runs on this Mac";
+"Set Active" = "Set Active";
+"Actions for %@" = "Actions for %@";
+"Custom executable" = "Custom executable";
+"API Key" = "API Key";
+"On This Mac" = "On This Mac";
+"Custom Local Server" = "Custom Local Server";
+"Display Name" = "Display Name";
+"Available" = "Available";
+"Unavailable" = "Unavailable";
+"Requires macOS 26 or later and Apple Intelligence turned on. No configuration is needed." = "Requires macOS 26 or later and Apple Intelligence turned on. No configuration is needed.";
+"Add %@" = "Add %@";
+"Edit %@" = "Edit %@";
+"Uses your local CLI sign-in" = "Uses your local CLI sign-in";
+"Uses an API key from Credential Vault" = "Uses an API key from Credential Vault";
+"CLI Sign-In" = "CLI Sign-In";
+"Test the custom executable to check its status." = "Test the custom executable to check its status.";
+"Sign in from Terminal" = "Sign in from Terminal";
+"Custom Executable Path" = "Custom Executable Path";
+"Executable path" = "Executable path";
+"I trust this custom executable path" = "I trust this custom executable path";
+"Privacy & Tradeoffs" = "Privacy & Tradeoffs";
+"Copy sign-in command" = "Copy sign-in command";
+"Local Server" = "Local Server";
+"Fetch Models" = "Fetch Models";
+"Account default" = "Account default";
+"Choose Model" = "Choose Model";
+"Checking provider…" = "Checking provider…";
+"Could not fetch models from the local server." = "Could not fetch models from the local server.";
+"Could not save the provider. Check its configuration." = "Could not save the provider. Check its configuration.";
+"Checking CLI status…" = "Checking CLI status…";
+"Not installed or could not be verified" = "Not installed or could not be verified";
+"Installed and signed in" = "Installed and signed in";
+"Installed · Sign-in required" = "Installed · Sign-in required";
+"Blocked for safety" = "Blocked for safety";
+"Text" = "Text";
+"Vision" = "Vision";
+"Tools" = "Tools";
+"Apple Foundation Models" = "Apple Foundation Models";
+"Claude Code" = "Claude Code";
+"Codex CLI" = "Codex CLI";
+"OpenAI" = "OpenAI";
+"Anthropic" = "Anthropic";
+"Google Gemini" = "Google Gemini";
+"OpenRouter" = "OpenRouter";
+"Ollama" = "Ollama";
+"LM Studio" = "LM Studio";
+"MLX VLM / llama.cpp" = "MLX VLM / llama.cpp";
+"Approved text is sent to the provider using your existing CLI sign-in." = "Approved text is sent to the provider using your existing CLI sign-in.";
+"Text only. Sign in to Claude Code in Terminal. Team and Enterprise accounts remain subject to organization-managed policies and hooks; use an API key, Ollama, or Apple Foundation Models for strict hook-free isolation." = "Text only. Sign in to Claude Code in Terminal. Team and Enterprise accounts remain subject to organization-managed policies and hooks; use an API key, Ollama, or Apple Foundation Models for strict hook-free isolation.";
+"Text only. Requires a verified Codex CLI release." = "Text only. Requires a verified Codex CLI release.";
+"Sign in to the CLI in Terminal." = "Sign in to the CLI in Terminal.";
+"Codex CLI 0.172.0 cannot disable local execution tools (unified_exec); blocked for safety." = "Codex CLI 0.172.0 cannot disable local execution tools (unified_exec); blocked for safety.";
+"Codex CLI %@ has not been verified for text-only execution." = "Codex CLI %@ has not been verified for text-only execution.";
+"CLI AI agents are supported in the SSH and RDP AI sidebar. Select an API-key, Local, or On-device provider instead." = "CLI AI agents are supported in the SSH and RDP AI sidebar. Select an API-key, Local, or On-device provider instead.";

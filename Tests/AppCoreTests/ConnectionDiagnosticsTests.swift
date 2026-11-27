@@ -7,6 +7,8 @@ final class ConnectionDiagnosticsTests: XCTestCase {
   func testReportsDNSFailureAndSkipsLaterStages() {
     let report = SSHConnectionDiagnosticProbe.run(host: "mrw-no-such-host.invalid", port: 22)
 
+    XCTAssertEqual(report.probedHost, "mrw-no-such-host.invalid")
+    XCTAssertEqual(report.probedPort, 22)
     XCTAssertEqual(report.dnsResolution.status, .failed(.dnsResolutionFailed))
     XCTAssertEqual(report.tcpConnection.status, .skipped)
     XCTAssertEqual(report.sshHandshake.status, .skipped)
@@ -53,6 +55,30 @@ final class ConnectionDiagnosticsTests: XCTestCase {
     XCTAssertEqual(report.tcpConnection.status, .succeeded)
     XCTAssertEqual(report.sshHandshake.status, .succeeded)
     XCTAssertEqual(try Data(contentsOf: knownHostsURL), before)
+  }
+
+  func testAISummaryUsesActualEndpointAndSafeFallbacks() {
+    for endpoint in ["direct.example", "jump.example", "edited.example"] {
+      let report = SSHConnectionDiagnosticReport(
+        dnsResolution: .init(status: .succeeded, durationMilliseconds: 2),
+        tcpConnection: .init(status: .failed(.tcpConnectionRefused), durationMilliseconds: 3),
+        sshHandshake: .init(status: .skipped, durationMilliseconds: nil),
+        probedHost: endpoint, probedPort: 2222)
+      let summary = report.aiSummaryText(fallbackHost: "selected.example", fallbackPort: 22)
+      XCTAssertTrue(summary.contains("Endpoint: \(endpoint):2222"))
+      XCTAssertFalse(summary.contains("selected.example"))
+      XCTAssertTrue(summary.contains("DNS: succeeded [2 ms]"))
+      XCTAssertTrue(summary.contains("TCP: failed (tcpConnectionRefused) [3 ms]"))
+      XCTAssertTrue(summary.contains("SSH handshake: skipped"))
+    }
+    let report = SSHConnectionDiagnosticReport(
+      dnsResolution: .init(status: .failed(.invalidEndpoint), durationMilliseconds: 0),
+      tcpConnection: .init(status: .skipped, durationMilliseconds: nil),
+      sshHandshake: .init(status: .skipped, durationMilliseconds: nil))
+    XCTAssertTrue(report.aiSummaryText(fallbackHost: "fallback.example", fallbackPort: 2200).contains("fallback.example:2200"))
+    let unsafe = report.aiSummaryText(fallbackHost: "ssh://user:SECRET_CANARY@host", fallbackPort: -1)
+    XCTAssertFalse(unsafe.contains("SECRET_CANARY"))
+    XCTAssertTrue(unsafe.contains("unknown:unknown"))
   }
 
   private func unusedLoopbackPort() throws -> Int {

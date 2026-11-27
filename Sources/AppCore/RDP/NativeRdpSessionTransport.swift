@@ -78,6 +78,8 @@ public struct RdpSessionConfiguration: Sendable, Equatable {
   public let id: UUID
   public let host: String
   public let port: Int
+  public let transportHost: String?
+  public let transportPort: Int?
   public let username: String
   public let credentialRefID: String?
   public let options: RdpConnectionOptions
@@ -85,6 +87,11 @@ public struct RdpSessionConfiguration: Sendable, Equatable {
   public var inputPolicy: RdpInputPolicy
   /// Mac folder shared with Windows as `\\tsclient\<name>`; nil = no device redirection.
   public var sharedFolderPath: String?
+
+  static func isValidTransport(host: String?, port: Int?) -> Bool {
+    guard let port else { return host == nil }
+    return host == "127.0.0.1" && (1...65535).contains(port)
+  }
 
   public init(
     id: UUID = UUID(),
@@ -95,11 +102,15 @@ public struct RdpSessionConfiguration: Sendable, Equatable {
     initialResolution: RdpDisplayResolution = RdpDisplayResolution(width: 1920, height: 1080, scaleFactor: 100),
     sharedFolderPath: String? = nil,
     options: RdpConnectionOptions = RdpConnectionOptions(),
-    inputPolicy: RdpInputPolicy = .interactive
+    inputPolicy: RdpInputPolicy = .interactive,
+    transportHost: String? = nil,
+    transportPort: Int? = nil
   ) {
     self.id = id
     self.host = host
     self.port = port
+    self.transportHost = transportHost
+    self.transportPort = transportPort
     self.username = username
     self.credentialRefID = credentialRefID
     self.options = options
@@ -177,6 +188,10 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
   private var clipboardFocused = false
   private var effectiveClipboardFocused = false
   private var _onClipboardStatus: (@Sendable (String, Bool) -> Void)?
+  private var frameObservers: [UUID: @Sendable (RdpFramebuffer) -> Void] = [:]
+  private var latestFrame: RdpFramebuffer?
+  private var geometryGeneration: UInt64 = 0
+  private var contentGeneration: UInt64 = 0
   private var _onFrameReady: (@Sendable (RdpFramebuffer) -> Void)?
 
   public var onStateChange: (@Sendable (NativeRdpSessionState) -> Void)? {
@@ -193,6 +208,30 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
     get { lock.withLock { _onReleaseHeldInput } }
     set { lock.withLock { _onReleaseHeldInput = newValue } }
   }
+  public func addFrameObserver(_ observer: @escaping @Sendable (RdpFramebuffer) -> Void) -> UUID {
+    let id = UUID()
+    lock.withLock { frameObservers[id] = observer }
+    return id
+  }
+
+  public func removeFrameObserver(_ id: UUID) {
+    lock.withLock { _ = frameObservers.removeValue(forKey: id) }
+  }
+
+  public func latestFrameSnapshot() -> (frame: RdpFramebuffer, geometryGeneration: UInt64, contentGeneration: UInt64)? {
+    lock.withLock {
+      guard let latestFrame else { return nil }
+      return (latestFrame, geometryGeneration, contentGeneration)
+    }
+  }
+
+  func withConnectedFrame(_ write: () -> Int?) -> Int? {
+    lock.withLock {
+      guard !isClosed, _state == .connected, latestFrame != nil else { return nil }
+      return write()
+    }
+  }
+
   public var onFrameReady: (@Sendable (RdpFramebuffer) -> Void)? {
     get { lock.withLock { _onFrameReady } }
     set { lock.withLock { _onFrameReady = newValue } }
@@ -309,6 +348,10 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
   private func transition(to newState: NativeRdpSessionState, force: Bool = false) {
     lock.lock()
     if isClosed && !force { lock.unlock(); return }
+    if !isClosed, newState != _state, newState == .connected || _state == .connected {
+      latestFrame = nil
+      geometryGeneration &+= 1
+    }
     _state = newState
     let callback = _onStateChange
     lock.unlock()
@@ -353,7 +396,8 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
 
   public func connect() async throws {
     transition(to: .resolving)
-    guard !configuration.host.isEmpty, (1...65535).contains(configuration.port) else {
+    guard !configuration.host.isEmpty, (1...65535).contains(configuration.port),
+          RdpSessionConfiguration.isValidTransport(host: configuration.transportHost, port: configuration.transportPort) else {
       let error = RdpSessionError.invalidEndpoint("Host or port is invalid.")
       transition(to: .failed(error: error))
       throw error
@@ -380,6 +424,7 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
     let client = RdpHelperProcess(
       helperURL: url, host: configuration.host, port: configuration.port,
       resolution: configuration.initialResolution, sharedFolder: sharedFolder?.path, options: configuration.options,
+      transportHost: configuration.transportHost, transportPort: configuration.transportPort,
       callbacks: .init(
         onCertificate: { [weak self] cert, changed in
           // verification may wait for the user; keep the helper reader thread free for the watchdog
@@ -513,9 +558,27 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
   }
 
   private func forwardFrame(_ frame: RdpFramebuffer) {
-    let callback = lock.withLock { !isClosed && _state == .connected ? _onFrameReady : nil }
+    let (callback, observers) = lock.withLock {
+      () -> ((@Sendable (RdpFramebuffer) -> Void)?, [UUID: @Sendable (RdpFramebuffer) -> Void]) in
+      guard !isClosed, _state == .connected else { return (nil, [:]) }
+      if latestFrame?.width != frame.width || latestFrame?.height != frame.height
+        || latestFrame?.bytesPerRow != frame.bytesPerRow {
+        geometryGeneration &+= 1
+      }
+      contentGeneration &+= 1
+      latestFrame = frame
+      return (_onFrameReady, frameObservers)
+    }
     callback?(frame)
+    for observer in observers.values { observer(frame) }
   }
+
+  #if DEBUG
+  func deliverTestFrame(_ frame: RdpFramebuffer) {
+    if state == .idle { transition(to: .connected) }
+    forwardFrame(frame)
+  }
+  #endif
 
   /// Helper died without reporting an end: surface it and release anything waiting on it.
   private func handleHelperCrash(wasConnected: Bool) {
@@ -639,6 +702,10 @@ public final class NativeRdpSession: RdpSessionTransport, @unchecked Sendable {
     lock.lock()
     let first = !isClosed
     isClosed = true
+    if first {
+      latestFrame = nil
+      geometryGeneration &+= 1
+    }
     let client = self.client
     heldKeys.removeAll()
     heldButtons.removeAll()

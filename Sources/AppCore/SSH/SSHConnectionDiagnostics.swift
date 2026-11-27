@@ -28,6 +28,8 @@ public struct SSHConnectionDiagnosticStage: Sendable, Equatable {
 }
 
 public struct SSHConnectionDiagnosticReport: Sendable, Equatable {
+  public let probedHost: String?
+  public let probedPort: Int?
   public let dnsResolution: SSHConnectionDiagnosticStage
   public let tcpConnection: SSHConnectionDiagnosticStage
   public let sshHandshake: SSHConnectionDiagnosticStage
@@ -35,11 +37,42 @@ public struct SSHConnectionDiagnosticReport: Sendable, Equatable {
   public init(
     dnsResolution: SSHConnectionDiagnosticStage,
     tcpConnection: SSHConnectionDiagnosticStage,
-    sshHandshake: SSHConnectionDiagnosticStage
+    sshHandshake: SSHConnectionDiagnosticStage,
+    probedHost: String? = nil,
+    probedPort: Int? = nil
   ) {
+    self.probedHost = probedHost
+    self.probedPort = probedPort
     self.dnsResolution = dnsResolution
     self.tcpConnection = tcpConnection
     self.sshHandshake = sshHandshake
+  }
+
+  /// Only endpoint metadata and fixed stage codes are included; no authentication or probe output.
+  public func aiSummaryText(fallbackHost: String? = nil, fallbackPort: Int? = nil) -> String {
+    let host = probedHost ?? fallbackHost
+    let port = probedPort ?? fallbackPort
+    let safeHost: String
+    if let host, (try? NativeSSHHostTrustService.validateEndpoint(host: host, port: port ?? 22)) != nil {
+      safeHost = host
+    } else {
+      safeHost = "unknown"
+    }
+    let portText = port.flatMap { (1...65535).contains($0) ? String($0) : nil } ?? "unknown"
+    func stage(_ name: String, _ value: SSHConnectionDiagnosticStage) -> String {
+      let status: String
+      switch value.status {
+      case .succeeded: status = "succeeded"
+      case .skipped: status = "skipped"
+      case .failed(let code): status = "failed (\(code))"
+      }
+      let timing = value.durationMilliseconds.map { " [\($0) ms]" } ?? ""
+      return "\(name): \(status)\(timing)"
+    }
+    return (["SSH connection diagnostics (pre-authentication)",
+             "Endpoint: \(safeHost):\(portText)",
+             stage("DNS", dnsResolution), stage("TCP", tcpConnection), stage("SSH handshake", sshHandshake)])
+      .joined(separator: "\n")
   }
 }
 
@@ -54,7 +87,8 @@ public enum SSHConnectionDiagnosticProbe {
       return SSHConnectionDiagnosticReport(
         dnsResolution: .init(status: .failed(.invalidEndpoint), durationMilliseconds: 0),
         tcpConnection: .init(status: .skipped, durationMilliseconds: nil),
-        sshHandshake: .init(status: .skipped, durationMilliseconds: nil)
+        sshHandshake: .init(status: .skipped, durationMilliseconds: nil),
+        probedHost: host, probedPort: port
       )
     }
 
@@ -77,7 +111,8 @@ public enum SSHConnectionDiagnosticProbe {
       return SSHConnectionDiagnosticReport(
         dnsResolution: .init(status: .failed(.dnsResolutionFailed), durationMilliseconds: dnsDuration),
         tcpConnection: .init(status: .skipped, durationMilliseconds: nil),
-        sshHandshake: .init(status: .skipped, durationMilliseconds: nil)
+        sshHandshake: .init(status: .skipped, durationMilliseconds: nil),
+        probedHost: host, probedPort: port
       )
     }
     defer { freeaddrinfo(addresses) }
@@ -92,7 +127,8 @@ public enum SSHConnectionDiagnosticProbe {
       return SSHConnectionDiagnosticReport(
         dnsResolution: dnsStage,
         tcpConnection: tcpStage,
-        sshHandshake: probeSSHHandshake(host: host, port: port)
+        sshHandshake: probeSSHHandshake(host: host, port: port),
+        probedHost: host, probedPort: port
       )
     }
 
@@ -102,7 +138,8 @@ public enum SSHConnectionDiagnosticProbe {
         status: .failed(tcpFailure),
         durationMilliseconds: elapsedMilliseconds(since: tcpStarted)
       ),
-      sshHandshake: .init(status: .skipped, durationMilliseconds: nil)
+      sshHandshake: .init(status: .skipped, durationMilliseconds: nil),
+        probedHost: host, probedPort: port
     )
   }
 
