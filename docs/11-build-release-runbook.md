@@ -86,3 +86,68 @@ Stable release requires CHANGELOG, known limitations, license inventory, privacy
 ## Native release artifacts
 
 Build FreeRDP with `./scripts/build-freerdp-macos.sh`, then bundle with `./bundle-app.sh`. Use `./scripts/release-macos.sh` for signing and notarization with the required credentials. On version tags, CI creates or updates a draft GitHub release and uploads ad-hoc-signed artifacts.
+
+## Sparkle update release gate (SEC-T08)
+
+Status: staged policy only; no live updater, polling, downloading or installation is wired.
+General Settings exposes a disabled Automatic Updates toggle. All builds default to off,
+including signed builds. Ad-hoc builds must remain disabled. This slice tests the policy
+with real Ed25519 signatures; it does not constitute TC-020 signed-release evidence.
+
+### Dependency evaluation
+
+Sparkle 2.9.0 (MIT) is pinned for isolated evaluation. Normal builds do not resolve or
+link it; no Developer ID or additional binary download is required for the default path.
+Use `MRW_EVALUATE_SPARKLE=1 swift package resolve` only in a disposable evaluation
+checkout. This opt-in resolves the dependency only; it does not enable the updater.
+Before distribution, audit Sparkle and its bundled helpers, record licenses/advisories in
+the release SBOM, and pin the reviewed artifact checksums. Do not weaken library validation
+or signing requirements to load Sparkle in ad-hoc builds.
+
+### Keys, hosting and verification
+
+Follow [Sparkle's official setup](https://sparkle-project.org/documentation/) and
+[programmatic integration guide](https://sparkle-project.org/documentation/programmatic-setup/).
+From the reviewed Sparkle distribution:
+
+```sh
+./bin/generate_keys
+./bin/generate_appcast /path/to/updates_folder/
+```
+
+`generate_keys` stores the Ed25519 private key in the login Keychain and prints the public
+key. Embed only the public key as `SUPublicEDKey`; never put the private key in source,
+logs, app bundles, hosting directories or CI arguments. Restrict signing-key access and
+keep any recovery backup outside the update server.
+
+Before enabling a future updater, complete all of these gates:
+
+1. Embed/sign Sparkle and its helpers correctly. Verify the installed app's actual
+   Developer ID identity, hardened runtime and nested signatures, then notarize/staple.
+   An Info.plist flag or saved preference is not evidence of valid signing.
+2. Configure `SUFeedURL` with an HTTPS endpoint, `SUPublicEDKey`,
+   `SUEnableAutomaticChecks=false`, and `SUAutomaticallyUpdate=false`.
+   Enable `SURequireSignedFeed` and `SUVerifyUpdateBeforeExtraction` with Sparkle 2.9.
+   Require HTTPS for enclosure URLs and redirect destinations as well as the initial feed;
+   reject transport downgrades. These runtime checks are not yet wired in this slice.
+3. Increment `CFBundleVersion`, sign/notarize the final app, then archive it. Place archives
+   in the updates directory and run `generate_appcast`. It signs archive enclosures and,
+   with signed feeds enabled, the appcast/release notes. Upload generated files over HTTPS;
+   do not edit signed bytes after generation. Re-run generation after any modification.
+4. Verify exact downloaded archive bytes against the embedded public key and enclosure
+   `sparkle:edSignature` before extraction; a signature merely being present is insufficient.
+   Verify the signed feed independently. Require both valid EdDSA and Developer ID checks;
+   do not fall back to accepting unsigned payloads. The AppCore policy is a prerequisite
+   check, not a replacement for Sparkle's archive, feed and code-signing validation.
+5. Test an older signed/notarized app against a newer disposable release. Confirm a valid
+   release succeeds and missing signatures, wrong keys, modified archives, modified signed
+   feeds, HTTP feeds/enclosures/redirects and invalid application signatures fail closed.
+   Confirm ad-hoc builds and missing Developer ID configuration cannot enable checks;
+   turning checks off must stop future polling. Record clean-Mac Gatekeeper evidence (TC-020).
+6. Only after these checks, wire the updater lifecycle and allow explicit user opt-in.
+   Settings must reflect verified runtime readiness, not trust persisted readiness flags.
+
+Policy regression check: `swift test --filter SparkleSecurityPolicyTests`.
+The tests cover HTTPS feed validation, absent/malformed signatures/keys, altered payloads,
+wrong keys, default-off behavior and release prerequisites. End-to-end Sparkle feed parsing,
+redirect handling, signed-feed verification and installation remain release-gate work.

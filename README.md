@@ -4,16 +4,16 @@ A native, local-first macOS workspace for SSH, SFTP and remote desktops.
 
 ## Features
 
-- SSH terminal tabs powered by SwiftTerm, strict host-key verification and Keychain credentials
-- SFTP browsing and transfers, ProxyJump and local SSH tunnels
+- SSH terminal tabs and split panes powered by SwiftTerm, strict host-key verification and Keychain credentials; saved layouts return disconnected and require an explicit connection
+- SFTP browsing, transfers and external editing; ProxyJump and local SSH tunnels
 - Embedded RDP using FreeRDP, serial console and command snippets
-- Host inventory with metadata import/export; English and Vietnamese interfaces
+- Host inventory with favorites and metadata import/export; English and Vietnamese interfaces
 
 Requires macOS 14 or later on Apple Silicon or Intel.
 
 ## Install and update
 
-Download the app from [GitHub Releases](https://github.com/ngominhtrungcmag/mac-remote-workspace/releases). To update, download and install the new release manually; version 1.0 has no automatic updater.
+Download the app from [GitHub Releases](https://github.com/ngominhtrungcmag/mac-remote-workspace/releases). To update, download and install the new release manually; automatic updates remain disabled. Sparkle is evaluation-only; Settings shows the staged update policy: ad-hoc builds cannot enable updates. A future live updater requires Developer ID signing, hardened runtime, an HTTPS signed appcast, EdDSA-signed payloads and explicit opt-in. See the [release runbook](docs/11-build-release-runbook.md#sparkle-update-release-gate-sec-t08).
 
 Release builds are ad-hoc signed, not notarized. If Gatekeeper blocks the app, open it via right-click then Open, or allow it in System Settings, Privacy & Security.
 
@@ -50,12 +50,13 @@ Run `./run-ssh-fixture.sh` and `./run-proxyjump-fixture.sh` for disposable local
 
 ## Limitations
 
-- ProxyJump supports one hop and authenticates through the active SSH agent only; Keychain/password credentials are rejected for jump hosts. SFTP and host metrics do not support ProxyJump hosts yet and say so instead of connecting directly.
+- ProxyJump supports one hop and authenticates through the active SSH agent only; Keychain/password credentials are rejected for jump hosts. SFTP supports one-hop SSH-agent ProxyJump; host metrics do not support ProxyJump.
 - SFTP listings are parsed from OpenSSH batch `ls -l` output; a server that deliberately crafts file names containing newlines can display misleading rows.
-- Dragging files from the SFTP browser to Finder is not supported yet; cancelled folder uploads keep completed files; uploads have no idle timeout (cancel manually), downloads time out after 5 minutes without progress.
+- Dragging regular files from the SFTP browser to Finder is supported; cancelled folder uploads keep completed files; uploads have no idle timeout (cancel manually), downloads time out after 5 minutes without progress.
 - Credentials for the SSH password prompt are delivered through a one-shot FIFO that waits up to 30 seconds for `ssh` to ask.
 - RDP credential delivery for CA-validated certificates is deferred until after 1.0.
-- SSH tabs are not restored between launches. Embedded RDP interoperability, clipboard behavior and keyboard layouts should be verified against the intended Windows server.
+- Restored SSH tabs and panes are disconnected; live sessions and terminal contents are not restored. Embedded RDP interoperability, clipboard behavior and keyboard layouts should be verified against the intended Windows server.
+- External SFTP edits check the remote digest before requiring explicit confirmation to overwrite. If the remote file changed, you can save as a new remote file or keep the local edit. SFTP has no atomic server-side compare-and-swap, so a third-party write can still occur during an explicitly confirmed upload. Disconnecting with unsaved local edits prompts for confirmation.
 - Updates are installed manually from GitHub Releases.
 
 ## Reporting issues

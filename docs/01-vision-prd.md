@@ -38,8 +38,10 @@ Developer/IT support phải quản lý cùng lúc máy Linux và Windows của n
 | Giai đoạn | In scope | Ngoài phạm vi |
 |---|---|---|
 | P0 MVP | host CRUD; groups/tags; secrets references; SSH terminal; SFTP browser/upload/download; session state; keyboard shortcuts; import/export public metadata; audit metadata | RDP embedded; cloud sync; multiuser; auto script execution; VNC/Telnet; AI agents |
-| P1 1.0 | RDP launcher (external), SSH local port forwarding, profiles search, diagnostics; configurable snippets với confirmation | Remote port forwarding mặc định; team credentials; recorded terminal |
-| P2 2.0 | Embedded RDP feasibility+shipping, multi-monitor, SSH jump hosts (nếu spike), stats, plugin APIs | Full-blown PaaS; password sharing cloud |
+| P1 1.0 | RDP launcher (external), SSH local port forwarding, ProxyJump (xác minh trust độc lập từng hop), profiles search, diagnostics; configurable snippets với confirmation | Remote port forwarding mặc định; team credentials; recorded terminal |
+| P2 2.0 | Embedded RDP feasibility+shipping, multi-monitor, stats, plugin APIs | Full-blown PaaS; password sharing cloud |
+
+ProxyJump thuộc P1 theo [roadmap](12-roadmap-backlog.md); phạm vi hiện tại giới hạn một hop.
 
 ## 6. Success measures — đề xuất sau 60 ngày beta
 
