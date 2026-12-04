@@ -67,7 +67,7 @@ struct MCPProtocolAndGateTests {
       ("ssh_proposal_status", [.sessionMetadata, .sshPropose]),
       ("ssh_proposal_cancel", [.sessionMetadata, .sshPropose]),
       ("rdp_screenshot", [.sessionMetadata, .rdpSnapshot]),
-    ] + ["rdp_lease_acquire", "rdp_lease_status", "rdp_lease_release", "rdp_click", "rdp_key", "rdp_type"].map {
+    ] + ["rdp_lease_acquire", "rdp_lease_status", "rdp_lease_release", "rdp_click", "rdp_move_mouse", "rdp_scroll", "rdp_drag", "rdp_key", "rdp_type"].map {
       ($0, [.sessionMetadata, .rdpSnapshot, .rdpInput])
     }
     var enabled = GlobalPermissions(isEnabled: true, allowSSHPropose: true, allowRDPSnapshot: true, allowRDPInput: true)
@@ -75,6 +75,11 @@ struct MCPProtocolAndGateTests {
       #expect(MCPToolGate.requiredCapabilities(for: tool) == capabilities)
       #expect(MCPToolGate.refusal(tool: tool, permissions: .init()) != nil)
       #expect(MCPToolGate.refusal(tool: tool, permissions: enabled) == nil)
+      if capabilities.contains(.rdpInput) {
+        #expect(MCPToolGate.category(for: tool) == .rdpInput)
+        #expect(MCPToolGate.refusal(tool: tool, permissions: .init(isEnabled: true, allowRDPSnapshot: true)) != nil)
+        #expect(MCPToolGate.refusal(tool: tool, permissions: .init(isEnabled: true, allowRDPInput: true)) != nil)
+      }
       let ordinary = MCPToolGate.refusal(tool: tool, permissions: .init(isEnabled: true))
       #expect((ordinary == nil) == capabilities.isSubset(of: [.sessionMetadata]))
     }
@@ -87,6 +92,27 @@ struct MCPProtocolAndGateTests {
       #expect(MCPToolGate.requiredCapabilities(for: tool) == nil)
       #expect(MCPToolGate.refusal(tool: tool, permissions: enabled) != nil)
     }
+  }
+
+  @Test func supervisedRDPToolsAdvertiseStrictSchemas() async throws {
+    let service = MCPAgentService(socketPath: "")
+    let tools = await service.toolDefinitions().filter { MCPToolGate.category(for: $0.name) == .rdpInput }
+    #expect(tools.count == 9)
+    for tool in tools {
+      let leaseOperation = tool.name.hasPrefix("rdp_lease_")
+      let required = try #require(tool.inputSchema["required"]?.arrayValue)
+      #expect(["sessionId", "epoch", "grantId"].allSatisfy { required.contains(.string($0)) })
+      #expect(tool.inputSchema["additionalProperties"] == false)
+      #expect(tool.annotations?.destructiveHint == !leaseOperation)
+      #expect(tool.annotations?.readOnlyHint == (tool.name == "rdp_lease_status"))
+      if !leaseOperation {
+        #expect(["actionId", "leaseId", "observationId", "geometryGeneration", "contentGeneration"]
+          .allSatisfy { required.contains(.string($0)) })
+      }
+    }
+    let key = try #require(tools.first { $0.name == "rdp_key" })
+    #expect(key.inputSchema["properties"]?["key"]?["enum"]?.arrayValue?.compactMap(\.stringValue)
+      == MCPRDPKeyMapper.supportedKeyNames)
   }
 
   @Test func approvalsAreFIFOAndBoundToID() {

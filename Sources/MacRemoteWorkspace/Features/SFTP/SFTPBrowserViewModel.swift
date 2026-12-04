@@ -53,6 +53,11 @@ public final class SFTPBrowserViewModel {
   public private(set) var entries: [SFTPFileEntry] = []
   public private(set) var isLoadingDirectory: Bool = false
   public var searchQuery: String = ""
+  public var showsHiddenFiles = true {
+    didSet {
+      selectedEntryIDs.formIntersection(filteredEntries.map(\.id))
+    }
+  }
   public var selectedEntryIDs: Set<String> = []
 
   public func entries(for selection: Set<String>) -> [SFTPFileEntry] {
@@ -264,9 +269,15 @@ public final class SFTPBrowserViewModel {
   }
 
   public var filteredEntries: [SFTPFileEntry] {
-    let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !q.isEmpty else { return entries }
-    return entries.filter { $0.name.localizedStandardContains(q) }
+    Self.filterEntries(entries, query: searchQuery, showsHiddenFiles: showsHiddenFiles)
+  }
+
+  static func filterEntries(_ entries: [SFTPFileEntry], query: String, showsHiddenFiles: Bool) -> [SFTPFileEntry] {
+    let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    return entries.filter { entry in
+      (showsHiddenFiles || !entry.name.hasPrefix(".")) &&
+        (query.isEmpty || entry.name.localizedStandardContains(query))
+    }
   }
 
   public var canNavigateUp: Bool {

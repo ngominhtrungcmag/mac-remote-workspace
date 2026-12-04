@@ -316,17 +316,26 @@ struct AIAssistantPanelView: View {
             }
           } label: {
             Label(AppLocalization.string("Quick Actions"), systemImage: "wand.and.stars").labelStyle(.iconOnly)
-          }.menuStyle(.borderlessButton).fixedSize().help(AppLocalization.string("Quick Actions"))
+          }
+          .menuStyle(.borderlessButton).fixedSize()
+          .help(AppLocalization.string("Quick Actions"))
+          .accessibilityLabel(AppLocalization.string("Quick Actions"))
           Spacer(minLength: 4)
           if model.isGenerating {
             Button(AppLocalization.string("Stop"), systemImage: "stop.fill") { model.cancelGeneration() }
           } else if mode == .rdp, model.pendingCloudSend == nil {
-            Button(AppLocalization.string(model.isCloudProvider ? "Preview" : "Send")) { submitRDP() }
+            Button { submitRDP() } label: {
+              composerActionLabel(model.isCloudProvider ? "Preview" : "Send")
+            }
               .buttonStyle(WorkspacePrimaryButtonStyle())
               .keyboardShortcut(.return, modifiers: .command)
               .disabled(model.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ocrTask != nil || isSelectingRegion)
           } else if mode == .ssh && model.redactionPreview.isEmpty {
-            Button(AppLocalization.string("Preview")) { model.preparePreview() }
+            Button { model.preparePreview() } label: {
+              composerActionLabel("Preview")
+            }
+              .buttonStyle(WorkspacePrimaryButtonStyle())
+              .keyboardShortcut(.return, modifiers: .command)
               .disabled(model.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
           }
         }.controlSize(.small)
@@ -344,6 +353,13 @@ struct AIAssistantPanelView: View {
         }.font(.caption).buttonStyle(.borderless)
       }
     }.padding(12)
+  }
+
+  private func composerActionLabel(_ title: String) -> some View {
+    HStack(spacing: 5) {
+      Text(AppLocalization.string(title))
+      Text("⌘↵").font(.caption2).accessibilityHidden(true)
+    }
   }
 
   private func previewCard(pending: PendingCloudSend? = nil) -> some View {
@@ -497,6 +513,7 @@ struct AIAssistantPanelView: View {
 
   private func apply(_ action: AIQuickAction) {
     model.applyQuickAction(action, terminalOutput: mode == .ssh ? terminalContextProvider?() : nil)
+    isComposerFocused = true
   }
 
   private func copy(_ text: String) {

@@ -37,7 +37,7 @@ public enum MCPToolGate {
     case "sessions_list", "sessions_status": .sessionMetadata
     case "ssh_propose_command", "ssh_proposal_status", "ssh_proposal_cancel": .sshPropose
     case "rdp_screenshot": .rdpSnapshot
-    case "rdp_lease_acquire", "rdp_lease_status", "rdp_lease_release", "rdp_click", "rdp_key", "rdp_type": .rdpInput
+    case "rdp_lease_acquire", "rdp_lease_status", "rdp_lease_release", "rdp_click", "rdp_move_mouse", "rdp_scroll", "rdp_drag", "rdp_key", "rdp_type": .rdpInput
     default: .forbidden
     }
   }

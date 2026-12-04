@@ -25,7 +25,8 @@ public struct MCPSessionGrant: Identifiable, Equatable, Sendable {
   public let peerID: UUID
   public let sessionID: UUID
   public let epoch: UUID
-  public let capabilities: Set<MCPCapability>
+  public fileprivate(set) var capabilities: Set<MCPCapability>
+  public var remainingLeaseAllowance: Int
   public let expiresAtNanoseconds: UInt64
   public let expiresAtDate: Date
 }
@@ -34,6 +35,7 @@ public actor MCPLiveSessionRegistry {
   public enum SharingError: Error, Equatable {
     case peerNotApproved
     case sessionNotConnected, staleEpoch, invalidDuration, metadataRequired, productionOverrideRequired, viewOnly
+    case invalidCapabilities
   }
 
   private let clock: any MCPMonotonicClock
@@ -44,6 +46,7 @@ public actor MCPLiveSessionRegistry {
     let epochIsLive: OSAllocatedUnfairLock<Bool>
   }
 
+  private let rdpLocalInputReaders = OSAllocatedUnfairLock<[UUID: @Sendable () -> UInt64]>(initialState: [:])
   private var rdpFrameProviders: [UUID: RDPFrameProvider] = [:]
   private var sessions: [UUID: MCPLiveSessionRecord] = [:]
   private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -86,14 +89,80 @@ public actor MCPLiveSessionRegistry {
         rdpFrameProviders[sessionID] = .init(session: rdpSession, epochIsLive: epochIsLive)
       }
     }
+    if state == .connected, record.protocolKind == .rdp, let rdpSession {
+      rdpLocalInputReaders.withLock { $0[sessionID] = { rdpSession.localInputGeneration } }
+    } else if state != .connected || rdpFrameProviders[sessionID] == nil {
+      rdpLocalInputReaders.withLock { $0[sessionID] = nil }
+    }
     record.state = state
-    if let isViewOnly { record.isViewOnly = isViewOnly }
     sessions[sessionID] = record
+    if let isViewOnly, record.isViewOnly != isViewOnly {
+      updateViewOnly(sessionID: sessionID, isViewOnly: isViewOnly)
+    } else {
+      notify()
+    }
+  }
+
+  nonisolated func currentRDPLocalInputGeneration(sessionID: UUID) -> UInt64? {
+    rdpLocalInputReaders.withLock { $0[sessionID]?() }
+  }
+
+  @discardableResult
+  public func updateViewOnly(sessionID: UUID, isViewOnly: Bool) -> [MCPSessionGrant] {
+    guard var session = sessions[sessionID], session.isViewOnly != isViewOnly else { return [] }
+    session.isViewOnly = isViewOnly
+    sessions[sessionID] = session
+    if isViewOnly { return stripRDPInput(sessionID: sessionID) }
+    notify()
+    return []
+  }
+
+  @discardableResult
+  func stripRDPInput(sessionID: UUID? = nil) -> [MCPSessionGrant] {
+    let affected = grants.values.filter {
+      $0.capabilities.contains(.rdpInput) && (sessionID == nil || $0.sessionID == sessionID)
+    }
+    for var grant in affected {
+      grant.capabilities.remove(.rdpInput)
+      grant.remainingLeaseAllowance = 0
+      grants[grant.id] = grant
+      grantFences[grant.id]?.withLock { $0 = false }
+      grantFences[grant.id] = OSAllocatedUnfairLock(initialState: true)
+    }
+    notify()
+    return affected
+  }
+
+  public func activeGrant(peerID: UUID, sessionID: UUID, epoch: UUID) -> MCPSessionGrant? {
+    let now = clock.nowNanoseconds()
+    return grants.values.first {
+      $0.peerID == peerID && $0.sessionID == sessionID && $0.epoch == epoch
+        && sharedRecord(for: $0, now: now) != nil
+    }
+  }
+
+  public func consumeLeaseAllowance(grantID: UUID) -> Bool {
+    guard var grant = grants[grantID], grant.remainingLeaseAllowance == 1,
+          grant.capabilities.contains(.rdpInput),
+          sharedRecord(for: grant, now: clock.nowNanoseconds()) != nil else { return false }
+    grant.remainingLeaseAllowance = 0
+    grants[grantID] = grant
+    notify()
+    return true
+  }
+
+  public func restoreLeaseAllowance(grantID: UUID) {
+    guard var grant = grants[grantID], grant.remainingLeaseAllowance == 0,
+          grant.capabilities.contains(.rdpInput),
+          sharedRecord(for: grant, now: clock.nowNanoseconds()) != nil else { return }
+    grant.remainingLeaseAllowance = 1
+    grants[grantID] = grant
     notify()
   }
 
   public func unregister(sessionID: UUID) {
     guard sessions.removeValue(forKey: sessionID) != nil else { return }
+    rdpLocalInputReaders.withLock { $0[sessionID] = nil }
     removeGrants { $0.sessionID == sessionID }
     rdpFrameProviders[sessionID] = nil
     notify()
@@ -120,11 +189,14 @@ public actor MCPLiveSessionRegistry {
     guard record.epoch == expectedEpoch else { throw SharingError.staleEpoch }
     guard (1...900).contains(durationSeconds) else { throw SharingError.invalidDuration }
     guard capabilities.contains(.sessionMetadata) else { throw SharingError.metadataRequired }
+    guard !capabilities.contains(.rdpInput) || capabilities.contains(.rdpSnapshot) else {
+      throw SharingError.invalidCapabilities
+    }
     let environment = record.environmentTag?.trimmingCharacters(in: .whitespacesAndNewlines)
     let production = AIEnvironmentPolicy(environmentBadge: environment).isProduction
       || environment?.lowercased() == "prod"
     guard !production || allowProductionOverride else { throw SharingError.productionOverrideRequired }
-    guard !capabilities.contains(.rdpSnapshot) || record.protocolKind == .rdp else {
+    guard capabilities.isDisjoint(with: [.rdpSnapshot, .rdpInput]) || record.protocolKind == .rdp else {
       throw SharingError.sessionNotConnected
     }
     guard !record.isViewOnly || !capabilities.contains(.rdpInput) else { throw SharingError.viewOnly }
@@ -132,6 +204,7 @@ public actor MCPLiveSessionRegistry {
     guard !overflow else { throw SharingError.invalidDuration }
     let grant = MCPSessionGrant(
       grantID: UUID(), peerID: peerID, sessionID: sessionID, epoch: record.epoch, capabilities: capabilities,
+      remainingLeaseAllowance: capabilities.contains(.rdpInput) ? 1 : 0,
       expiresAtNanoseconds: deadline, expiresAtDate: Date().addingTimeInterval(Double(durationSeconds))
     )
     removeGrants { $0.peerID == peerID && $0.sessionID == sessionID }
@@ -223,7 +296,8 @@ public actor MCPLiveSessionRegistry {
   }
 
   func metadataValidationFence(
-    for visible: [MCPLiveSessionRecord]
+    for visible: [MCPLiveSessionRecord],
+    additionalLock: (@Sendable (_ body: () -> Int?) -> Int?)? = nil
   ) -> MCPSocketServer.FirstWriteFence? {
     let grantIDs = Set(visible.compactMap(\.shareGrantID))
     let fences = grantIDs.sorted { $0.uuidString < $1.uuidString }.compactMap(liveFence(forGrantID:))
@@ -234,6 +308,9 @@ public actor MCPLiveSessionRegistry {
       // Use the same lock order for every frame and check expiry after taking all locks.
       func withGrantsLocked(_ index: Int) -> Int? {
         guard index < fences.count else {
+          if let additionalLock {
+            return additionalLock { clock.nowNanoseconds() < deadline ? write() : nil }
+          }
           return clock.nowNanoseconds() < deadline ? write() : nil
         }
         return fences[index].withLockUnchecked { live in

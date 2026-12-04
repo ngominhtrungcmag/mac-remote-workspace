@@ -30,6 +30,12 @@ public struct MCPApprovalQueue<Request: Equatable & Sendable>: Sendable {
     return entry
   }
 
+  public mutating func cancel(id: UUID) -> Entry? {
+    if let entry = resolve(id) { return entry }
+    guard let index = waiting.firstIndex(where: { $0.id == id }) else { return nil }
+    return waiting.remove(at: index)
+  }
+
   public mutating func cancel(peerID: UUID) -> [UUID] {
     var ids = waiting.filter { $0.peerID == peerID }.map(\.id)
     waiting.removeAll { $0.peerID == peerID }

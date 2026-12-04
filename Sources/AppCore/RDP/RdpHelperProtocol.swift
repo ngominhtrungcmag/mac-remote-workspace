@@ -7,12 +7,15 @@ import Foundation
 /// ponytail: frames are copied through the socket (no IOSurface yet); upgrade path is an
 /// IOSurface looked up by global ID or a shared-memory fd handed over via SCM_RIGHTS.
 /// Secrets (`trustDecision` credentials) only ever travel over this socket, after the app's trust decision.
-enum RdpHelperMessage: Equatable, Sendable, Codable {
+public enum RdpHelperMessage: Equatable, Sendable, Codable {
   // app -> helper
   case start(host: String, port: Int, width: UInt32, height: UInt32, scaleFactor: UInt32, clipboardDirectory: String? = nil, sharedFolder: String? = nil, options: RdpConnectionOptions? = nil, transportHost: String? = nil, transportPort: Int? = nil)
   case trustDecision(accepted: Bool, username: String?, domain: String?, password: String?)
   case key(scancode: UInt16, isExtended: Bool, isKeyUp: Bool)
+  case unicodeKey(codeUnit: UInt16, isKeyUp: Bool)
   case pointer(x: UInt16, y: UInt16, buttonFlags: UInt16)
+  indirect case mcpInput(id: UInt64, batchID: UInt64, fence: UInt64, message: RdpHelperMessage)
+  case cleanupInput(id: UInt64, messages: [RdpHelperMessage])
   case resize(width: UInt32, height: UInt32, scaleFactor: UInt32)
   case clipboardActive(Bool)
   case cancelClipboardFiles
@@ -20,6 +23,9 @@ enum RdpHelperMessage: Equatable, Sendable, Codable {
   // helper -> app
   case certificate(host: String, port: Int, sha256: String, subjectCN: String, issuerCN: String, changed: Bool)
   case connected
+  indirect case inputSendFailed(message: RdpHelperMessage, mcpFence: UInt64? = nil)
+  case mcpInputResult(id: UInt64, succeeded: Bool)
+  case cleanupInputResult(id: UInt64, succeeded: Bool)
   case clipboardStatus(message: String, busy: Bool)
   case frame(width: Int, height: Int, bytesPerRow: Int, data: Data)
   case ended(code: UInt32, message: String, connected: Bool)
@@ -50,7 +56,14 @@ enum RdpHelperMessage: Equatable, Sendable, Codable {
     let payload = body.dropFirst()
     switch tag {
     case 0:
-      return try JSONDecoder().decode(RdpHelperMessage.self, from: payload)
+      let message = try JSONDecoder().decode(RdpHelperMessage.self, from: payload)
+      if case .mcpInput(_, _, _, let input) = message {
+        switch input {
+        case .key, .unicodeKey, .pointer: break
+        default: throw RdpHelperProtocolError.malformed
+        }
+      }
+      return message
     case 1:
       guard payload.count >= 12 else { throw RdpHelperProtocolError.malformed }
       let base = payload.startIndex
@@ -73,6 +86,26 @@ enum RdpHelperMessage: Equatable, Sendable, Codable {
 
   private static func readBE32(_ d: Data, _ i: Int) -> UInt32 {
     (UInt32(d[i]) << 24) | (UInt32(d[i + 1]) << 16) | (UInt32(d[i + 2]) << 8) | UInt32(d[i + 3])
+  }
+}
+
+struct RdpHelperMCPInputDispatcher {
+  private var failedBatchID: UInt64?
+
+  mutating func handle(
+    id: UInt64, batchID: UInt64, fence: UInt64, message: RdpHelperMessage,
+    send: (RdpHelperMessage) -> Bool, reply: (RdpHelperMessage) -> Void
+  ) {
+    guard failedBatchID != batchID else {
+      reply(.mcpInputResult(id: id, succeeded: false))
+      return
+    }
+    let succeeded = send(message)
+    if !succeeded {
+      failedBatchID = batchID
+      reply(.inputSendFailed(message: message, mcpFence: fence))
+    }
+    reply(.mcpInputResult(id: id, succeeded: succeeded))
   }
 }
 

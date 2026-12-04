@@ -220,19 +220,26 @@ final class FreeRdpClient: @unchecked Sendable {
 
   // MARK: Input
 
-  func sendKey(_ event: RdpKeyboardEvent) {
+  func sendKey(_ event: RdpKeyboardEvent) -> Bool {
     ioLock.lock()
     defer { ioLock.unlock() }
-    guard connected, let input = instance?.pointee.context?.pointee.input else { return }
+    guard connected, let input = instance?.pointee.context?.pointee.input else { return false }
     let code = UInt32(event.scancode & 0xFF) | (event.isExtended ? 0x100 : 0)
-    _ = freerdp_input_send_keyboard_event_ex(input, !event.isKeyUp, false, code)
+    return freerdp_input_send_keyboard_event_ex(input, !event.isKeyUp, false, code)
   }
 
-  func sendPointer(x: UInt16, y: UInt16, buttonFlags: UInt16) {
+  func sendUnicodeKey(codeUnit: UInt16, isKeyUp: Bool) -> Bool {
     ioLock.lock()
     defer { ioLock.unlock() }
-    guard connected, let input = instance?.pointee.context?.pointee.input else { return }
-    _ = freerdp_input_send_mouse_event(input, RdpPointerFlags.rdpFlags(forButtonFlags: buttonFlags), x, y)
+    guard connected, let input = instance?.pointee.context?.pointee.input else { return false }
+    return freerdp_input_send_unicode_keyboard_event(input, isKeyUp ? UInt16(KBD_FLAGS_RELEASE) : 0, codeUnit)
+  }
+
+  func sendPointer(x: UInt16, y: UInt16, buttonFlags: UInt16) -> Bool {
+    ioLock.lock()
+    defer { ioLock.unlock() }
+    guard connected, let input = instance?.pointee.context?.pointee.input else { return false }
+    return freerdp_input_send_mouse_event(input, RdpPointerFlags.rdpFlags(forButtonFlags: buttonFlags), x, y)
   }
 
   func resize(_ r: RdpDisplayResolution) {

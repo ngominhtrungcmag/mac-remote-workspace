@@ -4,6 +4,21 @@ import SwiftUI
 extension RdpEmbeddedSessionView {
   // MARK: - Floating Toolbar
 
+  @MainActor
+  static func sendCtrlAltDel(
+    session: NativeRdpSession?, sessionID: UUID?, agentModel: MCPAgentViewModel, service: MCPAgentService,
+    schedule: (@escaping @Sendable () async -> Void) -> Void = { work in Task { await work() } },
+    sendKey: ((RdpKeyboardEvent) -> Void)? = nil
+  ) {
+    Self.preemptMCPOnLocalInput(
+      session: session, sessionID: sessionID, agentModel: agentModel, service: service, schedule: schedule
+    )
+    let deliver = sendKey ?? { session?.sendKeyEvent($0) }
+    for event in RdpScancodeMapper.ctrlAltDelSequence() {
+      deliver(event)
+    }
+  }
+
   var floatingToolbar: some View {
     HStack(spacing: 12) {
       Label(host.displayName, systemImage: "display")
@@ -29,9 +44,10 @@ extension RdpEmbeddedSessionView {
       .accessibilityValue(rdpSessionText(isViewOnly ? "On" : "Off"))
 
       Button {
-        for event in RdpScancodeMapper.ctrlAltDelSequence() {
-          model.session?.sendKeyEvent(event)
-        }
+        Self.sendCtrlAltDel(
+          session: model.session, sessionID: mcpRegistration?.id, agentModel: AppLifecycle.shared.mcpAgentViewModel,
+          service: AppLifecycle.shared.mcpAgentService
+        )
       } label: {
         Label(AppLocalization.string("Send Ctrl+Alt+Del"), systemImage: "keyboard")
       }
@@ -405,10 +421,47 @@ extension RdpEmbeddedSessionView {
   }
 
 
+  @MainActor
+  static func takeMCPControl(
+    session: NativeRdpSession?, sessionID: UUID, agentModel: MCPAgentViewModel,
+    schedule: (@escaping @Sendable () async -> Void) -> Void = { work in Task { await work() } }
+  ) {
+    let result = session?.preemptMCPInputAndReleaseHeldWithStatus()
+    if let session, let fence = result?.preemptedFence {
+      let transportID = session.transportID
+      schedule { await agentModel.takeControl(sessionID: sessionID, transportID: transportID, matchingFence: fence) }
+    } else if session == nil, let lease = agentModel.activeRDPLease(for: sessionID) {
+      schedule { await agentModel.takeControl(sessionID: sessionID, matchingLeaseID: lease.id) }
+    }
+  }
+
+  func takeMCPControl(sessionID: UUID) {
+    Self.takeMCPControl(session: model.session, sessionID: sessionID, agentModel: AppLifecycle.shared.mcpAgentViewModel)
+  }
+
+  @ViewBuilder
+  var mcpRDPControlBanner: some View {
+    if let id = mcpRegistration?.id, isConnected,
+      AppLifecycle.shared.mcpAgentViewModel.activeRDPLease(for: id) != nil {
+      HStack(spacing: 12) {
+        Label(AppLocalization.string("AI is controlling RDP"), systemImage: "sparkles")
+          .font(.headline)
+        Button(AppLocalization.string("Take Control")) { takeMCPControl(sessionID: id) }
+          .buttonStyle(.borderedProminent)
+          .accessibilityLabel(AppLocalization.string("Take control from AI agent"))
+      }
+      .padding(10)
+      .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+      .padding()
+    }
+  }
+
   @ViewBuilder
   var mcpStatusBadge: some View {
       if let id = mcpRegistration?.id, isConnected {
-        MCPSessionStatusBadge(model: AppLifecycle.shared.mcpAgentViewModel, sessionID: id)
+        MCPSessionStatusBadge(model: AppLifecycle.shared.mcpAgentViewModel, sessionID: id) {
+          takeMCPControl(sessionID: id)
+        }
           .padding()
       }
   }

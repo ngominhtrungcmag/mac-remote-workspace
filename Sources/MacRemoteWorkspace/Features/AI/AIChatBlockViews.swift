@@ -322,6 +322,7 @@ struct AICloudPreviewCardView: View {
   var maskScreenPII = false
   var productionWarning: String? = nil
   @Binding var productionApproved: Bool
+  @State private var isPayloadExpanded = true
   @State private var inspectedImage: AIImageAttachment?
   let confirm: () -> Void
   let cancel: () -> Void
@@ -331,7 +332,7 @@ struct AICloudPreviewCardView: View {
       Label(title, systemImage: pending == nil ? "doc.text.magnifyingglass" : "cloud")
         .font(.callout.bold())
       if redactionChangedInput { Text(AppLocalization.string("Sensitive data redacted")).foregroundStyle(.secondary) }
-      DisclosureGroup(AppLocalization.string("Sanitized payload")) {
+      DisclosureGroup(AppLocalization.string("Sanitized payload"), isExpanded: $isPayloadExpanded) {
         ScrollView {
           Text(pending?.previewText ?? AIPromptDefense.stripLeakedDelimiters(previewText))
             .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
@@ -375,9 +376,15 @@ struct AICloudPreviewCardView: View {
       HStack {
         Spacer()
         Button(AppLocalization.string("Cancel"), action: cancel)
-        Button(AppLocalization.string(pending == nil ? "Generate" : "Confirm & Send"), action: confirm)
-          .buttonStyle(WorkspacePrimaryButtonStyle())
-          .disabled(productionWarning != nil && !productionApproved)
+        Button(action: confirm) {
+          HStack(spacing: 5) {
+            Text(AppLocalization.string(pending == nil ? "Generate" : "Confirm & Send"))
+            Text("⇧⌘↵").font(.caption2).accessibilityHidden(true)
+          }
+        }
+        .buttonStyle(WorkspacePrimaryButtonStyle())
+        .keyboardShortcut(.return, modifiers: [.command, .shift])
+        .disabled((productionWarning != nil && !productionApproved) || inspectedImage != nil)
       }
     }.font(.caption).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
   }

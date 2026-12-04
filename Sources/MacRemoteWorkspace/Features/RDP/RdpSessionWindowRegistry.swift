@@ -33,7 +33,8 @@ final class RdpSessionWindowRegistry: ObservableObject {
          id: UUID = UUID()) {
       self.host = host
       mcpRegistration = MCPLiveSessionRegistration(
-        registry: AppLifecycle.shared.mcpAgentService.registry, protocolKind: .rdp, environment: host.environment
+        registry: AppLifecycle.shared.mcpAgentService.registry, protocolKind: .rdp, environment: host.environment,
+        service: AppLifecycle.shared.mcpAgentService
       )
       self.directSession = session
       self.makeSession = makeSession
@@ -181,7 +182,7 @@ final class RdpSessionWindowRegistry: ObservableObject {
 
   func stateChanged(windowID: String, sessionID: UUID, state: NativeRdpSessionState) {
     guard var entry = entries[windowID], entry.id == sessionID, !quitting else { return }
-    let isViewOnly = entry.model?.isViewOnly ?? entry.directSession?.isViewOnly ?? false
+    let isViewOnly = (entry.directSession ?? entry.model?.session)?.isViewOnly ?? false
     switch state {
     case .connected:
       let session = entry.directSession?.state == .connected ? entry.directSession : entry.model?.connectedSession

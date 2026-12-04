@@ -78,6 +78,21 @@ public struct RdpEmbeddedSessionView: View {
     _model = StateObject(wrappedValue: model ?? RdpEmbeddedSessionModel(session: session, renderer: renderer, onSessionState: onSessionState, tunnel: tunnel))
   }
 
+  @MainActor
+  static func preemptMCPOnLocalInput(
+    session: NativeRdpSession?, sessionID: UUID?, agentModel: MCPAgentViewModel, service: MCPAgentService,
+    schedule: (@escaping @Sendable () async -> Void) -> Void = { work in Task { await work() } }
+  ) {
+    let result = session?.preemptMCPInputAndReleaseHeldWithStatus()
+    guard let id = sessionID else { return }
+    if let session, let fence = result?.preemptedFence {
+      let transportID = session.transportID
+      schedule { await service.preemptRDPLease(sessionID: id, transportID: transportID, matchingFence: fence) }
+    } else if session == nil, let lease = agentModel.activeRDPLease(for: id) {
+      schedule { await service.preemptRDPLease(sessionID: id, matchingLeaseID: lease.id) }
+    }
+  }
+
   public var body: some View {
     HStack(spacing: 0) {
     ZStack {
@@ -98,6 +113,12 @@ public struct RdpEmbeddedSessionView: View {
         },
         onPointerEvent: { x, y, flags in
           model.session?.sendPointerEvent(x: x, y: y, buttonFlags: flags)
+        },
+        onLocalUserInput: {
+          Self.preemptMCPOnLocalInput(
+            session: model.session, sessionID: mcpRegistration?.id,
+            agentModel: AppLifecycle.shared.mcpAgentViewModel, service: AppLifecycle.shared.mcpAgentService
+          )
         },
         onClipboardFocus: { model.session?.setClipboardFocused($0) },
         onHostViewReady: { model.bindHostView($0) }
@@ -224,8 +245,15 @@ public struct RdpEmbeddedSessionView: View {
           .allowsHitTesting(false)
       }
     }
+    .overlay(alignment: .top) {
+      mcpRDPControlBanner
+    }
     .overlay(alignment: .bottomTrailing) {
       mcpStatusBadge
+    }
+    .onReceive(model.$inputPolicy.removeDuplicates()) { policy in
+      guard let session = model.connectedSession else { return }
+      mcpRegistration?.updateState(.connected, isViewOnly: policy.isViewOnly, rdpSession: session)
     }
     .onChange(of: isShowingAI) { _, showing in
       if !showing { isSelectingAIRegion = false }

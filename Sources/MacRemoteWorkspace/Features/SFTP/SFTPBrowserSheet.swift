@@ -503,6 +503,12 @@ private struct SFTPBrowserContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         fileTable
+          .overlay {
+            if !viewModel.isLoadingDirectory && viewModel.filteredEntries.isEmpty {
+              ContentUnavailableView(AppLocalization.string("No results"), systemImage: "line.3.horizontal.decrease.circle")
+                .allowsHitTesting(false)
+            }
+          }
       }
     }
     .dropDestination(for: URL.self) { urls, _ in
@@ -537,6 +543,14 @@ private struct SFTPBrowserContent: View {
       TextField(AppLocalization.string("Filter"), text: $viewModel.searchQuery)
         .frame(width: 140)
         .textFieldStyle(.roundedBorder)
+
+      let hiddenFilesAction = AppLocalization.string(viewModel.showsHiddenFiles ? "Hide Hidden Files" : "Show Hidden Files")
+      Button(hiddenFilesAction, systemImage: viewModel.showsHiddenFiles ? "eye.slash" : "eye") {
+        viewModel.showsHiddenFiles.toggle()
+      }
+      .labelStyle(.iconOnly)
+      .keyboardShortcut(".", modifiers: [.command, .shift])
+      .help(hiddenFilesAction)
 
       Button {
         showingNewFolderDialog = true

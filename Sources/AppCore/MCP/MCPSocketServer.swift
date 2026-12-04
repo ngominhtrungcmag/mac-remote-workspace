@@ -192,9 +192,31 @@ public final class MCPSocketServer: @unchecked Sendable {
     case committed, denied, stopped, discarded
   }
 
+  public enum SendOverflowPolicy: Sendable {
+    case disconnect, dropWithoutDisconnect, reservedCleanup
+  }
+
+  public enum SendResult: Sendable {
+    case enqueued, dropped, disconnected
+  }
+
+  private static let reservedCleanupFrames = 2
+  private static let maxCleanupIDExpansionFactor = 3
+  private static let cleanupReplyEnvelopeBytes = 1_024
+
+  private var reservedCleanupBytes: Int {
+    let maxIDBytes = min(
+      limits.maxIncomingFrameBytes,
+      (Int.max - Self.cleanupReplyEnvelopeBytes) / Self.maxCleanupIDExpansionFactor
+    ) * Self.maxCleanupIDExpansionFactor
+    let perReplyBytes = maxIDBytes + Self.cleanupReplyEnvelopeBytes
+    return min(Self.reservedCleanupFrames, Int.max / max(perReplyBytes, 1)) * perReplyBytes
+  }
+
   private struct OutboundFrame {
     let data: Data
     let queuedAt: UInt64
+    let isReservedCleanup: Bool
     var firstWriteFence: FirstWriteFence?
     var fallbackDenialFrame: Data?
     var onFirstWriteOutcome: (@Sendable (FirstWriteOutcome) -> Void)?
@@ -399,35 +421,55 @@ public final class MCPSocketServer: @unchecked Sendable {
     }
   }
 
-  /// Enqueues one JSON payload and its newline. A full queue closes the attachment.
+  /// Enqueues one JSON payload and its newline. The overflow policy controls admission when full.
+  /// Reserved cleanup replies can use extra capacity and prevent overflow disconnection while queued.
   /// The outcome callback resolves asynchronously on the outcome queue, even if enqueue fails.
   @discardableResult
   public func send(
     _ line: Data, to id: ConnectionID, firstWriteFence: FirstWriteFence? = nil, fallbackDenialFrame: Data? = nil,
+    overflowPolicy: SendOverflowPolicy = .disconnect,
     onFirstWriteOutcome: (@Sendable (FirstWriteOutcome) -> Void)? = nil
   ) -> Bool {
+    sendWithResult(line, to: id, firstWriteFence: firstWriteFence, fallbackDenialFrame: fallbackDenialFrame,
+                   overflowPolicy: overflowPolicy, onFirstWriteOutcome: onFirstWriteOutcome) == .enqueued
+  }
+
+  public func sendWithResult(
+    _ line: Data, to id: ConnectionID, firstWriteFence: FirstWriteFence? = nil, fallbackDenialFrame: Data? = nil,
+    overflowPolicy: SendOverflowPolicy = .disconnect,
+    onFirstWriteOutcome: (@Sendable (FirstWriteOutcome) -> Void)? = nil
+  ) -> SendResult {
     synchronized {
       var data = line
       data.append(10)
       var denial = fallbackDenialFrame
       denial?.append(10)
       var frame = OutboundFrame(data: data, queuedAt: clock.nowNanoseconds(),
+                                isReservedCleanup: overflowPolicy == .reservedCleanup,
                                 firstWriteFence: firstWriteFence, fallbackDenialFrame: denial,
                                 onFirstWriteOutcome: onFirstWriteOutcome)
       guard let connection = connections[id], checkDeadlines(id, connection) else {
         dispatchOutcome(.discarded, for: &frame)
-        return false
+        return .disconnected
       }
-      guard connection.outbound.count < limits.maxOutboundQueuedFrames,
-            frame.reservedBytes <= limits.maxOutboundQueuedBytes - connection.outboundBytes else {
-        disconnect(id)
+      let maxFrames = limits.maxOutboundQueuedFrames +
+        (overflowPolicy == .reservedCleanup ? min(Self.reservedCleanupFrames, Int.max - limits.maxOutboundQueuedFrames) : 0)
+      let maxBytes = limits.maxOutboundQueuedBytes +
+        (overflowPolicy == .reservedCleanup ? min(reservedCleanupBytes, Int.max - limits.maxOutboundQueuedBytes) : 0)
+      guard connection.outbound.count < maxFrames, connection.outboundBytes <= maxBytes,
+            frame.reservedBytes <= maxBytes - connection.outboundBytes else {
+        if overflowPolicy == .disconnect, !connection.outbound.contains(where: \.isReservedCleanup) {
+          disconnect(id)
+          dispatchOutcome(.discarded, for: &frame)
+          return .disconnected
+        }
         dispatchOutcome(.discarded, for: &frame)
-        return false
+        return .dropped
       }
       connection.outbound.append(frame)
       connection.outboundBytes += frame.reservedBytes
       resumeWrites(connection)
-      return true
+      return .enqueued
     }
   }
 
@@ -440,6 +482,14 @@ public final class MCPSocketServer: @unchecked Sendable {
   #if DEBUG
   private var simulateFencedWriteBackpressure = false
   private var writesPaused = false
+
+  func outboundQueuedFrameCountForTesting(_ id: ConnectionID) -> Int {
+    synchronized { connections[id]?.outbound.count ?? 0 }
+  }
+
+  func outboundQueuedByteCountForTesting(_ id: ConnectionID) -> Int {
+    synchronized { connections[id]?.outboundBytes ?? 0 }
+  }
 
   func pauseWritesForTesting(_ paused: Bool) {
     synchronized {
@@ -579,7 +629,9 @@ public final class MCPSocketServer: @unchecked Sendable {
             return
           }
           dispatchOutcome(.denied, for: &connection.outbound[0])
-          connection.outbound[0] = OutboundFrame(data: denial, queuedAt: frame.queuedAt)
+          connection.outbound[0] = OutboundFrame(
+            data: denial, queuedAt: frame.queuedAt, isReservedCleanup: frame.isReservedCleanup
+          )
           connection.outboundBytes += denial.count - frame.reservedBytes
           continue
         }

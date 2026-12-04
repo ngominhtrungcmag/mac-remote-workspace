@@ -8,7 +8,136 @@ import Testing
 struct MCPRDPObservationTests {
   #if DEBUG
   enum Delivery: CaseIterable {
-    case allowed, revoke, revokeAfterEAGAIN, replace, rotateEpoch, disconnectSession, expire, disableSnapshots, stop
+    case allowed, replaceDuringEncoding, resizeDuringEncoding, revoke, revokeAfterEAGAIN, replace, rotateEpoch, disconnectSession, expire, disableSnapshots, stop
+    case expireObservation, supersedeObservation
+  }
+
+  enum StaleCapture: CaseIterable {
+    case expired, superseded
+  }
+
+  @Test(arguments: StaleCapture.allCases)
+  func screenshotRejectedWhenObservationBecomesStaleDuringEncoding(_ reason: StaleCapture) async throws {
+    let clock = ObservationClock()
+    let service = MCPAgentService(permissions: .init(isEnabled: true, allowRDPSnapshot: true), clock: clock)
+    let peer = MCPClientIdentity(executablePath: "/test/rdp", isInitialized: true)
+    await service.attachPeer(peer.peerID, executablePath: peer.executablePath)
+    let approvalRequest = Task { await service.callTool("sessions_list", arguments: [:], client: peer) }
+    try await wait { await service.snapshot().pendingApproval != nil }
+    let approval = try #require(await service.snapshot().pendingApproval)
+    await service.resolveApproval(id: approval.id, allow: true)
+    _ = await approvalRequest.value
+
+    let session = makeSession()
+    session.deliverTestFrame(frame())
+    let registry = service.registry
+    let record = await registry.register(protocolKind: .rdp, isViewOnly: true)
+    let epoch = UUID()
+    await registry.updateState(sessionID: record.id, state: .connected, newEpoch: epoch, rdpSession: session,
+                               epochIsLive: OSAllocatedUnfairLock(initialState: true))
+    let grant = try await service.grantSession(peerID: peer.peerID, sessionID: record.id, expectedEpoch: epoch,
+                                               capabilities: [.sessionMetadata, .rdpSnapshot], durationSeconds: 60)
+    let arguments: MCPJSONValue = ["sessionId": .string(record.id.uuidString), "epoch": .string(epoch.uuidString)]
+    let encoding = OSAllocatedUnfairLock(initialState: false)
+    let resume = AsyncStream<Void>.makeStream()
+    defer { resume.continuation.finish() }
+    await service.setScreenshotEncodingHookForTesting {
+      if reason == .expired { clock.time.withLock { $0 += 2_000_000_001 } }
+      encoding.withLock { $0 = true }
+      for await _ in resume.stream { break }
+    }
+    let first = Task { await service.callTool("rdp_screenshot", arguments: arguments, client: peer) }
+    try await wait { encoding.withLock { $0 } }
+    if reason == .superseded {
+      clock.time.withLock { $0 += 1 }
+      let snapshot = try #require(session.latestFrameSnapshot())
+      await service.storeRDPObservationForTesting(.init(
+        observationID: UUID(), peerID: peer.peerID, grantID: grant.id, sessionID: record.id, epoch: epoch,
+        geometryGeneration: snapshot.geometryGeneration, contentGeneration: snapshot.contentGeneration,
+        width: snapshot.frame.width, height: snapshot.frame.height, remoteWidth: snapshot.frame.width,
+        remoteHeight: snapshot.frame.height, mimeType: "image/png", capturedAt: Date(), capturedAtMonotonic: 1
+      ))
+      #expect(await service.observationCountForTesting == 1)
+    }
+    resume.continuation.yield(())
+    #expect(await first.value == .error("STALE_OBSERVATION"))
+    #expect(await service.observationCountForTesting == (reason == .superseded ? 1 : 0))
+    await service.shutdown()
+  }
+
+  @Test
+  func concurrentEncodeCapsEnforcePerSessionAndGlobalLimits() async throws {
+    let clock = ObservationClock()
+    let service = MCPAgentService(permissions: .init(isEnabled: true, allowRDPSnapshot: true), clock: clock)
+    let registry = service.registry
+    var peers: [MCPClientIdentity] = []
+    var sessions: [NativeRdpSession] = []
+    var arguments: [MCPJSONValue] = []
+    for index in 0..<3 {
+      let peer = MCPClientIdentity(executablePath: "/test/rdp-\(index)", isInitialized: true)
+      await service.attachPeer(peer.peerID, executablePath: peer.executablePath)
+      let request = Task { await service.callTool("sessions_list", arguments: [:], client: peer) }
+      try await wait { await service.snapshot().pendingApproval != nil }
+      let approval = try #require(await service.snapshot().pendingApproval)
+      await service.resolveApproval(id: approval.id, allow: true)
+      #expect(await request.value.isError == false)
+      peers.append(peer)
+
+      let session = makeSession()
+      session.deliverTestFrame(frame())
+      sessions.append(session)
+      let record = await registry.register(protocolKind: .rdp, isViewOnly: true)
+      let epoch = UUID()
+      await registry.updateState(sessionID: record.id, state: .connected, newEpoch: epoch, rdpSession: session,
+                                 epochIsLive: OSAllocatedUnfairLock(initialState: true))
+      for viewer in index == 1 ? [peer, peers[0]] : [peer] {
+        try await service.grantSession(peerID: viewer.peerID, sessionID: record.id, expectedEpoch: epoch,
+                                       capabilities: [.sessionMetadata, .rdpSnapshot], durationSeconds: 60)
+      }
+      arguments.append(["sessionId": .string(record.id.uuidString), "epoch": .string(epoch.uuidString)])
+    }
+    defer { withExtendedLifetime(sessions) {} }
+
+    func startPaused(session index: Int, peer: MCPClientIdentity,
+                     resume: AsyncStream<Void>) async throws -> Task<MCPToolResult, Never> {
+      let encoding = OSAllocatedUnfairLock(initialState: false)
+      await service.setScreenshotEncodingHookForTesting {
+        encoding.withLock { $0 = true }
+        for await _ in resume { break }
+      }
+      let target = arguments[index]
+      let capture = Task { await service.callTool("rdp_screenshot", arguments: target, client: peer) }
+      try await wait { encoding.withLock { $0 } }
+      await service.setScreenshotEncodingHookForTesting {}
+      return capture
+    }
+
+    let perSession = AsyncStream<Void>.makeStream()
+    defer { perSession.continuation.finish() }
+    let first = try await startPaused(session: 1, peer: peers[0], resume: perSession.stream)
+    clock.time.withLock { $0 += 1_000_000_000 }
+    #expect(await service.callTool("rdp_screenshot", arguments: arguments[1], client: peers[1]) == .error("RATE_LIMITED"))
+    perSession.continuation.finish()
+    #expect(await first.value.isError == false)
+    clock.time.withLock { $0 += 1_000_000_000 }
+    #expect(await service.callTool("rdp_screenshot", arguments: arguments[1], client: peers[1]).isError == false)
+    clock.time.withLock { $0 += 1_000_000_000 }
+
+    let firstGlobal = AsyncStream<Void>.makeStream()
+    let secondGlobal = AsyncStream<Void>.makeStream()
+    defer {
+      firstGlobal.continuation.finish()
+      secondGlobal.continuation.finish()
+    }
+    let firstActive = try await startPaused(session: 0, peer: peers[0], resume: firstGlobal.stream)
+    let secondActive = try await startPaused(session: 1, peer: peers[1], resume: secondGlobal.stream)
+    #expect(await service.callTool("rdp_screenshot", arguments: arguments[2], client: peers[2]) == .error("RATE_LIMITED"))
+    firstGlobal.continuation.finish()
+    #expect(await firstActive.value.isError == false)
+    #expect(await service.callTool("rdp_screenshot", arguments: arguments[2], client: peers[2]).isError == false)
+    secondGlobal.continuation.finish()
+    #expect(await secondActive.value.isError == false)
+    await service.shutdown()
   }
 
   @Test
@@ -49,8 +178,11 @@ struct MCPRDPObservationTests {
     let directory = "/tmp/mrw-\(UUID().uuidString)"
     let path = directory + "/mcp.sock"
     let clock = ObservationClock()
+    let registryClock = ObservationClock()
+    let registry = MCPLiveSessionRegistry(clock: registryClock)
     let service = MCPAgentService(
-      socketPath: path, permissions: .init(isEnabled: true), clock: clock, authenticator: ObservationPeer()
+      socketPath: path, registry: registry, permissions: .init(isEnabled: true), clock: clock,
+      authenticator: ObservationPeer()
     )
     defer { try? FileManager.default.removeItem(atPath: directory) }
     await service.start()
@@ -67,7 +199,6 @@ struct MCPRDPObservationTests {
     let peer = approval.peerID
     let session = makeSession()
     session.deliverTestFrame(frame())
-    let registry = service.registry
     let record = await registry.register(protocolKind: .rdp, environmentTag: "prod", isViewOnly: true)
     let epoch = UUID()
     let live = OSAllocatedUnfairLock(initialState: true)
@@ -86,6 +217,36 @@ struct MCPRDPObservationTests {
     let grant = try await service.grantSession(peerID: peer, sessionID: record.id, expectedEpoch: epoch,
                                                capabilities: capabilities, durationSeconds: 2,
                                                allowProductionOverride: true)
+    if delivery == .replaceDuringEncoding || delivery == .resizeDuringEncoding {
+      let encoding = OSAllocatedUnfairLock(initialState: false)
+      let resume = AsyncStream<Void>.makeStream()
+      defer { resume.continuation.finish() }
+      await service.setScreenshotEncodingHookForTesting {
+        encoding.withLock { $0 = true }
+        for await _ in resume.stream { break }
+      }
+      try send(call("rdp_screenshot", id: 4, arguments: arguments), to: fd)
+      try await wait { encoding.withLock { $0 } }
+      if delivery == .resizeDuringEncoding {
+        session.deliverTestFrame(.init(width: 4, height: 4, bytesPerRow: 16, data: Data(count: 64)))
+      } else {
+        try await service.grantSession(peerID: peer, sessionID: record.id, expectedEpoch: epoch,
+                                       capabilities: capabilities, durationSeconds: 2, allowProductionOverride: true)
+      }
+      resume.continuation.yield(())
+      let reply = try await read(fd)
+      #expect(try MCPJSONValue.parse(reply).value["result"] == MCPToolResult.error("ACCESS_DENIED").jsonValue)
+      #expect(await service.observationCountForTesting == 0)
+      await service.shutdown()
+      return
+    }
+    let checkedWriteLock = OSAllocatedUnfairLock(initialState: false)
+    if delivery == .allowed {
+      await service.setScreenshotWriteHookForTesting { fence in
+        #expect(fence.withLockIfAvailable { $0 } == nil)
+        checkedWriteLock.withLock { $0 = true }
+      }
+    }
     if delivery == .revokeAfterEAGAIN {
       server.pauseAfterNextFencedWriteEAGAINForTesting()
     } else {
@@ -103,7 +264,7 @@ struct MCPRDPObservationTests {
     }
 
     switch delivery {
-    case .allowed: break
+    case .allowed, .replaceDuringEncoding, .resizeDuringEncoding: break
     case .revoke, .revokeAfterEAGAIN: await service.revokeGrant(grantID: grant.id)
     case .replace:
       try await service.grantSession(peerID: peer, sessionID: record.id, expectedEpoch: epoch,
@@ -113,7 +274,17 @@ struct MCPRDPObservationTests {
       await registry.updateState(sessionID: record.id, state: .connected, newEpoch: UUID(),
                                  rdpSession: session, epochIsLive: OSAllocatedUnfairLock(initialState: true))
     case .disconnectSession: await session.disconnect()
-    case .expire: clock.time.withLock { $0 = grant.expiresAtNanoseconds }
+    case .expire: registryClock.time.withLock { $0 = grant.expiresAtNanoseconds }
+    case .expireObservation: clock.time.withLock { $0 += 2_000_000_001 }
+    case .supersedeObservation:
+      clock.time.withLock { $0 += 1 }
+      let snapshot = try #require(session.latestFrameSnapshot())
+      await service.storeRDPObservationForTesting(.init(
+        observationID: UUID(), peerID: peer, grantID: grant.id, sessionID: record.id, epoch: epoch,
+        geometryGeneration: snapshot.geometryGeneration, contentGeneration: snapshot.contentGeneration,
+        width: snapshot.frame.width, height: snapshot.frame.height, remoteWidth: snapshot.frame.width,
+        remoteHeight: snapshot.frame.height, mimeType: "image/png", capturedAt: Date(), capturedAtMonotonic: 1
+      ))
     case .disableSnapshots:
       await service.setRDPSnapshotsEnabled(false)
       await service.setRDPSnapshotsEnabled(true)
@@ -141,7 +312,31 @@ struct MCPRDPObservationTests {
       let response = try MCPJSONValue.parse(reply).value
       #expect(response["id"] == .number("4"))
       if delivery == .allowed {
-        let canary = try #require(response["result"]?["content"]?.arrayValue?.first?["data"]?.stringValue)
+        #expect(checkedWriteLock.withLock { $0 })
+        let blocks = try #require(response["result"]?["content"]?.arrayValue)
+        try #require(blocks.count == 2)
+        #expect(blocks[0]["type"] == "image")
+        #expect(blocks[1]["type"] == "text")
+        let canary = try #require(blocks[0]["data"]?.stringValue)
+        let metadataText = try #require(blocks[1]["text"]?.stringValue)
+        let metadata = try MCPJSONValue.parse(Data(metadataText.utf8)).value
+        let observationID = metadata["observationId"]?.stringValue.flatMap(UUID.init(uuidString:))
+        #expect(observationID != nil)
+        #expect(metadata["grantId"] == .string(grant.id.uuidString))
+        #expect(metadata["sessionId"] == .string(record.id.uuidString))
+        #expect(metadata["epoch"] == .string(epoch.uuidString))
+        #expect(metadata["capturedAt"]?.stringValue.flatMap { ISO8601DateFormatter().date(from: $0) } != nil)
+        let frame = try #require(session.latestFrameSnapshot())
+        #expect(metadata["geometryGeneration"] == .number(String(frame.geometryGeneration)))
+        #expect(metadata["contentGeneration"] == .number(String(frame.contentGeneration)))
+        #expect(metadata["width"] == .number("800"))
+        #expect(metadata["height"] == .number("400"))
+        #expect(metadata["remoteWidth"] == metadata["width"])
+        #expect(metadata["remoteHeight"] == metadata["height"])
+        #expect(metadata["mimeType"] == blocks[0]["mimeType"])
+        #expect(metadata["untrusted"] == true)
+        #expect(await service.snapshot().lastActingSessionID == record.id)
+        #expect(await service.snapshot().lastActingAt != nil)
         #expect(!String(reflecting: activity).contains(canary))
       } else {
         #expect(response["error"]?["message"] == "ACCESS_DENIED")
@@ -162,11 +357,42 @@ struct MCPRDPObservationTests {
     #expect(MCPToolGate.refusal(tool: "rdp_screenshot", permissions: .init(isEnabled: true)) != nil)
   }
 
+  @Test func observationExpiresAndIsBoundToItsGrant() {
+    let clock = ObservationClock()
+    var observation = MCPRDPObservationService(clock: clock)
+    let record = MCPRDPObservationRecord(
+      observationID: UUID(), peerID: UUID(), grantID: UUID(), sessionID: UUID(), epoch: UUID(),
+      geometryGeneration: 1, contentGeneration: 2, width: 320, height: 160, remoteWidth: 800,
+      remoteHeight: 400, mimeType: "image/png", capturedAt: Date(), capturedAtMonotonic: 0
+    )
+    func lookup(
+      _ grantID: UUID, observationID: UUID? = nil, contentGeneration: UInt64 = 2
+    ) -> MCPRDPObservationRecord? {
+      observation.validObservation(
+        peerID: record.peerID, grantID: grantID, sessionID: record.sessionID, epoch: record.epoch,
+        observationID: observationID ?? record.observationID,
+        geometryGeneration: record.geometryGeneration, contentGeneration: contentGeneration
+      )
+    }
+    observation.store(record)
+    clock.time.withLock { $0 = 2_000_000_000 }
+    #expect(lookup(record.grantID) == record)
+    #expect(lookup(UUID()) == nil)
+    #expect(lookup(record.grantID) == record)
+    #expect(lookup(record.grantID, observationID: UUID()) == nil)
+    #expect(lookup(record.grantID) == record)
+    #expect(lookup(record.grantID, contentGeneration: 3) == nil)
+    #expect(lookup(record.grantID) == record)
+    clock.time.withLock { $0 += 1 }
+    #expect(lookup(record.grantID) == nil)
+  }
+
   @Test func captureBudgetAndImageEncoding() throws {
     let clock = ObservationClock()
     var observation = MCPRDPObservationService(clock: clock)
     let sessionID = UUID()
     try observation.reserve(sessionID: sessionID)
+    observation.finishCapture(sessionID: sessionID)
     #expect(throws: MCPRDPObservationService.CaptureError.rateLimited) {
       try observation.reserve(sessionID: sessionID)
     }
@@ -181,7 +407,7 @@ struct MCPRDPObservationTests {
     #expect(upperBound.maxWidth == 1920)
     for format in ["png", "jpeg"] {
       let options = try MCPRDPObservationService.Options(arguments: ["max_width": .number("20"), "format": .string(format)])
-      let result = try MCPRDPObservationService.encode(frame(), options: options)
+      let result = try MCPRDPObservationService.encode(frame(), options: options).result
       let encoded = try #require(result.content.first?["data"]?.stringValue)
       let bytes = try #require(Data(base64Encoded: encoded))
       let source = try #require(CGImageSourceCreateWithData(bytes as CFData, nil))
@@ -205,7 +431,7 @@ struct MCPRDPObservationTests {
     let options = try MCPRDPObservationService.Options(arguments: .object([]))
     let result = try MCPRDPObservationService.encode(
       .init(width: width, height: height, bytesPerRow: width * 4, data: pixels), options: options
-    )
+    ).result
     let imageData = try #require(result.content.first?["data"]?.stringValue.flatMap { Data(base64Encoded: $0) })
     let source = try #require(CGImageSourceCreateWithData(imageData as CFData, nil))
     let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))

@@ -69,6 +69,20 @@ public enum RdpHelperMain {
         onClipboardStatus: { message, busy in channel.send(.clipboardStatus(message: message, busy: busy)) }))
     client.start()
 
+    func sendInput(_ message: RdpHelperMessage) -> Bool {
+      switch message {
+      case .key(let code, let ext, let up):
+        return client.sendKey(RdpKeyboardEvent(scancode: code, isExtended: ext, isKeyUp: up))
+      case .unicodeKey(let codeUnit, let isKeyUp):
+        return client.sendUnicodeKey(codeUnit: codeUnit, isKeyUp: isKeyUp)
+      case .pointer(let x, let y, let flags):
+        return client.sendPointer(x: x, y: y, buttonFlags: flags)
+      default:
+        return false
+      }
+    }
+
+    var mcpInputDispatcher = RdpHelperMCPInputDispatcher()
     while true {
       guard let message = try? channel.receive() else {  // EOF/malformed: parent gone
         client.abort()
@@ -78,10 +92,17 @@ public enum RdpHelperMain {
       case .trustDecision:
         decision.set(message)
         decisionReady.signal()
-      case .key(let code, let ext, let up):
-        client.sendKey(RdpKeyboardEvent(scancode: code, isExtended: ext, isKeyUp: up))
-      case .pointer(let x, let y, let flags):
-        client.sendPointer(x: x, y: y, buttonFlags: flags)
+      case .key, .unicodeKey, .pointer:
+        if !sendInput(message) { channel.send(.inputSendFailed(message: message, mcpFence: nil)) }
+      case .mcpInput(let id, let batchID, let fence, let input):
+        mcpInputDispatcher.handle(id: id, batchID: batchID, fence: fence, message: input,
+                                  send: sendInput, reply: { channel.send($0) })
+      case .cleanupInput(let id, let messages):
+        var allSucceeded = true
+        for release in messages {
+          if !sendInput(release) { allSucceeded = false }
+        }
+        channel.send(.cleanupInputResult(id: id, succeeded: allSucceeded))
       case .resize(let w, let h, let s):
         client.resize(RdpDisplayResolution(width: w, height: h, scaleFactor: s))
       case .cancelClipboardFiles:

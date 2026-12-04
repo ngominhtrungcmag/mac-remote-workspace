@@ -394,7 +394,12 @@ final class RdpInputPolicyTests: XCTestCase {
     while offset + 4 <= data.count {
       let count = data[offset..<offset + 4].reduce(0) { ($0 << 8) | Int($1) }
       guard count <= data.count - offset - 4 else { break }
-      messages.append(try RdpHelperMessage.decode(body: Data(data[offset + 4..<offset + 4 + count])))
+      let message = try RdpHelperMessage.decode(body: Data(data[offset + 4..<offset + 4 + count]))
+      if case .cleanupInput(_, let releases) = message {
+        messages.append(contentsOf: releases)
+      } else {
+        messages.append(message)
+      }
       offset += 4 + count
     }
     return messages

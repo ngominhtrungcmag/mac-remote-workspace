@@ -27,6 +27,7 @@ public struct RdpMetalView: NSViewRepresentable {
   let onResize: (RdpDisplayResolution) -> Void
   let onKeyEvent: (RdpKeyboardEvent) -> Void
   let onPointerEvent: (UInt16, UInt16, UInt16) -> Void
+  var onLocalUserInput: (() -> Void)? = nil
   let onClipboardFocus: (Bool) -> Void
   let onHostViewReady: ((RdpMetalHostingView) -> Void)?
 
@@ -38,6 +39,7 @@ public struct RdpMetalView: NSViewRepresentable {
     onResize: @escaping (RdpDisplayResolution) -> Void,
     onKeyEvent: @escaping (RdpKeyboardEvent) -> Void,
     onPointerEvent: @escaping (UInt16, UInt16, UInt16) -> Void,
+    onLocalUserInput: (() -> Void)? = nil,
     onClipboardFocus: @escaping (Bool) -> Void = { _ in },
     onHostViewReady: ((RdpMetalHostingView) -> Void)? = nil
   ) {
@@ -48,6 +50,7 @@ public struct RdpMetalView: NSViewRepresentable {
     self.onResize = onResize
     self.onKeyEvent = onKeyEvent
     self.onPointerEvent = onPointerEvent
+    self.onLocalUserInput = onLocalUserInput
     self.onClipboardFocus = onClipboardFocus
     self.onHostViewReady = onHostViewReady
   }
@@ -57,6 +60,7 @@ public struct RdpMetalView: NSViewRepresentable {
     view.onResize = onResize
     view.onKeyEvent = onKeyEvent
     view.onPointerEvent = onPointerEvent
+    view.onLocalUserInput = onLocalUserInput
     view.onClipboardFocus = onClipboardFocus
     view.setViewOnly(isViewOnly)
     onHostViewReady?(view)
@@ -67,6 +71,7 @@ public struct RdpMetalView: NSViewRepresentable {
     nsView.onResize = onResize
     nsView.onKeyEvent = onKeyEvent
     nsView.onPointerEvent = onPointerEvent
+    nsView.onLocalUserInput = onLocalUserInput
     nsView.onClipboardFocus = onClipboardFocus
     nsView.setViewOnly(isViewOnly)
     nsView.updateClipboardFocus()
@@ -95,6 +100,7 @@ public final class RdpMetalHostingView: NSView {
 
   var onClipboardFocus: ((Bool) -> Void)?
   var onResize: ((RdpDisplayResolution) -> Void)?
+  public var onLocalUserInput: (() -> Void)?
   var onKeyEvent: ((RdpKeyboardEvent) -> Void)?
   var onPointerEvent: ((UInt16, UInt16, UInt16) -> Void)?
 
@@ -290,6 +296,7 @@ public final class RdpMetalHostingView: NSView {
   }
 
   public override func keyDown(with event: NSEvent) {
+    onLocalUserInput?()
     guard !isViewOnly else { return }
     guard RdpScancodeMapper.mapMacKeyCode(event.keyCode) != nil else {
       super.keyDown(with: event)
@@ -299,11 +306,13 @@ public final class RdpMetalHostingView: NSView {
   }
 
   public override func keyUp(with event: NSEvent) {
+    onLocalUserInput?()
     guard !isViewOnly else { return }
     for mapped in keyboardInput.keyUp(event.keyCode) { onKeyEvent?(mapped) }
   }
 
   public override func flagsChanged(with event: NSEvent) {
+    onLocalUserInput?()
     guard !isViewOnly else { return }
     if event.keyCode == 0x39, let down = RdpScancodeMapper.mapMacKeyCode(0x39) {
       onKeyEvent?(down)
@@ -340,12 +349,20 @@ public final class RdpMetalHostingView: NSView {
   public override func rightMouseDown(with event: NSEvent) { forwardPointer(event: event, buttonFlag: 0x04) }
   public override func rightMouseUp(with event: NSEvent) { forwardPointer(event: event, buttonFlag: 0x08) }
   public override func otherMouseDown(with event: NSEvent) {
-    if event.buttonNumber == 2 { forwardPointer(event: event, buttonFlag: 0x09) }
-    else { super.otherMouseDown(with: event) }
+    guard event.buttonNumber == 2 else {
+      onLocalUserInput?()
+      super.otherMouseDown(with: event)
+      return
+    }
+    forwardPointer(event: event, buttonFlag: 0x09)
   }
   public override func otherMouseUp(with event: NSEvent) {
-    if event.buttonNumber == 2 { forwardPointer(event: event, buttonFlag: 0x0A) }
-    else { super.otherMouseUp(with: event) }
+    guard event.buttonNumber == 2 else {
+      onLocalUserInput?()
+      super.otherMouseUp(with: event)
+      return
+    }
+    forwardPointer(event: event, buttonFlag: 0x0A)
   }
   public override func mouseMoved(with event: NSEvent) { forwardPointer(event: event, buttonFlag: 0) }
   public override func mouseDragged(with event: NSEvent) { forwardPointer(event: event, buttonFlag: 0) }
@@ -353,6 +370,7 @@ public final class RdpMetalHostingView: NSView {
   public override func otherMouseDragged(with event: NSEvent) { forwardPointer(event: event, buttonFlag: 0) }
 
   public override func scrollWheel(with event: NSEvent) {
+    onLocalUserInput?()
     guard !isViewOnly else { return }
     guard let point = remotePoint(event: event, clampToImage: false) else { return }
     let precise = event.hasPreciseScrollingDeltas
@@ -364,6 +382,7 @@ public final class RdpMetalHostingView: NSView {
   }
 
   private func forwardPointer(event: NSEvent, buttonFlag: UInt16) {
+    onLocalUserInput?()
     guard !isViewOnly else { return }
     if let pair = pointerButtonPairs.first(where: { $0.down == buttonFlag }) {
       guard let point = remotePoint(event: event, clampToImage: false) else { return }

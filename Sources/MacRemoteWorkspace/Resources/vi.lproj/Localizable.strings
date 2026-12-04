@@ -1073,6 +1073,7 @@
 "The remote file was deleted. If another writer creates a file at the original path, the upload will stop." = "Tệp từ xa đã bị xóa. Nếu người khác tạo tệp tại đường dẫn ban đầu, quá trình tải lên sẽ dừng.";
 
 /* AI Agents */
+"Set up your client under AI client apps, then open or restart it. Approve its connection when prompted." = "Thiết lập ứng dụng trong mục Ứng dụng khách AI, sau đó mở hoặc khởi động lại ứng dụng. Phê duyệt kết nối khi được hỏi.";
 "AI Agents" = "Tác nhân AI";
 "AI Agent Active" = "Tác nhân AI đang hoạt động";
 "AI Agents are disabled." = "Đã tắt tác nhân AI.";
@@ -1292,3 +1293,28 @@
 "Codex CLI 0.172.0 cannot disable local execution tools (unified_exec); blocked for safety." = "Đã chặn Codex CLI 0.172.0 vì phiên bản này không thể tắt công cụ thực thi cục bộ (unified_exec).";
 "Codex CLI %@ has not been verified for text-only execution." = "Codex CLI phiên bản %@ chưa được xác minh để chạy ở chế độ chỉ văn bản.";
 "CLI AI agents are supported in the SSH and RDP AI sidebar. Select an API-key, Local, or On-device provider instead." = "Tác nhân AI qua CLI dùng được trong thanh bên AI của SSH và RDP. Hãy chọn nhà cung cấp dùng khóa API, máy chủ cục bộ hoặc mô hình trên thiết bị.";
+"The mrw-mcp helper is missing from this copy of Mac Remote Workspace." = "Bản Mac Remote Workspace này thiếu chương trình hỗ trợ mrw-mcp.";
+"Add to all detected apps" = "Thêm vào mọi ứng dụng đã phát hiện";
+"Copy config" = "Sao chép cấu hình";
+"JSON (mcpServers)" = "JSON (mcpServers)";
+"TOML (Codex)" = "TOML (Codex)";
+"Claude Code command" = "Lệnh Claude Code";
+"Helper path" = "Đường dẫn chương trình hỗ trợ";
+"Configuration copied." = "Đã sao chép cấu hình.";
+"Existing files get a .mrw-backup copy with 0600 permissions. Files changed after review, symbolic links, and JSONC files are refused." = "Tệp hiện có được sao lưu thành bản .mrw-backup với quyền 0600. Tệp thay đổi sau khi xem lại, liên kết tượng trưng và tệp JSONC sẽ bị từ chối.";
+"Added or updated configuration for %@." = "Đã thêm hoặc cập nhật cấu hình cho %@.";
+"AI is acting" = "AI đang thao tác";
+"You must confirm each SSH command and its target before it is sent." = "Bạn phải xác nhận từng lệnh SSH và đích của lệnh trước khi gửi.";
+"AI is controlling RDP" = "AI đang điều khiển RDP";
+"Take Control" = "Giành lại quyền điều khiển";
+"Take control from AI agent" = "Giành lại quyền điều khiển từ tác nhân AI";
+"Allow supervised RDP input" = "Cho phép nhập liệu RDP có giám sát";
+"Approved agents can click and type for up to 30 seconds after you approve control for a session. Local mouse or keyboard input takes control immediately." = "Tác nhân đã được phê duyệt có thể nhấp chuột và gõ phím trong tối đa 30 giây sau khi bạn cấp quyền điều khiển phiên. Thao tác chuột hoặc bàn phím tại máy này sẽ giành lại quyền điều khiển ngay.";
+"RDP control" = "Điều khiển RDP";
+"RDP control (re-confirm needed)" = "Điều khiển RDP (cần xác nhận lại)";
+"Re-confirm control" = "Xác nhận lại quyền điều khiển";
+"Share and allow RDP control" = "Chia sẻ và cho phép điều khiển RDP";
+"This approval allows one RDP control lease of up to 30 seconds. Clicking or typing can cause irreversible changes on the remote computer. Move the mouse or press any key to take control immediately." = "Lần phê duyệt này cấp quyền điều khiển RDP một lần trong tối đa 30 giây. Nhấp chuột hoặc gõ phím có thể gây ra những thay đổi không thể hoàn tác trên máy tính từ xa. Di chuyển chuột hoặc nhấn phím bất kỳ để giành lại quyền điều khiển ngay.";
+
+"Show Hidden Files" = "Hiện tệp ẩn";
+"Hide Hidden Files" = "Ẩn tệp ẩn";

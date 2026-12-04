@@ -5,9 +5,14 @@ import SwiftUI
 struct MCPAgentSettingsView: View {
   let model: MCPAgentViewModel
   @State private var shareReview: MCPSessionShareReview?
-  @State private var shareFailed = false
 
   var body: some View {
+    ScrollViewReader { proxy in
+      settingsForm(scrollToClientApps: { proxy.scrollTo("client-apps", anchor: .top) })
+    }
+  }
+
+  private func settingsForm(scrollToClientApps: @escaping () -> Void) -> some View {
     Form {
       Section {
         Toggle(AppLocalization.string("Enable AI Agents"), isOn: Binding(
@@ -25,6 +30,14 @@ struct MCPAgentSettingsView: View {
           set: { allowed in Task { await model.setRDPSnapshotsEnabled(allowed) } }
         ))
         .disabled(!model.isEnabled || model.isChangingService || model.isStopped)
+        Toggle(AppLocalization.string("Allow supervised RDP input"), isOn: Binding(
+          get: { model.allowsRDPInput },
+          set: { allowed in Task { await model.setRDPInputEnabled(allowed) } }
+        ))
+        .disabled(!model.isEnabled || !model.allowsRDPSnapshots || model.isChangingService || model.isStopped)
+        Text(AppLocalization.string("Approved agents can click and type for up to 30 seconds after you approve control for a session. Local mouse or keyboard input takes control immediately."))
+          .font(.caption)
+          .foregroundStyle(.secondary)
         LabeledContent(AppLocalization.string("Local socket")) {
           Text(model.socketPath).font(.caption.monospaced()).textSelection(.enabled)
         }
@@ -56,7 +69,16 @@ struct MCPAgentSettingsView: View {
 
       Section(AppLocalization.string("Connected agents")) {
         if model.connectedClients.isEmpty {
-          Text(AppLocalization.string("No connected agents")).foregroundStyle(.secondary)
+          VStack(alignment: .leading, spacing: 4) {
+            Text(AppLocalization.string("No connected agents"))
+            if model.isEnabled && !model.isStopped && model.isListening && model.helperExists {
+              Text(AppLocalization.string("Set up your client under AI client apps, then open or restart it. Approve its connection when prompted."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+              Button(AppLocalization.string("AI client apps"), action: scrollToClientApps)
+            }
+          }
         }
         ForEach(model.connectedClients) { peer in
           DisclosureGroup {
@@ -74,6 +96,17 @@ struct MCPAgentSettingsView: View {
                     }
                     if grant.capabilities.contains(.rdpSnapshot) {
                       Text(AppLocalization.string("RDP screenshots")).foregroundStyle(.secondary)
+                    }
+                    if grant.capabilities.contains(.rdpInput) {
+                      let needsConfirmation = grant.remainingLeaseAllowance == 0 &&
+                        model.activeRDPLease(for: session.id)?.peerID != peer.id
+                      Text(AppLocalization.string(needsConfirmation ? "RDP control (re-confirm needed)" : "RDP control"))
+                        .foregroundStyle(.secondary)
+                      if needsConfirmation && !session.isViewOnly && model.allowsRDPInput {
+                        Button(AppLocalization.string("Re-confirm control")) {
+                          shareReview = MCPSessionShareReview(peer: peer, session: session)
+                        }
+                      }
                     }
                     Button(AppLocalization.string("Stop")) { Task { await model.revokeGrant(grantID: grant.id) } }
                       .accessibilityLabel(AppLocalization.string("Stop sharing this session"))
@@ -96,7 +129,17 @@ struct MCPAgentSettingsView: View {
         }
       }
 
-      Section(AppLocalization.string("AI client apps")) {
+      Section {
+        if !model.helperExists {
+          Label(
+            AppLocalization.string("The mrw-mcp helper is missing from this copy of Mac Remote Workspace."),
+            systemImage: "exclamationmark.triangle"
+          )
+          .foregroundStyle(.orange)
+        }
+        if let notice = model.configNotice {
+          Text(notice).foregroundStyle(.secondary)
+        }
         if model.isCheckingClients {
           ProgressView(AppLocalization.string("Checking AI client apps"))
         }
@@ -105,10 +148,7 @@ struct MCPAgentSettingsView: View {
         }
         ForEach(model.detectedClients) { entry in
           LabeledContent {
-            Button(AppLocalization.string("Copy")) {
-              NSPasteboard.general.clearContents()
-              NSPasteboard.general.setString(model.configSnippet(for: entry.client), forType: .string)
-            }
+            copyButton("Copy", model.configSnippet(for: entry.client))
             switch entry.status {
             case .detected: editButton("Add", client: entry.client)
             case .outdated:
@@ -120,6 +160,22 @@ struct MCPAgentSettingsView: View {
           } label: {
             Text(entry.client.name)
             Text(statusLabel(entry.status)).foregroundStyle(.secondary)
+          }
+        }
+      } header: {
+        Text(AppLocalization.string("AI client apps")).id("client-apps")
+      } footer: {
+        HStack {
+          Button(AppLocalization.string("Add to all detected apps")) {
+            Task { await model.prepareBatchConfigEdit() }
+          }
+          .disabled(!model.helperExists || model.installableDetectedClients.isEmpty || model.isEditingConfig)
+          Spacer()
+          Menu(AppLocalization.string("Copy config")) {
+            copyButton("JSON (mcpServers)", model.jsonConfigSnippet)
+            copyButton("TOML (Codex)", model.tomlConfigSnippet)
+            copyButton("Claude Code command", model.claudeCodeCommandSnippet)
+            copyButton("Helper path", model.helperPathSnippet)
           }
         }
       }
@@ -140,40 +196,7 @@ struct MCPAgentSettingsView: View {
     }
     .formStyle(.grouped)
     .task { await model.refreshClients() }
-    .alert(AppLocalization.string("Share session with AI agent"), isPresented: Binding(
-      get: { shareReview != nil }, set: { if !$0 { shareReview = nil } }
-    ), presenting: shareReview) { review in
-      Button(AppLocalization.string("Cancel"), role: .cancel) {}
-      Button(AppLocalization.string("Share metadata only")) { share(review, capabilities: [.sessionMetadata]) }
-      if review.session.protocolKind == .ssh && !review.session.isViewOnly && model.allowsSSHProposals {
-        Button(AppLocalization.string("Share and allow SSH proposals")) {
-          share(review, capabilities: [.sessionMetadata, .sshPropose])
-        }
-      }
-      if review.session.protocolKind == .rdp && model.allowsRDPSnapshots {
-        Button(AppLocalization.string("Share and allow RDP screenshots")) {
-          share(review, capabilities: [.sessionMetadata, .rdpSnapshot])
-        }
-      }
-    } message: { review in
-      let details = AppLocalization.format(
-        "Share %1$@ with %2$@ for up to 15 minutes.",
-        MCPSessionShareReview.label(for: review.session), MCPAgentViewModel.displayProgramPath(review.peer.executablePath)
-      )
-      if review.isProduction {
-        let warning = review.session.protocolKind == .rdp
-          ? AppLocalization.string("This is a production session. Screenshots may reveal sensitive information.")
-          : AppLocalization.string("This is a production session. Review every proposed command carefully before sending.")
-        Text(details + "\n\n" + warning)
-      } else {
-        Text(details)
-      }
-    }
-    .alert(AppLocalization.string("Could not share the session"), isPresented: $shareFailed) {
-      Button(AppLocalization.string("OK"), role: .cancel) {}
-    } message: {
-      Text(AppLocalization.string("Check that the session and agent are still connected, then review sharing again."))
-    }
+    .modifier(MCPShareConfirmation(model: model, review: $shareReview))
     .sheet(item: Binding(get: { model.configReview }, set: { if $0 == nil { model.cancelConfigEdit() } })) { review in
       VStack(alignment: .leading, spacing: 12) {
         Text(AppLocalization.string(review.remove ? "Remove AI agent configuration?" : "Update AI agent configuration?"))
@@ -193,25 +216,52 @@ struct MCPAgentSettingsView: View {
       .padding(24)
       .frame(width: 460)
     }
+    .sheet(item: Binding(get: { model.batchConfigReview }, set: { if $0 == nil { model.cancelBatchConfigEdit() } })) { review in
+      VStack(alignment: .leading, spacing: 12) {
+        Text(AppLocalization.string("Add to all detected apps")).font(.headline)
+        ScrollView {
+          VStack(alignment: .leading, spacing: 12) {
+            ForEach(review.items) { item in
+              VStack(alignment: .leading, spacing: 4) {
+                Text(item.client.name).font(.callout.bold())
+                Text(item.path).font(.callout.monospaced()).textSelection(.enabled)
+              }
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxHeight: 240)
+        Text(AppLocalization.string("Existing files get a .mrw-backup copy with 0600 permissions. Files changed after review, symbolic links, and JSONC files are refused."))
+          .foregroundStyle(.secondary)
+        if let error = model.configError {
+          Text(error).foregroundStyle(.red).textSelection(.enabled)
+        }
+        HStack {
+          Spacer()
+          Button(AppLocalization.string("Cancel")) { model.cancelBatchConfigEdit() }
+            .keyboardShortcut(.cancelAction)
+          Button(AppLocalization.string("Confirm")) {
+            Task { await model.confirmBatchConfigEdit(review) }
+          }
+        }
+      }
+      .padding(24)
+      .frame(width: 500)
+    }
   }
 
-  private func share(_ review: MCPSessionShareReview, capabilities: Set<MCPCapability>) {
-    Task {
-      do {
-        try await model.grantSessionAccess(
-          peerID: review.peer.id, sessionID: review.session.id, expectedEpoch: review.session.epoch,
-          capabilities: capabilities,
-          allowProductionOverride: review.isProduction
-        )
-      } catch {
-        shareFailed = true
+  private func copyButton(_ title: String, _ snippet: @autoclosure @escaping () -> String) -> some View {
+    Button(AppLocalization.string(title)) {
+      NSPasteboard.general.clearContents()
+      if NSPasteboard.general.setString(snippet(), forType: .string) {
+        model.showConfigNotice(AppLocalization.string("Configuration copied."))
       }
     }
   }
 
   private func editButton(_ title: String, client: MCPAgentClient, remove: Bool = false) -> some View {
     Button(AppLocalization.string(title)) { Task { await model.prepareConfigEdit(client, remove: remove) } }
-      .disabled(model.isEditingConfig)
+      .disabled(model.isEditingConfig || (!remove && !model.helperExists))
       .accessibilityLabel(AppLocalization.format("%1$@ configuration for %2$@", AppLocalization.string(title), client.name))
   }
 

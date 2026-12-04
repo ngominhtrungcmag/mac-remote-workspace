@@ -1073,6 +1073,7 @@
 "The remote file was deleted. If another writer creates a file at the original path, the upload will stop." = "The remote file was deleted. If another writer creates a file at the original path, the upload will stop.";
 
 /* AI Agents */
+"Set up your client under AI client apps, then open or restart it. Approve its connection when prompted." = "Set up your client under AI client apps, then open or restart it. Approve its connection when prompted.";
 "AI Agents" = "AI Agents";
 "AI Agent Active" = "AI Agent Active";
 "AI Agents are disabled." = "AI Agents are disabled.";
@@ -1292,3 +1293,28 @@
 "Codex CLI 0.172.0 cannot disable local execution tools (unified_exec); blocked for safety." = "Codex CLI 0.172.0 cannot disable local execution tools (unified_exec); blocked for safety.";
 "Codex CLI %@ has not been verified for text-only execution." = "Codex CLI %@ has not been verified for text-only execution.";
 "CLI AI agents are supported in the SSH and RDP AI sidebar. Select an API-key, Local, or On-device provider instead." = "CLI AI agents are supported in the SSH and RDP AI sidebar. Select an API-key, Local, or On-device provider instead.";
+"The mrw-mcp helper is missing from this copy of Mac Remote Workspace." = "The mrw-mcp helper is missing from this copy of Mac Remote Workspace.";
+"Add to all detected apps" = "Add to all detected apps";
+"Copy config" = "Copy config";
+"JSON (mcpServers)" = "JSON (mcpServers)";
+"TOML (Codex)" = "TOML (Codex)";
+"Claude Code command" = "Claude Code command";
+"Helper path" = "Helper path";
+"Configuration copied." = "Configuration copied.";
+"Existing files get a .mrw-backup copy with 0600 permissions. Files changed after review, symbolic links, and JSONC files are refused." = "Existing files get a .mrw-backup copy with 0600 permissions. Files changed after review, symbolic links, and JSONC files are refused.";
+"Added or updated configuration for %@." = "Added or updated configuration for %@.";
+"AI is acting" = "AI is acting";
+"You must confirm each SSH command and its target before it is sent." = "You must confirm each SSH command and its target before it is sent.";
+"AI is controlling RDP" = "AI is controlling RDP";
+"Take Control" = "Take Control";
+"Take control from AI agent" = "Take control from AI agent";
+"Allow supervised RDP input" = "Allow supervised RDP input";
+"Approved agents can click and type for up to 30 seconds after you approve control for a session. Local mouse or keyboard input takes control immediately." = "Approved agents can click and type for up to 30 seconds after you approve control for a session. Local mouse or keyboard input takes control immediately.";
+"RDP control" = "RDP control";
+"RDP control (re-confirm needed)" = "RDP control (re-confirm needed)";
+"Re-confirm control" = "Re-confirm control";
+"Share and allow RDP control" = "Share and allow RDP control";
+"This approval allows one RDP control lease of up to 30 seconds. Clicking or typing can cause irreversible changes on the remote computer. Move the mouse or press any key to take control immediately." = "This approval allows one RDP control lease of up to 30 seconds. Clicking or typing can cause irreversible changes on the remote computer. Move the mouse or press any key to take control immediately.";
+
+"Show Hidden Files" = "Show Hidden Files";
+"Hide Hidden Files" = "Hide Hidden Files";
