@@ -233,6 +233,10 @@ public final class NativeSFTPClient: Sendable {
 
     if res.exitCode != 0 {
       let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+      // OpenSSH exits 255 when SSH fails before or during the SFTP session.
+      if res.exitCode == 255 {
+        throw SFTPError.connectionFailed(err.isEmpty ? "Exit code 255" : err)
+      }
       if err.localizedCaseInsensitiveContains("Permission denied") {
         throw SFTPError.permissionDenied(cleanPath)
       } else if err.localizedCaseInsensitiveContains("No such file") || err.localizedCaseInsensitiveContains("not found") {

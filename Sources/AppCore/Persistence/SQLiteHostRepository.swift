@@ -1559,3 +1559,88 @@ public final class SQLiteHostRepository: HostRepository, CommandSnippetRepositor
       }
   }
 }
+
+extension SQLiteHostRepository: WorkspaceTaskPinRepository {
+  public func listTaskPins() throws -> [WorkspaceTaskPin] {
+    try withLock {
+      let statement = try prepare("""
+        SELECT id, name, host_id, remote_directory FROM workspace_task_pins
+        ORDER BY name COLLATE NOCASE, id
+        """)
+      defer { sqlite3_finalize(statement) }
+      var pins: [WorkspaceTaskPin] = []
+      while true {
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return pins }
+        guard status == SQLITE_ROW else { throw lastError() }
+        pins.append(WorkspaceTaskPin(
+          id: columnText(statement, 0), name: columnText(statement, 1),
+          hostID: sqlite3_column_type(statement, 2) == SQLITE_NULL ? nil : columnText(statement, 2),
+          remoteDirectory: sqlite3_column_type(statement, 3) == SQLITE_NULL ? nil : columnText(statement, 3)
+        ))
+      }
+    }
+  }
+
+  public func createTaskPin(name: String, hostID: String, remoteDirectory: String?) throws {
+    let name = try Self.validatedTaskPinName(name)
+    let path = try remoteDirectory.map { path in
+      guard path.hasPrefix("/"), path.utf8.count <= 4096,
+            path.rangeOfCharacter(from: .controlCharacters) == nil else {
+        throw CocoaError(.validationMissingMandatoryProperty)
+      }
+      return try NativeSFTPClient.sanitizeRemotePath(path)
+    }
+    try withLock {
+      try inImmediateTransaction {
+        try validateTaskPinHost(hostID)
+        try execute(
+          "INSERT INTO workspace_task_pins VALUES (?, ?, ?, NULLIF(?, ''))",
+          [UUID().uuidString.lowercased(), name, hostID, path ?? ""]
+        )
+      }
+    }
+  }
+
+  public func renameTaskPin(id: String, name: String) throws {
+    try updateTaskPin("UPDATE workspace_task_pins SET name = ? WHERE id = ?",
+                      [Self.validatedTaskPinName(name), id])
+  }
+
+  public func replaceTaskPinHost(id: String, hostID: String) throws {
+    try withLock {
+      try inImmediateTransaction {
+        try validateTaskPinHost(hostID)
+        try updateTaskPin("UPDATE workspace_task_pins SET host_id = ? WHERE id = ?", [hostID, id])
+      }
+    }
+  }
+
+  public func deleteTaskPin(id: String) throws {
+    try updateTaskPin("DELETE FROM workspace_task_pins WHERE id = ?", [id])
+  }
+
+  private func updateTaskPin(_ sql: String, _ values: [String]) throws {
+    guard let id = values.last, UUID(uuidString: id) != nil,
+          try execute(sql, values) == 1 else { throw CocoaError(.fileNoSuchFile) }
+  }
+
+  private func validateTaskPinHost(_ id: String) throws {
+    guard !id.isEmpty, !id.contains("\0") else { throw SQLiteRepositoryError.hostNotFound }
+    let statement = try prepare("SELECT 1 FROM host_protocols WHERE host_id = ? AND ssh_enabled = 1")
+    defer { sqlite3_finalize(statement) }
+    try bind([id], to: statement)
+    let status = sqlite3_step(statement)
+    if status == SQLITE_DONE { throw SQLiteRepositoryError.hostNotFound }
+    guard status == SQLITE_ROW else { throw lastError() }
+  }
+
+  private static func validatedTaskPinName(_ name: String) throws -> String {
+    let trimmed = name.trimmingCharacters(in: .whitespaces)
+    guard !trimmed.isEmpty, trimmed.utf8.count <= 256,
+          trimmed.rangeOfCharacter(from: .controlCharacters) == nil else {
+      throw CocoaError(.validationMissingMandatoryProperty)
+    }
+    return trimmed
+  }
+}

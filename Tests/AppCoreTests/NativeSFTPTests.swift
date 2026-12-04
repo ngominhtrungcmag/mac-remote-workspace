@@ -615,6 +615,9 @@ final class NativeSFTPTests: XCTestCase {
     // 6. Delete file and directory
     try client.deleteFile(at: remoteFilePath)
     try client.deleteDirectory(at: remoteTestDir)
+    XCTAssertThrowsError(try client.listDirectory(at: remoteTestDir)) { error in
+      XCTAssertEqual(error as? SFTPError, .fileNotFound(remoteTestDir))
+    }
 
     let entriesAfterClean = try client.listDirectory(at: root)
     XCTAssertFalse(entriesAfterClean.contains { $0.name == testDirName })

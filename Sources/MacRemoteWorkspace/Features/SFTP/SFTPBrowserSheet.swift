@@ -24,14 +24,40 @@ struct SFTPDraggableRemoteFile: Transferable {
   }
 }
 
+@MainActor
+final class SFTPPinOpenRequests {
+  static let shared = SFTPPinOpenRequests()
+  private var pending: [String: String] = [:]
+
+  func request(hostID: String, directory: String) -> String {
+    let windowID = "pin:\(UUID()):\(hostID)"
+    pending[windowID] = directory
+    return windowID
+  }
+
+  static func hostID(for windowID: String) -> String {
+    let parts = windowID.split(separator: ":", maxSplits: 2)
+    guard parts.count == 3, parts[0] == "pin", UUID(uuidString: String(parts[1])) != nil else {
+      return windowID
+    }
+    return String(parts[2])
+  }
+
+  func consume(windowID: String) -> String? {
+    pending.removeValue(forKey: windowID)
+  }
+}
+
 public struct SFTPBrowserSheet: View {
   let host: HostRecord
   @ObservedObject var transferQueue: SFTPTransferQueue
   @State private var viewModel: SFTPBrowserViewModel?
+  let windowID: String?
 
-  public init(host: HostRecord, transferQueue: SFTPTransferQueue) {
+  public init(host: HostRecord, transferQueue: SFTPTransferQueue, windowID: String? = nil) {
     self.host = host
     self.transferQueue = transferQueue
+    self.windowID = windowID
   }
 
   public var body: some View {
@@ -45,7 +71,11 @@ public struct SFTPBrowserSheet: View {
     .frame(minWidth: 460, idealWidth: 480, minHeight: 440, idealHeight: 520)
     .task {
       if viewModel == nil {
-        viewModel = SFTPBrowserViewModel(host: host)
+        let model = SFTPBrowserViewModel(host: host)
+        viewModel = model
+        if let windowID, let path = SFTPPinOpenRequests.shared.consume(windowID: windowID) {
+          model.connectToPinnedDirectory(path)
+        }
       }
     }
   }
@@ -65,6 +95,7 @@ private struct SFTPBrowserContent: View {
   @State private var showingNewFolderDialog: Bool = false
   @State private var newFolderName: String = ""
   @State private var saveAsName = ""
+  @State private var pickingFolder = false
   @State private var saveAsEdit: SFTPPendingRemoteEdit?
 
   var body: some View {
@@ -218,6 +249,8 @@ private struct SFTPBrowserContent: View {
       EnvironmentBadge(environment: host.environment)
 
       if viewModel.isConnected {
+        PinCurrentTaskButton(hostID: host.id, directory: viewModel.currentPath)
+          .disabled(!viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
         Button(AppLocalization.string("Disconnect")) {
           viewModel.requestDisconnect()
         }
@@ -480,6 +513,20 @@ private struct SFTPBrowserContent: View {
   private var browserContentView: some View {
     VStack(spacing: 0) {
       navigationToolbar
+      if let path = viewModel.failedPinnedDirectory {
+        HStack {
+          Label(AppLocalization.format("Could not open the pinned folder: %1$@", path), systemImage: "folder.badge.questionmark")
+          Spacer()
+          Button(AppLocalization.string("Choose Folder…")) {
+            pickingFolder = true
+          }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .sheet(isPresented: $pickingFolder) {
+          SFTPPinnedFolderPicker(viewModel: viewModel, path: viewModel.currentPath)
+        }
+      }
       ForEach(viewModel.pendingRemoteEdits) { edit in
         HStack {
           Text(edit.isModified ? AppLocalization.format("%1$@ was modified locally", edit.localURL.lastPathComponent) : edit.localURL.lastPathComponent)
@@ -497,6 +544,8 @@ private struct SFTPBrowserContent: View {
       if viewModel.isLoadingDirectory && viewModel.entries.isEmpty {
         ProgressView(AppLocalization.string("Loading remote directory…"))
           .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if viewModel.failedPinnedDirectory != nil && !viewModel.hasLoadedDirectory {
+        Spacer()
       } else if viewModel.entries.isEmpty {
         ContentUnavailableView(AppLocalization.string("This directory is empty"), systemImage: "folder",
           description: Text(AppLocalization.string("Upload files or create a folder to get started.")))
@@ -512,7 +561,8 @@ private struct SFTPBrowserContent: View {
       }
     }
     .dropDestination(for: URL.self) { urls, _ in
-      guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+      guard viewModel.hasLoadedDirectory, !viewModel.isLoadingDirectory,
+            !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
       uploadFiles(urls)
       return true
     }
@@ -558,6 +608,7 @@ private struct SFTPBrowserContent: View {
         Label(AppLocalization.string("New Folder"), systemImage: "folder.badge.plus")
       }
       .keyboardShortcut("n", modifiers: [.command, .shift])
+      .disabled(!viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
       .help(AppLocalization.string("Create new folder"))
 
       Button {
@@ -565,6 +616,7 @@ private struct SFTPBrowserContent: View {
       } label: {
         Label(AppLocalization.string("Upload"), systemImage: "arrow.up.doc")
       }
+      .disabled(!viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
       .help(AppLocalization.string("Upload file to current folder"))
 
       Button(AppLocalization.string("Refresh directory"), systemImage: "arrow.clockwise") {
@@ -999,6 +1051,71 @@ private struct SFTPConfigAISheet: View {
       } catch {
         self.error = (error as? AIReviewedPayloadError)?.errorDescription
           ?? AppLocalization.string("Could not generate a valid AI draft. Check the provider and review cloud access.")
+      }
+    }
+  }
+}
+
+
+private struct SFTPPinnedFolderPicker: View {
+  @Environment(\.dismiss) private var dismiss
+  let viewModel: SFTPBrowserViewModel
+  @State var path: String
+  @State private var folders: [SFTPFileEntry] = []
+  @State private var listingFailed = false
+  @State private var loading = true
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(AppLocalization.string("Choose Remote Folder")).font(.headline)
+      TextField(AppLocalization.string("Remote folder"), text: $path)
+        .textFieldStyle(.roundedBorder)
+      if loading {
+        ProgressView(AppLocalization.string("Loading remote directory…"))
+      } else if listingFailed {
+        Text(AppLocalization.string("Enter another absolute path to browse."))
+          .foregroundStyle(.secondary)
+      }
+      List {
+        if path != "/" && path.hasPrefix("/") {
+          Button(AppLocalization.string("Enclosing Folder"), systemImage: "arrow.up") {
+            let parent = (path as NSString).deletingLastPathComponent
+            path = parent.isEmpty ? "/" : parent
+          }
+        }
+        ForEach(folders) { folder in
+          Button(folder.name, systemImage: "folder") { path = folder.path }
+        }
+      }
+      HStack {
+        Spacer()
+        Button(AppLocalization.string("Cancel"), role: .cancel) { dismiss() }
+        Button(AppLocalization.string("Open")) {
+          viewModel.openRecoveryDirectory(path)
+          dismiss()
+        }
+        .keyboardShortcut(.defaultAction)
+        .disabled(!path.hasPrefix("/"))
+      }
+    }
+    .padding(16)
+    .frame(width: 480, height: 380)
+    .task(id: path) {
+      folders = []
+      listingFailed = false
+      let candidate = path
+      loading = candidate.hasPrefix("/")
+      guard loading else { return }
+      do {
+        try await Task.sleep(for: .milliseconds(300))
+        let loaded = try await viewModel.recoveryFolders(in: candidate)
+        guard !Task.isCancelled, candidate == path else { return }
+        folders = loaded
+        loading = false
+      } catch {
+        guard !Task.isCancelled, candidate == path else { return }
+        listingFailed = true
+        loading = false
       }
     }
   }

@@ -89,11 +89,11 @@ final class SSHSessionLifecycleTests: XCTestCase {
     try repository.close()
     var database: OpaquePointer?
     XCTAssertEqual(sqlite3_open(url.path, &database), SQLITE_OK)
-    XCTAssertEqual(sqlite3_exec(database, "DROP TABLE IF EXISTS ai_provider_profiles; DROP TABLE IF EXISTS restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; PRAGMA user_version = 9;", nil, nil, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_exec(database, "DROP TABLE IF EXISTS ai_provider_profiles; DROP TABLE IF EXISTS restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; DROP TABLE IF EXISTS workspace_task_pins; PRAGMA user_version = 9;", nil, nil, nil), SQLITE_OK)
     sqlite3_close(database)
     let upgraded = try SQLiteHostRepository(databaseURL: url)
     defer { try? upgraded.close() }
-    XCTAssertEqual(try upgraded.schemaVersion, 13)
+    XCTAssertEqual(try upgraded.schemaVersion, 14)
     XCTAssertEqual(try upgraded.listHosts(), [host])
     XCTAssertTrue(try upgraded.loadRestoredSessionTabs().isEmpty)
   }

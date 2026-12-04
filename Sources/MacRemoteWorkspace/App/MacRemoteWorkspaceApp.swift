@@ -43,10 +43,10 @@ struct MacRemoteWorkspaceApp: App {
     }
     .defaultSize(width: 1000, height: 720)
 
-    WindowGroup(AppLocalization.string("SFTP Session"), id: "sftp-session", for: String.self) { $hostID in
+    WindowGroup(AppLocalization.string("SFTP Session"), id: "sftp-session", for: String.self) { $windowID in
       Group {
-        if let host = store.hosts.first(where: { $0.id == hostID }) {
-          SFTPBrowserSheet(host: host, transferQueue: AppLifecycle.shared.transferQueue)
+        if let windowID, let host = store.hosts.first(where: { $0.id == SFTPPinOpenRequests.hostID(for: windowID) }) {
+          SFTPBrowserSheet(host: host, transferQueue: AppLifecycle.shared.transferQueue, windowID: windowID)
             .navigationTitle(AppLocalization.format("SFTP — %1$@", host.displayName))
         } else {
           UnavailableSessionView(title: AppLocalization.string("SFTP session unavailable"), symbol: "folder")
@@ -110,6 +110,7 @@ struct UnavailableSessionView: View {
 private struct WorkspaceShellView: View {
   @ObservedObject var store: WorkspaceStore
   @ObservedObject private var transferQueue = AppLifecycle.shared.transferQueue
+  private let taskPins = WorkspaceTaskPins.shared
   @State private var selection: ShellDestination = .inventory(.all)
   @SceneStorage("sidebarSelection") private var savedSelection = "inventory-all"
   @Environment(\.openWindow) private var openWindow
@@ -175,7 +176,10 @@ private struct WorkspaceShellView: View {
       CommandPaletteView(query: $paletteQuery, index: $paletteIndex, results: paletteResults,
         open: openPaletteResult, move: movePaletteSelection, close: { showPalette = false })
     }
-    .onAppear { restoreSidebarSelection() }
+    .onAppear {
+      taskPins.reload()
+      restoreSidebarSelection()
+    }
     .onChange(of: selection) { _, value in savedSelection = value.id }
     .sheet(item: $activeSheet, content: sheetContent)
     .sheet(isPresented: $showQuickConnect) {
@@ -234,8 +238,8 @@ private struct WorkspaceShellView: View {
     showPalette = false
   }
 
-  private func openSSHWindow(hostID: String) {
-    SSHWindowOpenRequests.shared.request(hostID: hostID)
+  private func openSSHWindow(hostID: String, fromPin: Bool = false) {
+    SSHWindowOpenRequests.shared.request(hostID: hostID, fromPin: fromPin)
     openWindow(id: "ssh-session", value: hostID)
   }
 
@@ -309,6 +313,19 @@ private struct WorkspaceShellView: View {
         }
       }
 
+      if !taskPins.pins.isEmpty || taskPins.loadFailed {
+        Section(AppLocalization.string("Pinned Tasks")) {
+          ForEach(taskPins.pins) { pin in
+            NavigationLink(value: ShellDestination.taskPin(pin.id)) {
+              Label(pin.name, systemImage: "pin")
+            }
+          }
+          if taskPins.loadFailed {
+            Button(AppLocalization.string("Retry Loading Pins"), action: taskPins.reload)
+          }
+        }
+      }
+
       Section(AppLocalization.string("Security")) {
         NavigationLink(value: ShellDestination.security(.credentials)) {
           Label(AppDestination.credentials.localizedTitle, systemImage: AppDestination.credentials.symbolName)
@@ -354,6 +371,24 @@ private struct WorkspaceShellView: View {
         deleteTarget: $deleteTarget,
         operationError: $operationError
       )
+    case .taskPin(let id):
+      if let pin = taskPins.pins.first(where: { $0.id == id }) {
+        TaskPinPreview(
+          pin: pin,
+          hosts: store.hosts.filter { $0.supportsProtocol("ssh") },
+          connect: { host, directory in
+            openSSHWindow(hostID: host.id, fromPin: true)
+            if let directory {
+              let windowID = SFTPPinOpenRequests.shared.request(hostID: host.id, directory: directory)
+              openWindow(id: "sftp-session", value: windowID)
+            }
+          },
+          removed: { selection = .inventory(.all) }
+        )
+        .id(pin.id)
+      } else {
+        ContentUnavailableView(AppLocalization.string("Pinned task unavailable"), systemImage: "pin.slash")
+      }
     case .security(let destination):
       if destination == .credentials {
         CredentialVaultView()
@@ -407,7 +442,7 @@ private struct WorkspaceShellView: View {
           selection = .inventory(.all)
         }
       }
-    case .security:
+    case .taskPin, .security:
       break
     }
   }

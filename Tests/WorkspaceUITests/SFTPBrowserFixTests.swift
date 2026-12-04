@@ -46,6 +46,119 @@ final class SFTPBrowserFixTests: XCTestCase {
   private var tempDir: URL!
   private var dbURL: URL!
 
+  @MainActor
+  func testPinnedDirectoryFailureKeepsFilesAvailableForRecovery() async throws {
+    let url = try XCTUnwrap(dbURL)
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    let host = try repository.createHost(HostDraft(displayName: "SSH", address: "host.test", environment: .staging))
+    let vm = SFTPBrowserViewModel(host: host, repositoryOpener: { try SQLiteHostRepository(databaseURL: url) },
+      directoryLister: { path in
+        if path != "/backups" { throw SFTPError.fileNotFound(path) }
+        return [
+          SFTPFileEntry(name: "daily", path: "/backups/daily", isDirectory: true, isSymlink: false, size: 0, permissions: "drwx------"),
+          SFTPFileEntry(name: "notes", path: "/backups/notes", isDirectory: false, isSymlink: false, size: 0, permissions: "-rw-------"),
+        ]
+      })
+
+    vm.connectToPinnedDirectory("/")
+    for _ in 0..<100 where vm.isLoadingDirectory { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertTrue(vm.isConnected)
+    XCTAssertEqual(vm.failedPinnedDirectory, "/")
+    XCTAssertFalse(vm.hasLoadedDirectory)
+
+    let choices = try await vm.recoveryFolders(in: "/backups")
+    XCTAssertEqual(choices.map(\.name), ["daily"])
+    XCTAssertFalse(vm.hasLoadedDirectory)
+    vm.openRecoveryDirectory("/backups")
+    for _ in 0..<100 where vm.isLoadingDirectory { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertTrue(vm.isConnected)
+    XCTAssertNil(vm.failedPinnedDirectory)
+    XCTAssertTrue(vm.hasLoadedDirectory)
+    XCTAssertEqual(vm.currentPath, "/backups")
+
+    vm.connectToPinnedDirectory("/backups")
+    for _ in 0..<100 where vm.isLoadingDirectory { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(vm.history, ["/backups"])
+    XCTAssertFalse(vm.canNavigateBack)
+  }
+
+  @MainActor
+  func testNativeSFTPTestsPinnedRestoreWithFixture() async throws {
+    let environment = ProcessInfo.processInfo.environment
+    guard let address = environment["MRW_NATIVE_SSH_HOST"], address == "127.0.0.1",
+          let port = environment["MRW_NATIVE_SSH_PORT"].flatMap(Int.init),
+          let username = environment["MRW_NATIVE_SSH_USER"],
+          let root = environment["MRW_NATIVE_FIXTURE_ROOT"],
+          let agentSocket = environment["MRW_NATIVE_AGENT_SOCK"] else {
+      throw XCTSkip("Disposable loopback fixture is not configured.")
+    }
+    let previousSocket = environment["SSH_AUTH_SOCK"]
+    setenv("SSH_AUTH_SOCK", agentSocket, 1)
+    defer {
+      if let previousSocket { setenv("SSH_AUTH_SOCK", previousSocket, 1) }
+      else { unsetenv("SSH_AUTH_SOCK") }
+    }
+    let url = try XCTUnwrap(dbURL)
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    let host = try repository.createHost(HostDraft(displayName: "Fixture", address: address, environment: .development, protocols: ["ssh"]))
+    try repository.upsertSSHConnectionSettings(hostID: host.id, settings: .init(username: username, port: port, auth: .sshAgent))
+
+    let fixture = URL(fileURLWithPath: root, isDirectory: true)
+    let blog = fixture.appendingPathComponent("pin-blog-\(UUID())", isDirectory: true)
+    let backups = fixture.appendingPathComponent("pin-backups-\(UUID())", isDirectory: true)
+    for directory in [blog, backups] {
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+      try Data().write(to: directory.appendingPathComponent("marker"))
+    }
+    try repository.createTaskPin(name: "Maintain blog", hostID: host.id, remoteDirectory: blog.path)
+    try repository.createTaskPin(name: "Check backups", hostID: host.id, remoteDirectory: backups.path)
+
+    let trust = NativeSSHHostTrustService(knownHostsFileURL: fixture.appendingPathComponent("known_hosts"))
+    let makeModel = {
+      SFTPBrowserViewModel(host: host, trustService: trust, repositoryOpener: { try SQLiteHostRepository(databaseURL: url) })
+    }
+    for pin in try repository.listTaskPins() {
+      let directory = try XCTUnwrap(pin.remoteDirectory)
+      let model = makeModel()
+      defer { model.disconnect() }
+      XCTAssertFalse(model.isConnected)
+      model.connectToPinnedDirectory(directory)
+      for _ in 0..<500 where model.isConnecting || model.isLoadingDirectory {
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      XCTAssertEqual(model.currentPath, directory)
+      XCTAssertEqual(model.entries.map(\.name), ["marker"])
+      XCTAssertNil(model.failedPinnedDirectory)
+    }
+
+    let missing = makeModel()
+    defer { missing.disconnect() }
+    let missingDirectory = fixture.appendingPathComponent("missing-\(UUID())").path
+    missing.connectToPinnedDirectory(missingDirectory)
+    for _ in 0..<500 where missing.isConnecting || missing.isLoadingDirectory {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertTrue(missing.isConnected)
+    XCTAssertEqual(missing.failedPinnedDirectory, missingDirectory)
+    missing.openRecoveryDirectory(backups.path)
+    for _ in 0..<500 where missing.isLoadingDirectory { try await Task.sleep(for: .milliseconds(20)) }
+    XCTAssertEqual(missing.currentPath, backups.path)
+    XCTAssertNil(missing.failedPinnedDirectory)
+  }
+
+  @MainActor
+  func testPinnedWindowRequestsAreScopedAndConsumedOnce() {
+    let requests = SFTPPinOpenRequests()
+    let first = requests.request(hostID: "host", directory: "/blog")
+    let second = requests.request(hostID: "host", directory: "/backups")
+    XCTAssertEqual(SFTPPinOpenRequests.hostID(for: first), "host")
+    XCTAssertEqual(SFTPPinOpenRequests.hostID(for: "host"), "host")
+    XCTAssertNil(requests.consume(windowID: "host"))
+    XCTAssertEqual(requests.consume(windowID: second), "/backups")
+    XCTAssertEqual(requests.consume(windowID: first), "/blog")
+    XCTAssertNil(requests.consume(windowID: first))
+  }
+
   override func setUpWithError() throws {
     try super.setUpWithError()
     tempDir = FileManager.default.temporaryDirectory

@@ -8,16 +8,17 @@ import Observation
 final class SSHWindowOpenRequests {
   static let shared = SSHWindowOpenRequests()
   private(set) var revision = 0
-  @ObservationIgnored private var pending: Set<String> = []
+  @ObservationIgnored private var pending: [String: Bool] = [:]
 
-  func request(hostID: String) {
-    pending.insert(hostID)
+  func request(hostID: String, fromPin: Bool = false) {
+    pending[hostID] = fromPin
     revision += 1
   }
 
-  func consume(hostID: String, hasActiveSession: Bool = false) -> Bool {
-    let requested = pending.remove(hostID) != nil
-    return requested && !hasActiveSession
+  func consume(hostID: String, hasActiveSession: Bool = false, onRequest: (Bool) -> Void = { _ in }) -> Bool {
+    guard let fromPin = pending.removeValue(forKey: hostID), !hasActiveSession else { return false }
+    onRequest(fromPin)
+    return true
   }
 }
 
@@ -42,6 +43,7 @@ struct SSHSessionTabsSheet: View {
   @State private var pendingClosePane: UUID?
   @State private var autoConnectPane: UUID?
   @State private var autoConnectToken = 0
+  @State private var autoConnectFromPin = false
   @State private var restorationFailed = false
   private let canSaveRestoration: Bool
   private let openRequests = SSHWindowOpenRequests.shared
@@ -93,7 +95,9 @@ struct SSHSessionTabsSheet: View {
       .background(shortcuts)
       .onChange(of: openRequests.revision, initial: true) { _, _ in
         // Consume even when already open: focusing a window must not queue a future connection.
-        guard openRequests.consume(hostID: host.id, hasActiveSession: !active.isEmpty) else { return }
+        guard openRequests.consume(hostID: host.id, hasActiveSession: !active.isEmpty, onRequest: {
+          autoConnectFromPin = $0
+        }) else { return }
         guard let firstTab = tabs.first else { return }
         guard let pane = layouts[firstTab]?.paneIDs.first else { return }
         restoredPanes.remove(pane)
@@ -114,6 +118,8 @@ struct SSHSessionTabsSheet: View {
       .interactiveDismissDisabled(!live.isEmpty)  // Esc must not silently kill sessions
       .toolbar {
         ToolbarItemGroup {
+          PinCurrentTaskButton(hostID: host.id)
+            .disabled(running.isEmpty)
           Button(AppLocalization.string("Split Right"), systemImage: "rectangle.split.2x1") { split(.horizontal) }
             .disabled((layouts[selected]?.paneCount ?? 1) >= 4)
             .help(AppLocalization.string("Up to 4 panes per tab"))
@@ -252,6 +258,7 @@ struct SSHSessionTabsSheet: View {
     return SSHSessionSheet(
       host: host, group: group, embedded: true, isFocused: isFocused,
       connectOnOpenToken: pane == autoConnectPane ? autoConnectToken : 0,
+      allowDefaultConnection: pane == autoConnectPane && autoConnectFromPin,
       onUsernameChange: { usernames[pane] = $0 },
       onLiveChange: { if $0 { live.insert(pane) } else { live.remove(pane) } },
       onActiveChange: { if $0 { active.insert(pane) } else { active.remove(pane) } },
@@ -269,6 +276,7 @@ struct SSHSessionTabsSheet: View {
           Button(AppLocalization.string("Reconnect")) {
             focused[tab] = pane
             restoredPanes.remove(pane)
+            autoConnectFromPin = false
             autoConnectPane = pane
             autoConnectToken += 1
           }.buttonStyle(WorkspacePrimaryButtonStyle())
