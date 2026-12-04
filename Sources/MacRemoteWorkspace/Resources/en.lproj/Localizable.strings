@@ -1346,3 +1346,6 @@
 
 "The saved SSH settings could not be read." = "The saved SSH settings could not be read.";
 "SSH settings changed. Review the updated endpoint before connecting." = "SSH settings changed. Review the updated endpoint before connecting.";
+"Files" = "Files";
+"Focused SSH pane %1$@ of %2$@, %3$@" = "Focused SSH pane %1$@ of %2$@, %3$@";
+"SSH pane %1$@ of %2$@, %3$@" = "SSH pane %1$@ of %2$@, %3$@";

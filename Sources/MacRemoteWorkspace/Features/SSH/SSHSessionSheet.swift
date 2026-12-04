@@ -15,7 +15,10 @@ struct SSHSessionSheet: View {
   private let onRunningChange: ((Bool) -> Void)?
   private let onLiveChange: ((Bool) -> Void)?
   private let onActiveChange: ((Bool) -> Void)?
-  private let onUsernameChange: ((String) -> Void)?
+  private let onEndpointChange: ((String) -> Void)?
+  private let onRequestPaneFocus: (() -> Void)?
+  private let onFilesChange: ((SFTPBrowserViewModel?) -> Void)?
+  private let transferQueue: SFTPTransferQueue?
 
   init(
     host: HostRecord,
@@ -25,7 +28,10 @@ struct SSHSessionSheet: View {
     connectOnOpen: Bool = false,
     connectOnOpenToken: Int? = nil,
     pinnedSettings: SSHConnectionSettings? = nil,
-    onUsernameChange: ((String) -> Void)? = nil,
+    onEndpointChange: ((String) -> Void)? = nil,
+    onRequestPaneFocus: (() -> Void)? = nil,
+    onFilesChange: ((SFTPBrowserViewModel?) -> Void)? = nil,
+    transferQueue: SFTPTransferQueue? = nil,
     onLiveChange: ((Bool) -> Void)? = nil,
     onActiveChange: ((Bool) -> Void)? = nil,
     onRunningChange: ((Bool) -> Void)? = nil,
@@ -39,7 +45,10 @@ struct SSHSessionSheet: View {
     self.pinnedSettings = pinnedSettings
     self.connectOnOpenToken = connectOnOpenToken ?? (connectOnOpen ? 1 : 0)
     self.onRunningChange = onRunningChange
-    self.onUsernameChange = onUsernameChange
+    self.onEndpointChange = onEndpointChange
+    self.onRequestPaneFocus = onRequestPaneFocus
+    self.onFilesChange = onFilesChange
+    self.transferQueue = transferQueue
     self.onLiveChange = onLiveChange
     self.onActiveChange = onActiveChange
     self.group = group?.id == host.groupID ? group : nil
@@ -59,7 +68,10 @@ struct SSHSessionSheet: View {
           onRunningChange: onRunningChange,
           onLiveChange: onLiveChange,
           onActiveChange: onActiveChange,
-          onUsernameChange: onUsernameChange,
+          onEndpointChange: onEndpointChange,
+          onRequestPaneFocus: onRequestPaneFocus,
+          onFilesChange: onFilesChange,
+          transferQueue: transferQueue,
           credentialRepositoryProvider: credentialRepositoryProvider,
           snippetRepositoryProvider: snippetRepositoryProvider
         )
@@ -87,7 +99,6 @@ private struct SSHSessionContent: View {
   let pinnedSettings: SSHConnectionSettings?
   @State private var didPrepareConnection = false
   @State private var openLifecycle = SSHSessionOpenLifecycle()
-  @State private var hasSavedSettings = false
   @State private var savedSettingsAllowAutoConnect: Bool?
   @State private var presetLoadFailed = false
   private var canAutoConnect: Bool {
@@ -96,12 +107,16 @@ private struct SSHSessionContent: View {
   let onRunningChange: ((Bool) -> Void)?
   let onLiveChange: ((Bool) -> Void)?
   let onActiveChange: ((Bool) -> Void)?
-  let onUsernameChange: ((String) -> Void)?
+  let onEndpointChange: ((String) -> Void)?
+  let onRequestPaneFocus: (() -> Void)?
+  let onFilesChange: ((SFTPBrowserViewModel?) -> Void)?
+  let transferQueue: SFTPTransferQueue?
 
   @State private var form = SSHConnectionFormState()
   @FocusState private var searchFocused: Bool
   @State private var confirmingRotation = false
   @State private var localPortString = "5432"
+  @State private var showsTunnels = false
   @State private var tunnelRemoteHost = "127.0.0.1"
   @State private var tunnelRemotePortString = "5432"
   @State private var tunnelValidationError: String?
@@ -118,6 +133,17 @@ private struct SSHSessionContent: View {
   @State private var snippetStorageError: String?
   @State private var showConnectionSettings = false
   @State private var confirmClose = false
+  @State private var terminalFocusRequest = 0
+  @State private var isShowingFiles = false
+  @State private var filesModel: SFTPBrowserViewModel?
+  @State private var connectedSettings: SSHConnectionSettings?
+
+  private var endpoint: String {
+    let user = form.username.trimmingCharacters(in: .whitespacesAndNewlines)
+    let address = viewModel.host.address
+    let host = address.contains(":") ? "[\(address)]" : address
+    return "\(user.isEmpty ? "" : "\(user)@")\(host):\(form.portString)"
+  }
 
   private var parsedPort: Int? {
     guard let port = Int(form.portString), (1...65535).contains(port) else {
@@ -185,32 +211,36 @@ private struct SSHSessionContent: View {
 
   private var sessionContent: some View {
       VStack(spacing: 0) {
+        SessionStatusBar(viewModel: viewModel, endpoint: endpoint, isAuthRejectionOutput: isAuthRejectionOutput) {
+          if !showConnectionSettings && !shouldShowConnectionForm {
+            Button(AppLocalization.string("Edit")) { showConnectionSettings = true }
+          }
+          connectActionButton
+          if transferQueue != nil {
+            Toggle(isOn: $isShowingFiles) {
+              Label(AppLocalization.string("Files"), systemImage: "folder")
+            }
+            .toggleStyle(.button)
+            .keyboardShortcut(isFocused ? KeyboardShortcut("f", modifiers: [.command, .option]) : nil)
+            .disabled(filesModel == nil && !viewModel.isAuthenticated)
+          }
+        }
+        Divider()
+
         // Environment warning banner
         if viewModel.host.environment == .production {
           productionWarningBanner
         }
 
-        // Configuration bar (collapsed once connected)
-        if hasSavedSettings && !showConnectionSettings && !shouldShowConnectionForm {
-          HStack {
-            Text("\(form.username)@\(viewModel.host.address):\(form.portString)")
-              .font(.system(.subheadline, design: .monospaced))
-            Text(authenticationTitle)
-              .foregroundStyle(.secondary)
-            Spacer()
-            Button(AppLocalization.string("Edit")) { showConnectionSettings = true }
-            connectActionButton
-          }
-          .padding(12)
-          .background(.bar)
-        } else {
+        if showConnectionSettings || shouldShowConnectionForm {
           ViewThatFits(in: .vertical) {
-            ConnectionFormView(form: form, isConnectionConfigurationLocked: isConnectionConfigurationLocked, isDiagnosingConnection: isDiagnosingConnection, performDiagnostics: performDiagnostics) { connectActionButton }
+            connectionForm
             ScrollView {
-              ConnectionFormView(form: form, isConnectionConfigurationLocked: isConnectionConfigurationLocked, isDiagnosingConnection: isDiagnosingConnection, performDiagnostics: performDiagnostics) { connectActionButton }
+              connectionForm
             }
             .frame(maxHeight: 280)
           }
+          Divider()
         }
         if isDiagnosingConnection || diagnosticsReport != nil {
           SSHConnectionDiagnosticsPanel(isRunning: isDiagnosingConnection, report: diagnosticsReport, onExplainWithAI: { report in
@@ -218,7 +248,6 @@ private struct SSHSessionContent: View {
             isShowingAI = true
           })
         }
-        Divider()
 
         if let id = viewModel.mcpRegistration.id, isRunning {
           let model = AppLifecycle.shared.mcpAgentViewModel
@@ -250,18 +279,20 @@ private struct SSHSessionContent: View {
           }
         }
 
-        // Status header
-        SessionStatusBar(viewModel: viewModel, username: form.username, portString: form.portString, isAuthRejectionOutput: isAuthRejectionOutput)
-        Divider()
-
         if isRunning || !viewModel.localTunnels.isEmpty {
-          TunnelPanelView(viewModel: viewModel, isRunning: isRunning, localPortString: $localPortString, tunnelRemoteHost: $tunnelRemoteHost, tunnelRemotePortString: $tunnelRemotePortString, tunnelValidationError: $tunnelValidationError)
+          DisclosureGroup(isExpanded: $showsTunnels) {
+            TunnelPanelView(viewModel: viewModel, isRunning: isRunning, localPortString: $localPortString, tunnelRemoteHost: $tunnelRemoteHost, tunnelRemotePortString: $tunnelRemotePortString, tunnelValidationError: $tunnelValidationError)
+          } label: {
+            Text(AppLocalization.string("SSH Tunnels"))
+          }
+          .padding(.horizontal, 12)
+          .padding(.vertical, 6)
           Divider()
         }
 
         // Main content area: host trust challenge, host key mismatch, or terminal
         HStack(spacing: 0) {
-          mainContentView
+          workspaceContent
           if isShowingAI {
             AISidebarResizeDivider(width: $aiSidebarWidth)
             AIAssistantPanelView(targetName: viewModel.host.displayName, sessionID: isRunning ? aiSessionID : nil, host: viewModel.host, terminalContextProvider: { viewModel.terminalOutput }, diagnosticContext: aiDiagnosticContext, onClose: { isShowingAI = false; aiDiagnosticContext = nil }, send: { text in
@@ -280,15 +311,25 @@ private struct SSHSessionContent: View {
       .onChange(of: viewModel.isSearchPresented) { _, presented in
         searchFocused = presented
       }
+      .onChange(of: isShowingFiles) { _, showFiles in
+        if showFiles { prepareFiles() }
+        else {
+          onRequestPaneFocus?()
+          viewModel.closeSearch()
+          terminalFocusRequest += 1
+        }
+      }
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
         viewModel.terminateSync()
       }
-      .onChange(of: form.username, initial: true) { _, value in onUsernameChange?(value) }
+      .onChange(of: endpoint, initial: true) { _, value in onEndpointChange?(value) }
+      .onChange(of: viewModel.isAuthenticated, initial: true) { _, authenticated in
+        onRunningChange?(authenticated)
+      }
       .onChange(of: viewModel.status) { _, _ in
         let running = isRunning
         aiSessionID = UUID().uuidString
         if running { showConnectionSettings = false }
-        onRunningChange?(running)
         onLiveChange?(viewModel.hasLiveSession)
         onActiveChange?(isActiveAttempt)
       }
@@ -301,6 +342,7 @@ private struct SSHSessionContent: View {
       .onDisappear {
         form.password = ""
         viewModel.disconnect()
+        filesModel?.disconnect()
         viewModel.mcpRegistration.close()
         closeSnippetRepository()
       }
@@ -360,6 +402,58 @@ private struct SSHSessionContent: View {
 
   // MARK: - Subviews
 
+  private var connectionForm: some View {
+    ConnectionFormView(form: form, isConnectionConfigurationLocked: isConnectionConfigurationLocked,
+      isDiagnosingConnection: isDiagnosingConnection, performDiagnostics: performDiagnostics)
+  }
+
+  private var workspaceContent: some View {
+    GeometryReader { geometry in
+      let sideBySide = geometry.size.width >= 760
+      let layout = sideBySide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+      layout {
+        mainContentView.frame(maxWidth: .infinity, maxHeight: .infinity)
+        if isShowingFiles, let filesModel, let transferQueue {
+          SFTPBrowserContent(host: filesModel.host, transferQueue: transferQueue, viewModel: filesModel, embedded: true)
+            .overlay(alignment: sideBySide ? .leading : .top) { Divider() }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(
+              width: sideBySide ? min(520, geometry.size.width * 0.54) : geometry.size.width,
+              height: sideBySide ? geometry.size.height : geometry.size.height * 0.62
+            )
+            .clipped()
+        }
+      }
+    }
+  }
+
+  private func connectionSettings(port: Int, jump: NativeSSHProxyJumpEndpoint?) -> SSHConnectionSettings {
+    let auth: SSHConnectionSettings.Auth = switch form.authenticationMode {
+    case .password: .password
+    case .keychainCredential: .keychainCredential
+    case .sshAgent: .sshAgent
+    }
+    let jumpRoute = jump.map {
+      let host = $0.host.contains(":") ? "[\($0.host)]" : $0.host
+      return "\($0.username)@\(host):\($0.port)"
+    }
+    return SSHConnectionSettings(
+      username: form.username.trimmingCharacters(in: .whitespacesAndNewlines),
+      port: port, auth: auth, credentialID: auth == .keychainCredential ? form.selectedCredentialID : nil,
+      keyFilePath: auth == .keychainCredential ? form.credentialKeyFilePath.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+      proxyJump: jumpRoute
+    )
+  }
+
+  private func prepareFiles() {
+    guard filesModel == nil, let connectedSettings else { return }
+    let services = services
+    let model = SFTPBrowserViewModel(host: viewModel.host, trustService: services.hostTrustService,
+      repositoryOpener: { try services.makeHostRepositoryConnection() }, initialSettings: connectedSettings)
+    filesModel = model
+    onFilesChange?(model)
+  }
+
   @ViewBuilder
   private var productionWarningBanner: some View {
     HStack(spacing: 8) {
@@ -384,25 +478,25 @@ private struct SSHSessionContent: View {
   @ViewBuilder
   private var connectActionButton: some View {
     if viewModel.status == .idle {
-      Button(AppLocalization.string("Connect")) { performConnect() }
-        .buttonStyle(WorkspacePrimaryButtonStyle())
-        .disabled(isDiagnosingConnection)
+      startButton("Connect")
     } else if case .disconnected(let exitCode) = viewModel.status {
-      let isAuthFailure = exitCode == 255 && isAuthRejectionOutput
-      Button(isAuthFailure ? AppLocalization.string("Retry") : AppLocalization.string("Reconnect")) { performConnect() }
-        .buttonStyle(WorkspacePrimaryButtonStyle())
-        .disabled(isDiagnosingConnection)
+      startButton(exitCode == 255 && isAuthRejectionOutput ? "Retry" : "Reconnect")
     } else if case .failed = viewModel.status {
-      Button(AppLocalization.string("Retry")) { performConnect() }
-        .buttonStyle(WorkspacePrimaryButtonStyle())
-        .disabled(isDiagnosingConnection)
-    } else if isVerifying || isConnecting {
+      startButton("Retry")
+    } else if isVerifying || isConnecting || (isRunning && !viewModel.isAuthenticated) {
       Button(AppLocalization.string("Cancel")) { viewModel.disconnect() }
         .buttonStyle(WorkspaceSecondaryButtonStyle())
     } else if isRunning {
       Button(AppLocalization.string("Disconnect")) { viewModel.disconnect() }
         .buttonStyle(WorkspaceSecondaryButtonStyle())
     }
+  }
+
+  private func startButton(_ title: String) -> some View {
+    Button(AppLocalization.string(title), action: performConnect)
+      .buttonStyle(WorkspacePrimaryButtonStyle())
+      .keyboardShortcut(isFocused && !isShowingFiles && !isShowingAI && !viewModel.isSearchPresented ? .defaultAction : nil)
+      .disabled(isDiagnosingConnection)
   }
 
   private var isAuthRejectionOutput: Bool {
@@ -474,8 +568,17 @@ private struct SSHSessionContent: View {
     case .sshAgent:
       authenticationChoice = .sshAgent
     }
+    let settings = connectionSettings(port: port, jump: jump)
+    if let filesModel, let transferQueue, settings != connectedSettings {
+      guard SFTPBrowserSheet.confirmClosing(models: [filesModel], transferQueue: transferQueue) else { return }
+      filesModel.disconnect()
+      isShowingFiles = false
+      self.filesModel = nil
+      onFilesChange?(nil)
+    }
+    connectedSettings = settings
     viewModel.connect(
-      username: form.username.trimmingCharacters(in: .whitespacesAndNewlines),
+      username: settings.username,
       port: port,
       knownHostsURL: services.hostTrustService.knownHostsFileURL,
       authentication: authenticationChoice,
@@ -546,14 +649,6 @@ private struct SSHSessionContent: View {
 
   // MARK: - Credential Metadata (US-005)
 
-  private var authenticationTitle: String {
-    switch form.authenticationMode {
-    case .password: AppLocalization.string("Password")
-    case .keychainCredential: AppLocalization.string("Keychain credential")
-    case .sshAgent: AppLocalization.string("SSH agent")
-    }
-  }
-
   private var shouldShowConnectionForm: Bool {
     if form.validationError != nil { return true }
     if viewModel.status == .idle && (connectOnOpenToken <= 0 || !canAutoConnect ||
@@ -573,7 +668,6 @@ private struct SSHSessionContent: View {
       form.validationError = error.localizedDescription
       return
     }
-    hasSavedSettings = saved != nil
     savedSettingsAllowAutoConnect = saved?.canConnectWithoutPrompt
     let preset = saved ?? SSHConnectionPreset()
     form.username = preset.username
@@ -632,7 +726,8 @@ private struct SSHSessionContent: View {
   // MARK: - Terminal Area
 
   private var terminalArea: some View {
-    SSHTerminalView(viewModel: viewModel, isActive: isRunning && isFocused)
+    SSHTerminalView(viewModel: viewModel, isActive: isRunning, isPaneFocused: isFocused,
+      focusRequest: terminalFocusRequest)
       .overlay(alignment: .topTrailing) {
         if viewModel.isSearchPresented {
           HStack(spacing: 8) {
@@ -665,7 +760,7 @@ private struct SSHSessionContent: View {
           Button(action: viewModel.openSearch) { Image(systemName: "magnifyingglass") }
             .accessibilityLabel(AppLocalization.string("Find in terminal"))
             .help(AppLocalization.string("Find in terminal"))
-            .keyboardShortcut("f", modifiers: .command)
+            .keyboardShortcut(isFocused ? KeyboardShortcut("f") : nil)
             .padding(8)
         }
       }

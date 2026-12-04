@@ -105,6 +105,7 @@ public final class SFTPBrowserViewModel {
   private let trustService: NativeSSHHostTrustService
   private let repositoryOpener: @Sendable () throws -> SQLiteHostRepository
   private let passwordAuthService: SSHPasswordAuthenticationServiceProtocol
+  private let inheritsSSHSettings: Bool
   @ObservationIgnored private var directoryListerOverride: (@Sendable (String) throws -> [SFTPFileEntry])?
 
   private final class EphemeralHolder: @unchecked Sendable {
@@ -136,6 +137,7 @@ public final class SFTPBrowserViewModel {
     repositoryOpener: @escaping @Sendable () throws -> SQLiteHostRepository = {
       try SQLiteHostRepository.openApplicationRepository()
     },
+    initialSettings: SSHConnectionSettings? = nil,
     passwordAuthService: SSHPasswordAuthenticationServiceProtocol = SSHPasswordAuthenticationService(),
     directoryLister: (@Sendable (String) throws -> [SFTPFileEntry])? = nil
   ) {
@@ -144,11 +146,13 @@ public final class SFTPBrowserViewModel {
     self.repositoryOpener = repositoryOpener
     self.passwordAuthService = passwordAuthService
     self.directoryListerOverride = directoryLister
+    self.inheritsSSHSettings = initialSettings != nil
     if directoryLister != nil {
       self.isConnected = true
     }
 
-    let preset = Self.loadSavedPreset(hostID: host.id, repositoryOpener: repositoryOpener)
+    pinnedSettings = initialSettings
+    let preset = initialSettings ?? Self.loadSavedPreset(hostID: host.id, repositoryOpener: repositoryOpener)
     let defaults = SSHConnectionPreset()
     self.username = defaults.username
     self.portString = String(defaults.port)
@@ -159,10 +163,10 @@ public final class SFTPBrowserViewModel {
     }
 
     self.loadCredentials()
-    if let preset, let credID = preset.credentialID {
-      if availableCredentials.contains(where: { $0.id == credID }) {
-        self.selectedCredentialID = credID
-      }
+    if let credID = preset?.credentialID, availableCredentials.contains(where: { $0.id == credID }) {
+      selectedCredentialID = credID
+    } else if initialSettings?.auth == .keychainCredential {
+      selectedCredentialID = nil
     }
   }
 
@@ -549,6 +553,7 @@ public final class SFTPBrowserViewModel {
       if savePasswordToKeychain, let saved = prepared.savedRecord {
         self.loadCredentials()
         self.selectedCredentialID = saved.id
+        guard !inheritsSSHSettings else { return prepared.authentication }
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetPort = port
         try? withRepository { repo in
@@ -598,6 +603,7 @@ public final class SFTPBrowserViewModel {
   }
 
   private func saveExplicitAuthenticationPreset(auth: SSHConnectionSettings.Auth) throws {
+    guard !inheritsSSHSettings else { return }
     try withRepository { repo in
       var preset = try repo.sshConnectionSettings(hostID: host.id) ?? SSHConnectionPreset()
       preset.username = username.trimmingCharacters(in: .whitespacesAndNewlines)

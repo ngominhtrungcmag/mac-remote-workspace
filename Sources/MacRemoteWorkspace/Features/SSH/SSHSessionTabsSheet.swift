@@ -47,7 +47,8 @@ struct SSHSessionTabsSheet: View {
   @State private var running: Set<UUID> = []
   @State private var live: Set<UUID> = []
   @State private var active: Set<UUID> = []
-  @State private var usernames: [UUID: String] = [:]
+  @State private var endpoints: [UUID: String] = [:]
+  @State private var filesModels: [UUID: SFTPBrowserViewModel] = [:]
   @State private var pendingCloseTab: Int?
   @State private var layouts: [Int: SSHPaneLayout] = [:]
   @State private var focused: [Int: UUID] = [:]
@@ -114,7 +115,7 @@ struct SSHSessionTabsSheet: View {
       .onChange(of: openRequests.revision, initial: true) { _, _ in
         // Consume even when already open: focusing a window must not queue a future connection.
         var pin: TaskPinEndpoint?
-        guard openRequests.consume(hostID: windowID, hasActiveSession: !active.isEmpty, onRequest: { pin = $0 }),
+        guard openRequests.consume(hostID: windowID, hasActiveSession: !active.isEmpty || !filesModels.isEmpty, onRequest: { pin = $0 }),
               let firstTab = tabs.first, let pane = layouts[firstTab]?.paneIDs.first else { return }
         pinnedPanes[pane] = pin.map { (UUID(), $0) }
         restoredPanes.remove(pane)
@@ -161,18 +162,19 @@ struct SSHSessionTabsSheet: View {
           .accessibilityLabel(AppLocalization.string("Pane"))
           .help(AppLocalization.string("Pane actions"))
         }
-        ToolbarItem(placement: .principal) { EnvironmentBadge(environment: host.environment) }
       }
       .background(WindowCloseGuard {
-        guard !live.isEmpty else { return true }
-        let alert = NSAlert()
-        alert.messageText = AppLocalization.string("Close and disconnect?")
-        alert.addButton(withTitle: AppLocalization.string("Keep Sessions"))
-        alert.addButton(withTitle: AppLocalization.format(
-          live.count == 1 ? "Disconnect %1$@ Session and Close" : "Disconnect %1$@ Sessions and Close",
-          String(live.count)
-        ))
-        return alert.runModal() == .alertSecondButtonReturn
+        if !live.isEmpty {
+          let alert = NSAlert()
+          alert.messageText = AppLocalization.string("Close and disconnect?")
+          alert.addButton(withTitle: AppLocalization.string("Keep Sessions"))
+          alert.addButton(withTitle: AppLocalization.format(
+            live.count == 1 ? "Disconnect %1$@ Session and Close" : "Disconnect %1$@ Sessions and Close",
+            String(live.count)
+          ))
+          guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        }
+        return confirmClosingFiles(in: Array(filesModels.keys))
       })
       .confirmationDialog(
         AppLocalization.string("Close this session?"),
@@ -222,9 +224,9 @@ struct SSHSessionTabsSheet: View {
     ScrollView(.horizontal) {
     HStack(spacing: 4) {
       ForEach(Array(tabs.enumerated()), id: \.element) { index, id in
-        let isRunning = !(Set(layouts[id]?.paneIDs ?? []).intersection(running)).isEmpty
+        let isRunning = focused[id].map { running.contains($0) } ?? false
         let address = focused[id].flatMap { pinnedPanes[$0]?.endpoint.host.address } ?? host.address
-        let endpoint = "\(focused[id].flatMap { usernames[$0] } ?? NSUserName())@\(address)"
+        let endpoint = focused[id].flatMap { endpoints[$0] } ?? address
         HStack(spacing: 6) {
           Button { selected = id } label: {
             HStack(spacing: 6) {
@@ -274,11 +276,17 @@ struct SSHSessionTabsSheet: View {
     let ids = layouts[tab]?.paneIDs ?? [pane]
     let isFocused = selected == tab && focused[tab] == pane
     let pinned = pinnedPanes[pane]
+    let paneHost = pinned?.endpoint.host ?? host
     return SSHSessionSheet(
-      host: pinned?.endpoint.host ?? host, group: group, embedded: true, isFocused: isFocused,
+      host: paneHost, group: group, embedded: true, isFocused: isFocused,
       connectOnOpenToken: pane == autoConnectPane ? autoConnectToken : 0,
       pinnedSettings: pinned?.endpoint.settings,
-      onUsernameChange: { usernames[pane] = $0 },
+      onEndpointChange: { endpoints[pane] = $0 },
+      onRequestPaneFocus: {
+        if selected == tab && !restoredPanes.contains(pane) { focused[tab] = pane }
+      },
+      onFilesChange: { filesModels[pane] = $0 },
+      transferQueue: AppLifecycle.shared.transferQueue,
       onLiveChange: { if $0 { live.insert(pane) } else { live.remove(pane) } },
       onActiveChange: { if $0 { active.insert(pane) } else { active.remove(pane) } },
       onRunningChange: { if $0 { running.insert(pane) } else { running.remove(pane) } },
@@ -303,10 +311,26 @@ struct SSHSessionTabsSheet: View {
       }
     }
     .clipped()
-    .overlay(RoundedRectangle(cornerRadius: 6).stroke(isFocused ? Color.accentColor : .clear, lineWidth: 2).padding(1).allowsHitTesting(false))
+    .overlay {
+      if isFocused {
+        RoundedRectangle(cornerRadius: 6)
+          .strokeBorder(Color(nsColor: .keyboardFocusIndicatorColor), lineWidth: 2)
+          .allowsHitTesting(false)
+      }
+    }
     .simultaneousGesture(TapGesture().onEnded { focused[tab] = pane })
     .accessibilityElement(children: .contain)
-    .accessibilityLabel(String(format: AppLocalization.string("Pane %d of %d"), ids.firstIndex(of: pane).map { $0 + 1 } ?? 1, ids.count) + ", " + host.displayName)
+    .accessibilityLabel(Self.paneAccessibilityLabel(
+      index: (ids.firstIndex(of: pane) ?? 0) + 1, count: ids.count,
+      endpoint: endpoints[pane] ?? paneHost.address, isFocused: isFocused
+    ))
+  }
+
+  static func paneAccessibilityLabel(index: Int, count: Int, endpoint: String, isFocused: Bool, locale: Locale? = nil) -> String {
+    AppLocalization.format(
+      isFocused ? "Focused SSH pane %1$@ of %2$@, %3$@" : "SSH pane %1$@ of %2$@, %3$@",
+      String(index), String(count), endpoint, locale: locale
+    )
   }
 
   private func split(_ orientation: SSHPaneLayout.Orientation) {
@@ -327,13 +351,15 @@ struct SSHSessionTabsSheet: View {
   private func removePane(_ pane: UUID) {
     guard let tab = tabs.first(where: { layouts[$0]?.paneIDs.contains(pane) == true }) else { return }
     guard layouts[tab]?.paneCount != 1 else { return removeTab(tab) }
+    guard confirmClosingFiles(in: [pane]) else { return }
     focused[tab] = layouts[tab]?.close(pane)
     clearPane(pane)
   }
 
   private func clearPane(_ pane: UUID) {
     running.remove(pane); live.remove(pane); active.remove(pane)
-    usernames.removeValue(forKey: pane); restoredPanes.remove(pane)
+    endpoints.removeValue(forKey: pane); restoredPanes.remove(pane)
+    filesModels.removeValue(forKey: pane)
     pinnedPanes.removeValue(forKey: pane)
     if autoConnectPane == pane { autoConnectPane = nil }
   }
@@ -369,13 +395,20 @@ struct SSHSessionTabsSheet: View {
   }
 
   private func removeTab(_ id: Int) {
+    let panes = layouts[id]?.paneIDs ?? []
+    guard confirmClosingFiles(in: panes) else { return }
     guard tabs.count > 1 else { return dismiss() }  // last tab closes the window
     guard let i = tabs.firstIndex(of: id) else { return }
     tabs.remove(at: i)  // removal triggers onDisappear -> disconnect
-    for pane in layouts[id]?.paneIDs ?? [] { clearPane(pane) }
+    for pane in panes { clearPane(pane) }
     layouts.removeValue(forKey: id)
     focused.removeValue(forKey: id)
     if selected == id { selected = tabs[min(i, tabs.count - 1)] }
+  }
+
+  private func confirmClosingFiles(in panes: [UUID]) -> Bool {
+    let models = panes.compactMap { filesModels[$0] }
+    return models.isEmpty || SFTPBrowserSheet.confirmClosing(models: models, transferQueue: AppLifecycle.shared.transferQueue)
   }
 }
 
