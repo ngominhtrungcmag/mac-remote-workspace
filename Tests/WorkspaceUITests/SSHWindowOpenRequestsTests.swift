@@ -56,11 +56,20 @@ final class SSHWindowOpenRequestsTests: XCTestCase {
   @MainActor
   func testPinnedConnectionRequestCarriesOneTimeIntent() {
     let requests = SSHWindowOpenRequests()
-    requests.request(hostID: "host", fromPin: true)
-    XCTAssertTrue(requests.consume(hostID: "host", onRequest: { XCTAssertTrue($0) }))
+    let original = HostRecord(id: "host", workspaceID: "workspace", displayName: "Host",
+      address: "old.test", environment: .development, version: 1, protocols: ["ssh"])
+    let updated = HostRecord(id: original.id, workspaceID: original.workspaceID, displayName: original.displayName,
+      address: "new.test", environment: .development, version: 2, protocols: ["ssh"])
+    let settings = SSHConnectionSettings(username: "maintainer", port: 2222, auth: .sshAgent,
+      proxyJump: "ops@jump.test:2200")
+    requests.request(pin: TaskPinEndpoint(host: updated, settings: settings))
+    XCTAssertTrue(requests.consume(hostID: original.id, onRequest: { endpoint in
+      XCTAssertEqual(endpoint?.host.address, "new.test")
+      XCTAssertEqual(endpoint?.settings, settings)
+    }))
     XCTAssertFalse(requests.consume(hostID: "host"))
     requests.request(hostID: "host")
-    XCTAssertTrue(requests.consume(hostID: "host", onRequest: { XCTAssertFalse($0) }))
+    XCTAssertTrue(requests.consume(hostID: "host", onRequest: { XCTAssertNil($0) }))
   }
 
   @MainActor

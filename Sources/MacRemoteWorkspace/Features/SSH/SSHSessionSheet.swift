@@ -11,7 +11,7 @@ struct SSHSessionSheet: View {
   private let embedded: Bool
   private let isFocused: Bool
   private let connectOnOpenToken: Int
-  private let allowDefaultConnection: Bool
+  private let pinnedSettings: SSHConnectionSettings?
   private let onRunningChange: ((Bool) -> Void)?
   private let onLiveChange: ((Bool) -> Void)?
   private let onActiveChange: ((Bool) -> Void)?
@@ -24,7 +24,7 @@ struct SSHSessionSheet: View {
     isFocused: Bool = true,
     connectOnOpen: Bool = false,
     connectOnOpenToken: Int? = nil,
-    allowDefaultConnection: Bool = false,
+    pinnedSettings: SSHConnectionSettings? = nil,
     onUsernameChange: ((String) -> Void)? = nil,
     onLiveChange: ((Bool) -> Void)? = nil,
     onActiveChange: ((Bool) -> Void)? = nil,
@@ -36,7 +36,7 @@ struct SSHSessionSheet: View {
     self.snippetRepositoryProvider = snippetRepositoryProvider
     self.embedded = embedded
     self.isFocused = isFocused
-    self.allowDefaultConnection = allowDefaultConnection
+    self.pinnedSettings = pinnedSettings
     self.connectOnOpenToken = connectOnOpenToken ?? (connectOnOpen ? 1 : 0)
     self.onRunningChange = onRunningChange
     self.onUsernameChange = onUsernameChange
@@ -55,7 +55,7 @@ struct SSHSessionSheet: View {
           embedded: embedded,
           isFocused: isFocused,
           connectOnOpenToken: connectOnOpenToken,
-          allowDefaultConnection: allowDefaultConnection,
+          pinnedSettings: pinnedSettings,
           onRunningChange: onRunningChange,
           onLiveChange: onLiveChange,
           onActiveChange: onActiveChange,
@@ -83,14 +83,14 @@ private struct SSHSessionContent: View {
   let embedded: Bool
   let isFocused: Bool
   let connectOnOpenToken: Int
-  let allowDefaultConnection: Bool
+  let pinnedSettings: SSHConnectionSettings?
   @State private var didPrepareConnection = false
   @State private var openLifecycle = SSHSessionOpenLifecycle()
   @State private var hasSavedSettings = false
   @State private var savedSettingsAllowAutoConnect: Bool?
   @State private var presetLoadFailed = false
   private var canAutoConnect: Bool {
-    !presetLoadFailed && (savedSettingsAllowAutoConnect ?? allowDefaultConnection)
+    !presetLoadFailed && (savedSettingsAllowAutoConnect ?? false)
   }
   let onRunningChange: ((Bool) -> Void)?
   let onLiveChange: ((Bool) -> Void)?
@@ -352,7 +352,6 @@ private struct SSHSessionContent: View {
         }
         if openLifecycle.consume(requestToken: connectOnOpenToken, status: viewModel.status), canAutoConnect,
            (form.authenticationMode != .keychainCredential || form.credentialRefs.contains(where: { $0.id == form.selectedCredentialID })) {
-          if !hasSavedSettings && allowDefaultConnection { form.authenticationMode = .sshAgent }
           performConnect()
         }
       }
@@ -566,7 +565,7 @@ private struct SSHSessionContent: View {
   private func applyPreset() {
     let saved: SSHConnectionSettings?
     do {
-      saved = try credentialRepositoryProvider?().sshConnectionSettings(hostID: viewModel.host.id)
+      saved = try pinnedSettings ?? credentialRepositoryProvider?().sshConnectionSettings(hostID: viewModel.host.id)
     } catch {
       presetLoadFailed = true
       form.validationError = error.localizedDescription

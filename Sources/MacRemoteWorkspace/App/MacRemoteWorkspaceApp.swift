@@ -238,8 +238,8 @@ private struct WorkspaceShellView: View {
     showPalette = false
   }
 
-  private func openSSHWindow(hostID: String, fromPin: Bool = false) {
-    SSHWindowOpenRequests.shared.request(hostID: hostID, fromPin: fromPin)
+  private func openSSHWindow(hostID: String) {
+    SSHWindowOpenRequests.shared.request(hostID: hostID)
     openWindow(id: "ssh-session", value: hostID)
   }
 
@@ -376,10 +376,11 @@ private struct WorkspaceShellView: View {
         TaskPinPreview(
           pin: pin,
           hosts: store.hosts.filter { $0.supportsProtocol("ssh") },
-          connect: { host, directory in
-            openSSHWindow(hostID: host.id, fromPin: true)
+          connect: { endpoint, directory in
+            SSHWindowOpenRequests.shared.request(pin: endpoint)
+            openWindow(id: "ssh-session", value: endpoint.host.id)
             if let directory {
-              let windowID = SFTPPinOpenRequests.shared.request(hostID: host.id, directory: directory)
+              let windowID = SFTPPinOpenRequests.shared.request(endpoint: endpoint, directory: directory)
               openWindow(id: "sftp-session", value: windowID)
             }
           },

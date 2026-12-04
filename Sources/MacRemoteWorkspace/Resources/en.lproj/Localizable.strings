@@ -1343,3 +1343,6 @@
 "Choose Remote Folder" = "Choose Remote Folder";
 "Add an SSH host to choose a replacement." = "Add an SSH host to choose a replacement.";
 "Enter another absolute path to browse." = "Enter another absolute path to browse.";
+
+"The saved SSH settings could not be read." = "The saved SSH settings could not be read.";
+"SSH settings changed. Review the updated endpoint before connecting." = "SSH settings changed. Review the updated endpoint before connecting.";

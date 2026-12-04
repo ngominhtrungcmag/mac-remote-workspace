@@ -97,12 +97,33 @@ struct PinCurrentTaskButton: View {
   }
 }
 
+struct TaskPinEndpoint: Equatable {
+  let host: HostRecord
+  let settings: SSHConnectionSettings
+
+  static func load(hostID: String, repository: SQLiteHostRepository) throws -> Self? {
+    guard let host = try repository.listHosts().first(where: { $0.id == hostID && $0.supportsProtocol("ssh") }) else {
+      return nil
+    }
+    if let saved = try repository.sshConnectionSettings(hostID: host.id) {
+      return Self(host: host, settings: saved)
+    }
+    var defaults = SSHConnectionSettings()
+    defaults.auth = .sshAgent
+    return Self(host: host, settings: defaults)
+  }
+}
+
 struct TaskPinPreview: View {
   let pin: WorkspaceTaskPin
   let hosts: [HostRecord]
-  let connect: (HostRecord, String?) -> Void
+  let connect: (TaskPinEndpoint, String?) -> Void
   let removed: () -> Void
 
+  @Environment(\.appServices) private var services
+  @State private var endpoint: TaskPinEndpoint?
+  @State private var endpointLoadFailed = false
+  @State private var settingsChanged = false
   @State private var renaming = false
   @State private var confirmingRemoval = false
   @State private var replacementID: String?
@@ -113,8 +134,20 @@ struct TaskPinPreview: View {
   var body: some View {
     Form {
       if let host {
-        LabeledContent(AppLocalization.string("Host"), value: host.displayName)
-        LabeledContent(AppLocalization.string("Address"), value: host.address)
+        if let endpoint, endpoint.host.id == host.id {
+          LabeledContent(AppLocalization.string("Host"), value: endpoint.host.displayName)
+          LabeledContent(AppLocalization.string("Address"), value: endpoint.host.address)
+          LabeledContent(AppLocalization.string("Port"), value: String(endpoint.settings.port))
+          LabeledContent(AppLocalization.string("Username"), value: endpoint.settings.username)
+          LabeledContent(AppLocalization.string("Jump host"),
+            value: endpoint.settings.proxyJump ?? AppLocalization.string("None"))
+        } else if endpointLoadFailed {
+          Text(AppLocalization.string("The saved SSH settings could not be read."))
+            .foregroundStyle(.secondary)
+          Button(AppLocalization.string("Retry")) { refreshEndpoint() }
+        } else {
+          ProgressView()
+        }
       } else {
         Text(AppLocalization.string("The saved SSH host is unavailable."))
         if hosts.isEmpty {
@@ -148,16 +181,26 @@ struct TaskPinPreview: View {
       }
       HStack {
         Button(AppLocalization.string("Connect"), systemImage: "bolt.horizontal") {
-          if let host { connect(host, pin.remoteDirectory) }
+          let reviewed = endpoint
+          refreshEndpoint()
+          if let endpoint, endpoint == reviewed {
+            connect(endpoint, pin.remoteDirectory)
+          } else if endpoint != nil {
+            settingsChanged = true
+          }
         }
         .buttonStyle(.borderedProminent)
-        .disabled(host == nil)
+        .disabled(endpoint == nil || endpoint?.host.id != host?.id)
         Button(AppLocalization.string("Rename…")) { renaming = true }
         Button(AppLocalization.string("Remove Pin…"), role: .destructive) { confirmingRemoval = true }
       }
     }
     .formStyle(.grouped)
     .navigationTitle(pin.name)
+    .task(id: host) { refreshEndpoint() }
+    .alert(AppLocalization.string("SSH settings changed. Review the updated endpoint before connecting."), isPresented: $settingsChanged) {
+      Button(AppLocalization.string("OK"), role: .cancel) {}
+    }
     .sheet(isPresented: $renaming) {
       TaskPinNameSheet(title: AppLocalization.string("Rename Pinned Task"), name: pin.name) { name in
         try WorkspaceTaskPins.shared.rename(pin, name: name)
@@ -173,6 +216,18 @@ struct TaskPinPreview: View {
     }
     .alert(AppLocalization.string("The pinned task could not be updated."), isPresented: $error) {
       Button(AppLocalization.string("OK"), role: .cancel) {}
+    }
+  }
+
+  private func refreshEndpoint() {
+    endpoint = nil
+    endpointLoadFailed = false
+    guard let host else { return }
+    do {
+      endpoint = try TaskPinEndpoint.load(hostID: host.id, repository: services.openHostRepository())
+      endpointLoadFailed = endpoint == nil
+    } catch {
+      endpointLoadFailed = true
     }
   }
 
