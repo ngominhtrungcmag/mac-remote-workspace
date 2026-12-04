@@ -25,18 +25,8 @@ struct MacRemoteWorkspaceApp: App {
     }
 
     // SSH sessions open in their own movable/resizable window instead of a sheet.
-    WindowGroup(AppLocalization.string("SSH Session"), id: "ssh-session", for: String.self) { $hostID in
-      Group {
-        if let host = store.hosts.first(where: { $0.id == hostID }) {
-          SSHSessionTabsSheet(
-            host: host,
-            group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) }
-          )
-          .navigationTitle(AppLocalization.format("SSH: %1$@", String(describing: host.displayName)))
-        } else {
-          UnavailableSessionView(title: AppLocalization.string("SSH session unavailable"), symbol: "terminal")
-        }
-      }
+    WindowGroup(AppLocalization.string("SSH Session"), id: "ssh-session", for: String.self) { $windowID in
+      Self.sshWindow(windowID: windowID, store: store)
       .modifier(MCPApprovalDialogModifier(model: AppLifecycle.shared.mcpAgentViewModel))
       .environment(\.appServices, AppServices.shared)
         .environment(\.locale, appLocale)
@@ -44,14 +34,7 @@ struct MacRemoteWorkspaceApp: App {
     .defaultSize(width: 1000, height: 720)
 
     WindowGroup(AppLocalization.string("SFTP Session"), id: "sftp-session", for: String.self) { $windowID in
-      Group {
-        if let windowID, let host = store.hosts.first(where: { $0.id == SFTPPinOpenRequests.hostID(for: windowID) }) {
-          SFTPBrowserSheet(host: host, transferQueue: AppLifecycle.shared.transferQueue, windowID: windowID)
-            .navigationTitle(AppLocalization.format("SFTP — %1$@", host.displayName))
-        } else {
-          UnavailableSessionView(title: AppLocalization.string("SFTP session unavailable"), symbol: "folder")
-        }
-      }
+      Self.sftpWindow(windowID: windowID, store: store)
       .modifier(MCPApprovalDialogModifier(model: AppLifecycle.shared.mcpAgentViewModel))
       .environment(\.appServices, AppServices.shared)
         .environment(\.locale, appLocale)
@@ -90,6 +73,29 @@ struct MacRemoteWorkspaceApp: App {
         .environment(\.locale, appLocale)
     }
   }
+
+  @ViewBuilder
+  static func sshWindow(windowID: String?, store: WorkspaceStore, services: AppServices = .shared) -> some View {
+    if let windowID, let host = store.hosts.first(where: { $0.id == SSHWindowOpenRequests.hostID(for: windowID) }) {
+      SSHSessionTabsSheet(host: host,
+        group: host.groupID.flatMap { id in store.groups.first(where: { $0.id == id }) },
+        windowID: windowID, services: services)
+        .navigationTitle(AppLocalization.format("SSH: %1$@", host.displayName))
+    } else {
+      UnavailableSessionView(title: AppLocalization.string("SSH session unavailable"), symbol: "terminal")
+    }
+  }
+
+  @ViewBuilder
+  static func sftpWindow(windowID: String?, store: WorkspaceStore) -> some View {
+    if let windowID, let host = store.hosts.first(where: { $0.id == SFTPPinOpenRequests.hostID(for: windowID) }) {
+      SFTPBrowserSheet(host: host, transferQueue: AppLifecycle.shared.transferQueue, windowID: windowID)
+        .navigationTitle(AppLocalization.format("SFTP — %1$@", host.displayName))
+    } else {
+      UnavailableSessionView(title: AppLocalization.string("SFTP session unavailable"), symbol: "folder")
+    }
+  }
+
 }
 
 
@@ -377,11 +383,8 @@ private struct WorkspaceShellView: View {
           pin: pin,
           hosts: store.hosts.filter { $0.supportsProtocol("ssh") },
           connect: { endpoint, directory in
-            SSHWindowOpenRequests.shared.request(pin: endpoint)
-            openWindow(id: "ssh-session", value: endpoint.host.id)
-            if let directory {
-              let windowID = SFTPPinOpenRequests.shared.request(endpoint: endpoint, directory: directory)
-              openWindow(id: "sftp-session", value: windowID)
+            TaskPinPreview.openSessions(endpoint: endpoint, directory: directory) { scene, key in
+              openWindow(id: scene, value: key)
             }
           },
           removed: { selection = .inventory(.all) }

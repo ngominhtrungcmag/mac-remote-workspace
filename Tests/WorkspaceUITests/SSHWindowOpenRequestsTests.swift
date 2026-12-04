@@ -62,12 +62,15 @@ final class SSHWindowOpenRequestsTests: XCTestCase {
       address: "new.test", environment: .development, version: 2, protocols: ["ssh"])
     let settings = SSHConnectionSettings(username: "maintainer", port: 2222, auth: .sshAgent,
       proxyJump: "ops@jump.test:2200")
-    requests.request(pin: TaskPinEndpoint(host: updated, settings: settings))
-    XCTAssertTrue(requests.consume(hostID: original.id, onRequest: { endpoint in
+    let windowID = requests.request(pin: TaskPinEndpoint(host: updated, settings: settings))
+    XCTAssertNotEqual(windowID, original.id)
+    XCTAssertEqual(SSHWindowOpenRequests.hostID(for: windowID), original.id)
+    XCTAssertFalse(requests.consume(hostID: original.id))
+    XCTAssertTrue(requests.consume(hostID: windowID, onRequest: { endpoint in
       XCTAssertEqual(endpoint?.host.address, "new.test")
       XCTAssertEqual(endpoint?.settings, settings)
     }))
-    XCTAssertFalse(requests.consume(hostID: "host"))
+    XCTAssertFalse(requests.consume(hostID: windowID))
     requests.request(hostID: "host")
     XCTAssertTrue(requests.consume(hostID: "host", onRequest: { XCTAssertNil($0) }))
   }
