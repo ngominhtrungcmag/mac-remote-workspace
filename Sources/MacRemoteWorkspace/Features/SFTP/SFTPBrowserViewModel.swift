@@ -53,7 +53,9 @@ public final class SFTPBrowserViewModel {
   public private(set) var entries: [SFTPFileEntry] = []
   public private(set) var isLoadingDirectory: Bool = false
   private(set) var failedPinnedDirectory: String?
-  @ObservationIgnored private var requestedPinnedDirectory: String?
+  var canBrowseDirectory: Bool { requestedPinnedDirectory == nil }
+  private var requestedPinnedDirectory: String?
+  @ObservationIgnored private var pinnedSettings: SSHConnectionSettings?
   private(set) var hasLoadedDirectory = false
   public var searchQuery: String = ""
   public var showsHiddenFiles = true {
@@ -147,21 +149,13 @@ public final class SFTPBrowserViewModel {
     }
 
     let preset = Self.loadSavedPreset(hostID: host.id, repositoryOpener: repositoryOpener)
+    let defaults = SSHConnectionPreset()
+    self.username = defaults.username
+    self.portString = String(defaults.port)
+    self.authMethod = .agent
     if let preset {
-      self.username = preset.username.isEmpty ? NSUserName() : preset.username
-      self.portString = String(preset.port)
-      self.keyFilePath = preset.keyFilePath
-      self.selectedCredentialID = preset.credentialID
-      self.authMethod = switch preset.auth {
-      case .password: .password
-      case .keychainCredential: .keychain
-      case .sshAgent: .agent
-      }
-    } else {
-      let defaults = SSHConnectionPreset()
-      self.username = defaults.username
-      self.portString = String(defaults.port)
-      self.authMethod = .agent
+      applyPreset(preset)
+      if username.isEmpty { username = NSUserName() }
     }
 
     self.loadCredentials()
@@ -169,6 +163,18 @@ public final class SFTPBrowserViewModel {
       if availableCredentials.contains(where: { $0.id == credID }) {
         self.selectedCredentialID = credID
       }
+    }
+  }
+
+  private func applyPreset(_ preset: SSHConnectionSettings) {
+    username = preset.username
+    portString = String(preset.port)
+    keyFilePath = preset.keyFilePath
+    selectedCredentialID = preset.credentialID
+    authMethod = switch preset.auth {
+    case .password: .password
+    case .keychainCredential: .keychain
+    case .sshAgent: .agent
     }
   }
 
@@ -300,15 +306,20 @@ public final class SFTPBrowserViewModel {
 
   // MARK: - Connection & Trust Flow
 
-  func connectToPinnedDirectory(_ path: String) {
+  func connectToPinnedDirectory(_ path: String, settings: SSHConnectionSettings? = nil) {
     requestedPinnedDirectory = path
+    if let settings {
+      pinnedSettings = settings
+      applyPreset(settings)
+    }
     if isConnected {
       restorePinnedDirectory()
       return
     }
     do {
-      let preset = try withRepository { try $0.sshConnectionSettings(hostID: host.id) }
-      if let preset, preset.auth == .keychainCredential, preset.credentialID != selectedCredentialID {
+      let preset = try pinnedSettings ?? withRepository { try $0.sshConnectionSettings(hostID: host.id) }
+      if let preset, preset.auth == .keychainCredential,
+         (preset.credentialID == nil || preset.credentialID != selectedCredentialID) {
         validationError = AppLocalization.string("Choose a saved Keychain credential, or manage credentials in Security → Credentials.")
         return
       }
@@ -320,7 +331,6 @@ public final class SFTPBrowserViewModel {
 
   private func restorePinnedDirectory() {
     guard let path = requestedPinnedDirectory else { return }
-    requestedPinnedDirectory = nil
     loadDirectory(path: path, restoringPin: true)
   }
 
@@ -343,7 +353,11 @@ public final class SFTPBrowserViewModel {
 
     let savedJump: String?
     do {
-      savedJump = try withRepository { try $0.sshConnectionSettings(hostID: host.id)?.proxyJump }
+      if let pinnedSettings {
+        savedJump = pinnedSettings.proxyJump
+      } else {
+        savedJump = try withRepository { try $0.sshConnectionSettings(hostID: host.id)?.proxyJump }
+      }
     } catch {
       validationError = error.localizedDescription
       return
@@ -714,16 +728,19 @@ public final class SFTPBrowserViewModel {
   }
 
   public func confirmUploadEditedFile(_ edit: SFTPPendingRemoteEdit) {
+    guard canBrowseDirectory else { return }
     guard let client = sftpClient else { return }
     remoteEdits.prepare(edit, client: client)
   }
 
   public func overwriteEditedFile(_ edit: SFTPPendingRemoteEdit) {
+    guard canBrowseDirectory else { return }
     guard let client = sftpClient, pendingUploadDecision?.edit.id == edit.id else { return }
     remoteEdits.commit(edit, path: edit.remotePath, overwrite: true, client: client)
   }
 
   public func saveEditedFileAs(_ edit: SFTPPendingRemoteEdit, name: String) {
+    guard canBrowseDirectory else { return }
     guard let client = sftpClient, pendingUploadDecision?.edit.id == edit.id,
       !name.isEmpty, name != ".", name != "..", name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\0\r\n")) == nil else {
       errorMessage = AppLocalization.string("Enter a valid filename.")
@@ -748,6 +765,7 @@ public final class SFTPBrowserViewModel {
   }
 
   public func loadDirectory(path: String) {
+    guard canBrowseDirectory else { return }
     loadDirectory(path: path, restoringPin: false)
   }
 
@@ -767,7 +785,8 @@ public final class SFTPBrowserViewModel {
     do {
       let path = try NativeSFTPClient.sanitizeRemotePath(path)
       guard path.hasPrefix("/") else { throw SFTPError.invalidPath(path) }
-      openDirectory(path: path)
+      guard failedPinnedDirectory != nil else { return }
+      loadDirectory(path: path, restoringPin: false)
     } catch {
       errorMessage = error.localizedDescription
     }
@@ -779,6 +798,7 @@ public final class SFTPBrowserViewModel {
     do {
       cleanPath = try NativeSFTPClient.sanitizeRemotePath(path)
     } catch {
+      if restoringPin { failedPinnedDirectory = path }
       errorMessage = error.localizedDescription
       return
     }
@@ -794,7 +814,8 @@ public final class SFTPBrowserViewModel {
       do {
         let loaded = try await task.value
         guard !task.isCancelled, let self, generation == self.listGeneration, self.isConnected else { return }
-        if restoringPin {
+        if restoringPin || self.failedPinnedDirectory != nil {
+          self.requestedPinnedDirectory = nil
           self.history = [cleanPath]
           self.historyIndex = 0
         }
@@ -812,7 +833,6 @@ public final class SFTPBrowserViewModel {
           case .permissionDenied, .fileNotFound, .remoteError:
             self.failedPinnedDirectory = cleanPath
           default:
-            self.requestedPinnedDirectory = cleanPath
             self.disconnect()
             self.errorMessage = error.localizedDescription
           }
@@ -828,7 +848,7 @@ public final class SFTPBrowserViewModel {
   }
 
   public func openDirectory(path: String) {
-    guard let cleanPath = try? NativeSFTPClient.sanitizeRemotePath(path) else { return }
+    guard canBrowseDirectory, let cleanPath = try? NativeSFTPClient.sanitizeRemotePath(path) else { return }
     if historyIndex < history.count - 1 {
       history.removeSubrange((historyIndex + 1)...)
     }
@@ -856,6 +876,7 @@ public final class SFTPBrowserViewModel {
     _ entry: SFTPFileEntry,
     onFileSelected: @escaping @MainActor (SFTPFileEntry) -> Void = { _ in }
   ) async {
+    guard canBrowseDirectory else { return }
     let cleanPath: String
     do {
       cleanPath = try NativeSFTPClient.sanitizeRemotePath(entry.path)
@@ -932,7 +953,7 @@ public final class SFTPBrowserViewModel {
   }
 
   public func navigateUp() {
-    guard canNavigateUp else { return }
+    guard canBrowseDirectory, canNavigateUp else { return }
     let parent = (currentPath as NSString).deletingLastPathComponent
     let cleanParent = parent.isEmpty ? "/" : parent
     history.append(cleanParent)
@@ -941,13 +962,13 @@ public final class SFTPBrowserViewModel {
   }
 
   public func navigateBack() {
-    guard canNavigateBack else { return }
+    guard canBrowseDirectory, canNavigateBack else { return }
     historyIndex -= 1
     loadDirectory(path: history[historyIndex])
   }
 
   public func navigateForward() {
-    guard canNavigateForward else { return }
+    guard canBrowseDirectory, canNavigateForward else { return }
     historyIndex += 1
     loadDirectory(path: history[historyIndex])
   }
@@ -972,6 +993,7 @@ public final class SFTPBrowserViewModel {
   }
 
   public func changePermissions(for entry: SFTPFileEntry, mode: String) {
+    guard canBrowseDirectory else { return }
     let validatedMode: String
     do {
       validatedMode = try NativeSFTPClient.validateOctalPermissions(mode)
@@ -1002,6 +1024,7 @@ public final class SFTPBrowserViewModel {
   }
 
   public func createFolder(name: String) {
+    guard canBrowseDirectory else { return }
     let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanName.isEmpty, let client = sftpClient else { return }
     let target = currentPath == "/" ? "/\(cleanName)" : "\(currentPath)/\(cleanName)"
@@ -1026,6 +1049,7 @@ public final class SFTPBrowserViewModel {
   }
 
   public func deleteConfirmedEntries() {
+    guard canBrowseDirectory else { return }
     // FR-011: only delete the exact entries shown in the confirmation.
     guard let client = sftpClient, !entriesPendingDeletion.isEmpty else { return }
     let targets = entriesPendingDeletion
@@ -1058,6 +1082,7 @@ public final class SFTPBrowserViewModel {
   }
 
   public func renameEntry(_ entry: SFTPFileEntry, to newName: String) {
+    guard canBrowseDirectory else { return }
     guard let client = sftpClient else { return }
     let target: String
     do {
@@ -1096,6 +1121,7 @@ public final class SFTPBrowserViewModel {
   // MARK: - Queue Transfers (FR-010)
 
   public func upload(localURL: URL, queue: SFTPTransferQueue) {
+    guard canBrowseDirectory else { return }
     guard let client = sftpClient else { return }
     transferQueue = queue
     let remoteTarget = currentPath == "/" ? "/\(localURL.lastPathComponent)" : "\(currentPath)/\(localURL.lastPathComponent)"

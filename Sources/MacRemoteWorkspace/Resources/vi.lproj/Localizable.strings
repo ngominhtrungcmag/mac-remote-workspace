@@ -1343,3 +1343,6 @@
 "Choose Remote Folder" = "Chọn thư mục từ xa";
 "Add an SSH host to choose a replacement." = "Thêm một máy chủ SSH để chọn máy chủ thay thế.";
 "Enter another absolute path to browse." = "Nhập đường dẫn tuyệt đối khác để duyệt.";
+
+"The saved SSH settings could not be read." = "Không thể đọc cài đặt SSH đã lưu.";
+"SSH settings changed. Review the updated endpoint before connecting." = "Cài đặt SSH đã thay đổi. Hãy kiểm tra thông tin kết nối mới trước khi kết nối.";

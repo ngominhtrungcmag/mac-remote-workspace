@@ -27,11 +27,11 @@ struct SFTPDraggableRemoteFile: Transferable {
 @MainActor
 final class SFTPPinOpenRequests {
   static let shared = SFTPPinOpenRequests()
-  private var pending: [String: String] = [:]
+  private var pending: [String: (directory: String, endpoint: TaskPinEndpoint)] = [:]
 
-  func request(hostID: String, directory: String) -> String {
-    let windowID = "pin:\(UUID()):\(hostID)"
-    pending[windowID] = directory
+  func request(endpoint: TaskPinEndpoint, directory: String) -> String {
+    let windowID = "pin:\(UUID()):\(endpoint.host.id)"
+    pending[windowID] = (directory, endpoint)
     return windowID
   }
 
@@ -43,7 +43,7 @@ final class SFTPPinOpenRequests {
     return String(parts[2])
   }
 
-  func consume(windowID: String) -> String? {
+  func consume(windowID: String) -> (directory: String, endpoint: TaskPinEndpoint)? {
     pending.removeValue(forKey: windowID)
   }
 }
@@ -63,7 +63,7 @@ public struct SFTPBrowserSheet: View {
   public var body: some View {
     Group {
       if let viewModel {
-        SFTPBrowserContent(host: host, transferQueue: transferQueue, viewModel: viewModel)
+        SFTPBrowserContent(host: viewModel.host, transferQueue: transferQueue, viewModel: viewModel)
       } else {
         ProgressView()
       }
@@ -71,10 +71,11 @@ public struct SFTPBrowserSheet: View {
     .frame(minWidth: 460, idealWidth: 480, minHeight: 440, idealHeight: 520)
     .task {
       if viewModel == nil {
-        let model = SFTPBrowserViewModel(host: host)
+        let pin = windowID.flatMap { SFTPPinOpenRequests.shared.consume(windowID: $0) }
+        let model = SFTPBrowserViewModel(host: pin?.endpoint.host ?? host)
         viewModel = model
-        if let windowID, let path = SFTPPinOpenRequests.shared.consume(windowID: windowID) {
-          model.connectToPinnedDirectory(path)
+        if let pin {
+          model.connectToPinnedDirectory(pin.directory, settings: pin.endpoint.settings)
         }
       }
     }
@@ -250,7 +251,7 @@ private struct SFTPBrowserContent: View {
 
       if viewModel.isConnected {
         PinCurrentTaskButton(hostID: host.id, directory: viewModel.currentPath)
-          .disabled(!viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
+          .disabled(!viewModel.canBrowseDirectory || !viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
         Button(AppLocalization.string("Disconnect")) {
           viewModel.requestDisconnect()
         }
@@ -561,7 +562,7 @@ private struct SFTPBrowserContent: View {
       }
     }
     .dropDestination(for: URL.self) { urls, _ in
-      guard viewModel.hasLoadedDirectory, !viewModel.isLoadingDirectory,
+      guard viewModel.canBrowseDirectory, viewModel.hasLoadedDirectory, !viewModel.isLoadingDirectory,
             !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
       uploadFiles(urls)
       return true
@@ -572,21 +573,22 @@ private struct SFTPBrowserContent: View {
     HStack(spacing: 8) {
       Button(AppLocalization.string("Back"), systemImage: "chevron.left") { viewModel.navigateBack() }
       .labelStyle(.iconOnly)
-      .disabled(!viewModel.canNavigateBack)
+      .disabled(!viewModel.canBrowseDirectory || !viewModel.canNavigateBack)
       .help(AppLocalization.string("Back"))
 
       Button(AppLocalization.string("Forward"), systemImage: "chevron.right") { viewModel.navigateForward() }
       .labelStyle(.iconOnly)
-      .disabled(!viewModel.canNavigateForward)
+      .disabled(!viewModel.canBrowseDirectory || !viewModel.canNavigateForward)
       .help(AppLocalization.string("Forward"))
 
       Button(AppLocalization.string("Enclosing Folder"), systemImage: "arrow.up") { viewModel.navigateUp() }
       .labelStyle(.iconOnly)
-      .disabled(!viewModel.canNavigateUp)
+      .disabled(!viewModel.canBrowseDirectory || !viewModel.canNavigateUp)
       .help(AppLocalization.string("Enclosing Folder"))
 
       // Breadcrumb path display
       breadcrumbBar
+        .disabled(!viewModel.canBrowseDirectory)
 
       Spacer()
 
@@ -608,7 +610,7 @@ private struct SFTPBrowserContent: View {
         Label(AppLocalization.string("New Folder"), systemImage: "folder.badge.plus")
       }
       .keyboardShortcut("n", modifiers: [.command, .shift])
-      .disabled(!viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
+      .disabled(!viewModel.canBrowseDirectory || !viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
       .help(AppLocalization.string("Create new folder"))
 
       Button {
@@ -616,13 +618,14 @@ private struct SFTPBrowserContent: View {
       } label: {
         Label(AppLocalization.string("Upload"), systemImage: "arrow.up.doc")
       }
-      .disabled(!viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
+      .disabled(!viewModel.canBrowseDirectory || !viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
       .help(AppLocalization.string("Upload file to current folder"))
 
       Button(AppLocalization.string("Refresh directory"), systemImage: "arrow.clockwise") {
         viewModel.loadDirectory(path: viewModel.currentPath)
       }
       .labelStyle(.iconOnly)
+      .disabled(!viewModel.canBrowseDirectory)
       .help(AppLocalization.string("Refresh directory"))
     }
     .buttonStyle(.borderless)

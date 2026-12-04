@@ -47,6 +47,25 @@ final class SFTPBrowserFixTests: XCTestCase {
   private var dbURL: URL!
 
   @MainActor
+  func testRefreshCannotReplaceInFlightPinnedDirectoryRestore() async throws {
+    let url = try XCTUnwrap(dbURL)
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    let host = try repository.createHost(HostDraft(displayName: "SSH", address: "host.test", environment: .staging))
+    let vm = SFTPBrowserViewModel(host: host, repositoryOpener: { try SQLiteHostRepository(databaseURL: url) },
+      directoryLister: { _ in [] })
+
+    vm.connectToPinnedDirectory("/backups")
+    XCTAssertTrue(vm.isLoadingDirectory)
+    XCTAssertFalse(vm.canBrowseDirectory)
+    vm.loadDirectory(path: vm.currentPath)
+    vm.loadDirectory(path: "/")
+    vm.openDirectory(path: "/")
+    for _ in 0..<100 where vm.isLoadingDirectory { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(vm.currentPath, "/backups")
+    XCTAssertTrue(vm.hasLoadedDirectory)
+  }
+
+  @MainActor
   func testPinnedDirectoryFailureKeepsFilesAvailableForRecovery() async throws {
     let url = try XCTUnwrap(dbURL)
     let repository = try SQLiteHostRepository(databaseURL: url)
@@ -65,6 +84,9 @@ final class SFTPBrowserFixTests: XCTestCase {
     XCTAssertTrue(vm.isConnected)
     XCTAssertEqual(vm.failedPinnedDirectory, "/")
     XCTAssertFalse(vm.hasLoadedDirectory)
+    XCTAssertFalse(vm.canBrowseDirectory)
+    vm.loadDirectory(path: "/backups")
+    XCTAssertFalse(vm.isLoadingDirectory)
 
     let choices = try await vm.recoveryFolders(in: "/backups")
     XCTAssertEqual(choices.map(\.name), ["daily"])
@@ -113,6 +135,11 @@ final class SFTPBrowserFixTests: XCTestCase {
     try repository.createTaskPin(name: "Maintain blog", hostID: host.id, remoteDirectory: blog.path)
     try repository.createTaskPin(name: "Check backups", hostID: host.id, remoteDirectory: backups.path)
 
+    let endpoint = try XCTUnwrap(TaskPinEndpoint.load(hostID: host.id, repository: repository))
+    let otherPort = port == 65535 ? 65534 : port + 1
+    try repository.upsertSSHConnectionSettings(hostID: host.id, settings:
+      .init(username: "different", port: otherPort, auth: .password))
+
     let trust = NativeSSHHostTrustService(knownHostsFileURL: fixture.appendingPathComponent("known_hosts"))
     let makeModel = {
       SFTPBrowserViewModel(host: host, trustService: trust, repositoryOpener: { try SQLiteHostRepository(databaseURL: url) })
@@ -122,7 +149,7 @@ final class SFTPBrowserFixTests: XCTestCase {
       let model = makeModel()
       defer { model.disconnect() }
       XCTAssertFalse(model.isConnected)
-      model.connectToPinnedDirectory(directory)
+      model.connectToPinnedDirectory(directory, settings: endpoint.settings)
       for _ in 0..<500 where model.isConnecting || model.isLoadingDirectory {
         try await Task.sleep(for: .milliseconds(20))
       }
@@ -134,7 +161,7 @@ final class SFTPBrowserFixTests: XCTestCase {
     let missing = makeModel()
     defer { missing.disconnect() }
     let missingDirectory = fixture.appendingPathComponent("missing-\(UUID())").path
-    missing.connectToPinnedDirectory(missingDirectory)
+    missing.connectToPinnedDirectory(missingDirectory, settings: endpoint.settings)
     for _ in 0..<500 where missing.isConnecting || missing.isLoadingDirectory {
       try await Task.sleep(for: .milliseconds(20))
     }
@@ -149,13 +176,19 @@ final class SFTPBrowserFixTests: XCTestCase {
   @MainActor
   func testPinnedWindowRequestsAreScopedAndConsumedOnce() {
     let requests = SFTPPinOpenRequests()
-    let first = requests.request(hostID: "host", directory: "/blog")
-    let second = requests.request(hostID: "host", directory: "/backups")
+    let host = HostRecord(id: "host", workspaceID: "workspace", displayName: "Host",
+      address: "host.test", environment: .development, version: 1, protocols: ["ssh"])
+    let settings = SSHConnectionSettings(username: "deploy", port: 2222, auth: .sshAgent)
+    let endpoint = TaskPinEndpoint(host: host, settings: settings)
+    let first = requests.request(endpoint: endpoint, directory: "/blog")
+    let second = requests.request(endpoint: endpoint, directory: "/backups")
     XCTAssertEqual(SFTPPinOpenRequests.hostID(for: first), "host")
     XCTAssertEqual(SFTPPinOpenRequests.hostID(for: "host"), "host")
     XCTAssertNil(requests.consume(windowID: "host"))
-    XCTAssertEqual(requests.consume(windowID: second), "/backups")
-    XCTAssertEqual(requests.consume(windowID: first), "/blog")
+    let request = requests.consume(windowID: second)
+    XCTAssertEqual(request?.directory, "/backups")
+    XCTAssertEqual(request?.endpoint, endpoint)
+    XCTAssertEqual(requests.consume(windowID: first)?.directory, "/blog")
     XCTAssertNil(requests.consume(windowID: first))
   }
 

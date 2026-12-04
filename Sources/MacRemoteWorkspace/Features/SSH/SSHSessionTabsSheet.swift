@@ -8,16 +8,21 @@ import Observation
 final class SSHWindowOpenRequests {
   static let shared = SSHWindowOpenRequests()
   private(set) var revision = 0
-  @ObservationIgnored private var pending: [String: Bool] = [:]
+  @ObservationIgnored private var pending: [String: TaskPinEndpoint?] = [:]
 
-  func request(hostID: String, fromPin: Bool = false) {
-    pending[hostID] = fromPin
+  func request(hostID: String) {
+    pending.updateValue(nil, forKey: hostID)
     revision += 1
   }
 
-  func consume(hostID: String, hasActiveSession: Bool = false, onRequest: (Bool) -> Void = { _ in }) -> Bool {
-    guard let fromPin = pending.removeValue(forKey: hostID), !hasActiveSession else { return false }
-    onRequest(fromPin)
+  func request(pin: TaskPinEndpoint) {
+    pending.updateValue(pin, forKey: pin.host.id)
+    revision += 1
+  }
+
+  func consume(hostID: String, hasActiveSession: Bool = false, onRequest: (TaskPinEndpoint?) -> Void = { _ in }) -> Bool {
+    guard let endpoint = pending.removeValue(forKey: hostID), !hasActiveSession else { return false }
+    onRequest(endpoint)
     return true
   }
 }
@@ -43,7 +48,7 @@ struct SSHSessionTabsSheet: View {
   @State private var pendingClosePane: UUID?
   @State private var autoConnectPane: UUID?
   @State private var autoConnectToken = 0
-  @State private var autoConnectFromPin = false
+  @State private var pinnedPanes: [UUID: (id: UUID, endpoint: TaskPinEndpoint)] = [:]
   @State private var restorationFailed = false
   private let canSaveRestoration: Bool
   private let openRequests = SSHWindowOpenRequests.shared
@@ -95,11 +100,10 @@ struct SSHSessionTabsSheet: View {
       .background(shortcuts)
       .onChange(of: openRequests.revision, initial: true) { _, _ in
         // Consume even when already open: focusing a window must not queue a future connection.
-        guard openRequests.consume(hostID: host.id, hasActiveSession: !active.isEmpty, onRequest: {
-          autoConnectFromPin = $0
-        }) else { return }
-        guard let firstTab = tabs.first else { return }
-        guard let pane = layouts[firstTab]?.paneIDs.first else { return }
+        var pin: TaskPinEndpoint?
+        guard openRequests.consume(hostID: host.id, hasActiveSession: !active.isEmpty, onRequest: { pin = $0 }),
+              let firstTab = tabs.first, let pane = layouts[firstTab]?.paneIDs.first else { return }
+        pinnedPanes[pane] = pin.map { (UUID(), $0) }
         restoredPanes.remove(pane)
         autoConnectPane = pane
         autoConnectToken += 1
@@ -206,7 +210,8 @@ struct SSHSessionTabsSheet: View {
     HStack(spacing: 4) {
       ForEach(Array(tabs.enumerated()), id: \.element) { index, id in
         let isRunning = !(Set(layouts[id]?.paneIDs ?? []).intersection(running)).isEmpty
-        let endpoint = "\(focused[id].flatMap { usernames[$0] } ?? NSUserName())@\(host.address)"
+        let address = focused[id].flatMap { pinnedPanes[$0]?.endpoint.host.address } ?? host.address
+        let endpoint = "\(focused[id].flatMap { usernames[$0] } ?? NSUserName())@\(address)"
         HStack(spacing: 6) {
           Button { selected = id } label: {
             HStack(spacing: 6) {
@@ -255,10 +260,11 @@ struct SSHSessionTabsSheet: View {
   private func paneView(tab: Int, pane: UUID) -> some View {
     let ids = layouts[tab]?.paneIDs ?? [pane]
     let isFocused = selected == tab && focused[tab] == pane
+    let pinned = pinnedPanes[pane]
     return SSHSessionSheet(
-      host: host, group: group, embedded: true, isFocused: isFocused,
+      host: pinned?.endpoint.host ?? host, group: group, embedded: true, isFocused: isFocused,
       connectOnOpenToken: pane == autoConnectPane ? autoConnectToken : 0,
-      allowDefaultConnection: pane == autoConnectPane && autoConnectFromPin,
+      pinnedSettings: pinned?.endpoint.settings,
       onUsernameChange: { usernames[pane] = $0 },
       onLiveChange: { if $0 { live.insert(pane) } else { live.remove(pane) } },
       onActiveChange: { if $0 { active.insert(pane) } else { active.remove(pane) } },
@@ -266,6 +272,7 @@ struct SSHSessionTabsSheet: View {
       credentialRepositoryProvider: { try services.openHostRepository() },
       snippetRepositoryProvider: { try services.openHostRepository() }
     )
+    .id(pinned?.id ?? pane)
     .allowsHitTesting(!restoredPanes.contains(pane))
     .accessibilityHidden(restoredPanes.contains(pane))
     .overlay {
@@ -276,7 +283,6 @@ struct SSHSessionTabsSheet: View {
           Button(AppLocalization.string("Reconnect")) {
             focused[tab] = pane
             restoredPanes.remove(pane)
-            autoConnectFromPin = false
             autoConnectPane = pane
             autoConnectToken += 1
           }.buttonStyle(WorkspacePrimaryButtonStyle())
@@ -315,6 +321,7 @@ struct SSHSessionTabsSheet: View {
   private func clearPane(_ pane: UUID) {
     running.remove(pane); live.remove(pane); active.remove(pane)
     usernames.removeValue(forKey: pane); restoredPanes.remove(pane)
+    pinnedPanes.removeValue(forKey: pane)
     if autoConnectPane == pane { autoConnectPane = nil }
   }
 
