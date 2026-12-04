@@ -48,12 +48,11 @@ enum SheetAuthenticationMode: Hashable {
   }
 }
 
-struct ConnectionFormView<Action: View>: View {
+struct ConnectionFormView: View {
   @Bindable var form: SSHConnectionFormState
   let isConnectionConfigurationLocked: Bool
   let isDiagnosingConnection: Bool
   let performDiagnostics: () -> Void
-  @ViewBuilder let action: () -> Action
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       // Preserve access to configuration actions in narrow windows.
@@ -109,8 +108,6 @@ struct ConnectionFormView<Action: View>: View {
         .disabled(isDiagnosingConnection || isConnectionConfigurationLocked)
         .accessibilityLabel(form.proxyJumpEnabled ? AppLocalization.string("Diagnose Jump Host") : AppLocalization.string("Diagnose Connection"))
         .accessibilityHint(AppLocalization.string("Checks DNS, TCP, and SSH negotiation without signing in or verifying host trust."))
-
-        action()
       }
       }
 
@@ -254,9 +251,7 @@ struct ConnectionFormView<Action: View>: View {
 #if DEBUG
 #Preview("ConnectionFormView") {
   ConnectionFormView(form: SSHConnectionFormState(), isConnectionConfigurationLocked: false,
-    isDiagnosingConnection: false, performDiagnostics: {}) {
-    Button("Connect") {}
-  }
+    isDiagnosingConnection: false, performDiagnostics: {})
   .frame(width: 900, height: 220)
 }
 #endif

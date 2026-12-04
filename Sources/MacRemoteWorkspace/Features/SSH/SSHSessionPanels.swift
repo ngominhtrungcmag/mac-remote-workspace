@@ -379,96 +379,96 @@ struct TunnelPanelView: View {
 
 }
 
-struct SessionStatusBar: View {
+struct SessionStatusBar<Actions: View>: View {
   var viewModel: SSHSessionViewModel
-  let username: String
-  let portString: String
+  let endpoint: String
   let isAuthRejectionOutput: Bool
+  @ViewBuilder let actions: () -> Actions
+
   var body: some View {
-    HStack(spacing: 12) {
-      statusIndicator
-      VStack(alignment: .leading, spacing: 2) {
-        Text("\(username)@\(viewModel.host.address):\(portString)")
-          .font(.system(.subheadline, design: .monospaced).bold())
-        statusDescription
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        Text(endpoint)
+          .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .help(endpoint)
+          .accessibilityAddTraits(.isHeader)
+        Spacer(minLength: 0)
+        EnvironmentBadge(environment: viewModel.host.environment)
+          .fixedSize()
       }
-      Spacer()
-      EnvironmentBadge(environment: viewModel.host.environment)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) {
+          statusLabel.fixedSize(horizontal: true, vertical: false)
+          Spacer(minLength: 0)
+          HStack(spacing: 6, content: actions).fixedSize()
+        }
+        VStack(alignment: .leading, spacing: 6) {
+          statusLabel
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6, content: actions).fixedSize()
+            ScrollView(.horizontal) { HStack(spacing: 6, content: actions) }
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
     }
-    .padding(12)
+    .padding(.horizontal, 12)
+    .padding(.vertical, 8)
     .background(.background)
   }
 
-  @ViewBuilder
-  private var statusIndicator: some View {
+  private var statusLabel: some View {
+    Label {
+      statusDescription
+        .fixedSize(horizontal: false, vertical: true)
+    } icon: {
+      Image(systemName: statusIcon)
+        .accessibilityHidden(true)
+    }
+    .font(.caption)
+    .foregroundStyle(.secondary)
+  }
+
+  private var statusIcon: String {
     switch viewModel.status {
-    case .idle:
-      Circle().fill(Color.gray).frame(width: 10, height: 10)
-    case .verifyingHost:
-      ProgressView().controlSize(.small)
-    case .hostTrustRequired:
-      Circle().fill(Color.orange).frame(width: 10, height: 10)
-    case .hostKeyMismatch:
-      Circle().fill(Color.red).frame(width: 10, height: 10)
-    case .connecting:
-      ProgressView().controlSize(.small)
-    case .running:
-      Circle().fill(Color.green).frame(width: 10, height: 10)
+    case .idle: "circle"
+    case .verifyingHost: "hourglass"
+    case .hostTrustRequired: "key"
+    case .hostKeyMismatch: "xmark.shield"
+    case .connecting: "hourglass"
+    case .running: viewModel.isAuthenticated ? "checkmark.circle.fill" : "hourglass"
     case .disconnected(let exitCode):
-      if exitCode == 255 && isAuthRejectionOutput {
-        Circle().fill(Color.red).frame(width: 10, height: 10)
-      } else {
-        Circle().fill(Color.secondary).frame(width: 10, height: 10)
-      }
-    case .failed:
-      Circle().fill(Color.red).frame(width: 10, height: 10)
+      exitCode == 255 && isAuthRejectionOutput ? "exclamationmark.circle" : "minus.circle"
+    case .failed: "exclamationmark.circle"
     }
   }
 
-  @ViewBuilder
-  private var statusDescription: some View {
+  private var statusDescription: Text {
     switch viewModel.status {
     case .idle:
-      Text(AppLocalization.string("Session idle — verify host trust, choose authentication, then click Connect"))
-        .font(.caption)
-        .foregroundStyle(.secondary)
+      return Text(AppLocalization.string("Not connected"))
     case .verifyingHost(let host, let port):
       let endpointRole = AppLocalization.string(viewModel.trustEndpointRole == .jumpHost ? "jump host" : "target host")
-      Text(AppLocalization.format("Checking the %1$@ key for %2$@:%3$@…", endpointRole, host, String(port)))
-        .font(.caption)
-        .foregroundStyle(.secondary)
+      return Text(AppLocalization.format("Checking the %1$@ key for %2$@:%3$@…", endpointRole, host, String(port)))
     case .hostTrustRequired:
-      Text(trustChallengeStatus)
-        .font(.caption)
-        .foregroundStyle(.orange)
+      return Text(trustChallengeStatus)
     case .hostKeyMismatch:
-      Text(viewModel.trustEndpointRole == .jumpHost
+      return Text(viewModel.trustEndpointRole == .jumpHost
         ? AppLocalization.string("Jump host key mismatch — blocked before jump authentication")
         : AppLocalization.string("Host key mismatch — target authentication is blocked"))
-        .font(.caption)
-        .foregroundStyle(.red)
     case .connecting:
-      Text(AppLocalization.string("Connecting through verified hosts…"))
-        .font(.caption)
-        .foregroundStyle(.secondary)
+      return Text(AppLocalization.string("Connecting…"))
     case .running:
-      Text(AppLocalization.string("Connected"))
-        .font(.caption)
-        .foregroundStyle(.secondary)
+      return Text(AppLocalization.string(viewModel.isAuthenticated ? "Connected" : "Connecting…"))
     case .disconnected(let exitCode):
       if exitCode == 255 && isAuthRejectionOutput {
-        Text(AppLocalization.string("Authentication failed. Check your username and password, then try again."))
-          .font(.caption)
-          .foregroundStyle(.red)
-      } else {
-                Text(AppLocalization.string("Disconnected"))
-          .font(.caption)
-          .foregroundStyle(.secondary)
+        return Text(AppLocalization.string("Authentication failed. Check your username and password, then try again."))
       }
+      return Text(AppLocalization.string("Disconnected"))
     case .failed(let message):
-      Text(AppLocalization.format("Connection failed: %1$@", String(describing: message)))
-        .font(.caption)
-        .foregroundStyle(.red)
+      return Text(AppLocalization.format("Connection failed: %1$@", message))
     }
   }
 
@@ -484,13 +484,24 @@ struct SessionStatusBar: View {
 
 }
 
+extension SessionStatusBar where Actions == EmptyView {
+  init(viewModel: SSHSessionViewModel, username: String, portString: String, isAuthRejectionOutput: Bool) {
+    self.init(viewModel: viewModel, endpoint: "\(username)@\(viewModel.host.address):\(portString)",
+      isAuthRejectionOutput: isAuthRejectionOutput) { EmptyView() }
+  }
+}
+
 #if DEBUG
 #Preview("TunnelPanelView") {
   TunnelPanelView(viewModel: SSHSessionViewModel(host: PreviewFixtures.host), isRunning: false, localPortString: .constant("5432"), tunnelRemoteHost: .constant("127.0.0.1"), tunnelRemotePortString: .constant("5432"), tunnelValidationError: .constant(nil)).frame(width: 600, height: 400)
 }
 
 #Preview("SessionStatusBar") {
-  SessionStatusBar(viewModel: SSHSessionViewModel(host: PreviewFixtures.host), username: "user", portString: "22", isAuthRejectionOutput: false).frame(width: 700, height: 80)
+  SessionStatusBar(viewModel: SSHSessionViewModel(host: PreviewFixtures.host), endpoint: "user@example.test:22", isAuthRejectionOutput: false) {
+    Button(AppLocalization.string("Connect")) {}
+      .buttonStyle(WorkspacePrimaryButtonStyle())
+  }
+  .frame(width: 700, height: 80)
 }
 
 #endif

@@ -6,6 +6,20 @@ import AppCore
 @testable import MacRemoteWorkspace
 
 final class LocalizationTests: XCTestCase {
+  @MainActor
+  func testSSHWorkspaceControlsAndPaneNamesInVietnamese() {
+    let vietnamese = Locale(identifier: "vi_VN")
+    XCTAssertEqual(AppLocalization.string("Files", locale: vietnamese), "Tệp")
+    XCTAssertEqual(
+      SSHSessionTabsSheet.paneAccessibilityLabel(index: 2, count: 3, endpoint: "ops@staging-2.test", isFocused: true, locale: vietnamese),
+      "Khung SSH đang chọn 2 trên 3, ops@staging-2.test"
+    )
+    XCTAssertEqual(
+      SSHSessionTabsSheet.paneAccessibilityLabel(index: 1, count: 3, endpoint: "ops@staging-1.test", isFocused: false, locale: vietnamese),
+      "Khung SSH 1 trên 3, ops@staging-1.test"
+    )
+  }
+
   func testFavoritesAndSortTranslations() {
     XCTAssertEqual(AppLocalization.string("Favorites", locale: Locale(identifier: "en_US")), "Favorites")
     XCTAssertEqual(AppLocalization.string("Favorites", locale: Locale(identifier: "vi_VN")), "Yêu thích")

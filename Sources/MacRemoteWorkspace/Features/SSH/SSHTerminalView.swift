@@ -9,6 +9,8 @@ struct SSHTerminalView: NSViewRepresentable {
   let viewModel: SSHSessionViewModel
   /// True while the session is running; focus moves to the terminal on the transition.
   var isActive = false
+  var isPaneFocused = true
+  var focusRequest = 0
   @Environment(\.colorScheme) private var colorScheme
   @AppStorage("terminalFontSize") private var fontSize = 13.0
   @AppStorage("terminalColorTheme") private var colorTheme: TerminalColorTheme = .system
@@ -61,15 +63,29 @@ struct SSHTerminalView: NSViewRepresentable {
       nsView.font = fontFamily.nsFont(size: fontSize)
       context.coordinator.fontFamily = fontFamily
     }
-    if isActive && !context.coordinator.didFocus {
-      context.coordinator.didFocus = true
-      DispatchQueue.main.async { nsView.window?.makeFirstResponder(nsView) }
-    } else if !isActive {
-      context.coordinator.didFocus = false
+    let coordinator = context.coordinator
+    let focusRequested = coordinator.focusRequest != focusRequest
+    if !isPaneFocused {
+      coordinator.focusTask?.cancel()
+      coordinator.isActive = false
+      if let window = nsView.window, window.firstResponder === nsView {
+        window.makeFirstResponder(nil)
+      }
+    } else if focusRequested || coordinator.isActive != isActive {
+      coordinator.focusTask?.cancel()
+      coordinator.focusRequest = focusRequest
+      coordinator.isActive = isActive
+      if isActive || focusRequested {
+        coordinator.focusTask = Task { @MainActor [weak nsView] in
+          guard !Task.isCancelled, let nsView else { return }
+          nsView.window?.makeFirstResponder(nsView)
+        }
+      }
     }
   }
 
   static func dismantleNSView(_ nsView: TerminalView, coordinator: Coordinator) {
+    coordinator.focusTask?.cancel()
     let vm = coordinator.viewModel
     Task { @MainActor in
       vm.terminalFeed = nil
@@ -82,7 +98,9 @@ struct SSHTerminalView: NSViewRepresentable {
   @MainActor
   final class Coordinator: NSObject, @preconcurrency TerminalViewDelegate {
     let viewModel: SSHSessionViewModel
-    var didFocus = false
+    var isActive = false
+    var focusRequest = 0
+    var focusTask: Task<Void, Never>?
     var colorTheme: TerminalColorTheme?
     var colorScheme: ColorScheme?
     var fontFamily: TerminalFontFamily?

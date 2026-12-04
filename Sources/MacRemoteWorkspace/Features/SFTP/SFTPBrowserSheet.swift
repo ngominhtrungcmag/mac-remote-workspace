@@ -79,12 +79,35 @@ public struct SFTPBrowserSheet: View {
       }
     }
   }
+
+  static func confirmClosing(models: [SFTPBrowserViewModel], transferQueue: SFTPTransferQueue) -> Bool {
+    if transferQueue.hasActiveTransfers {
+      let alert = NSAlert()
+      alert.messageText = AppLocalization.string("Close SFTP window with active transfers?")
+      alert.informativeText = AppLocalization.string("Closing may interrupt transfers.")
+      alert.addButton(withTitle: AppLocalization.string("Keep Window Open"))
+      alert.addButton(withTitle: AppLocalization.string("Close Window"))
+      guard alert.runModal() == .alertSecondButtonReturn else { return false }
+    }
+    let dirtyModels = models.filter(\.hasUnsavedRemoteEdits)
+    if !dirtyModels.isEmpty {
+      let alert = NSAlert()
+      alert.messageText = AppLocalization.string("Discard local edits and close?")
+      alert.informativeText = AppLocalization.string("Modified local files will be deleted.")
+      alert.addButton(withTitle: AppLocalization.string("Keep Window Open"))
+      alert.addButton(withTitle: AppLocalization.string("Discard"))
+      guard alert.runModal() == .alertSecondButtonReturn else { return false }
+      dirtyModels.forEach { $0.forceDisconnectDiscardingEdits() }
+    }
+    return true
+  }
 }
 
-private struct SFTPBrowserContent: View {
+struct SFTPBrowserContent: View {
   let host: HostRecord
   @ObservedObject var transferQueue: SFTPTransferQueue
   @Bindable var viewModel: SFTPBrowserViewModel
+  var embedded = false
 
   @State private var aiConfigEntry: SFTPFileEntry?
   @State private var renameText: String = ""
@@ -101,14 +124,29 @@ private struct SFTPBrowserContent: View {
   var body: some View {
     Group {
       if !viewModel.isConnected {
-        connectionDialog
+        if embedded {
+          VStack(spacing: 0) {
+            connectionForm
+            if viewModel.trustChallenge == nil && viewModel.mismatchBlocked == nil {
+              HStack {
+                if viewModel.isConnecting {
+                  Button(AppLocalization.string("Cancel"), action: viewModel.cancelTrust)
+                }
+                connectButton
+              }
+              .padding(8)
+            }
+          }
+        } else {
+          connectionDialog
+        }
       } else {
         VStack(spacing: 0) {
           headerBar
           Divider()
           browserContentView
         }
-        .frame(minWidth: 850, minHeight: 550)
+        .frame(minWidth: embedded ? 0 : 850, minHeight: embedded ? 0 : 550)
       }
     }
     .confirmationDialog(
@@ -185,28 +223,15 @@ private struct SFTPBrowserContent: View {
       set: { if !$0 { viewModel.remoteEdits.errorMessage = nil } }
     )) { Button(AppLocalization.string("OK"), role: .cancel) { viewModel.remoteEdits.errorMessage = nil } }
     message: { Text(viewModel.remoteEdits.errorMessage ?? "") }
-    .background(WindowCloseGuard {
-      if transferQueue.hasActiveTransfers {
-        let alert = NSAlert()
-        alert.messageText = AppLocalization.string("Close SFTP window with active transfers?")
-        alert.informativeText = AppLocalization.string("Closing may interrupt transfers.")
-        alert.addButton(withTitle: AppLocalization.string("Keep Window Open"))
-        alert.addButton(withTitle: AppLocalization.string("Close Window"))
-        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+    .background {
+      if !embedded {
+        WindowCloseGuard {
+          SFTPBrowserSheet.confirmClosing(models: [viewModel], transferQueue: transferQueue)
+        }
       }
-      if viewModel.hasUnsavedRemoteEdits {
-        let alert = NSAlert()
-        alert.messageText = AppLocalization.string("Discard local edits and close?")
-        alert.informativeText = AppLocalization.string("Modified local files will be deleted.")
-        alert.addButton(withTitle: AppLocalization.string("Keep Window Open"))
-        alert.addButton(withTitle: AppLocalization.string("Discard"))
-        guard alert.runModal() == .alertSecondButtonReturn else { return false }
-        viewModel.forceDisconnectDiscardingEdits()
-      }
-      return true
-    })
+    }
     .onDisappear {
-      viewModel.disconnect()
+      if !embedded { viewModel.disconnect() }
     }
     .onChange(of: viewModel.authMethod) { _, newMethod in
       if newMethod == .keychain && viewModel.availableCredentials.isEmpty {
@@ -214,7 +239,7 @@ private struct SFTPBrowserContent: View {
       }
     }
     .task {
-      viewModel.loadCredentials()
+      if !embedded { viewModel.loadCredentials() }
     }
     .alert(AppLocalization.string("SFTP Error"), isPresented: Binding(
       get: { viewModel.errorMessage != nil },
@@ -232,33 +257,41 @@ private struct SFTPBrowserContent: View {
 
   private var headerBar: some View {
     HStack {
-      Image(systemName: "folder.badge.gearshape")
-        .font(.title2)
-        .foregroundStyle(.tint)
+      if !embedded {
+        Image(systemName: "folder.badge.gearshape")
+          .font(.title2)
+          .foregroundStyle(.tint)
+      }
 
       VStack(alignment: .leading, spacing: 2) {
         Text(AppLocalization.format("SFTP: %1$@", String(describing: host.displayName)))
           .font(.headline)
-        Text("\(host.address):\(viewModel.port)")
+        Text(embedded
+          ? "\(viewModel.username)@\(host.address):\(String(viewModel.port))"
+          : "\(host.address):\(String(viewModel.port))")
           .font(.caption.monospaced())
           .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
       }
 
       Spacer()
 
-      EnvironmentBadge(environment: host.environment)
+      if !embedded { EnvironmentBadge(environment: host.environment) }
 
       if viewModel.isConnected {
-        PinCurrentTaskButton(hostID: host.id, directory: viewModel.currentPath)
-          .disabled(!viewModel.canBrowseDirectory || !viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
+        if !embedded {
+          PinCurrentTaskButton(hostID: host.id, directory: viewModel.currentPath)
+            .disabled(!viewModel.canBrowseDirectory || !viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
+        }
         Button(AppLocalization.string("Disconnect")) {
           viewModel.requestDisconnect()
         }
         .buttonStyle(WorkspaceSecondaryButtonStyle())
       }
 
-      Button(AppLocalization.string("Close")) {
-        NSApp.keyWindow?.performClose(nil)
+      if !embedded {
+        Button(AppLocalization.string("Close")) { NSApp.keyWindow?.performClose(nil) }
       }
     }
     .padding(14)
@@ -266,14 +299,13 @@ private struct SFTPBrowserContent: View {
 
   // MARK: - Connection Dialog
 
-  private var connectionDialog: some View {
-    NavigationStack {
+  private var connectionForm: some View {
       Form {
         Section {
           HStack {
             EnvironmentBadge(environment: host.environment)
             Spacer()
-            Text("\(host.address):\(viewModel.port)")
+            Text(embedded ? "\(viewModel.username)@\(host.address):\(viewModel.port)" : "\(host.address):\(viewModel.port)")
               .font(.caption.monospaced())
               .foregroundStyle(.secondary)
           }
@@ -288,14 +320,16 @@ private struct SFTPBrowserContent: View {
             mismatchBlockedBanner(mismatch)
           }
         } else {
-          Section(AppLocalization.string("Connection")) {
-            TextField(AppLocalization.string("User"), text: $viewModel.username)
-              .disabled(viewModel.isConnecting)
-              .accessibilityLabel(AppLocalization.string("SFTP Username"))
+          if !embedded {
+            Section(AppLocalization.string("Connection")) {
+              TextField(AppLocalization.string("User"), text: $viewModel.username)
+                .disabled(viewModel.isConnecting)
+                .accessibilityLabel(AppLocalization.string("SFTP Username"))
 
-            TextField(AppLocalization.string("Port"), text: $viewModel.portString)
-              .disabled(viewModel.isConnecting)
-              .accessibilityLabel(AppLocalization.string("SFTP Port"))
+              TextField(AppLocalization.string("Port"), text: $viewModel.portString)
+                .disabled(viewModel.isConnecting)
+                .accessibilityLabel(AppLocalization.string("SFTP Port"))
+            }
           }
 
           Section(AppLocalization.string("Authentication")) {
@@ -380,6 +414,27 @@ private struct SFTPBrowserContent: View {
         }
       }
       .formStyle(.grouped)
+  }
+
+  private var connectButton: some View {
+    Button {
+      viewModel.connect()
+    } label: {
+      if viewModel.isConnecting {
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.small)
+          Text(AppLocalization.string("Connecting…"))
+        }
+      } else {
+        Text(AppLocalization.string(embedded ? "Connect to SFTP" : "Connect"))
+      }
+    }
+    .disabled(viewModel.isConnecting)
+  }
+
+  private var connectionDialog: some View {
+    NavigationStack {
+      connectionForm
       .navigationTitle(AppLocalization.string("Connect to SFTP"))
       .navigationSubtitle(host.displayName)
       .toolbar {
@@ -391,20 +446,7 @@ private struct SFTPBrowserContent: View {
         }
 
         ToolbarItem(placement: .confirmationAction) {
-          Button {
-            viewModel.connect()
-          } label: {
-            if viewModel.isConnecting {
-              HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text(AppLocalization.string("Connecting…"))
-              }
-            } else {
-              Text(AppLocalization.string("Connect"))
-            }
-          }
-          .keyboardShortcut(.defaultAction)
-          .disabled(viewModel.isConnecting)
+          connectButton.keyboardShortcut(.defaultAction)
         }
       }
       .frame(minWidth: 460, idealWidth: 480, maxWidth: 520, minHeight: 440, idealHeight: 520)
@@ -483,10 +525,10 @@ private struct SFTPBrowserContent: View {
         .foregroundStyle(.secondary)
 
       HStack {
-        Button(AppLocalization.string("Close")) {
-          NSApp.keyWindow?.performClose(nil)
+        if !embedded {
+          Button(AppLocalization.string("Close")) { NSApp.keyWindow?.performClose(nil) }
+            .buttonStyle(WorkspaceSecondaryButtonStyle())
         }
-        .buttonStyle(WorkspaceSecondaryButtonStyle())
         Button(AppLocalization.string("Replace Trusted Key…"), role: .destructive) {
           confirmingRotation = true
         }
@@ -569,7 +611,27 @@ private struct SFTPBrowserContent: View {
   }
 
   private var navigationToolbar: some View {
-    HStack(spacing: 8) {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        directoryNavigation
+        Spacer(minLength: 0)
+        fileActions
+      }
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 8) { directoryNavigation }
+        ScrollView(.horizontal) {
+          HStack(spacing: 8) { fileActions }
+        }
+      }
+    }
+    .buttonStyle(.borderless)
+    .padding(embedded ? 6 : 12)
+    .modifier(WorkspaceChrome())
+    .padding(embedded ? 6 : 12)
+  }
+
+  @ViewBuilder
+  private var directoryNavigation: some View {
       Button(AppLocalization.string("Back"), systemImage: "chevron.left") { viewModel.navigateBack() }
       .labelStyle(.iconOnly)
       .disabled(!viewModel.canBrowseDirectory || !viewModel.canNavigateBack)
@@ -589,10 +651,12 @@ private struct SFTPBrowserContent: View {
       breadcrumbBar
         .disabled(!viewModel.canBrowseDirectory)
 
-      Spacer()
+  }
 
+  @ViewBuilder
+  private var fileActions: some View {
       TextField(AppLocalization.string("Filter"), text: $viewModel.searchQuery)
-        .frame(width: 140)
+        .frame(width: embedded ? 78 : 140)
         .textFieldStyle(.roundedBorder)
 
       let hiddenFilesAction = AppLocalization.string(viewModel.showsHiddenFiles ? "Hide Hidden Files" : "Show Hidden Files")
@@ -606,8 +670,12 @@ private struct SFTPBrowserContent: View {
       Button {
         showingNewFolderDialog = true
       } label: {
-        Label(AppLocalization.string("New Folder"), systemImage: "folder.badge.plus")
+        HStack(spacing: 4) {
+          Image(systemName: "folder.badge.plus")
+          if !embedded { Text(AppLocalization.string("New Folder")) }
+        }
       }
+      .accessibilityLabel(AppLocalization.string("New Folder"))
       .keyboardShortcut("n", modifiers: [.command, .shift])
       .disabled(!viewModel.canBrowseDirectory || !viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
       .help(AppLocalization.string("Create new folder"))
@@ -615,8 +683,12 @@ private struct SFTPBrowserContent: View {
       Button {
         pickAndUploadFile()
       } label: {
-        Label(AppLocalization.string("Upload"), systemImage: "arrow.up.doc")
+        HStack(spacing: 4) {
+          Image(systemName: "arrow.up.doc")
+          if !embedded { Text(AppLocalization.string("Upload")) }
+        }
       }
+      .accessibilityLabel(AppLocalization.string("Upload"))
       .disabled(!viewModel.canBrowseDirectory || !viewModel.hasLoadedDirectory || viewModel.isLoadingDirectory)
       .help(AppLocalization.string("Upload file to current folder"))
 
@@ -626,11 +698,6 @@ private struct SFTPBrowserContent: View {
       .labelStyle(.iconOnly)
       .disabled(!viewModel.canBrowseDirectory)
       .help(AppLocalization.string("Refresh directory"))
-    }
-    .buttonStyle(.borderless)
-    .padding(12)
-    .modifier(WorkspaceChrome())
-    .padding(12)
   }
 
   private var breadcrumbBar: some View {
@@ -692,7 +759,7 @@ private struct SFTPBrowserContent: View {
         }
         .accessibilityAddTraits((entry.isDirectory || entry.isSymlink) ? .isButton : [])
       }
-      .width(min: 240, ideal: 320)
+      .width(min: embedded ? 130 : 240, ideal: embedded ? 190 : 320)
 
       TableColumn(AppLocalization.string("Size")) { entry in
         Text(entry.isDirectory ? "--" : formatByteSize(entry.size))

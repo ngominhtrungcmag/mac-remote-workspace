@@ -35,17 +35,19 @@ public final class SSHSessionViewModel {
 
   public private(set) var status: SessionStatus = .idle {
     didSet {
+      isAuthenticated = status == .running && session?.isAuthenticated == true
       switch status {
       case .idle, .disconnected, .failed, .hostKeyMismatch:
         mcpRegistration.updateState(.disconnected)
         resetPendingTypedInput()
       case .running:
-        mcpRegistration.updateState(session?.isAuthenticated == true ? .connected : .connecting)
+        mcpRegistration.updateState(isAuthenticated ? .connected : .connecting)
       case .connecting, .verifyingHost, .hostTrustRequired:
         mcpRegistration.updateState(.connecting)
       }
     }
   }
+  private(set) var isAuthenticated = false
   let mcpRegistration: MCPLiveSessionRegistration
   private(set) var trustEndpointRole: TrustEndpointRole?
   @ObservationIgnored public private(set) var terminalOutput: String = ""
@@ -675,6 +677,7 @@ public final class SSHSessionViewModel {
       Task { @MainActor in
         guard let self, let newSession, self.session === newSession, self.status == .running,
               newSession.isAuthenticated else { return }
+        self.isAuthenticated = true
         self.mcpRegistration.updateState(.connected)
       }
     }

@@ -1346,3 +1346,6 @@
 
 "The saved SSH settings could not be read." = "Không thể đọc cài đặt SSH đã lưu.";
 "SSH settings changed. Review the updated endpoint before connecting." = "Cài đặt SSH đã thay đổi. Hãy kiểm tra thông tin kết nối mới trước khi kết nối.";
+"Files" = "Tệp";
+"Focused SSH pane %1$@ of %2$@, %3$@" = "Khung SSH đang chọn %1$@ trên %2$@, %3$@";
+"SSH pane %1$@ of %2$@, %3$@" = "Khung SSH %1$@ trên %2$@, %3$@";
