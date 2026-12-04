@@ -5,6 +5,50 @@ import XCTest
 @testable import AppCore
 
 final class SQLiteHostRepositoryTests: XCTestCase {
+  func testWorkspaceTaskPinsPersistIndependentlyAndSurviveHostDeletion() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("metadata.sqlite")
+    let repository = try SQLiteHostRepository(databaseURL: url)
+    let host = try repository.createHost(HostDraft(displayName: "Server", address: "host.test", environment: .staging, protocols: ["ssh"]))
+    let replacement = try repository.createHost(HostDraft(displayName: "New server", address: "new.test", environment: .staging, protocols: ["ssh"]))
+    try repository.createTaskPin(name: "Maintain blog", hostID: host.id, remoteDirectory: "/srv/blog")
+    try repository.createTaskPin(name: "Check backups", hostID: host.id, remoteDirectory: "/var/backups/")
+    try repository.createTaskPin(name: "Terminal", hostID: host.id, remoteDirectory: nil)
+    try repository.close()
+
+    let reopened = try SQLiteHostRepository(databaseURL: url)
+    let pins = try reopened.listTaskPins()
+    XCTAssertEqual(pins.map(\.name), ["Check backups", "Maintain blog", "Terminal"])
+    XCTAssertEqual(pins.map(\.remoteDirectory), ["/var/backups", "/srv/blog", nil])
+    XCTAssertEqual(Set(pins.map(\.hostID)), [host.id])
+    try reopened.renameTaskPin(id: pins[0].id, name: "Review backups")
+    try reopened.deleteTaskPin(id: pins[2].id)
+    XCTAssertEqual(try reopened.listHosts().count, 2)
+    try reopened.deleteHost(id: host.id)
+    XCTAssertEqual(try reopened.listTaskPins().map(\.hostID), [nil, nil])
+    try reopened.replaceTaskPinHost(id: pins[1].id, hostID: replacement.id)
+    let updated = try reopened.listTaskPins()
+    XCTAssertEqual(updated.map(\.name), ["Maintain blog", "Review backups"])
+    XCTAssertEqual(updated.map(\.hostID), [replacement.id, nil])
+    XCTAssertEqual(updated.map(\.remoteDirectory), ["/srv/blog", "/var/backups"])
+  }
+
+  func testWorkspaceTaskPinRejectsInvalidMetadataAndNonSSHHosts() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let repository = try SQLiteHostRepository(databaseURL: directory.appendingPathComponent("metadata.sqlite"))
+    let ssh = try repository.createHost(HostDraft(displayName: "SSH", address: "host.test", environment: .staging, protocols: ["ssh"]))
+    let rdp = try repository.createHost(HostDraft(displayName: "RDP", address: "rdp.test", environment: .staging, protocols: ["rdp"]))
+    for path in ["relative", "/bad\npath", "/bad\0path"] {
+      XCTAssertThrowsError(try repository.createTaskPin(name: "Task", hostID: ssh.id, remoteDirectory: path))
+    }
+    XCTAssertThrowsError(try repository.createTaskPin(name: " ", hostID: ssh.id, remoteDirectory: nil))
+    XCTAssertThrowsError(try repository.createTaskPin(name: "Task", hostID: rdp.id, remoteDirectory: nil))
+    XCTAssertThrowsError(try repository.createTaskPin(name: "Task", hostID: "missing", remoteDirectory: nil))
+    XCTAssertTrue(try repository.listTaskPins().isEmpty)
+  }
+
   func testFavoritePersistsAndMissingHostThrows() throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -32,10 +76,10 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     let initial = try SQLiteHostRepository(databaseURL: url)
     let host = try initial.createHost(HostDraft(displayName: "Host", address: "host.test", environment: .staging))
     try initial.close()
-    try execute("DROP INDEX idx_hosts_favorite; ALTER TABLE hosts DROP COLUMN is_favorite; DROP TABLE ai_provider_profiles; DROP TABLE restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; PRAGMA user_version = 8;", at: url)
+    try execute("DROP INDEX idx_hosts_favorite; ALTER TABLE hosts DROP COLUMN is_favorite; DROP TABLE ai_provider_profiles; DROP TABLE restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; DROP TABLE IF EXISTS workspace_task_pins; PRAGMA user_version = 8;", at: url)
     let upgraded = try SQLiteHostRepository(databaseURL: url)
     defer { try? upgraded.close() }
-    XCTAssertEqual(try upgraded.schemaVersion, 13)
+    XCTAssertEqual(try upgraded.schemaVersion, 14)
     XCTAssertEqual(try upgraded.listHosts(), [host])
     XCTAssertFalse(try XCTUnwrap(upgraded.listHosts().first).isFavorite)
   }
@@ -219,7 +263,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     try createFixture(at: url, version: 5)
     let initial = try SQLiteHostRepository(databaseURL: url)
     try initial.close()
-    try execute("DROP INDEX idx_hosts_favorite; ALTER TABLE hosts DROP COLUMN is_favorite; DROP TRIGGER host_protocols_after_host_insert; DROP TABLE host_protocols; DROP TABLE ai_provider_profiles; DROP TABLE restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; PRAGMA user_version = 7;", at: url)
+    try execute("DROP INDEX idx_hosts_favorite; ALTER TABLE hosts DROP COLUMN is_favorite; DROP TRIGGER host_protocols_after_host_insert; DROP TABLE host_protocols; DROP TABLE ai_provider_profiles; DROP TABLE restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; DROP TABLE IF EXISTS workspace_task_pins; PRAGMA user_version = 7;", at: url)
     let repository = try SQLiteHostRepository(databaseURL: url)
     defer { try? repository.close() }
     let host = try XCTUnwrap(repository.listHosts().first)
@@ -242,10 +286,10 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     let settings = SSHConnectionSettings(username: "user", port: 22)
     try initial.upsertSSHConnectionSettings(hostID: host.id, settings: settings)
     try initial.close()
-    try execute("DROP INDEX idx_hosts_favorite; ALTER TABLE hosts DROP COLUMN is_favorite; DROP TRIGGER host_protocols_after_host_insert; DROP TABLE host_protocols; ALTER TABLE host_connection_settings DROP COLUMN proxy_jump; DROP TABLE ai_provider_profiles; DROP TABLE restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; PRAGMA user_version = 6;", at: url)
+    try execute("DROP INDEX idx_hosts_favorite; ALTER TABLE hosts DROP COLUMN is_favorite; DROP TRIGGER host_protocols_after_host_insert; DROP TABLE host_protocols; ALTER TABLE host_connection_settings DROP COLUMN proxy_jump; DROP TABLE ai_provider_profiles; DROP TABLE restored_session_tabs; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; DROP TABLE IF EXISTS workspace_task_pins; PRAGMA user_version = 6;", at: url)
     let upgraded = try SQLiteHostRepository(databaseURL: url)
     defer { try? upgraded.close() }
-    XCTAssertEqual(try upgraded.schemaVersion, 13)
+    XCTAssertEqual(try upgraded.schemaVersion, 14)
     XCTAssertEqual(try upgraded.sshConnectionSettings(hostID: host.id), settings)
     var changed = settings
     changed.proxyJump = "jumpuser@jump.example:2222"
@@ -274,7 +318,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     let repository = try SQLiteHostRepository(databaseURL: url)
     defer { try? repository.close() }
     try repository.importLegacySSHConnectionSettings(from: defaults)
-    XCTAssertEqual(try repository.schemaVersion, 13)
+    XCTAssertEqual(try repository.schemaVersion, 14)
     XCTAssertEqual(try repository.listHosts().first?.displayName, "Existing host")
     XCTAssertEqual(try repository.sshConnectionSettings(hostID: "legacy-host"), settings)
     XCTAssertNil(defaults.object(forKey: key))
@@ -308,7 +352,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 13)
+    XCTAssertEqual(try repository.schemaVersion, 14)
     XCTAssertEqual(try repository.listHosts().first?.displayName, "Existing host")
     XCTAssertEqual(try repository.listWorkspaces().first?.id, "legacy-workspace")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
@@ -330,7 +374,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 13)
+    XCTAssertEqual(try repository.schemaVersion, 14)
     XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM recent_sessions", at: databaseURL), 1)
@@ -355,7 +399,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 13)
+    XCTAssertEqual(try repository.schemaVersion, 14)
     XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM rdp_host_trust", at: databaseURL), 0)
@@ -389,7 +433,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let repository = try SQLiteHostRepository(databaseURL: databaseURL)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 13)
+    XCTAssertEqual(try repository.schemaVersion, 14)
     XCTAssertEqual(try repository.listHosts().first?.id, "legacy-host")
     XCTAssertEqual(try scalar("SELECT COUNT(*) FROM connection_profiles", at: databaseURL), 1)
     XCTAssertTrue(
@@ -419,11 +463,11 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     let bastion = try initial.createHost(HostDraft(displayName: "Bastion", address: "ssh.test", environment: .development))
     try initial.upsertRdpProfile(hostID: target.id, port: 3389, username: "alice", credentialRefID: nil)
     try initial.close()
-    try execute("ALTER TABLE ai_provider_profiles DROP COLUMN cli_executable_path; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; PRAGMA user_version = 11;", at: url)
+    try execute("ALTER TABLE ai_provider_profiles DROP COLUMN cli_executable_path; ALTER TABLE connection_profiles DROP COLUMN ssh_tunnel_host_id; DROP TABLE IF EXISTS workspace_task_pins; PRAGMA user_version = 11;", at: url)
 
     let repository = try SQLiteHostRepository(databaseURL: url)
     defer { try? repository.close() }
-    XCTAssertEqual(try repository.schemaVersion, 13)
+    XCTAssertEqual(try repository.schemaVersion, 14)
     XCTAssertNil(try repository.rdpProfileDetails(hostID: target.id)?.sshTunnelHostID)
     try repository.upsertRdpProfile(
       hostID: target.id, port: 3389, username: "alice", credentialRefID: nil, sshTunnelHostID: bastion.id
@@ -444,7 +488,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
 
     let inventory = try SQLiteHostRepository(databaseURL: url)
     defer { try? inventory.close() }
-    XCTAssertEqual(try inventory.schemaVersion, 13)
+    XCTAssertEqual(try inventory.schemaVersion, 14)
     let repository = try AIProviderSettingsRepository(databaseURL: url)
     let legacy = AIProviderProfile(id: "apple", name: "Apple", kind: .appleFoundationModels)
     XCTAssertEqual(try repository.listProfiles(), [legacy])
@@ -759,7 +803,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
       DispatchQueue.concurrentPerform(iterations: 16) { index in
         do {
           let repository = try SQLiteHostRepository(databaseURL: url)
-          XCTAssertEqual(try repository.schemaVersion, 13)
+          XCTAssertEqual(try repository.schemaVersion, 14)
         } catch {
           XCTFail("v\(version) opener \(index): \(error)")
         }
@@ -770,7 +814,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
       XCTAssertEqual(backups.count, 1)
       let backup = directory.appendingPathComponent(try XCTUnwrap(backups.first))
       XCTAssertEqual(try scalar("PRAGMA user_version", at: backup), version)
-      XCTAssertEqual(try scalar("PRAGMA user_version", at: url), 13)
+      XCTAssertEqual(try scalar("PRAGMA user_version", at: url), 14)
       XCTAssertEqual(try scalar("SELECT COUNT(*) FROM pragma_foreign_key_check", at: url), 0)
       XCTAssertEqual(try scalar("SELECT COUNT(*) FROM hosts WHERE group_id = 'legacy-group'", at: url), 1)
       XCTAssertEqual(try scalar("SELECT COUNT(*) FROM transfer_jobs WHERE id = 'transfer'", at: url), 1)
@@ -793,7 +837,7 @@ final class SQLiteHostRepositoryTests: XCTestCase {
     XCTAssertGreaterThan(wal.count, 32)
 
     let repository = try SQLiteHostRepository(databaseURL: url)
-    XCTAssertEqual(try repository.schemaVersion, 13)
+    XCTAssertEqual(try repository.schemaVersion, 14)
     let backups = try FileManager.default.contentsOfDirectory(atPath: directory.path)
       .filter { $0.hasPrefix("metadata.sqlite.bak-v8-") }
     XCTAssertEqual(backups.count, 1)

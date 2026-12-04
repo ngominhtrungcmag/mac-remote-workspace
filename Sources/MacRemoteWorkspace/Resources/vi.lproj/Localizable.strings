@@ -1318,3 +1318,28 @@
 
 "Show Hidden Files" = "Hiện tệp ẩn";
 "Hide Hidden Files" = "Ẩn tệp ẩn";
+
+"Pinned Tasks" = "Tác vụ đã ghim";
+"Retry Loading Pins" = "Thử tải lại tác vụ đã ghim";
+"Pinned task unavailable" = "Không tìm thấy tác vụ đã ghim";
+"Task name" = "Tên tác vụ";
+"The pinned task could not be saved." = "Không thể lưu tác vụ đã ghim.";
+"Pin Task…" = "Ghim tác vụ…";
+"The saved SSH host is unavailable." = "Máy chủ SSH đã lưu không còn khả dụng.";
+"Replacement host" = "Máy chủ thay thế";
+"Choose an SSH host" = "Chọn máy chủ SSH";
+"Save Replacement" = "Lưu máy chủ thay thế";
+"Arrangement" = "Bố cục";
+"Terminal Only" = "Chỉ dòng lệnh";
+"Terminal and Files" = "Dòng lệnh và tệp";
+"Remote folder" = "Thư mục từ xa";
+"Remove Pin…" = "Bỏ ghim…";
+"Rename Pinned Task" = "Đổi tên tác vụ đã ghim";
+"Remove this pinned task?" = "Bỏ ghim tác vụ này?";
+"Remove Pin" = "Bỏ ghim";
+"The pinned task could not be updated." = "Không thể cập nhật tác vụ đã ghim.";
+"Could not open the pinned folder: %1$@" = "Không thể mở thư mục đã ghim: %1$@";
+"Choose Folder…" = "Chọn thư mục…";
+"Choose Remote Folder" = "Chọn thư mục từ xa";
+"Add an SSH host to choose a replacement." = "Thêm một máy chủ SSH để chọn máy chủ thay thế.";
+"Enter another absolute path to browse." = "Nhập đường dẫn tuyệt đối khác để duyệt.";

@@ -6,12 +6,14 @@ import SwiftUI
 enum ShellDestination: Hashable, Identifiable {
   case inventory(InventoryScope)
   case security(AppDestination)
+  case taskPin(String)
 
   init?(storedID: String) {
     if storedID == "inventory-favorites" { self = .inventory(.favorites) }
     else if storedID == "inventory-all" { self = .inventory(.all) }
     else if storedID.hasPrefix("inventory-workspace-") { self = .inventory(.workspace(String(storedID.dropFirst("inventory-workspace-".count)))) }
     else if storedID.hasPrefix("inventory-group-") { self = .inventory(.group(String(storedID.dropFirst("inventory-group-".count)))) }
+    else if storedID.hasPrefix("task-pin-") { self = .taskPin(String(storedID.dropFirst("task-pin-".count))) }
     else if storedID.hasPrefix("security-"), let destination = AppDestination(rawValue: String(storedID.dropFirst("security-".count))), destination != .hosts { self = .security(destination) }
     else { return nil }
   }
@@ -20,6 +22,8 @@ enum ShellDestination: Hashable, Identifiable {
     switch self {
     case .inventory(let scope):
       return "inventory-\(scope.id)"
+    case .taskPin(let id):
+      return "task-pin-\(id)"
     case .security(let destination):
       return "security-\(destination.id)"
     }
@@ -28,7 +32,7 @@ enum ShellDestination: Hashable, Identifiable {
   /// Map to existing AppDestination for ⌘1-4 shortcut compatibility
   var appDestination: AppDestination {
     switch self {
-    case .inventory:
+    case .inventory, .taskPin:
       return .hosts
     case .security(let dest):
       return dest

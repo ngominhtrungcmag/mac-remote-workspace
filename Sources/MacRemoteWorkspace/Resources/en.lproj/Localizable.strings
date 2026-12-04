@@ -1318,3 +1318,28 @@
 
 "Show Hidden Files" = "Show Hidden Files";
 "Hide Hidden Files" = "Hide Hidden Files";
+
+"Pinned Tasks" = "Pinned Tasks";
+"Retry Loading Pins" = "Retry Loading Pins";
+"Pinned task unavailable" = "Pinned task unavailable";
+"Task name" = "Task name";
+"The pinned task could not be saved." = "The pinned task could not be saved.";
+"Pin Task…" = "Pin Task…";
+"The saved SSH host is unavailable." = "The saved SSH host is unavailable.";
+"Replacement host" = "Replacement host";
+"Choose an SSH host" = "Choose an SSH host";
+"Save Replacement" = "Save Replacement";
+"Arrangement" = "Arrangement";
+"Terminal Only" = "Terminal Only";
+"Terminal and Files" = "Terminal and Files";
+"Remote folder" = "Remote folder";
+"Remove Pin…" = "Remove Pin…";
+"Rename Pinned Task" = "Rename Pinned Task";
+"Remove this pinned task?" = "Remove this pinned task?";
+"Remove Pin" = "Remove Pin";
+"The pinned task could not be updated." = "The pinned task could not be updated.";
+"Could not open the pinned folder: %1$@" = "Could not open the pinned folder: %1$@";
+"Choose Folder…" = "Choose Folder…";
+"Choose Remote Folder" = "Choose Remote Folder";
+"Add an SSH host to choose a replacement." = "Add an SSH host to choose a replacement.";
+"Enter another absolute path to browse." = "Enter another absolute path to browse.";

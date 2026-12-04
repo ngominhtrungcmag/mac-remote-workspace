@@ -54,6 +54,16 @@ final class SSHWindowOpenRequestsTests: XCTestCase {
   }
 
   @MainActor
+  func testPinnedConnectionRequestCarriesOneTimeIntent() {
+    let requests = SSHWindowOpenRequests()
+    requests.request(hostID: "host", fromPin: true)
+    XCTAssertTrue(requests.consume(hostID: "host", onRequest: { XCTAssertTrue($0) }))
+    XCTAssertFalse(requests.consume(hostID: "host"))
+    requests.request(hostID: "host")
+    XCTAssertTrue(requests.consume(hostID: "host", onRequest: { XCTAssertFalse($0) }))
+  }
+
+  @MainActor
   func testOpeningExistingWindowPreservesActiveSessionsAndAllowsReconnectAfterDisconnect() {
     let requests = SSHWindowOpenRequests()
     requests.request(hostID: "host")

@@ -52,6 +52,9 @@ public final class SFTPBrowserViewModel {
   public private(set) var currentPath: String = "/"
   public private(set) var entries: [SFTPFileEntry] = []
   public private(set) var isLoadingDirectory: Bool = false
+  private(set) var failedPinnedDirectory: String?
+  @ObservationIgnored private var requestedPinnedDirectory: String?
+  private(set) var hasLoadedDirectory = false
   public var searchQuery: String = ""
   public var showsHiddenFiles = true {
     didSet {
@@ -155,8 +158,9 @@ public final class SFTPBrowserViewModel {
       case .sshAgent: .agent
       }
     } else {
-      self.username = NSUserName()
-      self.portString = "22"
+      let defaults = SSHConnectionPreset()
+      self.username = defaults.username
+      self.portString = String(defaults.port)
       self.authMethod = .agent
     }
 
@@ -218,6 +222,8 @@ public final class SFTPBrowserViewModel {
     sftpClient = nil
     entries = []
     currentPath = "/"
+    hasLoadedDirectory = false
+    failedPinnedDirectory = nil
     // Queued transfers still authenticate through the ephemeral Keychain item; keep it until they finish.
     if let ref = ephemeralHolder.take() {
       let service = passwordAuthService
@@ -294,6 +300,30 @@ public final class SFTPBrowserViewModel {
 
   // MARK: - Connection & Trust Flow
 
+  func connectToPinnedDirectory(_ path: String) {
+    requestedPinnedDirectory = path
+    if isConnected {
+      restorePinnedDirectory()
+      return
+    }
+    do {
+      let preset = try withRepository { try $0.sshConnectionSettings(hostID: host.id) }
+      if let preset, preset.auth == .keychainCredential, preset.credentialID != selectedCredentialID {
+        validationError = AppLocalization.string("Choose a saved Keychain credential, or manage credentials in Security → Credentials.")
+        return
+      }
+      connect()
+    } catch {
+      validationError = error.localizedDescription
+    }
+  }
+
+  private func restorePinnedDirectory() {
+    guard let path = requestedPinnedDirectory else { return }
+    requestedPinnedDirectory = nil
+    loadDirectory(path: path, restoringPin: true)
+  }
+
   public func connect() {
     guard !isConnecting else { return }
     validationError = nil
@@ -311,7 +341,14 @@ public final class SFTPBrowserViewModel {
       return
     }
 
-    if let value = Self.loadSavedPreset(hostID: host.id, repositoryOpener: repositoryOpener)?.proxyJump, !value.isEmpty {
+    let savedJump: String?
+    do {
+      savedJump = try withRepository { try $0.sshConnectionSettings(hostID: host.id)?.proxyJump }
+    } catch {
+      validationError = error.localizedDescription
+      return
+    }
+    if let value = savedJump, !value.isEmpty {
       guard let parts = SSHConnectionFormState.jumpComponents(value, defaultUser: NSUserName()),
             (try? SSHConnectionSettings.validateProxyJump(value)) != nil else {
         validationError = AppLocalization.string("Invalid ProxyJump configuration.")
@@ -465,7 +502,11 @@ public final class SFTPBrowserViewModel {
       self.sftpClient = client
       self.isConnected = true
       self.isConnecting = false
-      loadDirectory(path: currentPath)
+      if requestedPinnedDirectory == nil {
+        loadDirectory(path: currentPath)
+      } else {
+        restorePinnedDirectory()
+      }
     } catch {
       self.isConnecting = false
       self.cleanupEphemeralCredential()
@@ -703,10 +744,36 @@ public final class SFTPBrowserViewModel {
       return override
     }
     guard let client = sftpClient else { return nil }
-    return { path in try client.listDirectory(at: path) }
+    return { path in try client.listDirectory(at: path, isCancelled: { Task.isCancelled }) }
   }
 
   public func loadDirectory(path: String) {
+    loadDirectory(path: path, restoringPin: false)
+  }
+
+  func recoveryFolders(in path: String) async throws -> [SFTPFileEntry] {
+    guard let lister = activeDirectoryLister else { return [] }
+    let task = Task.detached(priority: .userInitiated) {
+      try lister(path).filter(\.isDirectory)
+    }
+    return try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: {
+      task.cancel()
+    }
+  }
+
+  func openRecoveryDirectory(_ path: String) {
+    do {
+      let path = try NativeSFTPClient.sanitizeRemotePath(path)
+      guard path.hasPrefix("/") else { throw SFTPError.invalidPath(path) }
+      openDirectory(path: path)
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  private func loadDirectory(path: String, restoringPin: Bool) {
     guard let lister = activeDirectoryLister else { return }
     let cleanPath: String
     do {
@@ -727,6 +794,12 @@ public final class SFTPBrowserViewModel {
       do {
         let loaded = try await task.value
         guard !task.isCancelled, let self, generation == self.listGeneration, self.isConnected else { return }
+        if restoringPin {
+          self.history = [cleanPath]
+          self.historyIndex = 0
+        }
+        self.failedPinnedDirectory = nil
+        self.hasLoadedDirectory = true
         self.currentPath = cleanPath
         self.entries = loaded
         self.isLoadingDirectory = false
@@ -734,8 +807,19 @@ public final class SFTPBrowserViewModel {
       } catch {
         guard !task.isCancelled, let self, generation == self.listGeneration, self.isConnected else { return }
         self.isLoadingDirectory = false
+        if restoringPin {
+          switch error as? SFTPError {
+          case .permissionDenied, .fileNotFound, .remoteError:
+            self.failedPinnedDirectory = cleanPath
+          default:
+            self.requestedPinnedDirectory = cleanPath
+            self.disconnect()
+            self.errorMessage = error.localizedDescription
+          }
+          return
+        }
         self.errorMessage = error.localizedDescription
-        if self.entries.isEmpty && cleanPath == "/" {
+        if self.entries.isEmpty && cleanPath == "/" && self.failedPinnedDirectory == nil {
           self.disconnect()
           self.errorMessage = error.localizedDescription
         }

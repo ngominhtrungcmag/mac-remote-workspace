@@ -21,8 +21,9 @@ extension SQLiteHostRepository {
       (9, "0009_host_favorites.sql"), (10, "0010_session_tab_restore.sql"), (11, "0011_ai_provider_profiles.sql"),
       (12, "0012_rdp_ssh_tunnel_bastion.sql"),
       (13, "0013_ai_provider_cli_path.sql"),
+      (14, "0014_workspace_task_pins.sql"),
     ]
-    let latestVersion: Int32 = 13
+    let latestVersion: Int32 = 14
     let startingVersion = try schemaVersion
     guard (0...latestVersion).contains(startingVersion) else {
       throw SQLiteRepositoryError.unsupportedSchemaVersion(startingVersion)
