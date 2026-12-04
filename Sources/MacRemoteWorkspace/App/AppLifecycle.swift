@@ -49,7 +49,7 @@ final class AppLifecycle {
     sessions.append(WeakSession(viewModel: viewModel))
   }
 
-  private var liveSessions: [SSHSessionViewModel] {
+  var liveSessions: [SSHSessionViewModel] {
     sessions.compactMap(\.viewModel).filter(\.hasLiveSession)
   }
 

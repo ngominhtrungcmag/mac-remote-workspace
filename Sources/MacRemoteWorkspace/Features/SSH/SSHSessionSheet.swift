@@ -78,6 +78,7 @@ struct SSHSessionSheet: View {
 
 private struct SSHSessionContent: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.appServices) private var services
   @Bindable var viewModel: SSHSessionViewModel
   let group: HostGroupRecord?
   let embedded: Bool
@@ -476,6 +477,7 @@ private struct SSHSessionContent: View {
     viewModel.connect(
       username: form.username.trimmingCharacters(in: .whitespacesAndNewlines),
       port: port,
+      knownHostsURL: services.hostTrustService.knownHostsFileURL,
       authentication: authenticationChoice,
       proxyJump: jump
     )

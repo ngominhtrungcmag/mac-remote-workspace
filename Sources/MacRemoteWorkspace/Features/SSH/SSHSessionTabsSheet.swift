@@ -2,7 +2,7 @@ import AppCore
 import SwiftUI
 import Observation
 
-/// Explicit Open intent lives only in this process; scene restoration carries only the host ID.
+/// Explicit Open intent lives only in this process; scene restoration carries only the window key.
 @MainActor
 @Observable
 final class SSHWindowOpenRequests {
@@ -15,13 +15,19 @@ final class SSHWindowOpenRequests {
     revision += 1
   }
 
-  func request(pin: TaskPinEndpoint) {
-    pending.updateValue(pin, forKey: pin.host.id)
+  func request(pin: TaskPinEndpoint) -> String {
+    let windowID = TaskPinWindowID.make(hostID: pin.host.id)
+    pending.updateValue(pin, forKey: windowID)
     revision += 1
+    return windowID
   }
 
-  func consume(hostID: String, hasActiveSession: Bool = false, onRequest: (TaskPinEndpoint?) -> Void = { _ in }) -> Bool {
-    guard let endpoint = pending.removeValue(forKey: hostID), !hasActiveSession else { return false }
+  static func hostID(for windowID: String) -> String {
+    TaskPinWindowID.hostID(for: windowID) ?? windowID
+  }
+
+  func consume(hostID windowID: String, hasActiveSession: Bool = false, onRequest: (TaskPinEndpoint?) -> Void = { _ in }) -> Bool {
+    guard let endpoint = pending.removeValue(forKey: windowID), !hasActiveSession else { return false }
     onRequest(endpoint)
     return true
   }
@@ -34,6 +40,7 @@ struct SSHSessionTabsSheet: View {
   private let services: AppServices
   private let host: HostRecord
   private let group: HostGroupRecord?
+  private let windowID: String
   @State private var tabs: [Int] = [1]
   @State private var selected = 1
   @State private var nextID = 2
@@ -55,19 +62,25 @@ struct SSHSessionTabsSheet: View {
 
   private static let maxTabs = 8
 
-  init(host: HostRecord, group: HostGroupRecord? = nil, services: AppServices = .shared) {
+  init(host: HostRecord, group: HostGroupRecord? = nil, windowID: String? = nil, services: AppServices = .shared) {
     self.services = services
     self.host = host
     self.group = group
-    // Restored tabs are placeholders only: unconnected, no command replay (US-014).
+    self.windowID = windowID ?? host.id
+    // Pinned windows must not overwrite the ordinary host window’s restored layout.
     let layout: SSHSessionPlaceholder?
-    do {
-      layout = try services.makeTabRestoration().load(hostID: host.id)
-      canSaveRestoration = true
-    } catch {
-      layout = Self.store.load().first { $0.hostID == host.id }
+    if TaskPinWindowID.hostID(for: self.windowID) != nil {
+      layout = nil
       canSaveRestoration = false
-      _restorationFailed = State(initialValue: true)
+    } else {
+      do {
+        layout = try services.makeTabRestoration().load(hostID: host.id)
+        canSaveRestoration = true
+      } catch {
+        layout = Self.store.load().first { $0.hostID == host.id }
+        canSaveRestoration = false
+        _restorationFailed = State(initialValue: true)
+      }
     }
     let count = layout?.tabCount ?? 1
     _tabs = State(initialValue: Array(1...count))
@@ -101,7 +114,7 @@ struct SSHSessionTabsSheet: View {
       .onChange(of: openRequests.revision, initial: true) { _, _ in
         // Consume even when already open: focusing a window must not queue a future connection.
         var pin: TaskPinEndpoint?
-        guard openRequests.consume(hostID: host.id, hasActiveSession: !active.isEmpty, onRequest: { pin = $0 }),
+        guard openRequests.consume(hostID: windowID, hasActiveSession: !active.isEmpty, onRequest: { pin = $0 }),
               let firstTab = tabs.first, let pane = layouts[firstTab]?.paneIDs.first else { return }
         pinnedPanes[pane] = pin.map { (UUID(), $0) }
         restoredPanes.remove(pane)

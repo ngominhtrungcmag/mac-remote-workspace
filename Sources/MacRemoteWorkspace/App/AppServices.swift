@@ -7,24 +7,31 @@ final class AppServices: @unchecked Sendable {
   private let lock = NSLock()
   private let repositoryProvider: @Sendable () throws -> SQLiteHostRepository
   private var repository: SQLiteHostRepository?
+  private let tabLayouts: SSHSessionRestoreStore
   let hostTrustService: NativeSSHHostTrustService
 
   init(
     repositoryProvider: @escaping @Sendable () throws -> SQLiteHostRepository = { try SQLiteHostRepository.openApplicationRepository() },
     trustService: NativeSSHHostTrustService = NativeSSHHostTrustService(
-      knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL, audit: NativeSSHHostTrustService.appAuditSink)
+      knownHostsFileURL: NativeSSHHostTrustService.defaultKnownHostsURL, audit: NativeSSHHostTrustService.appAuditSink),
+    tabLayouts: SSHSessionRestoreStore = SSHSessionRestoreStore(url: SSHSessionRestoreStore.defaultURL)
   ) {
     self.repositoryProvider = repositoryProvider
     self.hostTrustService = trustService
+    self.tabLayouts = tabLayouts
   }
 
   func openHostRepository() throws -> SQLiteHostRepository {
     lock.lock()
     defer { lock.unlock() }
     if let repository { return repository }
-    let opened = try repositoryProvider()
+    let opened = try makeHostRepositoryConnection()
     repository = opened
     return opened
+  }
+
+  func makeHostRepositoryConnection() throws -> SQLiteHostRepository {
+    try repositoryProvider()
   }
 
   func credentialRefListing() throws -> [CredentialRefRecord] {
@@ -33,7 +40,7 @@ final class AppServices: @unchecked Sendable {
 
   func makeTabRestoration() throws -> SSHSessionTabRestoration {
     SSHSessionTabRestoration(repository: try openHostRepository(),
-      layouts: SSHSessionRestoreStore(url: SSHSessionRestoreStore.defaultURL))
+      layouts: tabLayouts)
   }
 }
 

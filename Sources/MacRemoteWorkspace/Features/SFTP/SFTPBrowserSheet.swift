@@ -30,17 +30,13 @@ final class SFTPPinOpenRequests {
   private var pending: [String: (directory: String, endpoint: TaskPinEndpoint)] = [:]
 
   func request(endpoint: TaskPinEndpoint, directory: String) -> String {
-    let windowID = "pin:\(UUID()):\(endpoint.host.id)"
+    let windowID = TaskPinWindowID.make(hostID: endpoint.host.id)
     pending[windowID] = (directory, endpoint)
     return windowID
   }
 
   static func hostID(for windowID: String) -> String {
-    let parts = windowID.split(separator: ":", maxSplits: 2)
-    guard parts.count == 3, parts[0] == "pin", UUID(uuidString: String(parts[1])) != nil else {
-      return windowID
-    }
-    return String(parts[2])
+    TaskPinWindowID.hostID(for: windowID) ?? windowID
   }
 
   func consume(windowID: String) -> (directory: String, endpoint: TaskPinEndpoint)? {
@@ -49,6 +45,7 @@ final class SFTPPinOpenRequests {
 }
 
 public struct SFTPBrowserSheet: View {
+  @Environment(\.appServices) private var services
   let host: HostRecord
   @ObservedObject var transferQueue: SFTPTransferQueue
   @State private var viewModel: SFTPBrowserViewModel?
@@ -72,7 +69,9 @@ public struct SFTPBrowserSheet: View {
     .task {
       if viewModel == nil {
         let pin = windowID.flatMap { SFTPPinOpenRequests.shared.consume(windowID: $0) }
-        let model = SFTPBrowserViewModel(host: pin?.endpoint.host ?? host)
+        let services = self.services
+        let model = SFTPBrowserViewModel(host: pin?.endpoint.host ?? host, trustService: services.hostTrustService,
+          repositoryOpener: { try services.makeHostRepositoryConnection() })
         viewModel = model
         if let pin {
           model.connectToPinnedDirectory(pin.directory, settings: pin.endpoint.settings)

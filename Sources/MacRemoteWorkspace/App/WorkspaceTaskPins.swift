@@ -114,6 +114,20 @@ struct TaskPinEndpoint: Equatable {
   }
 }
 
+enum TaskPinWindowID {
+  static func make(hostID: String) -> String {
+    "pin:\(UUID()):\(hostID)"
+  }
+
+  static func hostID(for windowID: String) -> String? {
+    let parts = windowID.split(separator: ":", maxSplits: 2)
+    guard parts.count == 3, parts[0] == "pin", UUID(uuidString: String(parts[1])) != nil else {
+      return nil
+    }
+    return String(parts[2])
+  }
+}
+
 struct TaskPinPreview: View {
   let pin: WorkspaceTaskPin
   let hosts: [HostRecord]
@@ -216,6 +230,16 @@ struct TaskPinPreview: View {
     }
     .alert(AppLocalization.string("The pinned task could not be updated."), isPresented: $error) {
       Button(AppLocalization.string("OK"), role: .cancel) {}
+    }
+  }
+
+  @MainActor
+  static func openSessions(endpoint: TaskPinEndpoint, directory: String?, openWindow: (String, String) -> Void) {
+    let sshWindowID = SSHWindowOpenRequests.shared.request(pin: endpoint)
+    openWindow("ssh-session", sshWindowID)
+    if let directory {
+      let filesWindowID = SFTPPinOpenRequests.shared.request(endpoint: endpoint, directory: directory)
+      openWindow("sftp-session", filesWindowID)
     }
   }
 
