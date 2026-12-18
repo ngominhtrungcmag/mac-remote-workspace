@@ -19,6 +19,7 @@ skills-lock.json
 **/xcuserdata/
 *.xcuserstate
 /build/
+/target/
 *.local.*
 DerivedData/
 *.xcarchive

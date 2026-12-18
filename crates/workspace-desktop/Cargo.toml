@@ -1,0 +1,11 @@
+[package]
+name = "workspace-desktop"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+image = { version = "=0.25.10", default-features = false }
+smol = "=2.0.2"
+workspace-core.workspace = true

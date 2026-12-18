@@ -1,0 +1,17 @@
+[package]
+name = "workspace-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+portable-pty = "=0.9.0"
+tempfile = "=3.27.0"
+vt100 = "=0.15.2"
+
+[target.'cfg(unix)'.dependencies]
+# GPUI 0.2.2 pulls xattr 0.2, which still needs ENOATTR on Linux.
+libc = "=0.2.189"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }

@@ -1,0 +1,656 @@
+//! One explicitly started local PTY, with bounded in-memory I/O.
+
+use std::{
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread,
+    time::Duration,
+};
+
+#[cfg(unix)]
+use std::time::Instant;
+
+#[cfg(unix)]
+use portable_pty::MasterPty;
+use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
+
+pub const ROWS: u16 = 24;
+pub const COLS: u16 = 80;
+const POLL: Duration = Duration::from_millis(15);
+const MAX_INPUT: usize = 256;
+#[cfg(unix)]
+const SHELL_PROMPT: &str = "workspace> ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Starting,
+    Running,
+    Stopped,
+    Exited(u32),
+    Failed(&'static str),
+}
+
+impl Status {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Starting | Self::Running)
+    }
+}
+
+pub struct Snapshot {
+    pub revision: u64,
+    pub status: Status,
+    pub lines: Vec<String>,
+    pub cursor: Option<(u16, u16)>,
+}
+
+struct Display {
+    revision: u64,
+    status: Status,
+    parser: vt100::Parser,
+}
+
+impl Display {
+    fn new() -> Self {
+        Self {
+            revision: 1,
+            status: Status::Starting,
+            parser: vt100::Parser::new(ROWS, COLS, 0),
+        }
+    }
+}
+
+pub struct Terminal {
+    input: SyncSender<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    display: Arc<Mutex<Display>>,
+}
+
+impl Terminal {
+    pub fn start() -> io::Result<Self> {
+        let (input, rx) = mpsc::sync_channel(32);
+        let stop = Arc::new(AtomicBool::new(false));
+        let display = Arc::new(Mutex::new(Display::new()));
+        let worker_stop = stop.clone();
+        let worker_display = display.clone();
+        thread::Builder::new()
+            .name("local-pty".into())
+            .spawn(move || {
+                let status = run(rx, &worker_stop, &worker_display).unwrap_or_else(Status::Failed);
+                set_status(&worker_display, status);
+            })?;
+        Ok(Self {
+            input,
+            stop,
+            display,
+        })
+    }
+
+    pub fn send(&self, bytes: &[u8]) -> Result<(), &'static str> {
+        if bytes.is_empty() || bytes.len() > MAX_INPUT {
+            return Err("Terminal input is too large");
+        }
+        self.input
+            .try_send(bytes.to_vec())
+            .map_err(|error| match error {
+                TrySendError::Full(_) => "Terminal input is busy. Try again.",
+                TrySendError::Disconnected(_) => "The local shell has ended.",
+            })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.display.lock().unwrap().status.active()
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self, after: u64) -> Option<Snapshot> {
+        let display = self.display.lock().unwrap();
+        if display.revision == after {
+            return None;
+        }
+        let screen = display.parser.screen();
+        Some(Snapshot {
+            revision: display.revision,
+            status: display.status,
+            lines: screen.rows(0, COLS).collect(),
+            cursor: (display.status == Status::Running && !screen.hide_cursor())
+                .then(|| screen.cursor_position()),
+        })
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn set_status(display: &Mutex<Display>, status: Status) {
+    let mut display = display.lock().unwrap();
+    display.status = status;
+    display.revision += 1;
+}
+
+fn shell(home: &Path) -> io::Result<CommandBuilder> {
+    let mut command = CommandBuilder::new(shell_path()?);
+    command.env_clear();
+    command.cwd(home);
+    command.env("HOME", home);
+    command.env("TERM", "xterm");
+    #[cfg(unix)]
+    {
+        command.arg("-i");
+        // A literal path avoids shell expansion of the temporary directory name.
+        command.env("ENV", "../startup");
+        command.env("INPUTRC", "/dev/null");
+        command.env("PATH", "/usr/bin:/bin");
+        command.env("LANG", "C.UTF-8");
+    }
+    #[cfg(windows)]
+    {
+        command.arg("/D");
+        command.env("USERPROFILE", home);
+        command.env("PROMPT", "$P$G");
+    }
+    Ok(command)
+}
+
+#[cfg(unix)]
+fn shell_path() -> io::Result<PathBuf> {
+    Ok(PathBuf::from("/bin/sh"))
+}
+
+#[cfg(windows)]
+fn shell_path() -> io::Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut path = [0; 260];
+    // The OS writes at most the supplied number of UTF-16 code units.
+    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length >= path.len() {
+        return Err(io::Error::other("System directory path is too long"));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&path[..length])).join("cmd.exe"))
+}
+
+fn run(
+    input: Receiver<Vec<u8>>,
+    stop: &AtomicBool,
+    display: &Mutex<Display>,
+) -> Result<Status, &'static str> {
+    let disposable = tempfile::tempdir().map_err(|_| "Could not create the disposable home")?;
+    #[cfg(unix)]
+    let home = {
+        let home = disposable.path().join("home");
+        std::fs::create_dir(&home).map_err(|_| "Could not create the disposable home")?;
+        // Bash initializes job control after reading ENV, so disable it again before the first prompt.
+        std::fs::write(
+            disposable.path().join("startup"),
+            format!(
+                "unset ENV HISTFILE\nset +m\n\
+                 if [ -n \"${{BASH_VERSION-}}\" ]; then\n\
+                 PROMPT_COMMAND='set +m; unset PROMPT_COMMAND'\n\
+                 fi\nPS1='{SHELL_PROMPT}'\n"
+            ),
+        )
+        .map_err(|_| "Could not configure the local shell")?;
+        home
+    };
+    #[cfg(unix)]
+    let home = home.as_path();
+    #[cfg(windows)]
+    let home = disposable.path();
+    let command = shell(home).map_err(|_| "Could not locate the system shell")?;
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|_| "Could not open a local PTY")?;
+    #[cfg(unix)]
+    set_nonblocking(&*pair.master).map_err(|_| "Could not configure PTY I/O")?;
+    let reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|_| "Could not open PTY output")?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|_| "Could not open PTY input")?;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(Status::Stopped);
+    }
+    let mut child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|_| "Could not launch the local shell")?;
+    drop(pair.slave);
+    #[cfg(windows)]
+    set_status(display, Status::Running);
+
+    let done = AtomicBool::new(false);
+    let failed = AtomicBool::new(false);
+    let result = thread::scope(|scope| {
+        let done = &done;
+        let failed = &failed;
+        let output = thread::Builder::new()
+            .name("pty-output".into())
+            .spawn_scoped(scope, move || read_output(reader, display, done));
+        let input_thread = thread::Builder::new()
+            .name("pty-input".into())
+            .spawn_scoped(scope, move || {
+                if write_input(writer, input, done).is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            });
+
+        let result = if output.is_ok() && input_thread.is_ok() {
+            wait_for_shell(&mut *child, stop, failed)
+        } else {
+            Err("Could not start PTY I/O workers")
+        };
+        let status = reap_shell(&mut *child, result == Ok(true));
+        done.store(true, Ordering::Relaxed);
+        // Closing ConPTY with its output reader still active unblocks Windows pipe I/O.
+        drop(pair.master);
+        let status = status.map_err(|_| "Could not clean up the local shell")?;
+        result.map(|exited| {
+            if exited {
+                Status::Exited(status.exit_code())
+            } else {
+                Status::Stopped
+            }
+        })
+    });
+    disposable
+        .close()
+        .map_err(|_| "Could not remove the disposable home")?;
+    result
+}
+
+fn wait_for_shell(
+    child: &mut dyn Child,
+    stop: &AtomicBool,
+    failed: &AtomicBool,
+) -> Result<bool, &'static str> {
+    loop {
+        match shell_exited(child) {
+            Ok(true) => return Ok(true),
+            Err(_) => return Err("Could not read the local shell exit status"),
+            Ok(false) if failed.load(Ordering::Relaxed) => {
+                return Err("Could not send input to the local shell");
+            }
+            Ok(false) if stop.load(Ordering::Relaxed) => return Ok(false),
+            Ok(false) => thread::sleep(POLL),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn shell_exited(child: &mut dyn Child) -> io::Result<bool> {
+    let pid = shell_pid(child)?;
+    // Keep the leader unreaped while signaling its group so the ID cannot be recycled.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    } != 0
+    {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(info.si_signo != 0)
+}
+
+#[cfg(windows)]
+fn shell_exited(child: &mut dyn Child) -> io::Result<bool> {
+    Ok(child.try_wait()?.is_some())
+}
+
+fn read_output(mut reader: impl Read, display: &Mutex<Display>, done: &AtomicBool) {
+    let mut buffer = [0; 4096];
+    #[cfg(unix)]
+    let mut drain_deadline = None;
+    #[cfg(windows)]
+    let _ = done;
+    loop {
+        #[cfg(unix)]
+        let draining = done.load(Ordering::Relaxed);
+        #[cfg(unix)]
+        if draining
+            && Instant::now()
+                >= *drain_deadline.get_or_insert_with(|| {
+                    // Bound cleanup even if a process outside the shell group still holds the PTY.
+                    Instant::now() + Duration::from_secs(1)
+                })
+        {
+            break;
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                let mut display = display.lock().unwrap();
+                display.parser.process(&buffer[..count]);
+                #[cfg(unix)]
+                if display.status == Status::Starting
+                    && display
+                        .parser
+                        .screen()
+                        .contents()
+                        .trim_end()
+                        .ends_with(SHELL_PROMPT.trim_end())
+                {
+                    display.status = Status::Running;
+                }
+                display.revision += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                #[cfg(unix)]
+                if draining {
+                    break;
+                }
+                thread::sleep(POLL);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn write_input(
+    mut writer: impl Write,
+    input: Receiver<Vec<u8>>,
+    done: &AtomicBool,
+) -> io::Result<()> {
+    while !done.load(Ordering::Relaxed) {
+        let bytes = match input.recv_timeout(POLL) {
+            Ok(bytes) => bytes,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let mut remaining = bytes.as_slice();
+        while !remaining.is_empty() && !done.load(Ordering::Relaxed) {
+            match writer.write(remaining) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => remaining = &remaining[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_nonblocking(master: &dyn MasterPty) -> io::Result<()> {
+    let fd = master
+        .as_raw_fd()
+        .ok_or_else(|| io::Error::other("Missing PTY descriptor"))?;
+    // Both cloned descriptors share the master's open file status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn shell_pid(child: &dyn Child) -> io::Result<libc::pid_t> {
+    child
+        .process_id()
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|pid| *pid > 1)
+        .ok_or_else(|| io::Error::other("Missing PTY shell process ID"))
+}
+
+fn reap_shell(child: &mut dyn Child, exited: bool) -> io::Result<ExitStatus> {
+    #[cfg(unix)]
+    {
+        // portable-pty calls setsid before exec, making the child its own group leader.
+        let pid = shell_pid(child)?;
+        if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
+            let error = io::Error::last_os_error();
+            // macOS can report EPERM when the only group member is the exited leader.
+            let empty = error.raw_os_error() == Some(libc::ESRCH)
+                || (cfg!(target_os = "macos")
+                    && error.raw_os_error() == Some(libc::EPERM)
+                    && (exited || shell_exited(child)?));
+            if !empty {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if !exited {
+        let _ = child.kill();
+    }
+    child.wait()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(windows)]
+    use std::time::Instant;
+
+    fn wait_for(terminal: &Terminal, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let snapshot = terminal.snapshot(0).unwrap();
+            if ready(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                !matches!(snapshot.status, Status::Failed(_)),
+                "{:?}",
+                snapshot.status
+            );
+            assert!(
+                Instant::now() < deadline,
+                "last shell status: {:?}",
+                snapshot.status
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn shell_uses_empty_disposable_home_and_allowlisted_environment() {
+        let home = tempfile::tempdir().unwrap();
+        let command = shell(home.path()).unwrap();
+        assert_eq!(command.get_cwd().unwrap(), home.path().as_os_str());
+        assert_eq!(command.get_env("HOME").unwrap(), home.path().as_os_str());
+        assert_eq!(home.path().read_dir().unwrap().count(), 0);
+        #[cfg(unix)]
+        let (arg, keys) = ("-i", ["ENV", "HOME", "INPUTRC", "LANG", "PATH", "TERM"]);
+        #[cfg(windows)]
+        let (arg, keys) = ("/D", ["HOME", "PROMPT", "TERM", "USERPROFILE"]);
+        assert_eq!(command.get_argv()[1], arg);
+        #[cfg(unix)]
+        assert_eq!(command.get_env("ENV").unwrap(), "../startup");
+        let actual: Vec<_> = command
+            .iter_extra_env_as_str()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(actual, keys);
+    }
+
+    #[test]
+    fn local_shell_echoes_and_exits() {
+        let terminal = Terminal::start().unwrap();
+        wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
+        terminal.send(b"echo workspace-pty-test\r").unwrap();
+        wait_for(&terminal, |snapshot| {
+            snapshot
+                .lines
+                .iter()
+                .any(|line| line.trim() == "workspace-pty-test")
+        });
+        terminal.send(b"exit\r").unwrap();
+        assert_eq!(
+            wait_for(&terminal, |snapshot| !snapshot.status.active()).status,
+            Status::Exited(0)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_at_idle_and_during_editing_returns_to_prompt() {
+        let terminal = Terminal::start().unwrap();
+        let prompt_row = |snapshot: &Snapshot| {
+            snapshot
+                .lines
+                .iter()
+                .rposition(|line| line.trim_end() == SHELL_PROMPT.trim_end())
+        };
+        let ready = wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
+        let initial_row = prompt_row(&ready).unwrap();
+
+        terminal.send(b"\x03").unwrap();
+        let idle = wait_for(&terminal, |snapshot| {
+            prompt_row(snapshot) > Some(initial_row)
+        });
+        let idle_row = prompt_row(&idle);
+        terminal.send(b"false ").unwrap();
+        wait_for(&terminal, |snapshot| {
+            snapshot.lines.iter().any(|line| {
+                line.strip_prefix(SHELL_PROMPT)
+                    .is_some_and(|input| input.trim_end() == "false")
+            })
+        });
+        terminal.send(b"\x03").unwrap();
+        wait_for(&terminal, |snapshot| prompt_row(snapshot) > idle_row);
+        terminal.send(b"echo workspace-pty-survived\r").unwrap();
+        wait_for(&terminal, |snapshot| {
+            snapshot
+                .lines
+                .iter()
+                .any(|line| line.trim() == "workspace-pty-survived")
+        });
+        terminal.send(b"exit\r").unwrap();
+        assert_eq!(
+            wait_for(&terminal, |snapshot| !snapshot.status.active()).status,
+            Status::Exited(0)
+        );
+    }
+
+    #[test]
+    fn stop_reaps_an_idle_shell() {
+        let terminal = Terminal::start().unwrap();
+        wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
+        terminal.stop();
+        assert_eq!(
+            wait_for(&terminal, |snapshot| !snapshot.status.active()).status,
+            Status::Stopped
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_job_ends_on_stop_and_normal_exit() {
+        verify_background_job_ends(true);
+        verify_background_job_ends(false);
+    }
+
+    #[cfg(unix)]
+    fn verify_background_job_ends(stop: bool) {
+        let terminal = Terminal::start().unwrap();
+        wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
+        terminal.send(b"sleep 30 & echo background:$!\r").unwrap();
+        let background_pid = |snapshot: &Snapshot| {
+            snapshot.lines.iter().find_map(|line| {
+                line.trim()
+                    .strip_prefix("background:")?
+                    .parse::<libc::pid_t>()
+                    .ok()
+                    .filter(|pid| *pid > 1)
+            })
+        };
+        let snapshot = wait_for(&terminal, |snapshot| background_pid(snapshot).is_some());
+        let pid = background_pid(&snapshot).unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        let expected = if stop {
+            terminal.stop();
+            Status::Stopped
+        } else {
+            terminal.send(b"exit\r").unwrap();
+            Status::Exited(0)
+        };
+        assert_eq!(
+            wait_for(&terminal, |snapshot| !snapshot.status.active()).status,
+            expected
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                break;
+            }
+            assert!(Instant::now() < deadline, "background job survived cleanup");
+            thread::sleep(POLL);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drains_multiple_output_reads_after_shell_exit() {
+        let display = Mutex::new(Display::new());
+        let done = AtomicBool::new(true);
+        let mut queued = b"output line\r\n".repeat(800);
+        queued.extend_from_slice("最後の行\r\n".as_bytes());
+        read_output(queued.as_slice(), &display, &done);
+        let display = display.lock().unwrap();
+        assert!(display.parser.screen().contents().ends_with("最後の行"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_shell_preserves_multibyte_output_at_exit() {
+        let terminal = Terminal::start().unwrap();
+        wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
+        terminal
+            .send("i=0; while [ \"$i\" -lt 200 ]; do echo disposable-output-line; i=$((i+1)); done; echo 最後の行; exit\r".as_bytes())
+            .unwrap();
+        let snapshot = wait_for(&terminal, |snapshot| !snapshot.status.active());
+        assert_eq!(snapshot.status, Status::Exited(0));
+        assert!(snapshot.lines.iter().any(|line| line.trim() == "最後の行"));
+    }
+
+    #[test]
+    fn parser_hides_osc_payload_and_bounds_screen() {
+        let mut display = Display::new();
+        display.parser.process(b"a\x1b[2Db\x1b]52;c;");
+        for _ in 0..4096 {
+            display.parser.process(b"hidden OSC payload");
+        }
+        display.parser.process(b"\x1b\\c");
+        assert_eq!(display.parser.screen().contents(), "bc");
+        for _ in 0..1000 {
+            display.parser.process(b"bounded line\r\n");
+        }
+        assert_eq!(display.parser.screen().rows(0, COLS).count(), ROWS as usize);
+        assert!(display.parser.screen().contents().len() <= ROWS as usize * COLS as usize);
+    }
+}
