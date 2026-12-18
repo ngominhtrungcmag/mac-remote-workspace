@@ -386,7 +386,7 @@ impl Desktop {
                         let painted = smol::future::or(
                             async { paint_complete.recv().await.is_ok() },
                             async {
-                                executor.timer(Duration::from_secs(5)).await;
+                                executor.timer(Duration::from_secs(12)).await;
                                 false
                             },
                         )
