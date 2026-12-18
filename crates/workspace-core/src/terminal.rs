@@ -23,7 +23,6 @@ pub const ROWS: u16 = 24;
 pub const COLS: u16 = 80;
 const POLL: Duration = Duration::from_millis(15);
 const MAX_INPUT: usize = 256;
-#[cfg(unix)]
 const SHELL_PROMPT: &str = "workspace> ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +156,7 @@ fn shell(home: &Path) -> io::Result<CommandBuilder> {
     {
         command.arg("/D");
         command.env("USERPROFILE", home);
-        command.env("PROMPT", "$P$G");
+        command.env("PROMPT", SHELL_PROMPT);
     }
     Ok(command)
 }
@@ -238,8 +237,6 @@ fn run(
         .spawn_command(command)
         .map_err(|_| "Could not launch the local shell")?;
     drop(pair.slave);
-    #[cfg(windows)]
-    set_status(display, Status::Running);
 
     let done = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
@@ -352,7 +349,6 @@ fn read_output(mut reader: impl Read, display: &Mutex<Display>, done: &AtomicBoo
             Ok(count) => {
                 let mut display = display.lock().unwrap();
                 display.parser.process(&buffer[..count]);
-                #[cfg(unix)]
                 if display.status == Status::Starting
                     && display
                         .parser
@@ -513,6 +509,18 @@ mod tests {
             wait_for(&terminal, |snapshot| !snapshot.status.active()).status,
             Status::Exited(0)
         );
+    }
+
+    #[test]
+    fn shell_stays_starting_until_the_prompt_is_ready() {
+        let display = Mutex::new(Display::new());
+        let done = AtomicBool::new(false);
+        read_output(&b"shell startup\r\n"[..], &display, &done);
+        assert_eq!(display.lock().unwrap().status, Status::Starting);
+
+        let display = Mutex::new(Display::new());
+        read_output(SHELL_PROMPT.as_bytes(), &display, &done);
+        assert_eq!(display.lock().unwrap().status, Status::Running);
     }
 
     #[cfg(unix)]
