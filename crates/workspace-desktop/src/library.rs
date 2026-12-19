@@ -114,25 +114,22 @@ impl Screen {
                     .justify_between()
                     .gap_3()
                     .child(
-                        div()
-                            .child(library_caption("Remote desktops"))
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .line_height(px(18.))
-                                    .text_color(rgb(0xbcc5d9))
-                                    .child(match home.load_state() {
-                                        Load::Loading => "Loading remote desktops…".into(),
-                                        Load::Failed if total > 0 => {
-                                            "Showing the last successful load.".into()
-                                        }
-                                        Load::Failed => "Remote desktops unavailable".into(),
-                                        Load::Ready => format!(
-                                            "{count} {}",
-                                            if count == 1 { "PC" } else { "PCs" }
-                                        ),
-                                    }),
-                            ),
+                        div().child(library_caption("Remote desktops")).child(
+                            div()
+                                .text_size(px(15.))
+                                .line_height(px(18.))
+                                .text_color(rgb(0xbcc5d9))
+                                .child(match home.load_state() {
+                                    Load::Loading => "Loading remote desktops…".into(),
+                                    Load::Failed if total > 0 => {
+                                        "Showing the last successful load.".into()
+                                    }
+                                    Load::Failed => "Remote desktops unavailable".into(),
+                                    Load::Ready => {
+                                        format!("{count} {}", if count == 1 { "PC" } else { "PCs" })
+                                    }
+                                }),
+                        ),
                     )
                     .child(
                         div()

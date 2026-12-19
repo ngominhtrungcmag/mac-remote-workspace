@@ -1304,84 +1304,84 @@ fn main() {
     Application::new()
         .with_assets(components::ShellAssets)
         .run(move |cx: &mut App| {
-        #[cfg(test)]
-        if let Some(arg) =
-            std::env::args_os().find(|arg| arg == "--trust-fixture" || arg == "--mismatch-fixture")
-        {
-            return trust_window::open(cx, arg == "--mismatch-fixture");
-        }
-        let (cancel, cancelled) = smol::channel::bounded(1);
-        let (complete, completion) = smol::channel::bounded(1);
-        let (publish_frames, receive_frames) = smol::channel::bounded(1);
-        let shutdown = Rc::new(ReplayShutdown {
-            cancel,
-            completion: RefCell::new(Some(completion)),
-            smoke_error: Cell::new(
-                smoke_replay.then_some("The offline RDP replay quit before loading finished."),
-            ),
-        });
-        let app_shutdown = shutdown.clone();
-        cx.bind_keys([
-            KeyBinding::new("secondary-1", ShowTerminal, None),
-            KeyBinding::new("secondary-2", ShowReplay, None),
-            KeyBinding::new(
-                if cfg!(target_os = "macos") {
-                    "secondary-k"
-                } else {
-                    "secondary-shift-k"
+            #[cfg(test)]
+            if let Some(arg) = std::env::args_os()
+                .find(|arg| arg == "--trust-fixture" || arg == "--mismatch-fixture")
+            {
+                return trust_window::open(cx, arg == "--mismatch-fixture");
+            }
+            let (cancel, cancelled) = smol::channel::bounded(1);
+            let (complete, completion) = smol::channel::bounded(1);
+            let (publish_frames, receive_frames) = smol::channel::bounded(1);
+            let shutdown = Rc::new(ReplayShutdown {
+                cancel,
+                completion: RefCell::new(Some(completion)),
+                smoke_error: Cell::new(
+                    smoke_replay.then_some("The offline RDP replay quit before loading finished."),
+                ),
+            });
+            let app_shutdown = shutdown.clone();
+            cx.bind_keys([
+                KeyBinding::new("secondary-1", ShowTerminal, None),
+                KeyBinding::new("secondary-2", ShowReplay, None),
+                KeyBinding::new(
+                    if cfg!(target_os = "macos") {
+                        "secondary-k"
+                    } else {
+                        "secondary-shift-k"
+                    },
+                    SearchHosts,
+                    None,
+                ),
+                KeyBinding::new("secondary-,", ShowSettings, None),
+                KeyBinding::new("tab", NextControl, Some(FOCUS_TRAVERSAL_CONTEXT)),
+                KeyBinding::new("shift-tab", PreviousControl, Some(FOCUS_TRAVERSAL_CONTEXT)),
+                KeyBinding::new("shift-escape", LeaveTerminal, Some("TerminalInput")),
+                KeyBinding::new("secondary-q", Quit, None),
+            ]);
+            cx.on_action(move |_: &Quit, cx| app_shutdown.request_quit(cx));
+            cx.set_menus(vec![Menu {
+                name: "Workspace".into(),
+                items: vec![
+                    MenuItem::action("Search Hosts", SearchHosts),
+                    MenuItem::action("Settings", ShowSettings),
+                    MenuItem::action("Terminal", ShowTerminal),
+                    MenuItem::action("Frame Replay", ShowReplay),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Workspace", Quit),
+                ],
+            }]);
+            let bounds = Bounds::centered(None, size(px(1060.), px(730.)), cx);
+            let result = cx.open_window(
+                WindowOptions {
+                    #[cfg(target_os = "macos")]
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: None,
+                        appears_transparent: true,
+                        traffic_light_position: Some(gpui::point(px(15.), px(16.))),
+                    }),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(690.), px(490.))),
+                    ..Default::default()
                 },
-                SearchHosts,
-                None,
-            ),
-            KeyBinding::new("secondary-,", ShowSettings, None),
-            KeyBinding::new("tab", NextControl, Some(FOCUS_TRAVERSAL_CONTEXT)),
-            KeyBinding::new("shift-tab", PreviousControl, Some(FOCUS_TRAVERSAL_CONTEXT)),
-            KeyBinding::new("shift-escape", LeaveTerminal, Some("TerminalInput")),
-            KeyBinding::new("secondary-q", Quit, None),
-        ]);
-        cx.on_action(move |_: &Quit, cx| app_shutdown.request_quit(cx));
-        cx.set_menus(vec![Menu {
-            name: "Workspace".into(),
-            items: vec![
-                MenuItem::action("Search Hosts", SearchHosts),
-                MenuItem::action("Settings", ShowSettings),
-                MenuItem::action("Terminal", ShowTerminal),
-                MenuItem::action("Frame Replay", ShowReplay),
-                MenuItem::separator(),
-                MenuItem::action("Quit Workspace", Quit),
-            ],
-        }]);
-        let bounds = Bounds::centered(None, size(px(1060.), px(730.)), cx);
-        let result = cx.open_window(
-            WindowOptions {
-                #[cfg(target_os = "macos")]
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: None,
-                    appears_transparent: true,
-                    traffic_light_position: Some(gpui::point(px(15.), px(16.))),
-                }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(690.), px(490.))),
-                ..Default::default()
-            },
-            |window, cx| {
-                window.set_window_title("Remote Workspace");
-                cx.new(|cx| Desktop::new(window, cx, smoke_replay, shutdown, receive_frames))
-            },
-        );
-        if result.is_err() {
-            eprintln!("Could not open the Workspace window.");
-            std::process::exit(1);
-        }
-        cx.background_executor()
-            .spawn(async move {
-                let frames = replay::load(cancelled).await;
-                let _ = complete.try_send(!matches!(frames, Err(replay::REAP_FAILED)));
-                let _ = publish_frames.try_send(frames);
-            })
-            .detach();
-        cx.activate(true);
-    });
+                |window, cx| {
+                    window.set_window_title("Remote Workspace");
+                    cx.new(|cx| Desktop::new(window, cx, smoke_replay, shutdown, receive_frames))
+                },
+            );
+            if result.is_err() {
+                eprintln!("Could not open the Workspace window.");
+                std::process::exit(1);
+            }
+            cx.background_executor()
+                .spawn(async move {
+                    let frames = replay::load(cancelled).await;
+                    let _ = complete.try_send(!matches!(frames, Err(replay::REAP_FAILED)));
+                    let _ = publish_frames.try_send(frames);
+                })
+                .detach();
+            cx.activate(true);
+        });
 }
 
 #[cfg(test)]
