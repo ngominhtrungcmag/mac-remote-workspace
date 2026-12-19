@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">File Transfer</title><desc id="desc">A file moving safely between local and remote workspaces.</desc>
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#20204C"/><stop offset="1" stop-color="#6B2F73"/></linearGradient><linearGradient id="file" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#FFF2B8"/><stop offset="1" stop-color="#FFC46B"/></linearGradient><filter id="s" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="22" stdDeviation="18" flood-color="#170F31" flood-opacity=".5"/></filter></defs>
+  <rect x="56" y="56" width="912" height="912" rx="214" fill="url(#bg)"/>
+  <path d="M242 236h286l100 100v454H242z" fill="url(#file)" stroke="#FFF9E7" stroke-width="16" filter="url(#s)"/>
+  <path d="M528 236v106h100" fill="none" stroke="#E19D4D" stroke-width="16"/>
+  <path d="M372 504h298M372 584h198" stroke="#713B69" stroke-width="26" stroke-linecap="round"/>
+  <path d="M602 470l126 0M674 418l54 52-54 52" fill="none" stroke="#8CFFF0" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M724 690H474M546 638l-54 52 54 52" fill="none" stroke="#8CFFF0" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

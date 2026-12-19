@@ -6,6 +6,8 @@
 
 **Phạm vi** Đích kiến trúc đa nền tảng và milestone offline được phê duyệt trong `rust-foundation.md`, dựa trên kế hoạch cục bộ `rdp-rust.md`.
 
+**Cutover update 2026-12-19** Rust/GPUI is now the sole product implementation. SwiftPM, Xcode sources, Swift tests, FreeRDP xcframework build scripts, and Swift bundle entrypoints were removed. Older Swift references in this ADR and linked historical documents describe the pre-cutover baseline only.
+
 ## Bối cảnh
 
 [ADR-010](../adr/native-swift-target.md) đặt SwiftUI/AppKit, Swift AppCore, SQLite, Keychain và OpenSSH làm nền macOS. [ADR-011](../adr/embedded-rdp-freerdp.md) chọn FreeRDP nhúng. Đích mới theo ủy quyền trong kế hoạch là chuyển mã sản phẩm do dự án duy trì, gồm UI, core, helper và CLI, sang Rust trên Windows, Linux và macOS. ADR-012 mở đích Rust trên nhánh migration. Swift và FreeRDP vẫn là bản sản phẩm đối chiếu và quay lui tới khi qua các cổng theo từng nền tảng. [Ma trận parity](feature-parity.md) ghi baseline và delta cục bộ cần đưa vào đối chiếu trước khi chuyển người dùng.

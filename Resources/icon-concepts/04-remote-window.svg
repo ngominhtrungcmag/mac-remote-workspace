@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Remote Window</title>
+  <desc id="desc">A macOS-style window connected to a remote globe.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#102C27"/><stop offset="1" stop-color="#0A5A54"/></linearGradient>
+    <linearGradient id="window" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#F7FFFC"/><stop offset="1" stop-color="#A7E8D4"/></linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="24" stdDeviation="20" flood-color="#05251F" flood-opacity=".5"/></filter>
+  </defs>
+  <rect x="56" y="56" width="912" height="912" rx="214" fill="url(#bg)"/>
+  <circle cx="716" cy="676" r="154" fill="#9EF2DF" stroke="#F0FFFA" stroke-width="14" filter="url(#shadow)"/>
+  <path d="M562 676h308M716 522c-48 42-72 95-72 154s24 112 72 154M716 522c48 42 72 95 72 154s-24 112-72 154" fill="none" stroke="#176E67" stroke-width="16"/>
+  <path d="M584 612c76 34 188 34 264 0M584 740c76-34 188-34 264 0" fill="none" stroke="#176E67" stroke-width="16"/>
+  <rect x="170" y="228" width="610" height="470" rx="64" fill="url(#window)" stroke="#F4FFFB" stroke-width="16" filter="url(#shadow)"/>
+  <path d="M170 350h610" stroke="#76CDBA" stroke-width="14"/>
+  <circle cx="232" cy="290" r="18" fill="#F27D8C"/><circle cx="292" cy="290" r="18" fill="#F5C96B"/><circle cx="352" cy="290" r="18" fill="#60C98C"/>
+  <path d="M268 468l76 68-76 68" fill="none" stroke="#176E67" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M392 604h156" stroke="#176E67" stroke-width="30" stroke-linecap="round"/>
+  <path d="M620 594l46 42 76-84" fill="none" stroke="#F4A63E" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

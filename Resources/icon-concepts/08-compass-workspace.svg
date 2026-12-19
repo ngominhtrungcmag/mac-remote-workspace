@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Workspace Compass</title><desc id="desc">A compass marking a reliable path to a remote workspace.</desc>
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#171B26"/><stop offset="1" stop-color="#3D5264"/></linearGradient><linearGradient id="dial" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#F4FBFF"/><stop offset="1" stop-color="#A8C8D7"/></linearGradient><filter id="s" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="22" stdDeviation="18" flood-color="#090D13" flood-opacity=".52"/></filter></defs>
+  <rect x="56" y="56" width="912" height="912" rx="214" fill="url(#bg)"/>
+  <circle cx="512" cy="512" r="286" fill="url(#dial)" stroke="#FFFFFF" stroke-width="16" filter="url(#s)"/>
+  <circle cx="512" cy="512" r="208" fill="none" stroke="#7093A2" stroke-width="12" stroke-dasharray="12 26"/>
+  <path d="M512 236v54M512 734v54M236 512h54M734 512h54" stroke="#45606F" stroke-width="18" stroke-linecap="round"/>
+  <path d="M584 420l-48 148-148 48 48-148z" fill="#FF7F7F" stroke="#8A4353" stroke-width="14" stroke-linejoin="round"/>
+  <path d="M536 568l48-148-148 48z" fill="#4B8CFF"/>
+  <circle cx="512" cy="512" r="28" fill="#FFD56E" stroke="#FFF6D0" stroke-width="10"/>
+</svg>

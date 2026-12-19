@@ -7,20 +7,16 @@ permissions:
   contents: read
 jobs:
   native:
-    runs-on: xcode-27  # Xcode 26.6 (Swift 6.3) crashes type-checking AppCore
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/cache@v4
-        id: freerdp
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          path: vendor
-          key: freerdp-${{ runner.os }}-${{ hashFiles('scripts/build-freerdp-macos.sh') }}
-      - if: steps.freerdp.outputs.cache-hit != 'true'
-        run: ./scripts/build-freerdp-macos.sh
-      - run: swift build
-      - run: swift test
+          toolchain: stable
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --workspace
       - run: ./run-ssh-fixture.sh
       - run: ./bundle-app.sh
       - name: Verify bundle
@@ -33,4 +29,6 @@ jobs:
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")"
           test -f "$app/Contents/Resources/LICENSE"
           test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+          test -x "$app/Contents/MacOS/workspace-desktop"
+          test -x "$app/Contents/MacOS/rdp-helper"
           codesign --verify --strict "$app"

@@ -1,4 +1,4 @@
-//! One explicitly started local PTY, with bounded in-memory I/O.
+//! An explicitly started PTY, with bounded in-memory I/O.
 
 use std::{
     io::{self, Read, Write},
@@ -71,13 +71,39 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn start() -> io::Result<Self> {
+        Self::start_worker(Arc::new(AtomicBool::new(false)), run_local)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn start_ssh(
+        command: CommandBuilder,
+        home: tempfile::TempDir,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        Self::start_worker(stop, move |input, stop, display| {
+            let result = run_command(command, false, input, stop, display);
+            home.close()
+                .map_err(|_| "Could not remove SSH session files")?;
+            result
+        })
+    }
+
+    fn start_worker(
+        stop: Arc<AtomicBool>,
+        run: impl FnOnce(
+            Receiver<Vec<u8>>,
+            &AtomicBool,
+            &Mutex<Display>,
+        ) -> Result<Status, &'static str>
+        + Send
+        + 'static,
+    ) -> io::Result<Self> {
         let (input, rx) = mpsc::sync_channel(32);
-        let stop = Arc::new(AtomicBool::new(false));
         let display = Arc::new(Mutex::new(Display::new()));
         let worker_stop = stop.clone();
         let worker_display = display.clone();
         thread::Builder::new()
-            .name("local-pty".into())
+            .name("workspace-pty".into())
             .spawn(move || {
                 let status = run(rx, &worker_stop, &worker_display).unwrap_or_else(Status::Failed);
                 set_status(&worker_display, status);
@@ -97,7 +123,7 @@ impl Terminal {
             .try_send(bytes.to_vec())
             .map_err(|error| match error {
                 TrySendError::Full(_) => "Terminal input is busy. Try again.",
-                TrySendError::Disconnected(_) => "The local shell has ended.",
+                TrySendError::Disconnected(_) => "The terminal has ended.",
             })
     }
 
@@ -183,7 +209,7 @@ fn shell_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&path[..length])).join("cmd.exe"))
 }
 
-fn run(
+fn run_local(
     input: Receiver<Vec<u8>>,
     stop: &AtomicBool,
     display: &Mutex<Display>,
@@ -211,6 +237,20 @@ fn run(
     #[cfg(windows)]
     let home = disposable.path();
     let command = shell(home).map_err(|_| "Could not locate the system shell")?;
+    let result = run_command(command, true, input, stop, display);
+    disposable
+        .close()
+        .map_err(|_| "Could not remove the disposable home")?;
+    result
+}
+
+fn run_command(
+    command: CommandBuilder,
+    local: bool,
+    input: Receiver<Vec<u8>>,
+    stop: &AtomicBool,
+    display: &Mutex<Display>,
+) -> Result<Status, &'static str> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: ROWS,
@@ -235,12 +275,15 @@ fn run(
     let mut child = pair
         .slave
         .spawn_command(command)
-        .map_err(|_| "Could not launch the local shell")?;
+        .map_err(|_| "Could not launch the terminal process")?;
     drop(pair.slave);
+    if !local {
+        set_status(display, Status::Running);
+    }
 
     let done = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
-    let result = thread::scope(|scope| {
+    thread::scope(|scope| {
         let done = &done;
         let failed = &failed;
         let output = thread::Builder::new()
@@ -263,7 +306,7 @@ fn run(
         done.store(true, Ordering::Relaxed);
         // Closing ConPTY with its output reader still active unblocks Windows pipe I/O.
         drop(pair.master);
-        let status = status.map_err(|_| "Could not clean up the local shell")?;
+        let status = status.map_err(|_| "Could not clean up the terminal process")?;
         result.map(|exited| {
             if exited {
                 Status::Exited(status.exit_code())
@@ -271,11 +314,7 @@ fn run(
                 Status::Stopped
             }
         })
-    });
-    disposable
-        .close()
-        .map_err(|_| "Could not remove the disposable home")?;
-    result
+    })
 }
 
 fn wait_for_shell(
@@ -286,9 +325,9 @@ fn wait_for_shell(
     loop {
         match shell_exited(child) {
             Ok(true) => return Ok(true),
-            Err(_) => return Err("Could not read the local shell exit status"),
+            Err(_) => return Err("Could not read the terminal process exit status"),
             Ok(false) if failed.load(Ordering::Relaxed) => {
-                return Err("Could not send input to the local shell");
+                return Err("Could not send input to the terminal process");
             }
             Ok(false) if stop.load(Ordering::Relaxed) => return Ok(false),
             Ok(false) => thread::sleep(POLL),

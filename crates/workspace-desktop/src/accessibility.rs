@@ -1,17 +1,26 @@
 //! Allowlisted semantics for the macOS accessibility bridge.
 
+#![allow(clippy::items_after_test_module)]
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(super) enum Control {
     Home,
+    Terminal,
     RemoteDesktops,
     Files,
+    Network,
     Settings,
+    Replay,
+    Search,
+    AddHost,
     RecentHosts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
     Button,
+    TextField,
     Heading,
 }
 
@@ -50,9 +59,14 @@ pub(super) fn snapshot(live: LiveControls<'_>) -> Vec<Node> {
         .map(|mounted| {
             let (role, name) = match mounted.control {
                 Control::Home => (Role::Button, "All hosts"),
+                Control::Terminal => (Role::Button, "Local terminal"),
                 Control::RemoteDesktops => (Role::Button, "Remote desktops"),
                 Control::Files => (Role::Button, "Files"),
+                Control::Network => (Role::Button, "Network"),
                 Control::Settings => (Role::Button, "Settings"),
+                Control::Replay => (Role::Button, "Offline replay · RDP"),
+                Control::Search => (Role::TextField, "Search hosts"),
+                Control::AddHost => (Role::Button, "Add host"),
                 Control::RecentHosts => (Role::Heading, "Recent hosts"),
             };
             Node {
@@ -189,4 +203,101 @@ mod tests {
         let serialized = format!("{nodes:?}");
         assert!(inventory.iter().all(|canary| !serialized.contains(canary)));
     }
+
+    #[test]
+    fn snapshot_preserves_state_and_assigns_text_field_role() {
+        let controls = [MountedControl {
+            control: Control::Search,
+            enabled: false,
+            selected: true,
+            focused: true,
+        }];
+        let nodes = snapshot(LiveControls {
+            generation: 4,
+            modal_open: false,
+            mounted: &controls,
+        });
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].role, Role::TextField);
+        assert_eq!(nodes[0].name, "Search hosts");
+        assert!(!nodes[0].enabled);
+        assert!(nodes[0].selected);
+        assert!(nodes[0].focused);
+        assert_eq!(nodes[0].generation, 4);
+    }
+
+    #[test]
+    fn tab_order_is_stable_and_excludes_disabled_controls_and_headings() {
+        let controls = [
+            mounted(Control::Home),
+            mounted(Control::Search),
+            MountedControl {
+                enabled: false,
+                ..mounted(Control::AddHost)
+            },
+            mounted(Control::RemoteDesktops),
+            mounted(Control::RecentHosts),
+            mounted(Control::Network),
+        ];
+        let live = LiveControls {
+            generation: 3,
+            modal_open: false,
+            mounted: &controls,
+        };
+        assert_eq!(
+            tab_order(live),
+            [
+                Control::Home,
+                Control::Search,
+                Control::RemoteDesktops,
+                Control::Network
+            ]
+        );
+        assert_eq!(next_focus(live, None), Some(Control::Home));
+        assert_eq!(
+            next_focus(live, Some(Control::Search)),
+            Some(Control::RemoteDesktops)
+        );
+        assert_eq!(
+            next_focus(live, Some(Control::Network)),
+            Some(Control::Home)
+        );
+    }
+
+    #[test]
+    fn modal_removes_all_accessible_controls_and_focus_targets() {
+        let controls = [mounted(Control::Home), mounted(Control::Search)];
+        let live = LiveControls {
+            generation: 1,
+            modal_open: true,
+            mounted: &controls,
+        };
+        assert!(snapshot(live).is_empty());
+        assert!(tab_order(live).is_empty());
+        assert_eq!(next_focus(live, None), None);
+    }
+}
+
+/// Returns the deterministic keyboard order for the current shell surface.
+pub(super) fn tab_order(live: LiveControls<'_>) -> Vec<Control> {
+    if live.modal_open {
+        return Vec::new();
+    }
+    live.mounted
+        .iter()
+        .filter(|mounted| mounted.enabled && !matches!(mounted.control, Control::RecentHosts))
+        .map(|mounted| mounted.control)
+        .collect()
+}
+
+pub(super) fn next_focus(live: LiveControls<'_>, current: Option<Control>) -> Option<Control> {
+    let order = tab_order(live);
+    if order.is_empty() {
+        return None;
+    }
+    current
+        .and_then(|current| order.iter().position(|control| *control == current))
+        .map_or(Some(order[0]), |index| {
+            Some(order[(index + 1) % order.len()])
+        })
 }

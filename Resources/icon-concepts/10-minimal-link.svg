@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Minimal Link</title><desc id="desc">A minimal connected MR mark for a macOS Dock icon.</desc>
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0E1220"/><stop offset="1" stop-color="#293B69"/></linearGradient><linearGradient id="mark" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#72F4D0"/><stop offset="1" stop-color="#5AA1FF"/></linearGradient><filter id="s" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="20" stdDeviation="18" flood-color="#050812" flood-opacity=".55"/></filter></defs>
+  <rect x="56" y="56" width="912" height="912" rx="214" fill="url(#bg)"/>
+  <path d="M238 704V320h90l184 234V320h90v384h-90L328 470v234z" fill="url(#mark)" filter="url(#s)"/>
+  <path d="M602 704V320h90l94 134 94-134h90v384h-90V470l-94 134-94-134v234z" fill="#F6FBFF" opacity=".96" transform="translate(-42 0)"/>
+  <circle cx="804" cy="236" r="25" fill="#FFCF67"/><path d="M804 208v56M776 236h56" stroke="#FFF7D5" stroke-width="9" stroke-linecap="round"/>
+</svg>

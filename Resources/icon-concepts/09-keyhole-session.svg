@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Keyhole Session</title><desc id="desc">A keyhole containing a live remote session cursor.</desc>
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#142A20"/><stop offset="1" stop-color="#416B37"/></linearGradient><linearGradient id="key" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#FFF3A5"/><stop offset="1" stop-color="#F2B34F"/></linearGradient><filter id="s" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="22" stdDeviation="18" flood-color="#0A1A0E" flood-opacity=".48"/></filter></defs>
+  <rect x="56" y="56" width="912" height="912" rx="214" fill="url(#bg)"/>
+  <circle cx="512" cy="386" r="182" fill="url(#key)" stroke="#FFF9D4" stroke-width="16" filter="url(#s)"/>
+  <path d="M398 520h228l-38 288H436z" fill="url(#key)" stroke="#FFF9D4" stroke-width="16" stroke-linejoin="round" filter="url(#s)"/>
+  <path d="M450 382l68 58-68 58" fill="none" stroke="#315431" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M550 498h84" stroke="#315431" stroke-width="30" stroke-linecap="round"/>
+</svg>

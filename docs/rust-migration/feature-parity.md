@@ -1,5 +1,7 @@
 # Ma trận tương đương tính năng Swift → Rust
 
+> Cutover update 2026-12-19. Rust/GPUI is now the sole product implementation. Swift paths and test names in this matrix are historical baseline references only.
+
 Ma trận này mô tả phạm vi đối chiếu giữa sản phẩm Swift và lộ trình Rust, gồm Swift, kiểm thử, SQLite v14 và bản đồ yêu cầu. Kiến trúc và bằng chứng cho milestone Rust được ghi trong [ADR-012](architecture.md).
 
 Nguồn yêu cầu gồm [D01 PRD](../01-vision-prd.md), [D02 SRS](../02-srs.md), [D03 hành trình](../03-user-journeys.md), [D06 dữ liệu](../06-data-model.md), [D07 giao thức](../07-protocols-sessions.md), [D09 bảo mật](../09-security.md), [D10 kiểm thử](../10-test-plan.md), [D12 US](../12-roadmap-backlog.md) và [playbook](../implementation/IMPLEMENTATION_PLAYBOOK.md). Nhật ký [N4 traceability](../implementation/TRACEABILITY.md) ghi lần chạy lịch sử 263 ca Swift, 17 bỏ qua, 0 lỗi và fixture 81 ca, 1 bỏ qua, 0 lỗi. Ca 1 GiB có một lần chạy riêng được ghi nhận. Những kết quả này chỉ áp dụng cho các hành vi và revision được ghi. Phiên tài liệu đọc mã và ca kiểm thử, chưa chạy Swift, Rust, fixture, GUI hay thiết bị.
@@ -12,7 +14,29 @@ Nguồn yêu cầu gồm [D01 PRD](../01-vision-prd.md), [D02 SRS](../02-srs.md)
 | Tested | Có kết quả tự động được ghi, giới hạn theo revision/môi trường của lần chạy. |
 | Verified | Có xác nhận thực tế được ghi đối với đúng hành vi, chẳng hạn fixture có đối chiếu byte hoặc kiểm tra GUI trên nền tảng đích. |
 
-Đường dẫn rút gọn dùng `Core = Sources/AppCore`, `UI = Sources/MacRemoteWorkspace`, `CT = Tests/AppCoreTests`, `UT = Tests/WorkspaceUITests`. Tên kiểm thử trong bảng là điểm truy vết tới mã, còn kết quả chạy được ghi rõ ở cột bằng chứng. Mặc định Rust **Pending** đối với các luồng sản phẩm dưới đây. Shell GPUI, PTY cục bộ và phát lại frame offline thuộc milestone **In progress** và có tiêu chí riêng ở ADR.
+Đường dẫn rút gọn dùng `Core = Sources/AppCore`, `UI = Sources/MacRemoteWorkspace`, `CT = Tests/AppCoreTests`, `UT = Tests/WorkspaceUITests`. Tên kiểm thử trong bảng là điểm truy vết tới mã, còn kết quả chạy được ghi rõ ở cột bằng chứng. Mặc định Rust **Pending** đối với các luồng sản phẩm chưa có tiến độ ghi bên dưới. Shell GPUI, PTY cục bộ và phát lại frame offline có tiêu chí riêng ở ADR.
+
+## Tiến độ Rust
+
+### Bằng chứng chạy ngày 2026-12-19
+
+- `cargo fmt --all -- --check` đã pass trên worktree hiện tại.
+- `cargo test --locked --offline --workspace` đã pass 72 test desktop, 47 test core, 3 test helper và 2 test replay. Một test SSH loopback bị bỏ qua vì cần disposable `sshd` và agent được cấu hình rõ ràng.
+- `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` đã pass.
+- `git diff --check` đã pass.
+- Worker SFTP đã kiểm tra Files/SFTP UI, parser và boundary. Disposable loopback SFTP fixture đã pass list, download, upload, cancellation và collision reject bằng sshd/ssh-agent tạm thời, không chứa secret trong repository.
+- SFTP agent-only boundary đã được sửa để giữ lại `SSH_AUTH_SOCK` sau `env_clear()`, bật `IdentityAgent=SSH_AUTH_SOCK` và vô hiệu hóa implicit identity files. Parser đã sửa cho output `ls -lna` macOS/OpenSSH, gồm metadata `?` và tên đường dẫn bắt đầu bằng `/`, có regression test. Disposable `sshd`/`ssh-agent` round-trip đã pass list, download, upload, collision reject và cancellation bằng dữ liệu fixture cục bộ không chứa secret.
+- Worker vault đã pass 5 test riêng cho validation, zero-on-drop và nhánh non-macOS. Keychain thật trên macOS chưa được runtime-test trong phiên này.
+- Worker RDP policy đã pass 45 test core và clippy. RDP live session, GUI macOS và đối chiếu screenshot chưa được nghiệm thu.
+- CUA trên Rust GPUI preview hiện xác nhận Home empty state, sidebar, environment filters, search field, SSH/RDP filters, Add/Import/Export/Reload, Host details, Local terminal và Offline replay tabs. Phím Tab tạo focus ring cho Atlas selector. Các click Files/Remote desktops/Search không đổi màn hình trong preview cài sẵn và AX tree chỉ lộ window/menu bar, nên chưa ghi nhận Verified cho các màn đó.
+- Bundle Rust release được build trực tiếp từ source bằng `scripts/bundle-rust-macos.sh`. Lifecycle fix trì hoãn `load_hosts` đến sau khi `Desktop` được dựng đầy đủ. CUA trên bundle mới đã chuyển từ `Loading host inventory…` sang empty state `No hosts yet`, với SQLite `integrity_check=ok`, `user_version=2`, `application_id` hợp lệ và 0 host.
+
+| Luồng | Phạm vi đã triển khai | Cổng còn mở |
+| --- | --- | --- |
+| Home và Remote desktops · FR-001–003/016 · TC-001/002/014/017 · SEC-T01/06/07 | CRUD hồ sơ và tìm kiếm trong kho SQLite riêng của Rust. Home và thư viện Grid/List đọc cùng hồ sơ. Bộ lọc giao thức, môi trường và dấu sao dùng dữ liệu thật. Migration v1 → v2 thêm dấu sao và giữ ID, revision và metadata ban đầu. Trình mở RDP macOS gửi endpoint đã kiểm tra tới Windows App. Import/export metadata JSON v1 có preview, allowlist, dry-run, conflict policy và giao dịch nguyên tử. | Tổ chức workspace/group, chuyển dữ liệu Swift v14, kiểm tra kho bí mật và nghiệm thu external RDP bằng máy chủ disposable. Windows/Linux có đường sao chép endpoint để mở thủ công. |
+| Files và Appearance · FR-009/011/015 · TC-008/010/013 | Files duyệt thư mục cục bộ theo quyền người dùng cấp. Cỡ chữ terminal được lưu và áp dụng vào lưới, con trỏ và IME. | SFTP từ xa, truyền tệp, theme, EN/VI và VoiceOver. |
+| SSH direct · FR-005–008 · TC-004–007 · SEC-T02/03 | OpenSSH hệ thống với agent-only Ed25519, managed host-key store, probe trước auth, explicit trust UI, mismatch block, strict typed argv và hủy trước spawn. Có loopback fixture PTY thật trên macOS. | Password/key-file auth, ProxyJump, SFTP, key rotation UI, Linux acceptance và Windows port. |
+| SFTP direct · FR-009–011 · TC-008–010 · SEC-T03–05 | Adapter OpenSSH SFTP typed argv với strict host key file, bounded output, timeout/cancellation, Unicode listing parser, staged download, remote staged upload và explicit collision policy. Files có form kết nối SFTP và remote empty/loading/error states. | Delete/rename/new-folder UI, transfer queue thật và server-side atomic no-clobber vẫn cần nghiệm thu tiếp. |
 
 Phần offline của FR-021 đã nối helper Rust với tab Frame replay. Helper giải mã bốn bitmap RLE tổng hợp, truyền BGRA qua pipe riêng, desktop kiểm tra đủ frame và hiển thị trạng thái tải/lỗi. Bằng chứng chỉ áp dụng cho đường giải mã và IPC offline. Luồng RDP thật vẫn cần nghiệm thu US-021, FR-021 và các ca TC-013/016/018/019. External RDP tiếp tục theo FR-016, TC-014 và SEC-T06.
 

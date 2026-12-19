@@ -1,5 +1,7 @@
 # P0 Traceability and Security Acceptance (US-016, N4)
 
+> Historical baseline. The Swift implementation referenced below was removed on 2026-12-19. The active product and verification target is the Rust/GPUI Cargo workspace. Keep these rows as provenance only until the Rust traceability matrix is regenerated.
+
 Updated 2026-11-02 (post-N4 fixes): rows and gaps below reflect commits e545c62 (host search), 109e086/2a16e99 (logging and audit wiring), 552f2d1/167b32f (terminal security policy), 4ee7d69 (SBOM script, injected ephemeral credential store) and 88c78f0 (quit confirmation, SFTP delete/rename). Validation on 2026-11-02: `swift build` OK; `swift test` executed 244 tests, 12 skipped (optional SSH/SFTP fixture tests, skipped because no fixture was running), 0 failures. Statuses below were set from source and test reading, not from commit messages.
 
 Updated 2026-11-02 (gap closure): 60f94b4 host-key rotation API + audit, d200e4c/bee528e reconnect jitter and throttle, 124b69b SFTP large/interrupted transfer tests, 6498365 PTY resize/parallel session tests. Validation on merged `dev` (aa190ec): `swift test` 263 tests, 17 skipped (fixture), 0 failures; `./run-ssh-fixture.sh` 81 tests, 1 skipped (1 GB test, needs `MRW_SFTP_LARGE=1`; it passed live once in the worker run), 0 failures.

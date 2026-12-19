@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">MRW Monogram</title>
+  <desc id="desc">A bold MRW monogram built from connected terminal strokes.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#07111F"/><stop offset="1" stop-color="#263A64"/></linearGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#7BFFCF"/><stop offset="1" stop-color="#63A7FF"/></linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="22" stdDeviation="18" flood-color="#030812" flood-opacity=".55"/></filter>
+  </defs>
+  <rect x="56" y="56" width="912" height="912" rx="214" fill="url(#bg)"/>
+  <path d="M190 744V280h112l92 220 92-220h112v464h-96V430l-80 190h-56l-80-190v314z" fill="url(#mark)" filter="url(#shadow)"/>
+  <path d="M622 280h106l-62 198 78 266h-108l-52-198-52 198H424l78-266-62-198h106l36 150z" fill="#F3F9FF" opacity=".96" filter="url(#shadow)"/>
+  <circle cx="804" cy="238" r="30" fill="#FFCE67"/>
+  <path d="M804 202v72M768 238h72" stroke="#FFF4CE" stroke-width="10" stroke-linecap="round"/>
+</svg>

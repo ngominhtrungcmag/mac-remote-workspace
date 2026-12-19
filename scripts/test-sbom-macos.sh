@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$(mktemp)"
 trap 'rm -f "$out"' EXIT
 "$root/scripts/sbom-macos.sh" "$out"
-for name in FREERDP OPENSSL; do
-  version="$(sed -n "s/^${name}_VERSION=\"\([^\"]*\)\"$/\1/p" "$root/scripts/build-freerdp-macos.sh")"
-  [ -n "$version" ]
-  case "$name" in FREERDP) label='FreeRDP (xcframework)' ;; OPENSSL) label='OpenSSL (static, built for FreeRDP)' ;; esac
-  grep -F "| $label | $version |" "$out" >/dev/null
-done
-/usr/bin/python3 -I - "$root/Package.resolved" "$out" <<'PY'
-import json, sys
-with open(sys.argv[1]) as source, open(sys.argv[2]) as output:
-    pins, sbom = json.load(source)["pins"], output.read()
-for pin in pins:
-    assert f'| {pin["identity"]} | {pin["location"]} |' in sbom
+
+/usr/bin/python3 -I - "$root/Cargo.lock" "$out" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+lock = Path(sys.argv[1]).read_text()
+sbom = Path(sys.argv[2]).read_text()
+for block in re.split(r"\n\[\[package\]\]\n", lock)[1:]:
+    name = re.search(r'^name = "([^"]+)"$', block, re.M)
+    version = re.search(r'^version = "([^"]+)"$', block, re.M)
+    if name and version:
+        assert f"| {name.group(1)} | {version.group(1)} |" in sbom
 PY
-echo 'SBOM version and package pin checks passed'
+echo 'Cargo SBOM package checks passed'

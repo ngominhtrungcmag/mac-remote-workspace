@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Network Node</title><desc id="desc">Three connected remote workspace nodes.</desc>
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#10223D"/><stop offset="1" stop-color="#1B6681"/></linearGradient><linearGradient id="node" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#93F2FF"/><stop offset="1" stop-color="#4BC8E8"/></linearGradient><filter id="s" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="20" stdDeviation="18" flood-color="#061222" flood-opacity=".5"/></filter></defs>
+  <rect x="56" y="56" width="912" height="912" rx="214" fill="url(#bg)"/>
+  <path d="M306 348L650 284M306 348l176 366M650 284L482 714" fill="none" stroke="#C2F8FF" stroke-opacity=".7" stroke-width="24" stroke-linecap="round"/>
+  <g fill="url(#node)" stroke="#E9FEFF" stroke-width="14" filter="url(#s)"><circle cx="286" cy="352" r="112"/><circle cx="674" cy="280" r="112"/><circle cx="476" cy="744" r="112"/></g>
+  <g fill="none" stroke="#0C4862" stroke-width="20" stroke-linecap="round"><path d="M242 352h88M286 308v88"/><path d="M632 280h84M674 238v84"/><path d="M438 744h76M476 706v76"/></g>
+</svg>

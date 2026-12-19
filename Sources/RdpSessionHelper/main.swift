@@ -1,3 +1,0 @@
-import AppCore
-
-RdpHelperMain.run()

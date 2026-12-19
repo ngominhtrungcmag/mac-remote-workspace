@@ -5,8 +5,11 @@ mod files;
 mod home;
 mod library;
 mod network;
+mod rdp_launch;
 mod replay;
 mod settings;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod ssh_ui;
 mod terminal_ui;
 mod theme;
 #[cfg(test)]
@@ -207,18 +210,18 @@ use std::{
     time::Duration,
 };
 
-use components::{button, heading, session_tab, sidebar_item};
+use components::{ShellIcon, button, heading, session_tab, sidebar_item};
 use gpui::{
     App, Application, Bounds, Context, Div, EntityInputHandler, FocusHandle, FontWeight,
     KeyBinding, KeyDownEvent, Menu, MenuItem, ObjectFit, Pixels, Point, RenderImage, SharedString,
     Stateful, Task, UTF16Selection, Window, WindowBounds, WindowOptions, actions, canvas, div,
-    font, prelude::*, px, rgb, size,
+    prelude::*, px, rgb, size,
 };
 use replay::{FRAME_COUNT, HEIGHT, WIDTH};
 use smol::channel::{Receiver, Sender};
 use theme::{
-    BG, BORDER, COLLAPSE_WIDTH, MUTED, PROD, ROW_HEIGHT, SHELL_ACCENT, SIDEBAR_WIDTH, SURFACE,
-    TAB_BOTTOM, TAB_HEIGHT, TEXT,
+    BG, BORDER, COLLAPSE_WIDTH, MUTED, SHELL_ACCENT, SIDEBAR_WIDTH, SURFACE, TAB_BOTTOM,
+    TAB_HEIGHT, TEXT,
 };
 use workspace_core::terminal::{Snapshot, Status, Terminal};
 
@@ -227,6 +230,8 @@ actions!(
     [
         ShowTerminal,
         ShowReplay,
+        SearchHosts,
+        ShowSettings,
         NextControl,
         PreviousControl,
         LeaveTerminal,
@@ -235,8 +240,6 @@ actions!(
 );
 
 const TERMINAL_BG: u32 = 0x0b1013;
-const TERMINAL_FONT: f32 = 14.;
-const TERMINAL_LINE: f32 = 20.;
 const FOCUS_TRAVERSAL_CONTEXT: &str = "!TerminalInput";
 
 #[cfg(target_os = "macos")]
@@ -324,8 +327,11 @@ struct Desktop {
     focus: FocusHandle,
     route_focus: [FocusHandle; Tab::COUNT],
     terminal_focus: FocusHandle,
-    cell_width: Pixels,
     terminal: Option<Terminal>,
+    terminal_watch: Option<Task<()>>,
+    terminal_host: Option<String>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ssh: Option<ssh_ui::Connection>,
     snapshot: Option<Snapshot>,
     preedit: Option<(Vec<u16>, Range<usize>)>,
     input_generation: Rc<Cell<u64>>,
@@ -357,10 +363,6 @@ impl Desktop {
             }
         })
         .detach();
-        let text = window.text_system();
-        let cell_width = text
-            .ch_advance(text.resolve_font(&font(MONO)), px(TERMINAL_FONT))
-            .unwrap_or(px(8.));
         let (painted_frame, paint_complete) = smol::channel::bounded(1);
         let replay_shutdown = shutdown.clone();
         cx.spawn_in(window, async move |view, cx| {
@@ -405,6 +407,9 @@ impl Desktop {
         .detach();
 
         cx.on_app_quit(|this, cx| {
+            this.home.cancel_rdp_launch();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            this.ssh.take();
             let terminal = this.terminal.take();
             let executor = cx.background_executor().clone();
             async move {
@@ -423,6 +428,8 @@ impl Desktop {
             shutdown.cancel.close();
             let terminal_stopping = view
                 .update(cx, |this, cx| {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    this.ssh.take();
                     this.invalidate_terminal_input();
                     if this
                         .terminal
@@ -444,12 +451,16 @@ impl Desktop {
             false
         });
 
-        Self {
+        let mut desktop = Self {
             tab: Tab::initial(smoke_replay),
-            home: home::Screen::default(),
-            files: files::Screen::default(),
+            home: home::Screen::new(cx, smoke_replay),
+            files: files::Screen::new(cx),
             network: network::Screen::default(),
-            settings: settings::Screen::default(),
+            settings: if smoke_replay {
+                settings::Screen::default()
+            } else {
+                settings::Screen::load(cx)
+            },
             library: library::Screen::default(),
             sidebar_preference: None,
             split_preview: false,
@@ -457,8 +468,11 @@ impl Desktop {
             route_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             terminal_focus,
             input_generation,
-            cell_width,
             terminal: None,
+            terminal_watch: None,
+            terminal_host: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ssh: None,
             snapshot: None,
             preedit: None,
             stopping: false,
@@ -468,7 +482,11 @@ impl Desktop {
             smoke_paint: smoke_replay.then_some(painted_frame),
             frame_index: 0,
             playback: None,
+        };
+        if !smoke_replay {
+            desktop.home.start_load(cx);
         }
+        desktop
     }
 
     fn select(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -488,6 +506,51 @@ impl Desktop {
         cx.notify();
     }
 
+    fn search_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(Tab::Home, window, cx);
+        if self.tab == Tab::Home {
+            self.home.focus_search(window);
+        }
+    }
+
+    fn add_pc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.inventory_busy() {
+            return;
+        }
+        self.select(Tab::Home, window, cx);
+        self.home.open_pc_editor(None, window, cx);
+    }
+
+    fn edit_pc(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.inventory_busy() {
+            return;
+        }
+        self.select(Tab::Home, window, cx);
+        self.home.open_pc_editor(Some(id), window, cx);
+    }
+
+    fn launch_pc(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.home.launch_rdp(id, cx);
+    }
+
+    fn copy_pc_endpoint(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.home.copy_pc_endpoint(id, cx);
+    }
+
+    fn set_pc_favorite(
+        &mut self,
+        id: &str,
+        favorite: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.home.set_pc_favorite(id, favorite, window, cx);
+    }
+
+    fn reload_pcs(&mut self, cx: &mut Context<Self>) {
+        self.home.reload(cx);
+    }
+
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .terminal
@@ -496,22 +559,34 @@ impl Desktop {
         {
             return;
         }
-        self.error = None;
-        self.invalidate_terminal_input();
         match Terminal::start() {
-            Ok(terminal) => self.terminal = Some(terminal),
+            Ok(terminal) => self.attach_terminal(terminal, None, window, cx),
             Err(_) => {
                 self.error = Some("Could not start the local terminal worker.");
                 cx.notify();
-                return;
             }
         }
+    }
+
+    fn attach_terminal(
+        &mut self,
+        terminal: Terminal,
+        host: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        self.invalidate_terminal_input();
+        self.terminal = Some(terminal);
+        self.terminal_host = host;
         self.snapshot = None;
         self.preedit = None;
         self.stopping = false;
-        window.focus(&self.terminal_focus);
+        if self.tab == Tab::Terminal {
+            window.focus(&self.terminal_focus);
+        }
         let executor = cx.background_executor().clone();
-        cx.spawn_in(window, async move |view, cx| {
+        self.terminal_watch = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 executor.timer(Duration::from_millis(33)).await;
                 let any_active = view.update_in(cx, |this, window, cx| {
@@ -538,8 +613,7 @@ impl Desktop {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -551,6 +625,17 @@ impl Desktop {
             self.preedit = None;
             cx.notify();
         }
+    }
+
+    fn clear_terminal(&mut self) {
+        self.invalidate_terminal_input();
+        self.terminal_watch = None;
+        self.terminal = None;
+        self.terminal_host = None;
+        self.snapshot = None;
+        self.preedit = None;
+        self.error = None;
+        self.stopping = false;
     }
 
     fn invalidate_terminal_input(&self) {
@@ -648,6 +733,18 @@ impl Desktop {
 
     fn status(&self) -> (SharedString, u32) {
         let status = self.snapshot.as_ref().map(|state| state.status);
+        if self.terminal_host.is_some() {
+            return match status {
+                Some(Status::Starting | Status::Running) if self.stopping => {
+                    ("Disconnecting…".into(), MUTED)
+                }
+                Some(Status::Running) => ("SSH client running".into(), TEXT),
+                Some(Status::Exited(code)) => (format!("SSH client exited · {code}").into(), MUTED),
+                Some(Status::Stopped) => ("SSH stopped".into(), MUTED),
+                Some(Status::Failed(_)) => ("SSH client error".into(), 0xffabaa),
+                _ => ("Starting SSH client…".into(), MUTED),
+            };
+        }
         match status {
             Some(Status::Starting | Status::Running) if self.stopping => {
                 ("Stopping…".into(), MUTED)
@@ -665,7 +762,7 @@ impl Desktop {
     fn route_button(&self, tab: Tab, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let (id, label, short) = match tab {
             Tab::Home => ("home-tab", "All hosts", "Hosts"),
-            Tab::Terminal => ("terminal-tab", "Local terminal", ""),
+            Tab::Terminal => ("terminal-tab", self.terminal_title(), ""),
             Tab::Files => ("files-tab", "Files", "Files"),
             Tab::Library => ("library-tab", "Remote desktops", "RDP"),
             Tab::Settings => ("settings-tab", "Settings", "Settings"),
@@ -674,7 +771,7 @@ impl Desktop {
         };
         let selected = self.tab == tab;
         let item = if Tab::SESSIONS.contains(&tab) {
-            session_tab(id, label, selected).h(px(TAB_HEIGHT))
+            session_tab(id, label, selected).h(px(TAB_HEIGHT)).ml_1()
         } else if compact {
             sidebar_item(id, short, selected)
                 .px_0()
@@ -682,36 +779,54 @@ impl Desktop {
                 .text_size(px(13.))
         } else {
             let icon = match tab {
-                Tab::Home => "›_",
-                Tab::Library => "▭",
-                Tab::Files => "⇅",
-                Tab::Network => "⇄",
-                Tab::Settings => "⚙",
+                Tab::Home => ShellIcon::Terminal,
+                Tab::Library => ShellIcon::Pc,
+                Tab::Files => ShellIcon::Transfer,
+                Tab::Network => ShellIcon::Network,
+                Tab::Settings => ShellIcon::Settings,
                 _ => unreachable!(),
             };
             let row = div()
                 .flex()
                 .flex_1()
                 .items_center()
-                .child(div().w(px(20.)).mr(px(17.)).text_size(px(18.)).child(icon))
+                .child(icon.sidebar().mr(px(17.)))
                 .child(div().flex_1().child(label))
-                .when(tab == Tab::Library, |row| {
-                    row.child(
-                        div()
-                            .ml_auto()
-                            .w(px(21.))
-                            .rounded_md()
-                            .text_center()
-                            .text_size(px(14.))
-                            .bg(rgb(SHELL_ACCENT))
-                            .text_color(rgb(0x14162c))
-                            .child("6"),
-                    )
-                });
+                .when(
+                    tab == Tab::Library && self.home.load_state() == home::Load::Ready,
+                    |row| {
+                        row.child(
+                            div()
+                                .ml_auto()
+                                .min_w(px(21.))
+                                .px_1()
+                                .rounded(px(6.))
+                                .text_center()
+                                .text_size(px(14.))
+                                .line_height(px(19.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(rgb(SHELL_ACCENT))
+                                .text_color(rgb(0x14162c))
+                                .child(self.home.rdp_hosts().count().to_string()),
+                        )
+                    },
+                );
             sidebar_item(id, row, selected)
         };
         item.track_focus(&self.route_focus[tab as usize])
             .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
+    }
+
+    fn terminal_title(&self) -> &'static str {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.ssh.is_some() {
+            return "SSH terminal";
+        }
+        if self.terminal_host.is_some() {
+            "SSH terminal"
+        } else {
+            "Local terminal"
+        }
     }
 
     fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -720,120 +835,39 @@ impl Desktop {
             .flex_col()
             .flex_shrink_0()
             .w(px(if compact { 80. } else { SIDEBAR_WIDTH }))
-            .py_3()
-            .px(px(if compact { 4. } else { 10. }))
-            .gap(px(3.))
+            .pt_2()
+            .pb(px(if compact { 10. } else { 3. }))
+            .px(px(if compact { 4. } else { 8. }))
+            .gap(px(components::ROW_GAP))
             .bg(rgb(SURFACE))
             .border_r_1()
             .border_color(rgb(BORDER))
-            .children(
-                Tab::PRIMARY
-                    .into_iter()
-                    .map(|tab| self.route_button(tab, compact, cx)),
+            .child(
+                div()
+                    .px(px(14.))
+                    .pb(px(8.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child(if compact { "" } else { "WORKSPACE" }),
             )
-            .when(!compact, |sidebar| {
-                sidebar.child(
-                    div()
-                        .id("sample-groups")
-                        .overflow_y_scroll()
-                        .min_h_0()
-                        .mt_2()
-                        .pt_3()
-                        .px_3()
-                        .border_t_1()
-                        .border_color(rgb(BORDER))
-                        .when(self.tab == Tab::Library, |groups| {
-                            groups
-                                .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_color(rgb(0xd1d9ee))
-                                        .child("FAVORITES"),
-                                )
-                                .child(
-                                    div()
-                                        .line_height(px(54.))
-                                        .text_size(px(15.))
-                                        .child("☆    Starred"),
-                                )
-                                .child(
-                                    div()
-                                        .border_t_1()
-                                        .border_color(rgb(BORDER))
-                                        .pt_4()
-                                        .font_family(MONO)
-                                        .text_color(rgb(0xd1d9ee))
-                                        .child("GROUPS"),
-                                )
-                                .children(
-                                    [
-                                        ("Workspaces", "6"),
-                                        ("Production", "1"),
-                                        ("Staging", "2"),
-                                        ("Lab", "1"),
-                                        ("Design", "1"),
-                                        ("Corporate", "1"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(name, count)| {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .h(px(39.))
-                                            .pl(px(22.))
-                                            .gap_3()
-                                            .text_size(px(15.))
-                                            .child(div().w(px(20.)).child("▱"))
-                                            .child(div().flex_1().child(name))
-                                            .child(
-                                                div().ml_auto().text_color(rgb(MUTED)).child(count),
-                                            )
-                                    }),
-                                )
-                        })
-                        .when(self.tab != Tab::Library, |groups| {
-                            groups
-                                .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_color(rgb(MUTED))
-                                        .child("SAMPLE GROUPS"),
-                                )
-                                .children(
-                                    [
-                                        ("Production", &["web-01", "db-01"][..]),
-                                        ("Staging", &["stg-web-01"][..]),
-                                        ("Tools", &["bastion-01"][..]),
-                                    ]
-                                    .into_iter()
-                                    .map(|(group, hosts)| {
-                                        div()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .h(px(ROW_HEIGHT))
-                                                    .child(group)
-                                                    .when(group == "Production", |row| {
-                                                        row.child(
-                                                            div()
-                                                                .text_color(rgb(PROD))
-                                                                .child("PROD"),
-                                                        )
-                                                    }),
-                                            )
-                                            .children(hosts.iter().map(|host| {
-                                                div()
-                                                    .pl_4()
-                                                    .line_height(px(ROW_HEIGHT))
-                                                    .text_color(rgb(MUTED))
-                                                    .child(*host)
-                                            }))
-                                    }),
-                                )
-                        }),
-                )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap(px(components::ROW_GAP))
+                    .children(
+                        Tab::PRIMARY
+                            .into_iter()
+                            .map(|tab| self.route_button(tab, compact, cx)),
+                    ),
+            )
+            .when(!compact && self.tab == Tab::Home, |sidebar| {
+                sidebar.child(self.home.sidebar(cx))
+            })
+            .when(!compact && self.tab == Tab::Library, |sidebar| {
+                sidebar.child(self.library.sidebar(&self.home, cx))
             })
             .child(self.route_button(Tab::Network, compact, cx))
             .child(
@@ -1064,6 +1098,12 @@ impl Render for Desktop {
                     this.select(Tab::Replay, window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &SearchHosts, window, cx| {
+                this.search_hosts(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.select(Tab::Settings, window, cx);
+            }))
             .on_action(|_: &NextControl, window, _| window.focus_next())
             .on_action(|_: &PreviousControl, window, _| window.focus_prev())
             .on_action(cx.listener(|this, _: &LeaveTerminal, window, _| {
@@ -1080,20 +1120,20 @@ impl Render for Desktop {
                     .flex()
                     .items_center()
                     .flex_shrink_0()
-                    .h(px(46.))
-                    .pl(px(if cfg!(target_os = "macos") { 92. } else { 12. }))
+                    .h(px(40.))
+                    .pl(px(if cfg!(target_os = "macos") { 84. } else { 12. }))
                     .pr_3()
-                    .bg(rgb(0x181c25))
+                    .bg(rgb(SURFACE))
                     .border_b_1()
                     .border_color(rgb(BORDER))
                     .child(
-                        button("toggle-sidebar", "Atlas", false)
-                            .w(px(128.))
-                            .min_h(px(30.))
-                            .h(px(30.))
+                        button("toggle-sidebar", "MRW", false)
+                            .w(px(112.))
+                            .min_h(px(28.))
+                            .h(px(28.))
                             .py_0()
-                            .gap_3()
-                            .rounded(px(7.))
+                            .gap_2()
+                            .rounded(px(5.))
                             .bg(rgb(0x1d222d))
                             .font_weight(FontWeight::NORMAL)
                             .child(if collapsed { "›" } else { "⌄" })
@@ -1113,33 +1153,35 @@ impl Render for Desktop {
                             .when(window.viewport_size().width >= px(1100.), |bar| {
                                 bar.pl(px(134.))
                             })
-                            .window_control_area(gpui::WindowControlArea::Drag)
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
+                                button("search-hosts", "Search hosts", false)
                                     .w_full()
                                     .max_w(px(490.))
+                                    .min_h(px(30.))
                                     .h(px(30.))
-                                    .px_3()
-                                    .rounded(px(7.))
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .bg(rgb(0x1d222d))
+                                    .py_0()
                                     .font_family(MONO)
-                                    .text_color(rgb(0xced5e7))
-                                    .child(if window.viewport_size().width < px(800.) {
-                                        "Search unavailable"
+                                    .font_weight(FontWeight::NORMAL)
+                                    .bg(rgb(BG))
+                                    .border_color(rgb(BORDER))
+                                    .child(if cfg!(target_os = "macos") {
+                                        "⌘K"
                                     } else {
-                                        "⌕  Search or run a command · Unavailable"
-                                    }),
+                                        "Ctrl+Shift+K"
+                                    })
+                                    .gap_2()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.search_hosts(window, cx);
+                                    })),
                             ),
                     )
                     .child(
                         div()
                             .w(px(112.))
+                            .window_control_area(gpui::WindowControlArea::Drag)
                             .text_color(rgb(MUTED))
-                            .child("Offline preview"),
+                            .text_size(px(12.))
+                            .child("LOCAL WORKSPACE"),
                     ),
             )
             .child(
@@ -1161,7 +1203,7 @@ impl Render for Desktop {
                                     .flex_wrap()
                                     .items_end()
                                     .pt(px(3.))
-                                    .bg(rgb(BG))
+                                    .bg(rgb(SURFACE))
                                     .gap_1()
                                     .px_2()
                                     .flex_shrink_0()
@@ -1170,8 +1212,14 @@ impl Render for Desktop {
                                     .when(!Tab::SESSIONS.contains(&self.tab), |tabs| {
                                         let title = match self.tab {
                                             Tab::Home => "Home",
-                                            Tab::Files => "Files · web-01 · SFTP",
-                                            Tab::Library => "Remote desktops",
+                                            Tab::Files => "Files",
+                                            Tab::Library => {
+                                                return tabs
+                                                    .child(components::library_caption(
+                                                        "Remote desktops",
+                                                    ))
+                                                    .child(components::new_tab_slot());
+                                            }
                                             Tab::Settings => "Settings",
                                             Tab::Network => "Network",
                                             _ => unreachable!(),
@@ -1189,12 +1237,7 @@ impl Render for Desktop {
                                                 .bg(rgb(TAB_BOTTOM))
                                                 .border_t_2()
                                                 .border_color(rgb(SHELL_ACCENT))
-                                                .child(title)
-                                                .when(self.tab == Tab::Files, |tab| {
-                                                    tab.child(
-                                                        div().text_color(rgb(PROD)).child("PROD"),
-                                                    )
-                                                }),
+                                                .child(title),
                                         )
                                     })
                                     .children(
@@ -1216,10 +1259,19 @@ impl Render for Desktop {
                                     ),
                             )
                             .child(match self.tab {
-                                Tab::Home => self.home.view(cx),
-                                Tab::Terminal => terminal_ui::view(self, cx),
+                                Tab::Home => self.home.view(collapsed, cx),
+                                Tab::Terminal => {
+                                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                    if let Some(ssh) = &self.ssh {
+                                        ssh.view(cx)
+                                    } else {
+                                        terminal_ui::view(self, window, cx)
+                                    }
+                                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                                    terminal_ui::view(self, window, cx)
+                                }
                                 Tab::Files => self.files.view(cx),
-                                Tab::Library => self.library.view(cx),
+                                Tab::Library => self.library.view(&self.home, cx),
                                 Tab::Settings => self.settings.view(cx),
                                 Tab::Network => self.network.view(cx),
                                 Tab::Replay => self.replay_panel(cx),
@@ -1249,7 +1301,9 @@ fn panel(title: &'static str, text: &'static str) -> Div {
 
 fn main() {
     let smoke_replay = std::env::args_os().any(|arg| arg == "--smoke-replay");
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(components::ShellAssets)
+        .run(move |cx: &mut App| {
         #[cfg(test)]
         if let Some(arg) =
             std::env::args_os().find(|arg| arg == "--trust-fixture" || arg == "--mismatch-fixture")
@@ -1270,6 +1324,16 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("secondary-1", ShowTerminal, None),
             KeyBinding::new("secondary-2", ShowReplay, None),
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    "secondary-k"
+                } else {
+                    "secondary-shift-k"
+                },
+                SearchHosts,
+                None,
+            ),
+            KeyBinding::new("secondary-,", ShowSettings, None),
             KeyBinding::new("tab", NextControl, Some(FOCUS_TRAVERSAL_CONTEXT)),
             KeyBinding::new("shift-tab", PreviousControl, Some(FOCUS_TRAVERSAL_CONTEXT)),
             KeyBinding::new("shift-escape", LeaveTerminal, Some("TerminalInput")),
@@ -1279,6 +1343,8 @@ fn main() {
         cx.set_menus(vec![Menu {
             name: "Workspace".into(),
             items: vec![
+                MenuItem::action("Search Hosts", SearchHosts),
+                MenuItem::action("Settings", ShowSettings),
                 MenuItem::action("Terminal", ShowTerminal),
                 MenuItem::action("Frame Replay", ShowReplay),
                 MenuItem::separator(),

@@ -4,9 +4,9 @@ A native, local-first macOS workspace for SSH, SFTP and remote desktops.
 
 ## Features
 
-- SSH terminal tabs and split panes powered by SwiftTerm, strict host-key verification and Keychain credentials; saved layouts return disconnected and require an explicit connection
+- Rust/GPUI SSH terminal tabs and split panes, strict host-key verification and Keychain-backed credentials; saved layouts return disconnected and require an explicit connection
 - SFTP browsing, transfers and external editing; ProxyJump and local SSH tunnels
-- Embedded RDP using FreeRDP, serial console and command snippets
+- Embedded RDP helper, serial console and command snippets
 - Host inventory with favorites and metadata import/export; English and Vietnamese interfaces
 
 Requires macOS 14 or later on Apple Silicon or Intel.
@@ -19,20 +19,19 @@ Release builds are ad-hoc signed, not notarized. If Gatekeeper blocks the app, o
 
 ## Build from source
 
-Install Xcode 27 or later (Swift 6.4) and its command line tools, then run:
+Install stable Rust and the macOS command line tools, then run:
 
 ```sh
-./scripts/build-freerdp-macos.sh
-swift build
-swift test
+cargo fmt --all -- --check
+cargo test --locked --workspace
 ./bundle-app.sh
 ```
 
-`./build-native.sh` produces a debug build only; `./bundle-app.sh` already runs it for the release bundle.
+`./build-native.sh` is a compatibility entrypoint for the Rust release build. `./bundle-app.sh` builds the Cargo workspace and creates the Rust/GPUI app bundle.
 
-The app is produced in `.build/NativeApp/`. `./bundle-app.sh --install` installs it in `/Applications`, backing up an existing app. The FreeRDP build defaults to both architectures; for a single architecture set `ARCHS` for the FreeRDP build and the same value in `MRW_ARCHS` for the bundle, e.g. `ARCHS=arm64 ./scripts/build-freerdp-macos.sh && MRW_ARCHS=arm64 ./bundle-app.sh`.
+The app is produced in `.build/NativeApp/Mac Remote Workspace.app`. `./bundle-app.sh --install` installs it in `/Applications`, backing up an existing app. The bundle contains `workspace-desktop` and `rdp-helper`, both built from Cargo.
 
-Open `MacRemoteWorkspace.xcodeproj` and run the shared `MacRemoteWorkspace-App` scheme after building FreeRDP. Select the `MacRemoteWorkspace-App` scheme and My Mac, then open a SwiftUI file and resume Canvas. For command-line builds, use `-scheme MacRemoteWorkspace-App`. Xcode compiles the app sources directly and builds the helper with SwiftPM; select a signing team locally if signing is required. SwiftPM tests run via `swift test`; the Xcode scheme has no Test action.
+The Rust workspace is the only supported build and test target. Xcode and SwiftPM are not part of the product build.
 
 ## Security
 
@@ -40,7 +39,7 @@ Host keys must be explicitly trusted before authentication; mismatches block the
 
 ProxyJump verifies each hop independently. Local tunnels bind only to loopback. SFTP transfers use staging files and require confirmation before overwriting. Downloads report progress; transfers can be cancelled. Metadata exports exclude secrets and host-trust decisions. Embedded RDP uses a separate helper and supports keyboard, pointer and clipboard sharing.
 
-Run `./run-ssh-fixture.sh` and `./run-proxyjump-fixture.sh` for disposable local SSH integration tests.
+Run `./run-ssh-fixture.sh` for disposable local SSH integration tests.
 
 ## Screenshots
 

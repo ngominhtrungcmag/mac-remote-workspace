@@ -1,5 +1,5 @@
 #!/bin/sh
-# Developer ID sign (Hardened Runtime) + notarize + staple the native app bundle (US-016, NFR-011, TC-020).
+# Developer ID sign (Hardened Runtime) + notarize + staple the Rust/GPUI app bundle (US-016, NFR-011, TC-020).
 # Usage: ./scripts/release-macos.sh [path/to/App.app]   (build first: ./bundle-app.sh)
 # Env:   DEVELOPER_ID    e.g. "Developer ID Application: Name (TEAMID)"  (unset => dry-run)
 #        NOTARY_PROFILE  notarytool keychain profile (xcrun notarytool store-credentials); unset => skip notarization
@@ -31,12 +31,12 @@ find "$app/Contents/Frameworks" "$app/Contents/Resources" -type f \( -name '*.dy
   while IFS= read -r f; do sign "$f"; done
 find "$app/Contents/Frameworks" -maxdepth 1 -name '*.framework' 2>/dev/null |
   while IFS= read -r f; do sign "$f"; done
-if [ -e "$app/Contents/MacOS/RdpSessionHelper" ]; then
-  sign "$app/Contents/MacOS/RdpSessionHelper"
+if [ -e "$app/Contents/MacOS/rdp-helper" ]; then
+  sign "$app/Contents/MacOS/rdp-helper"
 else
-  echo "note: RdpSessionHelper not present in bundle; skipped"
+  echo "note: rdp-helper not present in bundle; skipped"
 fi
-sign "$app/Contents/MacOS/MacRemoteWorkspace"
+sign "$app/Contents/MacOS/workspace-desktop"
 echo "==> Signing bundle"
 sign "$app"
 

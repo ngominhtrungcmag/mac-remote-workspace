@@ -1,135 +1,104 @@
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, Image, ImageFormat, Stateful, div, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, relative, rgb,
+    BoxShadow, Context, Div, FontWeight, Image, ImageFormat, ScrollHandle, SharedString, Stateful,
+    Window, div, img, point, prelude::*, px, relative, rgb,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use super::{
-    Desktop,
-    components::{button, heading},
-    theme::{BG, BORDER, MUTED, PROD, SURFACE, TEXT},
+    Desktop, MONO,
+    components::{ShellIcon, button, heading, library_caption, sidebar_group, sidebar_item},
+    home::{self, Environment, Host, Load},
+    theme::{BORDER, MUTED, PROD, SELECTED, SURFACE, TEXT},
 };
 
-struct Pc {
-    name: &'static str,
-    environment: &'static str,
-    group: &'static str,
-    favorite_action: &'static str,
-    wallpaper: Option<&'static [u8]>,
-}
+const PAGE_SIZE: usize = 48;
+const INSPECTOR_BREAKPOINT: f32 = 1100.;
 
-const PCS: [Pc; 6] = [
-    Pc {
-        name: "win-lab",
-        environment: "LAB",
-        group: "Lab",
-        favorite_action: "favorite-win-lab",
-        wallpaper: None,
-    },
-    Pc {
-        name: "design-01",
-        environment: "DEV",
-        group: "Design",
-        favorite_action: "favorite-design-01",
-        wallpaper: Some(include_bytes!("../assets/library/design-01.png")),
-    },
-    Pc {
-        name: "fin-prod",
-        environment: "PROD",
-        group: "Production",
-        favorite_action: "favorite-fin-prod",
-        wallpaper: Some(include_bytes!("../assets/library/fin-prod.png")),
-    },
-    Pc {
-        name: "qa-win",
-        environment: "QA",
-        group: "Staging",
-        favorite_action: "favorite-qa-win",
-        wallpaper: Some(include_bytes!("../assets/library/qa-win.png")),
-    },
-    Pc {
-        name: "build-02",
-        environment: "CI",
-        group: "Staging",
-        favorite_action: "favorite-build-02",
-        wallpaper: Some(include_bytes!("../assets/library/build-02.png")),
-    },
-    Pc {
-        name: "office",
-        environment: "CORP",
-        group: "Corporate",
-        favorite_action: "favorite-office",
-        wallpaper: Some(include_bytes!("../assets/library/office.png")),
-    },
-];
-
-const GROUPS: [&str; 6] = [
-    "All groups",
-    "Production",
-    "Staging",
-    "Lab",
-    "Design",
-    "Corporate",
-];
-
+#[derive(Default)]
 pub(super) struct Screen {
     list: bool,
     details_open: bool,
-    group: &'static str,
+    environment: Option<Environment>,
     favorites_only: bool,
-    favorites: [bool; PCS.len()],
-    selected: Option<usize>,
-}
-
-impl Default for Screen {
-    fn default() -> Self {
-        Self {
-            list: false,
-            details_open: false,
-            group: "All groups",
-            favorites_only: false,
-            favorites: [false; PCS.len()],
-            selected: Some(0),
-        }
-    }
+    selected: Option<String>,
+    page: usize,
+    scroll: ScrollHandle,
 }
 
 impl Screen {
-    fn shows(&self, index: usize) -> bool {
-        (self.group == "All groups" || PCS[index].group == self.group)
-            && (!self.favorites_only || self.favorites[index])
+    fn shows(&self, pc: &Host) -> bool {
+        self.environment
+            .is_none_or(|environment| environment == pc.profile.environment)
+            && (!self.favorites_only || pc.favorite)
     }
 
-    pub(super) fn activate(&mut self, action: &'static str) {
-        match action {
-            "Grid" => self.list = false,
-            "List" => self.list = true,
-            "Favorites" => self.favorites_only = !self.favorites_only,
-            "clear-library-filters" => {
-                self.group = "All groups";
-                self.favorites_only = false;
-            }
-            group if GROUPS.contains(&group) => self.group = group,
-            _ => {
-                if let Some(index) = PCS.iter().position(|pc| pc.favorite_action == action) {
-                    if self.shows(index) {
-                        self.favorites[index] = !self.favorites[index];
-                    }
-                } else if let Some(index) = PCS.iter().position(|pc| pc.name == action)
-                    && self.shows(index)
-                {
-                    self.selected = Some(index);
-                }
-            }
-        }
-        if self.selected.is_some_and(|index| !self.shows(index)) {
-            self.selected = None;
-        }
+    pub(super) fn select(&mut self, id: &str) {
+        self.selected = Some(id.to_owned());
     }
 
-    pub(super) fn view(&self, cx: &mut Context<Desktop>) -> Div {
-        let visible: Vec<_> = (0..PCS.len()).filter(|&index| self.shows(index)).collect();
+    fn selected<'a>(&self, mut visible: impl Iterator<Item = &'a Host>) -> Option<&'a Host> {
+        let id = self.selected.as_deref()?;
+        visible.find(|pc| pc.id == id)
+    }
+
+    fn filter(&mut self, environment: Option<Environment>, favorites_only: bool) {
+        self.environment = environment;
+        self.favorites_only = favorites_only;
+        self.page = 0;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    pub(super) fn sidebar(&self, home: &home::Screen, cx: &mut Context<Desktop>) -> Stateful<Div> {
+        let favorite_count = home.rdp_hosts().filter(|pc| pc.favorite).count();
+        div()
+            .id("library-groups")
+            .overflow_y_scroll()
+            .min_h_0()
+            .mt_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(sidebar_heading("FAVORITES"))
+            .child(
+                sidebar_item(
+                    "library-starred",
+                    sidebar_label(ShellIcon::Star, "Starred", favorite_count),
+                    self.favorites_only,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let library = &mut this.library;
+                    library.filter(library.environment, !library.favorites_only);
+                    cx.notify();
+                })),
+            )
+            .child(sidebar_heading("ENVIRONMENTS").pt_3())
+            .children(environments().map(|environment| {
+                let label = environment_label(environment);
+                let count = home
+                    .rdp_hosts()
+                    .filter(|pc| environment.is_none_or(|value| value == pc.profile.environment))
+                    .count();
+                sidebar_item(
+                    label,
+                    sidebar_group(label, count.to_string(), environment.is_none()),
+                    self.environment == environment,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let library = &mut this.library;
+                    library.filter(environment, library.favorites_only);
+                    cx.notify();
+                }))
+            }))
+    }
+
+    pub(super) fn view(&self, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
+        let total = home.rdp_hosts().count();
+        let visible: Vec<_> = home.rdp_hosts().filter(|pc| self.shows(pc)).collect();
         let count = visible.len();
+        let pages = count.div_ceil(PAGE_SIZE).max(1);
+        let page = self.page.min(pages - 1);
+        let ready = home.load_state() == Load::Ready;
+        let selected = self.selected(visible.iter().copied());
         let library = div()
             .flex()
             .flex_col()
@@ -146,21 +115,23 @@ impl Screen {
                     .gap_3()
                     .child(
                         div()
-                            .child(
-                                heading("Remote desktops")
-                                    .text_size(px(25.))
-                                    .line_height(px(30.))
-                                    .font_weight(FontWeight::MEDIUM),
-                            )
+                            .child(library_caption("Remote desktops"))
                             .child(
                                 div()
                                     .text_size(px(15.))
                                     .line_height(px(18.))
                                     .text_color(rgb(0xbcc5d9))
-                                    .child(format!(
-                                        "Offline preview · {count} {}",
-                                        if count == 1 { "PC" } else { "PCs" }
-                                    )),
+                                    .child(match home.load_state() {
+                                        Load::Loading => "Loading remote desktops…".into(),
+                                        Load::Failed if total > 0 => {
+                                            "Showing the last successful load.".into()
+                                        }
+                                        Load::Failed => "Remote desktops unavailable".into(),
+                                        Load::Ready => format!(
+                                            "{count} {}",
+                                            if count == 1 { "PC" } else { "PCs" }
+                                        ),
+                                    }),
                             ),
                     )
                     .child(
@@ -168,44 +139,145 @@ impl Screen {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .child(control("Grid", "Grid", !self.list, cx))
-                            .child(control("List", "List", self.list, cx))
-                            .child(unavailable("Add PC (unavailable)")),
+                            .child(control(
+                                "library-grid",
+                                "Grid",
+                                !self.list,
+                                cx,
+                                |screen, _, _| screen.list = false,
+                            ))
+                            .child(control(
+                                "library-list",
+                                "List",
+                                self.list,
+                                cx,
+                                |screen, _, _| screen.list = true,
+                            ))
+                            .when(ready, |actions| {
+                                actions.child(button("library-add", "Add PC", false).on_click(
+                                    cx.listener(|this, _, window, cx| this.add_pc(window, cx)),
+                                ))
+                            }),
                     ),
             )
+            .when(ready && home.inventory_busy(), |view| {
+                view.child(div().text_color(rgb(MUTED)).child("Saving inventory…"))
+            })
+            .when_some(home.load_error(), |view, error| {
+                view.child(div().text_color(rgb(PROD)).child(error))
+            })
+            .when(home.load_state() == Load::Failed, |view| {
+                view.child(
+                    div().child(
+                        button("library-retry", "Reload", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.reload_pcs(cx))),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child("Group"))
-                    .children(
-                        GROUPS
-                            .iter()
-                            .map(|&group| control(group, group, group == self.group, cx)),
-                    )
-                    .child(control("Favorites", "Favorites", self.favorites_only, cx)),
+                    .child(div().text_sm().text_color(rgb(MUTED)).child("Environment"))
+                    .children(environments().map(|environment| {
+                        let label = environment_label(environment);
+                        control(
+                            label,
+                            label,
+                            environment == self.environment,
+                            cx,
+                            move |screen, _, _| {
+                                screen.filter(environment, screen.favorites_only);
+                            },
+                        )
+                    }))
+                    .child(control(
+                        "library-favorites",
+                        "Favorites",
+                        self.favorites_only,
+                        cx,
+                        |screen, _, _| {
+                            screen.filter(screen.environment, !screen.favorites_only);
+                        },
+                    )),
             )
-            .child(if count == 0 {
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap_2()
-                    .bg(rgb(SURFACE))
-                    .rounded_md()
-                    .p_4()
-                    .child(heading("No matching PCs"))
-                    .child(control("clear-library-filters", "Clear filters", false, cx))
-            } else {
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_4()
-                    .gap_y(px(19.))
-                    .children(visible.into_iter().map(|index| self.card(index, cx)))
-            });
+            .when(ready && count == 0, |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_2()
+                        .bg(rgb(SURFACE))
+                        .rounded_md()
+                        .p_4()
+                        .when(total == 0, |empty| {
+                            empty
+                                .child(heading("No remote desktops"))
+                                .child("Add a PC to get started.")
+                        })
+                        .when(total > 0, |empty| {
+                            empty.child(heading("No matching PCs")).child(control(
+                                "clear-library-filters",
+                                "Clear filters",
+                                false,
+                                cx,
+                                |screen, window, _| {
+                                    window.focus_prev();
+                                    screen.filter(None, false);
+                                },
+                            ))
+                        }),
+                )
+            })
+            .when(pages > 1, |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(page > 0, |controls| {
+                            controls.child(control(
+                                "library-previous",
+                                "Previous",
+                                false,
+                                cx,
+                                move |screen, window, _| {
+                                    if page == 1 {
+                                        window.focus_next();
+                                    }
+                                    screen.page = page - 1;
+                                },
+                            ))
+                        })
+                        .child(format!("Page {} of {pages}", page + 1))
+                        .when(page + 1 < pages, |controls| {
+                            controls.child(control(
+                                "library-next",
+                                "Next",
+                                false,
+                                cx,
+                                move |screen, window, _| {
+                                    if page + 2 == pages {
+                                        window.focus_prev();
+                                    }
+                                    screen.page = page + 1;
+                                },
+                            ))
+                        }),
+                )
+            })
+            .child(
+                div().flex().flex_wrap().gap_x_4().gap_y(px(19.)).children(
+                    visible
+                        .into_iter()
+                        .skip(page * PAGE_SIZE)
+                        .take(PAGE_SIZE)
+                        .map(|pc| self.card(pc, ready, home.rdp_pending(), cx)),
+                ),
+            );
 
         div()
             .flex()
@@ -218,41 +290,57 @@ impl Screen {
             .child(
                 div()
                     .id("remote-desktop-library-scroll")
+                    .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(Layout {
                         library,
-                        panel: inspector(self.selected.map(|index| &PCS[index])),
-                        expanded: self.details_open,
-                        toggle: button(
-                            "library-details",
-                            if self.details_open {
-                                "Hide details"
-                            } else {
-                                "Show details"
-                            },
-                            self.details_open,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.library.details_open = !this.library.details_open;
-                            cx.notify();
-                        })),
+                        panel: inspector(selected, home, cx),
+                        expanded: self.details_open && selected.is_some(),
+                        toggle: selected.map(|_| {
+                            button(
+                                "library-details",
+                                if self.details_open {
+                                    "Hide details"
+                                } else {
+                                    "Show details"
+                                },
+                                self.details_open,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.library.details_open = !this.library.details_open;
+                                cx.notify();
+                            }))
+                        }),
                     }),
             )
     }
 
-    fn card(&self, index: usize, cx: &mut Context<Desktop>) -> Stateful<Div> {
-        let pc = &PCS[index];
-        let selected = self.selected == Some(index);
-        let favorite = self.favorites[index];
+    fn card(
+        &self,
+        pc: &Host,
+        ready: bool,
+        launching: bool,
+        cx: &mut Context<Desktop>,
+    ) -> Stateful<Div> {
+        let selected = self.selected.as_deref() == Some(&pc.id);
+        let favorite = pc.favorite;
+        let environment = pc.profile.environment;
+        let selection_id = pc.id.clone();
+        let favorite_id = pc.id.clone();
         let tile = div()
-            .id(pc.name)
+            .id("library-tile")
             .flex()
             .items_center()
             .min_w_0()
             .rounded(px(9.))
             .overflow_hidden()
+            .bg(rgb(if self.list && selected {
+                SELECTED
+            } else {
+                SURFACE
+            }))
             .shadow(vec![outline(
                 if selected { 0xa299ff } else { BORDER },
                 if selected { 2. } else { 1. },
@@ -261,12 +349,12 @@ impl Screen {
             .tab_index(0)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.library.activate(pc.name);
+                this.library.select(&selection_id);
                 cx.notify();
             }))
             .when(self.list, |tile| tile.flex_1())
             .when(!self.list, |tile| {
-                tile.flex_col().w_full().child(wallpaper(pc))
+                tile.flex_col().w_full().child(wallpaper(environment))
             })
             .child(
                 div()
@@ -280,18 +368,27 @@ impl Screen {
                     .child(monitor(16.))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(14.))
                             .font_weight(FontWeight::NORMAL)
-                            .child(pc.name),
+                            .child(pc.profile.name.clone()),
                     )
-                    .child(badge(pc))
+                    .child(badge(environment))
                     .when(self.list, |row| {
-                        row.child(div().text_sm().text_color(rgb(MUTED)).child(pc.group))
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(endpoint(pc)),
+                        )
                     }),
             );
 
         div()
-            .id(pc.favorite_action)
+            .id(SharedString::from(pc.id.clone()))
             .flex()
             .when(self.list, |card| card.w_full().items_center())
             .when(!self.list, |card| {
@@ -304,7 +401,7 @@ impl Screen {
             .rounded_md()
             .bg(rgb(SURFACE))
             .child(tile)
-            .when(!self.list && selected, |card| {
+            .when(!self.list && selected && ready, |card| {
                 card.child(
                     div()
                         .absolute()
@@ -313,25 +410,21 @@ impl Screen {
                         .flex()
                         .justify_center()
                         .child(
-                            unavailable("Connect\n(unavailable)")
-                                .block_mouse_except_scroll()
-                                .cursor_not_allowed()
-                                .w(px(128.))
-                                .h(px(42.))
-                                .p_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(rgb(BG))
-                                .text_center()
-                                .line_height(px(17.)),
+                            connect_button(
+                                "library-tile-connect",
+                                "Connect",
+                                &pc.id,
+                                launching,
+                                cx,
+                            )
+                            .block_mouse_except_scroll(),
                         ),
                 )
             })
             .child(
                 div()
                     .when(!self.list, |star| star.absolute().right_1().bottom_1())
-                    .child(
+                    .child(if ready {
                         button("star", if favorite { "★" } else { "☆" }, favorite)
                             .block_mouse_except_scroll()
                             .size_8()
@@ -340,13 +433,24 @@ impl Screen {
                             .border_color(rgb(SURFACE))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if this.library.favorites_only {
+                                if this.home.inventory_busy() {
+                                    return;
+                                }
+                                if this.library.favorites_only && favorite {
                                     window.focus_next();
                                 }
-                                this.library.activate(pc.favorite_action);
-                                cx.notify();
-                            })),
-                    ),
+                                this.set_pc_favorite(&favorite_id, !favorite, window, cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size_8()
+                            .text_center()
+                            .text_lg()
+                            .text_color(rgb(MUTED))
+                            .child(if favorite { "★" } else { "☆" })
+                            .into_any_element()
+                    }),
             )
     }
 }
@@ -356,22 +460,49 @@ struct Layout {
     library: Div,
     panel: Div,
     expanded: bool,
-    toggle: Stateful<Div>,
+    toggle: Option<Stateful<Div>>,
 }
 
 impl RenderOnce for Layout {
-    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
         let layout = div().flex().min_h_full();
-        if window.viewport_size().width < px(1100.) {
+        if window.viewport_size().width < px(INSPECTOR_BREAKPOINT) {
             layout
                 .flex_col()
-                .child(self.toggle)
+                .children(self.toggle)
                 .when(self.expanded, |layout| layout.child(self.panel.w_full()))
                 .child(self.library.flex_none())
         } else {
             layout.child(self.library.flex_1()).child(self.panel)
         }
     }
+}
+
+fn environments() -> impl Iterator<Item = Option<Environment>> {
+    std::iter::once(None).chain(Environment::ALL.map(Some))
+}
+
+fn environment_label(environment: Option<Environment>) -> &'static str {
+    environment.map_or("All environments", Environment::label)
+}
+
+fn sidebar_heading(label: &'static str) -> Div {
+    div()
+        .px_3()
+        .font_family(MONO)
+        .text_color(rgb(MUTED))
+        .child(label)
+}
+
+fn sidebar_label(icon: ShellIcon, label: &'static str, count: usize) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .gap_3()
+        .child(icon.small())
+        .child(div().flex_1().child(label))
+        .child(div().text_color(rgb(MUTED)).child(count.to_string()))
 }
 
 fn outline(color: u32, spread: f32) -> BoxShadow {
@@ -383,47 +514,42 @@ fn outline(color: u32, spread: f32) -> BoxShadow {
     }
 }
 
-fn wallpaper(pc: &Pc) -> Div {
-    let wall = div()
-        .w_full()
-        .h(px(172.))
-        .flex()
-        .items_center()
-        .justify_center();
-    if let Some(bytes) = pc.wallpaper {
-        wall.child(
-            img(Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                bytes.to_vec(),
-            )))
+fn wallpaper(environment: Environment) -> Div {
+    static DEVELOPMENT: LazyLock<Arc<Image>> =
+        LazyLock::new(|| artwork(include_bytes!("../assets/library/design-01.png")));
+    static STAGING: LazyLock<Arc<Image>> =
+        LazyLock::new(|| artwork(include_bytes!("../assets/library/qa-win.png")));
+    static PRODUCTION: LazyLock<Arc<Image>> =
+        LazyLock::new(|| artwork(include_bytes!("../assets/library/fin-prod.png")));
+    let image = match environment {
+        Environment::Development => &DEVELOPMENT,
+        Environment::Staging => &STAGING,
+        Environment::Production => &PRODUCTION,
+    };
+    div().w_full().h(px(172.)).child(
+        img(Arc::clone(image))
             .size_full()
             .object_fit(gpui::ObjectFit::Cover),
-        )
-    } else {
-        // The reference for win-lab already contains a Connect button.
-        wall.bg(linear_gradient(
-            155.,
-            linear_color_stop(rgb(0x061530), 0.),
-            linear_color_stop(rgb(0x124bc2), 1.),
-        ))
-    }
+    )
+}
+
+fn artwork(bytes: &[u8]) -> Arc<Image> {
+    Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
 }
 
 fn control(
-    action: &'static str,
+    id: &'static str,
     label: &'static str,
     selected: bool,
     cx: &mut Context<Desktop>,
+    action: impl Fn(&mut Screen, &mut Window, &mut Context<Desktop>) + 'static,
 ) -> Stateful<Div> {
-    button(action, label, selected)
+    button(id, label, selected)
         .px_2()
         .py_1()
         .text_size(px(13.))
         .on_click(cx.listener(move |this, _, window, cx| {
-            if action == "clear-library-filters" {
-                window.focus_prev();
-            }
-            this.library.activate(action);
+            action(&mut this.library, window, cx);
             cx.notify();
         }))
 }
@@ -446,12 +572,11 @@ fn monitor(width: f32) -> Div {
         .child(div().w(px(width * 0.5)).h(px(1.)).bg(rgb(TEXT)))
 }
 
-fn badge(pc: &Pc) -> Div {
-    let (background, foreground) = match pc.environment {
-        "PROD" => (0x393126, PROD),
-        "DEV" | "CI" => (0x203548, 0x86d6ff),
-        "CORP" => (0x312d4b, 0xc8baff),
-        _ => (0x2d324b, 0xc2caff),
+fn badge(environment: Environment) -> Div {
+    let (label, background, foreground) = match environment {
+        Environment::Production => ("PROD", 0x393126, PROD),
+        Environment::Development => ("DEV", 0x203548, 0x86d6ff),
+        Environment::Staging => ("STG", 0x2d324b, 0xc2caff),
     };
     div()
         .rounded_md()
@@ -460,22 +585,50 @@ fn badge(pc: &Pc) -> Div {
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(foreground))
-        .child(pc.environment)
-}
-
-fn unavailable(label: &'static str) -> Div {
-    div()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(BORDER))
-        .px_3()
-        .py_2()
-        .text_sm()
-        .text_color(rgb(MUTED))
         .child(label)
 }
 
-fn inspector(pc: Option<&Pc>) -> Div {
+fn endpoint(pc: &Host) -> String {
+    super::rdp_launch::endpoint(&pc.profile.address, pc.profile.port)
+        .unwrap_or_else(|_| pc.profile.address.clone())
+}
+
+fn connect_button(
+    id: &'static str,
+    label: &'static str,
+    host_id: &str,
+    launching: bool,
+    cx: &mut Context<Desktop>,
+) -> Stateful<Div> {
+    let host_id = host_id.to_owned();
+    button(
+        id,
+        if launching {
+            "Opening…"
+        } else if cfg!(target_os = "macos") {
+            label
+        } else {
+            "Copy endpoint"
+        },
+        true,
+    )
+    .on_click(cx.listener(move |this, _, window, cx| {
+        if this.home.inventory_busy() || this.home.rdp_pending() {
+            return;
+        }
+        if window.viewport_size().width < px(INSPECTOR_BREAKPOINT) {
+            this.library.details_open = true;
+            this.library.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        if cfg!(target_os = "macos") {
+            this.launch_pc(&host_id, cx);
+        } else {
+            this.copy_pc_endpoint(&host_id, cx);
+        }
+    }))
+}
+
+fn inspector(pc: Option<&Host>, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
     let panel = div()
         .flex()
         .flex_col()
@@ -486,7 +639,7 @@ fn inspector(pc: Option<&Pc>) -> Div {
         .border_l_1()
         .border_color(rgb(BORDER))
         .bg(rgb(0x1a1f29))
-        .px_4()
+        .p_4()
         .pt(px(27.));
 
     let Some(pc) = pc else {
@@ -495,6 +648,9 @@ fn inspector(pc: Option<&Pc>) -> Div {
             .child("Select a PC to view its details.");
     };
 
+    let id = pc.id.clone();
+    let copy_id = pc.id.clone();
+    let environment = pc.profile.environment;
     panel
         .child(
             div()
@@ -506,19 +662,33 @@ fn inspector(pc: Option<&Pc>) -> Div {
                     div()
                         .flex()
                         .flex_col()
+                        .min_w_0()
                         .items_start()
                         .gap_1()
-                        .child(heading(pc.name).text_size(px(20.)))
-                        .child(badge(pc)),
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(pc.profile.name.clone()),
+                        )
+                        .child(badge(environment)),
                 ),
         )
         .children(
             [
-                ("PC name", pc.name),
-                ("Group", pc.group),
-                ("Account", "Ask when connecting"),
-                ("Display", "Fit to window"),
-                ("Last connected", "Never"),
+                ("Endpoint", endpoint(pc)),
+                ("Environment", environment.label().into()),
+                (
+                    "Client",
+                    if cfg!(target_os = "macos") {
+                        "Windows App"
+                    } else {
+                        "Enter the endpoint in your RDP client."
+                    }
+                    .into(),
+                ),
             ]
             .into_iter()
             .map(|(label, value)| {
@@ -527,17 +697,35 @@ fn inspector(pc: Option<&Pc>) -> Div {
                     .border_color(rgb(BORDER))
                     .pt_2()
                     .child(div().text_sm().text_color(rgb(MUTED)).child(label))
-                    .child(div().text_sm().child(value))
+                    .child(div().text_sm().truncate().child(value))
             }),
         )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(unavailable("Edit (unavailable)"))
-                .child(unavailable("Connect (unavailable)")),
-        )
+        .when(home.load_state() == Load::Ready, |panel| {
+            panel.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button("library-edit", "Edit", false).on_click(
+                        cx.listener(move |this, _, window, cx| this.edit_pc(&id, window, cx)),
+                    ))
+                    .child(connect_button(
+                        "library-connect",
+                        "Open in Windows App",
+                        &pc.id,
+                        home.rdp_pending(),
+                        cx,
+                    ))
+                    .when(cfg!(target_os = "macos"), |actions| {
+                        actions.child(button("library-copy", "Copy endpoint", false).on_click(
+                            cx.listener(move |this, _, _, cx| this.copy_pc_endpoint(&copy_id, cx)),
+                        ))
+                    }),
+            )
+        })
+        .when_some(home.rdp_status(pc), |panel, message| {
+            panel.child(div().text_sm().text_color(rgb(MUTED)).child(message))
+        })
 }
 
 #[cfg(test)]
@@ -545,76 +733,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggling_another_cards_star_preserves_inspector_in_both_layouts() {
+    fn filters_and_selection_use_persisted_profile_identity() {
+        use super::home::{Profile, Protocol};
+
+        let pc = |id: &str, environment, favorite| Host {
+            id: id.to_owned(),
+            revision: 1,
+            favorite,
+            profile: Profile {
+                name: "Shared display name".into(),
+                address: "desktop.example.test".into(),
+                port: 3389,
+                protocol: Protocol::Rdp,
+                environment,
+                tags: String::new(),
+            },
+        };
+        let mut records = [
+            pc("staging", Environment::Staging, true),
+            pc("selected", Environment::Production, true),
+            pc("another", Environment::Production, false),
+        ];
         let mut screen = Screen::default();
-        for layout in ["Grid", "List"] {
-            screen.activate(layout);
-            let before = screen.favorites[1];
-            screen.activate(PCS[1].favorite_action);
-            assert_eq!(screen.favorites[1], !before);
-            assert_eq!(screen.selected, Some(0));
-        }
+        screen.select("selected");
+        screen.filter(Some(Environment::Production), true);
+        assert_eq!(records.iter().filter(|pc| screen.shows(pc)).count(), 1);
+        assert_eq!(
+            screen
+                .selected(records.iter().filter(|pc| screen.shows(pc)))
+                .map(|pc| pc.id.as_str()),
+            Some("selected")
+        );
+
+        records[1].favorite = false;
+        assert!(
+            screen
+                .selected(records.iter().filter(|pc| screen.shows(pc)))
+                .is_none()
+        );
+        screen.filter(None, false);
+        assert_eq!(
+            screen
+                .selected(records.iter().rev())
+                .map(|pc| pc.id.as_str()),
+            Some("selected")
+        );
+        assert!(
+            screen
+                .selected(records.iter().filter(|pc| pc.id != "selected"))
+                .is_none()
+        );
     }
 
     #[test]
-    fn switching_layout_preserves_selected_pc_and_favorites() {
-        let mut screen = Screen::default();
-        screen.activate("fin-prod");
-        screen.activate("favorite-fin-prod");
-        screen.activate("List");
+    fn environment_filter_resets_page_and_preserves_layout_and_selection() {
+        let mut screen = Screen {
+            list: true,
+            page: 4,
+            ..Screen::default()
+        };
+        screen.select("host-id");
+        screen.filter(Some(Environment::Production), true);
+        assert_eq!(screen.environment, Some(Environment::Production));
+        assert!(screen.favorites_only);
+        assert_eq!(screen.page, 0);
         assert!(screen.list);
-        assert_eq!(screen.selected, Some(2));
-        assert!(screen.favorites[2]);
-        screen.activate("Grid");
-        assert!(!screen.list);
-        assert_eq!(screen.selected, Some(2));
-    }
-
-    #[test]
-    fn filters_combine_and_hide_selection_without_selecting_another_pc() {
-        let mut screen = Screen::default();
-        screen.activate("favorite-win-lab");
-        screen.activate("Favorites");
-        assert!(screen.shows(0));
-        assert!(!screen.shows(2));
-        screen.activate("Production");
-        assert_eq!(screen.selected, None);
-        assert!((0..PCS.len()).all(|index| !screen.shows(index)));
-        screen.activate("fin-prod");
-        assert_eq!(screen.selected, None);
-        screen.activate("All groups");
-        screen.activate("win-lab");
-        assert_eq!(screen.selected, Some(0));
-        screen.activate("favorite-win-lab");
-        assert!(!screen.shows(0));
-        assert_eq!(screen.selected, None);
-    }
-
-    #[test]
-    fn clearing_empty_filters_preserves_layout_and_favorites() {
-        let mut screen = Screen::default();
-        screen.activate("favorite-win-lab");
-        screen.activate("List");
-        screen.activate("Favorites");
-        screen.activate("Production");
-        assert!((0..PCS.len()).all(|index| !screen.shows(index)));
-
-        screen.activate("clear-library-filters");
-        assert!((0..PCS.len()).all(|index| screen.shows(index)));
-        assert!(screen.list);
-        assert!(screen.favorites[0]);
-        assert_eq!(screen.selected, None);
-        screen.activate("fin-prod");
-        assert_eq!(screen.selected, Some(2));
-    }
-
-    #[test]
-    fn favorites_without_stars_can_return_to_all_pcs() {
-        let mut screen = Screen::default();
-        screen.activate("Favorites");
-        assert!((0..PCS.len()).all(|index| !screen.shows(index)));
-        screen.activate("clear-library-filters");
-        assert!((0..PCS.len()).all(|index| screen.shows(index)));
-        assert_eq!(screen.selected, None);
+        assert_eq!(screen.selected.as_deref(), Some("host-id"));
+        screen.filter(None, false);
+        assert_eq!(screen.environment, None);
+        assert!(!screen.favorites_only);
     }
 }

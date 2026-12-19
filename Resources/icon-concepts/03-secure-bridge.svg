@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Secure Bridge</title>
+  <desc id="desc">A shield with a bridge and terminal cursor representing trusted remote access.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.9" y2="1"><stop stop-color="#24164B"/><stop offset="1" stop-color="#4B236B"/></linearGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#FFDA85"/><stop offset="1" stop-color="#F07CBA"/></linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="24" stdDeviation="20" flood-color="#170D34" flood-opacity=".48"/></filter>
+  </defs>
+  <rect x="56" y="56" width="912" height="912" rx="214" fill="url(#bg)"/>
+  <path d="M512 174l266 94v222c0 174-108 284-266 360-158-76-266-186-266-360V268z" fill="url(#shield)" stroke="#FFF7E1" stroke-width="16" filter="url(#shadow)"/>
+  <path d="M330 590c48-122 316-122 364 0" fill="none" stroke="#4B236B" stroke-width="28" stroke-linecap="round"/>
+  <path d="M330 590v78M694 590v78" stroke="#4B236B" stroke-width="28" stroke-linecap="round"/>
+  <path d="M390 664h244" stroke="#4B236B" stroke-width="28" stroke-linecap="round"/>
+  <path d="M376 390l88 78-88 78" fill="none" stroke="#FFF9ED" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M510 546h114" stroke="#FFF9ED" stroke-width="30" stroke-linecap="round"/>
+</svg>

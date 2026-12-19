@@ -2,7 +2,7 @@
 
 ## Mission
 
-Build a macOS-first, local-first SSH/SFTP workspace as a native Swift application. The sole implementation target is the Swift package at the repository root: SwiftUI/AppKit UI, Swift `AppCore`, SQLite metadata, Apple Keychain, and macOS system services. Deliver safe, working vertical slices; do not treat the historical Tauri prototype as the product target.
+Build a macOS-first, local-first SSH/SFTP workspace as a native Rust/GPUI application. The sole implementation target is the Cargo workspace at the repository root, with Rust `workspace-core`, `workspace-desktop`, SQLite metadata, platform credential services, and system transports. SwiftPM, Xcode, and the historical Tauri prototype are removed from the product target.
 
 ## Source of truth
 
@@ -16,12 +16,12 @@ Earlier prototype history is not published. Current implementation decisions in 
 
 ## Implementation boundary
 
-- Change product code only under `Sources/**` and `Tests/**`, unless the user explicitly requests historical prototype maintenance or a migration of another path.
+- Change product code only under `crates/**`, with Rust integration tests under each crate's `tests/**` directory.
 - Do not add product features to the superseded Tauri prototype.
-- Use typed Swift service protocols between SwiftUI and `AppCore`; views do not access SQLite, Keychain, SSH, or SFTP directly.
+- Use typed Rust service boundaries between GPUI and `workspace-core`; views do not bypass core validation for SQLite, credentials, SSH, or SFTP.
 - Validate input at service boundaries. Use versioned, transactional SQLite migrations and enable foreign keys on every connection.
 - Run blocking process and network work away from the main actor. Bound buffers, support cancellation, and clean up subprocesses and file descriptors.
-- SSH uses the native transport selected by ADR-010/`docs/07-protocols-sessions.md`. Launch fixed system executables with typed argument arrays; never interpolate user input into a shell command.
+- SSH uses the Rust transport boundary and fixed system executables with typed argument arrays; never interpolate user input into a shell command.
 - Preserve strict host-key verification before authentication. Unknown keys require an explicit decision; mismatches block authentication.
 - Never persist secrets, private-key bytes, passphrases, tokens, or terminal transcripts in SQLite, logs, exports, crash reports, or process arguments.
 - Keep local-first behavior. No cloud backend, login, telemetry, server-installed agent, unattended command execution, or arbitrary remote shell API.
@@ -45,14 +45,14 @@ Earlier prototype history is not published. Current implementation decisions in 
 
 ## Ownership and collaboration
 
-Work on one vertical slice at a time in an isolated worktree when other work is active. Keep `Sources/AppCore/**`, `Sources/MacRemoteWorkspace/**`, migrations, and Swift tests scoped to the assigned task. Coordinate before editing shared SSH session UI, SQLite migrations, or app-shell files. Do not launch workers unless the user explicitly requests delegation.
+Work on one vertical slice at a time in an isolated worktree when other work is active. Keep `crates/workspace-core/**`, `crates/workspace-desktop/**`, Rust tests, and bundle scripts scoped to the assigned task. Coordinate before editing shared SSH session UI, SQLite migrations, or app-shell files. Do not launch workers unless the user explicitly requests delegation.
 
 ## Definition of Done
 
 1. Cite applicable US/FR/TC/SEC IDs and declare the exact in-scope and out-of-scope paths.
 2. Implement real behavior and its error, empty, and loading states; no silent fake data.
-3. Update appropriate Swift tests, including negative/security cases.
-4. Run `swift build`, `swift test`, and `./build-native.sh` where applicable; document anything unavailable. Run `./run-ssh-fixture.sh` for SSH trust/session changes.
+3. Update appropriate Rust tests, including negative/security cases.
+4. Run `cargo fmt --all -- --check`, `cargo test --locked --workspace`, `./build-native.sh`, and `./bundle-app.sh` where applicable. Run `./run-ssh-fixture.sh` for SSH trust/session changes.
 5. Include screenshots for UX changes and disposable-server evidence for protocol changes.
 6. Report changed paths, commands/results, risks, and known limitations.
 7. Keep credentials out of the repository and logs; host-key failure must reject authentication.

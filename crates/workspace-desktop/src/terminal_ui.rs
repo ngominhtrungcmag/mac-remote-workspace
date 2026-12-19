@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, App, Bounds, Context, Div, ElementInputHandler, InputHandler, Pixels, Point,
-    SharedString, UTF16Selection, Window, canvas, div, prelude::*, px, rgb,
+    SharedString, UTF16Selection, Window, canvas, div, font, prelude::*, px, rgb,
 };
 use std::{
     ops::Range,
@@ -9,12 +9,12 @@ use std::{
 use workspace_core::terminal::{COLS, ROWS, Status};
 
 use super::{
-    Desktop, MONO, TERMINAL_BG, TERMINAL_FONT, TERMINAL_LINE,
+    Desktop, MONO, TERMINAL_BG,
     components::button,
     theme::{ACCENT, BORDER, MUTED, PROD, SURFACE},
 };
 
-fn pane_header(title: &'static str) -> Div {
+fn pane_header(title: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_wrap()
@@ -28,11 +28,12 @@ fn pane_header(title: &'static str) -> Div {
         .border_color(rgb(BORDER))
         .text_size(px(13.))
         .line_height(px(20.))
-        .child(title)
+        .child(title.into())
 }
 
-pub(super) fn view(desktop: &Desktop, cx: &mut Context<Desktop>) -> Div {
+pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desktop>) -> Div {
     let (status, color) = desktop.status();
+    let remote = desktop.terminal_host.as_deref();
     let active = desktop.terminal.is_some()
         && desktop
             .snapshot
@@ -43,12 +44,21 @@ pub(super) fn view(desktop: &Desktop, cx: &mut Context<Desktop>) -> Div {
             "shell-control",
             if desktop.stopping {
                 "Stopping…"
+            } else if remote.is_some() {
+                "Disconnect SSH"
             } else {
                 "Stop shell"
             },
             false,
         )
         .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+    } else if remote.is_some() {
+        button("close-ssh-terminal", "Close SSH terminal", false).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.clear_terminal();
+                cx.notify();
+            },
+        ))
     } else {
         button("shell-control", "Start local shell", true)
             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
@@ -71,7 +81,7 @@ pub(super) fn view(desktop: &Desktop, cx: &mut Context<Desktop>) -> Div {
         .rounded_md()
         .p_2()
         .focus(|style| style.border_color(rgb(ACCENT)))
-        .child(terminal_contents(desktop, cx));
+        .child(terminal_contents(desktop, window, cx));
     let error = desktop.error.or_else(|| {
         if let Some(Status::Failed(message)) = desktop.snapshot.as_ref().map(|state| state.status) {
             Some(message)
@@ -97,26 +107,31 @@ pub(super) fn view(desktop: &Desktop, cx: &mut Context<Desktop>) -> Div {
                         .flex_1()
                         .text_sm()
                         .text_color(rgb(MUTED))
-                        .child("Local shell · Disposable home and working directory"),
+                        .child(remote.map_or_else(
+                            || "Local shell · Disposable home and working directory".into(),
+                            |host| format!("{host} · SSH"),
+                        )),
                 )
-                .child(
-                    button(
-                        "terminal-split",
-                        if desktop.split_preview {
-                            "Close preview split"
-                        } else {
-                            "Preview split"
-                        },
-                        desktop.split_preview,
+                .when(remote.is_none(), |toolbar| {
+                    toolbar.child(
+                        button(
+                            "terminal-split",
+                            if desktop.split_preview {
+                                "Close preview split"
+                            } else {
+                                "Preview split"
+                            },
+                            desktop.split_preview,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.split_preview = !this.split_preview;
+                            if this.accepts_terminal_input() {
+                                window.focus(&this.terminal_focus);
+                            }
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.split_preview = !this.split_preview;
-                        if this.accepts_terminal_input() {
-                            window.focus(&this.terminal_focus);
-                        }
-                        cx.notify();
-                    })),
-                )
+                })
                 .child(control),
         )
         .when_some(error, |panel, error| {
@@ -135,12 +150,16 @@ pub(super) fn view(desktop: &Desktop, cx: &mut Context<Desktop>) -> Div {
                         .flex_1()
                         .min_w_0()
                         .child(
-                            pane_header("Local machine · PTY")
-                                .child(div().text_color(rgb(color)).child(status)),
+                            pane_header(if remote.is_some() {
+                                "Remote SSH · PTY"
+                            } else {
+                                "Local machine · PTY"
+                            })
+                            .child(div().text_color(rgb(color)).child(status)),
                         )
                         .child(output),
                 )
-                .when(desktop.split_preview, |panes| {
+                .when(remote.is_none() && desktop.split_preview, |panes| {
                     panes.child(
                         div()
                             .flex()
@@ -189,21 +208,27 @@ pub(super) fn view(desktop: &Desktop, cx: &mut Context<Desktop>) -> Div {
         })
 }
 
-fn terminal_contents(desktop: &Desktop, cx: &Context<Desktop>) -> AnyElement {
+fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) -> AnyElement {
     if let Some(snapshot) = &desktop.snapshot {
+        let font_size = desktop.settings.terminal_font_size();
+        let line_height = px(font_size + 6.);
+        let text = window.text_system();
+        let cell_width = text
+            .ch_advance(text.resolve_font(&font(MONO)), px(font_size))
+            .unwrap_or(px(font_size * (8. / 14.)));
         let (row, col) = snapshot.cursor.unwrap_or_default();
-        let top = px(f32::from(row) * TERMINAL_LINE);
-        let left = desktop.cell_width * f32::from(col);
+        let top = line_height * f32::from(row);
+        let left = cell_width * f32::from(col);
         div()
             .relative()
             .font_family(MONO)
-            .text_size(px(TERMINAL_FONT))
-            .line_height(px(TERMINAL_LINE))
-            .w(desktop.cell_width * f32::from(COLS) + px(2.))
-            .h(px(f32::from(ROWS) * TERMINAL_LINE))
+            .text_size(px(font_size))
+            .line_height(line_height)
+            .w(cell_width * f32::from(COLS) + px(2.))
+            .h(line_height * f32::from(ROWS))
             .children(snapshot.lines.iter().map(|line| {
                 div()
-                    .h(px(TERMINAL_LINE))
+                    .h(line_height)
                     .whitespace_nowrap()
                     .child(SharedString::from(line.clone()))
             }))
@@ -216,7 +241,7 @@ fn terminal_contents(desktop: &Desktop, cx: &Context<Desktop>) -> AnyElement {
                             .top(top + px(3.))
                             .left(left)
                             .w(px(2.))
-                            .h(px(TERMINAL_LINE - 5.))
+                            .h(line_height - px(5.))
                             .bg(rgb(ACCENT)),
                     )
                 },
@@ -228,7 +253,7 @@ fn terminal_contents(desktop: &Desktop, cx: &Context<Desktop>) -> AnyElement {
                             .absolute()
                             .top(top)
                             .left(left)
-                            .h(px(TERMINAL_LINE))
+                            .h(line_height)
                             .whitespace_nowrap()
                             .bg(rgb(TERMINAL_BG))
                             .text_color(rgb(ACCENT))
@@ -259,8 +284,8 @@ fn terminal_contents(desktop: &Desktop, cx: &Context<Desktop>) -> AnyElement {
                     .absolute()
                     .top(top)
                     .left(left)
-                    .w(desktop.cell_width)
-                    .h(px(TERMINAL_LINE)),
+                    .w(cell_width)
+                    .h(line_height),
                 )
             })
             .into_any_element()

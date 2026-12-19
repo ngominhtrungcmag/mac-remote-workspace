@@ -14,7 +14,7 @@ if [[ -z "$task_tmp_root" || ! -d "$task_tmp_root" || -L "$task_tmp_root" || ! -
     task_tmp_root="/tmp"
 fi
 
-for tool in ssh-keygen ssh-agent ssh-add nc /usr/sbin/sshd swift; do
+for tool in ssh-keygen ssh-keyscan ssh-agent ssh-add sftp nc /usr/sbin/sshd cargo python3; do
     command -v "$tool" >/dev/null || {
         printf 'Missing fixture prerequisite: %s\n' "$tool" >&2
         exit 2
@@ -122,7 +122,12 @@ HostKey $fixture_dir/host_key
 PidFile $fixture_dir/sshd.pid
 AuthorizedKeysFile $fixture_dir/authorized_keys
 AllowUsers $fixture_user
-StrictModes yes
+# The fixture stores its generated authorized_keys below the disposable
+# TMPDIR. macOS commonly maps /tmp to /private/tmp, whose parent permissions
+# fail sshd StrictModes even though the fixture directory itself is 0700. The
+# fixture has no persistent credentials, so disable this filesystem ownership
+# check while retaining explicit key-only authentication below.
+StrictModes no
 PubkeyAuthentication yes
 AuthenticationMethods publickey
 PasswordAuthentication no
@@ -191,13 +196,130 @@ echo "[127.0.0.1]:$fixture_port $wrong_key_type $wrong_key_b64" >"$fixture_dir/w
 # 3. Empty known_hosts
 touch "$fixture_dir/empty_known_hosts"
 
-echo "Running native SSH transport, SFTP large-transfer, host trust, connection diagnostics, and Keychain askpass suites against disposable loopback fixture..."
-MRW_NATIVE_SSH_HOST="127.0.0.1" \
-MRW_NATIVE_SSH_PORT="$fixture_port" \
-MRW_NATIVE_SSH_USER="$fixture_user" \
-MRW_NATIVE_TUNNEL_TARGET_PORT="$target_port" \
-MRW_NATIVE_AGENT_SOCK="$agent_sock" \
-MRW_NATIVE_FIXTURE_ROOT="$fixture_dir" \
-MRW_NATIVE_ENC_KEY="$fixture_dir/enc_agent_key" \
-MRW_NATIVE_ASKPASS_ACCOUNT="$askpass_account" \
-swift test --package-path "$script_dir" --filter '(NativeSSH(Transport|HostTrust|KeychainAskpass)Tests|ConnectionDiagnosticsTests|NativeSFTPTests|SSHPasswordAuthenticationTests|SFTPLargeTransferTests|SSHPTYParallelSessionTests|RdpSSHTunnelCoordinatorTests)'
+# Exercise the OpenSSH SFTP protocol independently of the Rust client. The
+# fixture uses generated keys and a temporary directory only, and cleanup above
+# removes all artifacts after the run. This gives the release gate direct
+# evidence for basic SFTP verbs and the protocol's collision semantics.
+run_sftp_cli_fixture() {
+    local smoke_dir="$fixture_dir/sftp-smoke-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:8])')"
+    local smoke_name="${smoke_dir##*/}"
+    local unicode_name='café ü file.txt'
+    local local_source="$fixture_dir/local-$unicode_name"
+    local local_download="$fixture_dir/download-$unicode_name"
+    local renamed_remote="$smoke_dir/renamed-$unicode_name"
+    local collision_remote="$smoke_dir/collision.txt"
+    local collision_source="$fixture_dir/collision-source.txt"
+    local collision_before="$fixture_dir/collision-before.txt"
+    local collision_after="$fixture_dir/collision-after.txt"
+    local batch="$fixture_dir/sftp-smoke.batch"
+    local listing="$fixture_dir/sftp-smoke.listing"
+
+    printf '%s\n' 'unicode payload' >"$local_source"
+    printf '%s\n' 'first writer' >"$collision_before"
+    printf '%s\n' 'second writer' >"$collision_source"
+
+    # Keep SSH options explicit so the fixture cannot consult a user's global
+    # config or known_hosts file. Authentication is agent-backed.
+    local -a sftp_opts=(
+        -q -oBatchMode=yes -oIdentitiesOnly=no
+        -oStrictHostKeyChecking=yes
+        -oUserKnownHostsFile="$fixture_dir/known_hosts"
+        -oGlobalKnownHostsFile=/dev/null
+        -oIdentityAgent="$agent_sock"
+        -P "$fixture_port"
+    )
+
+    {
+        printf 'mkdir "%s"\n' "$smoke_dir"
+        printf 'put "%s" "%s/%s"\n' "$local_source" "$smoke_dir" "$unicode_name"
+        printf 'ls -1 "%s"\n' "$smoke_dir"
+        printf 'get "%s/%s" "%s"\n' "$smoke_dir" "$unicode_name" "$local_download"
+        printf 'rename "%s/%s" "%s"\n' "$smoke_dir" "$unicode_name" "${smoke_dir}/renamed-$unicode_name"
+        printf 'mkdir "%s/empty"\n' "$smoke_dir"
+        printf 'rm "%s"\n' "$renamed_remote"
+        printf 'rmdir "%s/empty"\n' "$smoke_dir"
+    } >"$batch"
+
+    SSH_AUTH_SOCK="$agent_sock" sftp "${sftp_opts[@]}" -b "$batch" \
+        "$fixture_user@127.0.0.1" >"$listing"
+    grep -F -- "$unicode_name" "$listing" >/dev/null || {
+        printf '%s\n' 'SFTP fixture listing did not contain the Unicode filename.' >&2
+        return 1
+    }
+    cmp -s "$local_source" "$local_download" || {
+        printf '%s\n' 'SFTP fixture download did not preserve the uploaded bytes.' >&2
+        return 1
+    }
+    [[ ! -e "$smoke_dir/$unicode_name" && ! -e "$renamed_remote" && -d "$smoke_dir" ]] || {
+        printf '%s\n' 'SFTP fixture cleanup commands did not leave the expected directory state.' >&2
+        return 1
+    }
+
+    # OpenSSH sftp protocol v3 has no atomic create-with-no-replace operation.
+    # A second put therefore overwrites an existing path. Capture this as
+    # explicit fixture evidence instead of treating it as safe no-clobber.
+    printf 'put "%s" "%s/collision.txt"\n' \
+        "$collision_before" "$smoke_dir" >"$batch"
+    SSH_AUTH_SOCK="$agent_sock" sftp "${sftp_opts[@]}" -b "$batch" \
+        "$fixture_user@127.0.0.1" >/dev/null
+    printf 'put "%s" "%s/collision.txt"\nget "%s/collision.txt" "%s"\n' \
+        "$collision_source" "$smoke_dir" "$smoke_dir" "$collision_after" >"$batch"
+    SSH_AUTH_SOCK="$agent_sock" sftp "${sftp_opts[@]}" -b "$batch" \
+        "$fixture_user@127.0.0.1" >/dev/null
+    if cmp -s "$collision_before" "$collision_after"; then
+        printf '%s\n' 'SFTP_FIXTURE_NO_CLOBBER=UNEXPECTED (server preserved destination)' >&2
+        return 1
+    fi
+    cmp -s "$collision_source" "$collision_after" || {
+        printf '%s\n' 'SFTP fixture collision result was neither complete writer payload.' >&2
+        return 1
+    }
+    printf '%s\n' 'SFTP_FIXTURE_NO_CLOBBER=UNAVAILABLE (OpenSSH sftp put overwrote an existing path; app staging/link policy must enforce no-clobber)' >&2
+
+    # Two simultaneous puts make the server-side race observable. The final
+    # file must be one complete payload, while the protocol provides no
+    # no-replace guarantee. Payloads are distinct and small enough for CI.
+    local race_a="$fixture_dir/race-a.bin"
+    local race_b="$fixture_dir/race-b.bin"
+    local race_remote="$smoke_dir/race.bin"
+    python3 - "$race_a" "$race_b" <<'PY'
+from pathlib import Path
+import sys
+Path(sys.argv[1]).write_bytes(b"A" * (4 * 1024 * 1024))
+Path(sys.argv[2]).write_bytes(b"B" * (4 * 1024 * 1024))
+PY
+    local race_batch_a="$fixture_dir/sftp-race-a.batch"
+    local race_batch_b="$fixture_dir/sftp-race-b.batch"
+    printf 'put "%s" "%s/race.bin"\n' "$race_a" "$smoke_dir" >"$race_batch_a"
+    printf 'put "%s" "%s/race.bin"\n' "$race_b" "$smoke_dir" >"$race_batch_b"
+    (SSH_AUTH_SOCK="$agent_sock" sftp "${sftp_opts[@]}" -b "$race_batch_a" \
+        "$fixture_user@127.0.0.1" >"$fixture_dir/sftp-race-a.log" 2>&1) &
+    local race_pid_a=$!
+    (SSH_AUTH_SOCK="$agent_sock" sftp "${sftp_opts[@]}" -b "$race_batch_b" \
+        "$fixture_user@127.0.0.1" >"$fixture_dir/sftp-race-b.log" 2>&1) &
+    local race_pid_b=$!
+    wait "$race_pid_a"
+    wait "$race_pid_b"
+    if cmp -s "$race_a" "$race_remote" || cmp -s "$race_b" "$race_remote"; then
+        printf '%s\n' 'SFTP_FIXTURE_RACE=LAST_WRITER_WINS (both concurrent puts completed, no CAS/no-replace primitive).' >&2
+    else
+        # The protocol also permits an interrupted or interleaved destination.
+        # Keep this as evidence of the unsafe race instead of making the
+        # disposable fixture flaky across OpenSSH server versions.
+        printf '%s\n' 'SFTP_FIXTURE_RACE=TORN_WRITE (concurrent puts produced bytes from neither complete writer; no CAS/no-replace primitive).' >&2
+    fi
+
+    # Remove race and collision artifacts through SFTP as part of the exercise.
+    printf 'rm "%s/race.bin"\nrm "%s/collision.txt"\nrmdir "%s"\n' \
+        "$smoke_dir" "$smoke_dir" "$smoke_dir" >"$batch"
+    SSH_AUTH_SOCK="$agent_sock" sftp "${sftp_opts[@]}" -b "$batch" \
+        "$fixture_user@127.0.0.1" >/dev/null
+}
+
+run_sftp_cli_fixture
+
+echo "Running Rust SSH trust and PTY fixture tests against the disposable loopback server..."
+MRW_RUST_TEST_SSH_PORT="$fixture_port" \
+MRW_RUST_TEST_SSH_USER="$fixture_user" \
+SSH_AUTH_SOCK="$agent_sock" \
+cargo test --locked --package workspace-core ssh::tests::loopback_agent_pty -- --ignored --nocapture

@@ -1,10 +1,16 @@
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
 use gpui::{
     Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder, px, rgb,
 };
 
 use super::{
-    Desktop,
+    Desktop, MONO,
     components::{button, heading},
     theme::{ACCENT, BG, BORDER, MUTED, SURFACE, TEXT},
 };
@@ -33,12 +39,162 @@ impl Section {
     }
 }
 
-#[derive(Default)]
+const FONT_SIZES: [(&str, u8); 5] = [("12", 12), ("14", 14), ("16", 16), ("18", 18), ("20", 20)];
+const DEFAULT_FONT_SIZE: u8 = 14;
+
 pub(super) struct Screen {
     section: Section,
+    terminal_font_size: u8,
+    font_size_busy: bool,
+    font_size_error: Option<&'static str>,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            section: Section::default(),
+            terminal_font_size: DEFAULT_FONT_SIZE,
+            font_size_busy: false,
+            font_size_error: None,
+        }
+    }
 }
 
 impl Screen {
+    pub(super) fn load(cx: &mut Context<Desktop>) -> Self {
+        let task = cx
+            .background_executor()
+            .spawn(async { read_font_size(&font_size_path()?) });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| {
+                let settings = &mut view.settings;
+                settings.font_size_busy = false;
+                match result {
+                    Ok(size) => settings.terminal_font_size = size,
+                    Err(_) => {
+                        settings.font_size_error =
+                            Some("Couldn’t load the saved size. Choose a size to save it again.");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Self {
+            font_size_busy: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn terminal_font_size(&self) -> f32 {
+        f32::from(self.terminal_font_size)
+    }
+
+    fn set_terminal_font_size(&mut self, size: u8, cx: &mut Context<Desktop>) {
+        if self.font_size_busy
+            || (self.terminal_font_size == size && self.font_size_error.is_none())
+        {
+            return;
+        }
+        self.font_size_busy = true;
+        self.font_size_error = None;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { write_font_size(&font_size_path()?, size) });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| {
+                let settings = &mut view.settings;
+                settings.font_size_busy = false;
+                match result {
+                    Ok(()) => settings.terminal_font_size = size,
+                    Err(_) => {
+                        settings.font_size_error =
+                            Some("Couldn’t save the terminal font size. Choose a size to retry.")
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn appearance(&self, cx: &mut Context<Desktop>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(preference(
+                "Theme",
+                div()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(theme_sample("Dark", SURFACE, BG, true))
+                            .child(theme_sample("Light", TEXT, TEXT, false))
+                            .child(theme_sample("System", SURFACE, TEXT, false)),
+                    )
+                    .child(note("Dark theme is used in this preview.")),
+            ))
+            .child(preference(
+                "Language",
+                div()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_4()
+                            .child(radio("English", true))
+                            .child(radio("Vietnamese", false)),
+                    )
+                    .child(note("English is used in this preview.")),
+            ))
+            .child(preference(
+                "Terminal font",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(note(MONO))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child("Size")
+                            .children(FONT_SIZES.map(|(label, size)| {
+                                button(label, label, self.terminal_font_size == size).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.settings.set_terminal_font_size(size, cx)
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(self.terminal_font_size()))
+                            .line_height(px(self.terminal_font_size() + 6.))
+                            .child("Aa 0123 $ _"),
+                    )
+                    .when(self.font_size_busy, |panel| {
+                        panel.child(note("Updating font size…"))
+                    })
+                    .when_some(self.font_size_error, |panel, message| {
+                        panel.child(note(message))
+                    }),
+            ))
+            .child(preference(
+                "Keyboard shortcuts",
+                note("Open the Workspace menu to see its shortcuts."),
+            ))
+    }
+
     pub(super) fn activate(&mut self, action: &'static str) {
         if let Some((_, section)) = SECTIONS.iter().find(|(id, _)| *id == action) {
             self.section = *section;
@@ -49,7 +205,7 @@ impl Screen {
         let (description, content) = match self.section {
             Section::Appearance => (
                 "Theme, language, terminal font, and keyboard shortcuts.",
-                appearance(),
+                self.appearance(cx),
             ),
             Section::Security => ("Credential references and SSH host trust.", security()),
             Section::Activity => ("Workspace events contain metadata only.", activity()),
@@ -120,7 +276,10 @@ impl Screen {
                             .border_b_1()
                             .border_color(rgb(BORDER))
                             .text_color(rgb(ACCENT))
-                            .child("Offline preview · Sample data · Read only"),
+                            .child(match self.section {
+                                Section::Appearance => "Local preferences",
+                                _ => "Offline preview · Sample data · Read only",
+                            }),
                     )
                     .child(
                         div()
@@ -142,49 +301,45 @@ impl Screen {
     }
 }
 
-fn appearance() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(preference(
-            "Theme",
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_3()
-                .child(theme_sample("Dark", SURFACE, BG, true))
-                .child(theme_sample("Light", TEXT, TEXT, false))
-                .child(theme_sample("System", SURFACE, TEXT, false)),
-        ))
-        .child(preference(
-            "Language",
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_4()
-                .child(radio("English", true))
-                .child(radio("Vietnamese", false)),
-        ))
-        .child(preference(
-            "Terminal font",
-            div()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .items_center()
-                        .child(dropdown("JetBrains Mono"))
-                        .child("Size")
-                        .child(dropdown("13")),
-                )
-                .child(note("Font for terminal sessions and log viewers.")),
-        ))
-        .child(preference(
-            "Keyboard shortcuts",
-            note("Editing unavailable offline"),
-        ))
+fn font_size_path() -> io::Result<PathBuf> {
+    dirs::config_dir()
+        .map(|dir| dir.join("Remote Workspace Rust").join("terminal-font-size"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Settings directory unavailable"))
+}
+
+fn read_font_size(path: &Path) -> io::Result<u8> {
+    if !font_size_file_exists(path)? {
+        return Ok(DEFAULT_FONT_SIZE);
+    }
+    let mut value = String::new();
+    File::open(path)?.take(4).read_to_string(&mut value)?;
+    FONT_SIZES
+        .into_iter()
+        .find_map(|(label, size)| (value.strip_suffix('\n') == Some(label)).then_some(size))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid terminal font size"))
+}
+
+fn write_font_size(path: &Path, size: u8) -> io::Result<()> {
+    let directory = path.parent().expect("settings path has a parent");
+    fs::create_dir_all(directory)?;
+    font_size_file_exists(path)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    writeln!(file, "{size}")?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn font_size_file_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected file type for terminal font size",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn radio(label: &'static str, selected: bool) -> Div {
@@ -198,21 +353,6 @@ fn radio(label: &'static str, selected: bool) -> Div {
                 .child(if selected { "◉" } else { "○" }),
         )
         .child(label)
-}
-
-fn dropdown(value: &'static str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_4()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(SURFACE))
-        .child(value)
-        .child(note("▾"))
 }
 
 fn theme_sample(label: &'static str, left: u32, right: u32, selected: bool) -> Div {
@@ -349,7 +489,25 @@ fn note(text: &'static str) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Screen, Section};
+    use super::{DEFAULT_FONT_SIZE, Screen, Section, read_font_size, write_font_size};
+
+    #[test]
+    fn terminal_size_defaults_and_persists_across_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config").join("terminal-font-size");
+        assert_eq!(read_font_size(&path).unwrap(), DEFAULT_FONT_SIZE);
+        write_font_size(&path, 18).unwrap();
+        assert_eq!(read_font_size(&path).unwrap(), 18);
+        write_font_size(&path, 12).unwrap();
+        assert_eq!(read_font_size(&path).unwrap(), 12);
+        std::fs::write(&path, "15\n").unwrap();
+        assert_eq!(
+            read_font_size(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        std::fs::write(&path, "12\nextra").unwrap();
+        assert!(read_font_size(&path).is_err());
+    }
 
     #[test]
     fn switches_between_all_preview_sections() {
