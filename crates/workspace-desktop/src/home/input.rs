@@ -6,13 +6,14 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
-use super::super::theme::{ACCENT, BG, BORDER, MUTED, TEXT};
+use super::super::theme;
 
 pub(crate) struct Input {
     pub value: String,
     pub focus: FocusHandle,
     placeholder: &'static str,
     limit: usize,
+    secret: bool,
     anchor: usize,
     caret: usize,
     marked: Option<Range<usize>>,
@@ -33,9 +34,21 @@ impl Input {
             focus: cx.focus_handle().tab_stop(true),
             placeholder,
             limit,
+            secret: false,
             marked: None,
             layout: None,
         }
+    }
+
+    pub fn new_secret(
+        placeholder: &'static str,
+        value: String,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut input = Self::new(placeholder, value, limit, cx);
+        input.secret = true;
+        input
     }
 
     fn selection(&self) -> Range<usize> {
@@ -119,7 +132,7 @@ impl Input {
                 self.anchor = 0;
                 self.caret = self.value.len();
             }
-            "c" | "x" if primary => {
+            "c" | "x" if primary && !self.secret => {
                 if !selection.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         self.value[selection.clone()].to_owned(),
@@ -129,7 +142,7 @@ impl Input {
                     }
                 }
             }
-            "v" if primary => {
+            "v" if primary && !self.secret => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.replace(selection, &text);
                 }
@@ -285,18 +298,20 @@ impl Render for Input {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let input = cx.entity();
         let focus = self.focus.clone();
+        let focus_border = theme::accent();
         div()
             .id(self.placeholder)
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
+            .w_full()
             .min_h_8()
             .px_2()
             .py_1()
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme::border()))
             .rounded_md()
-            .bg(rgb(BG))
-            .focus(|style| style.border_color(rgb(ACCENT)))
+            .bg(rgb(theme::bg()))
+            .focus(move |style| style.border_color(rgb(focus_border)))
             .overflow_hidden()
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
@@ -336,6 +351,8 @@ fn paint(
     let placeholder = field.value.is_empty();
     let value: SharedString = if placeholder {
         field.placeholder.into()
+    } else if field.secret {
+        "•".repeat(field.value.chars().count()).into()
     } else {
         field.value.clone().into()
     };
@@ -343,7 +360,12 @@ fn paint(
     let run = |len, marked: bool| TextRun {
         len,
         font: style.font(),
-        color: rgb(if placeholder { MUTED } else { TEXT }).into(),
+        color: rgb(if placeholder {
+            theme::muted()
+        } else {
+            theme::text()
+        })
+        .into(),
         background_color: None,
         underline: marked.then_some(UnderlineStyle {
             color: None,
@@ -378,12 +400,12 @@ fn paint(
                     origin + point(left.min(right), px(0.)),
                     size((right - left).abs(), px(22.)),
                 ),
-                rgb(0x345077),
+                rgb(theme::selection_bg()),
             ));
         } else {
             window.paint_quad(fill(
                 Bounds::new(origin + point(cursor, px(0.)), size(px(1.), px(22.))),
-                rgb(TEXT),
+                rgb(theme::text()),
             ));
         }
     }

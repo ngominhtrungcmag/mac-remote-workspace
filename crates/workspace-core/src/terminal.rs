@@ -15,6 +15,12 @@ use std::{
 #[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
+use std::{
+    fs::File,
+    os::unix::io::{AsRawFd, FromRawFd},
+};
+
 #[cfg(unix)]
 use portable_pty::MasterPty;
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
@@ -37,6 +43,17 @@ pub enum Status {
 impl Status {
     pub fn active(self) -> bool {
         matches!(self, Self::Starting | Self::Running)
+    }
+
+    /// Input is accepted only while the PTY has reached its running state.
+    /// Terminal consumers use this guard to disable editing during startup,
+    /// shutdown, and after a session has ended.
+    pub fn accepts_input(self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    pub fn closed(self) -> bool {
+        !self.active()
     }
 }
 
@@ -72,6 +89,28 @@ pub struct Terminal {
 impl Terminal {
     pub fn start() -> io::Result<Self> {
         Self::start_worker(Arc::new(AtomicBool::new(false)), run_local)
+    }
+
+    /// Starts a raw 115200-baud session on a macOS serial character device.
+    ///
+    /// Only `/dev/cu.<name>` devices are accepted. The device is opened without
+    /// following symlinks, verified as a character device, and restored to its
+    /// original termios settings when the session stops or is dropped.
+    #[cfg(target_os = "macos")]
+    pub fn start_serial(path: &str) -> io::Result<Self> {
+        let (device, restore) = open_serial_device(path)?;
+        Self::start_serial_device(device, restore, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_serial_device(
+        device: File,
+        restore: SerialTermios,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        Self::start_worker(stop, move |input, stop, display| {
+            run_serial(device, restore, input, stop, display)
+        })
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -129,6 +168,10 @@ impl Terminal {
 
     pub fn is_active(&self) -> bool {
         self.display.lock().unwrap().status.active()
+    }
+
+    pub fn accepts_input(&self) -> bool {
+        self.display.lock().unwrap().status.accepts_input()
     }
 
     pub fn stop(&self) {
@@ -438,6 +481,176 @@ fn write_input(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+struct SerialTermios {
+    fd: libc::c_int,
+    original: libc::termios,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SerialTermios {
+    fn drop(&mut self) {
+        // Restoration is best effort during shutdown. The descriptor remains
+        // owned by the worker until this guard is dropped.
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn validate_serial_path(path: &str) -> io::Result<()> {
+    let Some(name) = path.strip_prefix("/dev/cu.") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Serial devices must be under /dev/cu.",
+        ));
+    };
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid macOS serial device name",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn open_serial_device(path: &str) -> io::Result<(File, SerialTermios)> {
+    validate_serial_path(path)?;
+    let path = std::ffi::CString::new(path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Serial device path contains NUL",
+        )
+    })?;
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // From this point on, every early return closes the descriptor.
+    let device = unsafe { File::from_raw_fd(fd) };
+    let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(device.as_raw_fd(), &mut metadata) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if metadata.st_mode & libc::S_IFMT != libc::S_IFCHR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Serial path is not a character device",
+        ));
+    }
+
+    let restore = configure_serial_device(&device)?;
+    Ok((device, restore))
+}
+
+#[cfg(target_os = "macos")]
+fn configure_serial_device(device: &File) -> io::Result<SerialTermios> {
+    let mut original: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(device.as_raw_fd(), &mut original) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut raw = original;
+    unsafe {
+        libc::cfmakeraw(&mut raw);
+        if libc::cfsetspeed(&mut raw, libc::B115200) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        raw.c_cflag |= libc::CLOCAL | libc::CREAD;
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 1;
+        if libc::tcsetattr(device.as_raw_fd(), libc::TCSANOW, &raw) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(SerialTermios {
+        fd: device.as_raw_fd(),
+        original,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn run_serial(
+    device: File,
+    restore: SerialTermios,
+    input: Receiver<Vec<u8>>,
+    stop: &AtomicBool,
+    display: &Mutex<Display>,
+) -> Result<Status, &'static str> {
+    if stop.load(Ordering::Relaxed) {
+        drop(restore);
+        return Ok(Status::Stopped);
+    }
+    let reader = device
+        .try_clone()
+        .map_err(|_| "Could not open serial output")?;
+    let writer = device
+        .try_clone()
+        .map_err(|_| "Could not open serial input")?;
+    set_status(display, Status::Running);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let output_done = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let output_done = output_done.clone();
+        let done_for_output = done.clone();
+        let output_done_for_thread = output_done.clone();
+        let output = thread::Builder::new()
+            .name("serial-output".into())
+            .spawn_scoped(scope, move || {
+                read_output(reader, display, &done_for_output);
+                output_done_for_thread.store(true, Ordering::Relaxed);
+            });
+        let done_for_input = done.clone();
+        let failed_for_input = failed.clone();
+        let input_thread = thread::Builder::new()
+            .name("serial-input".into())
+            .spawn_scoped(scope, move || {
+                if write_input(writer, input, &done_for_input).is_err() {
+                    failed_for_input.store(true, Ordering::Relaxed);
+                }
+            });
+
+        let result = if output.is_err() || input_thread.is_err() {
+            Err("Could not start serial I/O workers")
+        } else {
+            loop {
+                if failed.load(Ordering::Relaxed) {
+                    break Err("Could not send input to the serial device");
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break Ok(Status::Stopped);
+                }
+                if output_done.load(Ordering::Relaxed) {
+                    break Ok(Status::Exited(0));
+                }
+                thread::sleep(POLL);
+            }
+        };
+        done.store(true, Ordering::Relaxed);
+        result
+    })
+    .map_err(|error| error)
+    // Keep the guard alive until both I/O workers have stopped.
+    .map(|status| {
+        drop(restore);
+        status
+    })
+}
+
 #[cfg(unix)]
 fn set_nonblocking(master: &dyn MasterPty) -> io::Result<()> {
     let fd = master
@@ -607,11 +820,27 @@ mod tests {
     fn stop_reaps_an_idle_shell() {
         let terminal = Terminal::start().unwrap();
         wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
+        assert!(terminal.accepts_input());
         terminal.stop();
+        let snapshot = wait_for(&terminal, |snapshot| !snapshot.status.active());
+        assert_eq!(snapshot.status, Status::Stopped);
+        assert!(snapshot.status.closed());
+        assert!(!terminal.accepts_input());
         assert_eq!(
-            wait_for(&terminal, |snapshot| !snapshot.status.active()).status,
-            Status::Stopped
+            terminal.send(b"replayed input\r"),
+            Err("The terminal has ended.")
         );
+    }
+
+    #[test]
+    fn status_input_and_closed_guards_are_explicit() {
+        assert!(!Status::Starting.accepts_input());
+        assert!(Status::Running.accepts_input());
+        assert!(!Status::Running.closed());
+        for status in [Status::Stopped, Status::Exited(0), Status::Failed("failed")] {
+            assert!(!status.accepts_input());
+            assert!(status.closed());
+        }
     }
 
     #[cfg(unix)]
@@ -683,6 +912,108 @@ mod tests {
         let snapshot = wait_for(&terminal, |snapshot| !snapshot.status.active());
         assert_eq!(snapshot.status, Status::Exited(0));
         assert!(snapshot.lines.iter().any(|line| line.trim() == "最後の行"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn serial_rejects_unexpected_paths() {
+        for path in [
+            "",
+            "/dev/tty.usbserial",
+            "/dev/cu.",
+            "/dev/cu../device",
+            "/dev/cu.usb/../../etc/passwd",
+            "/dev/cu.usb serial",
+            "/tmp/cu.usbserial",
+        ] {
+            assert!(validate_serial_path(path).is_err(), "accepted {path:?}");
+        }
+        assert!(validate_serial_path("/dev/cu.usbserial-01").is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn serial_session_uses_disposable_pty_and_restores_termios() {
+        let (master_fd, slave_fd) = disposable_pty();
+        let mut master = unsafe { File::from_raw_fd(master_fd) };
+        let slave = unsafe { File::from_raw_fd(slave_fd) };
+        let inspector = slave.try_clone().unwrap();
+        let original = get_termios(inspector.as_raw_fd());
+        let restore = configure_serial_device(&slave).unwrap();
+        let terminal =
+            Terminal::start_serial_device(slave, restore, Arc::new(AtomicBool::new(false)))
+                .unwrap();
+
+        wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
+        master.write_all(b"serial-output\r\n").unwrap();
+        wait_for(&terminal, |snapshot| {
+            snapshot
+                .lines
+                .iter()
+                .any(|line| line.contains("serial-output"))
+        });
+
+        terminal.send(b"serial-input").unwrap();
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !received.windows(12).any(|bytes| bytes == b"serial-input")
+        {
+            let mut buffer = [0; 64];
+            match (&master).read(&mut buffer) {
+                Ok(count) => received.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
+                Err(error) => panic!("reading disposable PTY: {error}"),
+            }
+        }
+        assert!(received.windows(12).any(|bytes| bytes == b"serial-input"));
+
+        terminal.stop();
+        assert_eq!(
+            wait_for(&terminal, |snapshot| !snapshot.status.active()).status,
+            Status::Stopped
+        );
+        let restored = get_termios(inspector.as_raw_fd());
+        // macOS may set the implementation-specific high lflag bit while the
+        // disposable PTY drains its final input. The POSIX mode bits and all
+        // device control settings must be restored exactly.
+        assert_eq!(restored.c_iflag, original.c_iflag);
+        assert_eq!(restored.c_oflag, original.c_oflag);
+        assert_eq!(restored.c_cflag, original.c_cflag);
+        assert_eq!(restored.c_cc, original.c_cc);
+        assert_eq!(restored.c_ispeed, original.c_ispeed);
+        assert_eq!(restored.c_ospeed, original.c_ospeed);
+        assert_eq!(restored.c_lflag & 0x0fff, original.c_lflag & 0x0fff);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn disposable_pty() -> (libc::c_int, libc::c_int) {
+        let mut master = -1;
+        let mut slave = -1;
+        let result = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0, "openpty failed: {}", io::Error::last_os_error());
+        let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        (master, slave)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn get_termios(fd: libc::c_int) -> libc::termios {
+        let mut value = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(fd, &mut value) }, 0);
+        value
     }
 
     #[test]

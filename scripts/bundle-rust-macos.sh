@@ -41,6 +41,16 @@ cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/"
 if [ -f "$root/Resources/AppIcon.icns" ]; then
   cp "$root/Resources/AppIcon.icns" "$app/Contents/Resources/icon.icns"
 fi
+if [ -d "$root/Resources/AppIcon.icon" ]; then
+  echo "==> Compiling Liquid Glass AppIcon.icon..."
+  xcrun actool --compile "$app/Contents/Resources" \
+    --platform macosx \
+    --minimum-deployment-target 14.0 \
+    --app-icon AppIcon \
+    --output-partial-info-plist "$app_root/icon-partial.plist" \
+    "$root/Resources/AppIcon.icon"
+  rm -f "$app_root/icon-partial.plist"
+fi
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -51,6 +61,10 @@ cat > "$app/Contents/Info.plist" <<EOF
 	<string>Mac Remote Workspace</string>
 	<key>CFBundleExecutable</key>
 	<string>workspace-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>icon.icns</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>org.macremoteworkspace.desktop</string>
 	<key>CFBundleInfoDictionaryVersion</key>

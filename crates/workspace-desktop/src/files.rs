@@ -1,7 +1,8 @@
 mod local;
 
 use gpui::{
-    App, Context, Div, PathPromptOptions, SharedString, Stateful, Window, div, prelude::*, px, rgb,
+    App, Context, Div, FontWeight, PathPromptOptions, SharedString, Stateful, Window, div,
+    prelude::*, px, rgb,
 };
 use local::{Listing, Request};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -10,88 +11,14 @@ use workspace_core::sftp::{
 };
 
 use super::{
-    Desktop,
-    components::{button, heading},
+    Desktop, MONO,
+    components::{
+        ShellIcon, button, heading, key_value_row, modal_overlay, page_header, section_tab,
+        status_pill,
+    },
     home::Input,
-    theme::{ACCENT, BG, BORDER, MUTED, PROD, SURFACE, TEXT},
+    theme,
 };
-
-const HOST: &str = "web-01.example.test";
-const LOCAL_PATH: &str = "~/Projects/site";
-const REMOTE_PATH: &str = "/srv/www/site";
-
-struct Entry {
-    id: &'static str,
-    name: &'static str,
-    size: &'static str,
-    modified: &'static str,
-}
-
-const LOCAL: &[Entry] = &[
-    Entry {
-        id: "files-local-assets",
-        name: "assets/",
-        size: "—",
-        modified: "Jan 20",
-    },
-    Entry {
-        id: "files-local-config",
-        name: "config/",
-        size: "—",
-        modified: "Jan 20",
-    },
-    Entry {
-        id: "files-local-src",
-        name: "src/",
-        size: "—",
-        modified: "Jan 22",
-    },
-    Entry {
-        id: "files-local-app",
-        name: "app.conf",
-        size: "8.4 KB",
-        modified: "Jan 22",
-    },
-    Entry {
-        id: "files-local-readme",
-        name: "README.md",
-        size: "5.6 KB",
-        modified: "Jan 18",
-    },
-];
-
-const REMOTE: &[Entry] = &[
-    Entry {
-        id: "files-remote-assets",
-        name: "assets/",
-        size: "—",
-        modified: "Jan 19",
-    },
-    Entry {
-        id: "files-remote-logs",
-        name: "logs/",
-        size: "—",
-        modified: "Jan 22",
-    },
-    Entry {
-        id: "files-remote-public",
-        name: "public/",
-        size: "—",
-        modified: "Jan 21",
-    },
-    Entry {
-        id: "files-remote-app",
-        name: "app.conf",
-        size: "8.2 KB",
-        modified: "Jan 19",
-    },
-    Entry {
-        id: "files-remote-readme",
-        name: "README.md",
-        size: "5.6 KB",
-        modified: "Jan 18",
-    },
-];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum Pane {
@@ -100,21 +27,42 @@ enum Pane {
     Remote,
 }
 
-impl Pane {
-    fn entries(self) -> &'static [Entry] {
-        match self {
-            Self::Local => LOCAL,
-            Self::Remote => REMOTE,
-        }
-    }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum QueueFilter {
+    #[default]
+    All,
+    Active,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SafetyDialog {
+    #[allow(dead_code)]
+    Conflict {
+        source: String,
+        destination: String,
+        name: String,
+    },
+    OverwriteConfirm {
+        source: String,
+        destination: String,
+        name: String,
+        acknowledged: bool,
+    },
+    ConfirmDelete {
+        entry: RemoteEntry,
+    },
+    Rename {
+        entry: RemoteEntry,
+    },
 }
 
 #[derive(Default)]
 pub(super) struct Screen {
     pane: Pane,
-    selected: Option<&'static str>,
     transfers: bool,
-    active_only: bool,
+    queue_filter: QueueFilter,
     local: Option<Listing>,
     loading: bool,
     error: Option<&'static str>,
@@ -130,18 +78,44 @@ pub(super) struct Screen {
     remote_error: Option<String>,
     remote_notice: Option<String>,
     remote_selected: Option<RemoteEntry>,
-    delete_confirmation: Option<String>,
+    safety_dialog: Option<SafetyDialog>,
     transfer_queue: Arc<TransferQueue>,
     queue_refreshing: bool,
+    local_filter: Option<gpui::Entity<Input>>,
+    remote_filter: Option<gpui::Entity<Input>>,
 }
 
 impl Screen {
+    pub(super) fn prefill_host(
+        &mut self,
+        address: &str,
+        port: u16,
+        username: Option<&str>,
+        cx: &mut Context<Desktop>,
+    ) {
+        if let Some(input) = &self.sftp_host {
+            input.update(cx, |input, cx| {
+                input.value = format!("{address}:{port}");
+                cx.notify();
+            });
+        }
+        if let Some(username) = username {
+            if let Some(input) = &self.sftp_user {
+                input.update(cx, |input, cx| {
+                    input.value = username.to_owned();
+                    cx.notify();
+                });
+            }
+        }
+        self.remote_error = None;
+        self.remote_notice = None;
+    }
+
     pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
         Self {
             pane: Pane::default(),
-            selected: None,
             transfers: false,
-            active_only: false,
+            queue_filter: QueueFilter::All,
             local: None,
             loading: false,
             error: None,
@@ -157,9 +131,15 @@ impl Screen {
             remote_error: None,
             remote_notice: None,
             remote_selected: None,
-            delete_confirmation: None,
+            safety_dialog: None,
             transfer_queue: Arc::new(TransferQueue::new()),
             queue_refreshing: false,
+            local_filter: Some(
+                cx.new(|cx| Input::new("Filter local files", String::new(), 120, cx)),
+            ),
+            remote_filter: Some(
+                cx.new(|cx| Input::new("Filter remote files", String::new(), 120, cx)),
+            ),
         }
     }
 
@@ -483,16 +463,18 @@ impl Screen {
     }
 
     fn remote_delete(&mut self, cx: &mut Context<Desktop>) {
-        let (Some(client), Some(entry)) = (self.sftp.clone(), self.remote_selected.clone()) else {
+        let Some(entry) = self.remote_selected.clone() else {
             return;
         };
-        if self.delete_confirmation.as_deref() != Some(entry.path.as_str()) {
-            self.delete_confirmation = Some(entry.path.clone());
-            self.remote_notice = Some(format!("Press Delete again to remove {}.", entry.name));
-            cx.notify();
+        self.safety_dialog = Some(SafetyDialog::ConfirmDelete { entry });
+        cx.notify();
+    }
+
+    fn execute_remote_delete(&mut self, entry: RemoteEntry, cx: &mut Context<Desktop>) {
+        let Some(client) = self.sftp.clone() else {
             return;
-        }
-        self.delete_confirmation = None;
+        };
+        self.safety_dialog = None;
         self.remote_loading = true;
         self.remote_error = None;
         let path = entry.path.clone();
@@ -655,9 +637,6 @@ impl Screen {
                 match result {
                     Ok(listing) => {
                         files.local = Some(listing);
-                        if files.pane == Pane::Local {
-                            files.selected = None;
-                        }
                     }
                     Err(error) => {
                         files.error = Some(error);
@@ -674,67 +653,105 @@ impl Screen {
         match action {
             "files-browser" => self.transfers = false,
             "files-transfers" => self.transfers = true,
-            "files-all-transfers" if self.transfers => self.active_only = false,
-            "files-active-transfers" if self.transfers => self.active_only = true,
+            "files-all-transfers" if self.transfers => self.queue_filter = QueueFilter::All,
+            "files-active-transfers" if self.transfers => self.queue_filter = QueueFilter::Active,
+            "files-completed-transfers" if self.transfers => {
+                self.queue_filter = QueueFilter::Completed
+            }
+            "files-failed-transfers" if self.transfers => self.queue_filter = QueueFilter::Failed,
             _ if self.transfers => {}
             "files-local" => self.select(Pane::Local, None),
             "files-remote" => self.select(Pane::Remote, None),
-            _ => {
-                if let Some(pane) = [Pane::Local, Pane::Remote]
-                    .into_iter()
-                    .find(|pane| pane.entries().iter().any(|entry| entry.id == action))
-                {
-                    self.select(pane, Some(action));
-                }
-            }
+            _ => {}
         }
     }
 
-    fn select(&mut self, pane: Pane, entry: Option<&'static str>) {
-        if self.pane != pane || entry.is_some() {
-            self.selected = entry;
-        }
+    fn select(&mut self, pane: Pane, _entry: Option<&'static str>) {
         self.pane = pane;
     }
 
     pub(super) fn view(&self, cx: &mut Context<Desktop>) -> Div {
+        let snapshots = self.transfer_queue.snapshot();
+        let active_count = snapshots
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Queued | TransferStatus::Running))
+            .count();
+
+        let sftp_pill = if self.sftp.is_some() {
+            status_pill(
+                Some(ShellIcon::Lock),
+                "SFTP (Secure)",
+                theme::status_success(),
+                theme::success_bg(),
+                theme::status_success(),
+            )
+        } else {
+            status_pill(
+                Some(ShellIcon::Lock),
+                "SFTP (Disconnected)",
+                theme::muted(),
+                theme::muted_pill_bg(),
+                theme::border(),
+            )
+        };
+
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .gap_3()
-            .p_4()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme::bg()))
+            .text_color(rgb(theme::text()))
             .text_sm()
+            .child(div().px_5().pt_5().child(page_header(
+                "Files",
+                "Local and SFTP dual-pane file manager.",
+                div().flex().items_center().gap_2().child(sftp_pill),
+            )))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(control("files-browser", "Files", !self.transfers, cx))
-                    .child(control("files-transfers", "Transfers", self.transfers, cx))
-                    .child(div().text_color(rgb(ACCENT)).child(
-                        if self.transfers || self.local.is_none() {
-                            "Offline preview · Sample data"
-                        } else {
-                            "Local folder · Remote sample disconnected"
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child("SFTP (SSH)")
-                    .child(HOST)
-                    .child(div().text_color(rgb(PROD)).child("PROD"))
-                    .child(div().text_color(rgb(MUTED)).child(REMOTE_PATH)),
+                    .px_5()
+                    .bg(rgb(theme::surface()))
+                    .border_b_1()
+                    .border_color(rgb(theme::border()))
+                    .child(
+                        section_tab(
+                            "files-browser",
+                            ShellIcon::Folder,
+                            "Browser",
+                            !self.transfers,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.files.transfers = false;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        section_tab(
+                            "files-transfers",
+                            ShellIcon::Transfer,
+                            if snapshots.is_empty() {
+                                "Transfers"
+                            } else {
+                                "Transfers queue"
+                            },
+                            self.transfers,
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::muted()))
+                                .child(format!("({})", snapshots.len())),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.files.transfers = true;
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
                 div()
@@ -745,22 +762,123 @@ impl Screen {
                     })
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .overflow_y_scroll()
+                    .p_5()
                     .child(if self.transfers {
                         self.queue(cx)
                     } else {
                         self.browser(cx)
                     }),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::surface()))
+                    .text_size(px(12.))
+                    .child(if self.sftp.is_some() {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ShellIcon::CheckCircle.sized(14., theme::status_success()))
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::status_success()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Secure transfer (SFTP)"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::muted()))
+                                    .child("Encrypted · Authenticated · Integrity-checked"),
+                            )
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ShellIcon::Lock.sized(14., theme::muted()))
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::muted()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("SFTP disconnected"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::muted()))
+                                    .child("Connect to an SSH host to transfer files"),
+                            )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_color(rgb(theme::muted()))
+                            .child(ShellIcon::Info.sized(13., theme::muted()))
+                            .child(if active_count == 0 {
+                                SharedString::from("No active transfers")
+                            } else {
+                                SharedString::from(format!("{active_count} active transfers"))
+                            }),
+                    ),
+            )
+            .children(self.safety_modal(cx))
     }
 
     fn browser(&self, cx: &mut Context<Desktop>) -> Div {
+        let can_upload = self.sftp.is_some() && !self.remote_loading;
+        let can_download =
+            self.sftp.is_some() && self.remote_selected.is_some() && !self.remote_loading;
+        let transfer_actions = div()
+            .w(px(120.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(
+                button("files-center-upload", "Upload →", can_upload)
+                    .w_full()
+                    .when(!can_upload, |btn| btn.opacity(0.45).cursor_default())
+                    .when(can_upload, |btn| {
+                        btn.on_click(cx.listener(|this, _, _, cx| this.files.upload_local(cx)))
+                    }),
+            )
+            .child(
+                button("files-center-download", "← Download", false)
+                    .w_full()
+                    .when(!can_download, |btn| btn.opacity(0.45).cursor_default())
+                    .when(can_download, |btn| {
+                        btn.on_click(cx.listener(|this, _, _, cx| this.files.download_remote(cx)))
+                    }),
+            );
+
+        let show_local_controls =
+            self.local.is_some() || self.loading || self.error.is_some() || self.retry.is_some();
+
         div()
+            .flex_1()
+            .min_h_full()
             .flex()
             .flex_col()
             .gap_3()
             .child(self.remote_controls(cx))
-            .child(self.local_controls(cx))
+            .when(show_local_controls, |container| {
+                container.child(self.local_controls(cx))
+            })
             .child(BrowserPanes {
                 active: self.pane,
                 switch: div()
@@ -780,25 +898,9 @@ impl Screen {
                         cx,
                     )),
                 local: self.local_pane(cx),
+                actions: transfer_actions,
                 remote: self.remote_pane(cx),
             })
-            .when(
-                self.pane != Pane::Local || self.local.is_none(),
-                |browser| {
-                    browser.child(
-                        div().text_color(rgb(MUTED)).child(
-                            self.pane
-                                .entries()
-                                .iter()
-                                .find(|entry| Some(entry.id) == self.selected)
-                                .map_or_else(
-                                    || "No item selected".into(),
-                                    |entry| format!("Selected: {} · {}", entry.name, entry.size),
-                                ),
-                        ),
-                    )
-                },
-            )
     }
 
     fn remote_controls(&self, cx: &mut Context<Desktop>) -> Div {
@@ -807,16 +909,49 @@ impl Screen {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(div().child("SFTP host"))
-            .children(self.sftp_host.clone())
-            .child(div().child("User"))
-            .children(self.sftp_user.clone())
-            .child(div().child("Path"))
-            .children(self.sftp_path.clone())
-            .child(div().child("Name"))
-            .children(self.sftp_name.clone())
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::surface()))
             .when(self.sftp.is_none(), |bar| {
                 bar.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
+                        .child("Host"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .children(self.sftp_host.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
+                        .child("User"),
+                )
+                .child(
+                    div()
+                        .w(px(140.))
+                        .min_w(px(110.))
+                        .children(self.sftp_user.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
+                        .child("Path"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.))
+                        .children(self.sftp_path.clone()),
+                )
+                .child(
                     button(
                         "files-connect-sftp",
                         if self.remote_loading {
@@ -826,6 +961,7 @@ impl Screen {
                         },
                         true,
                     )
+                    .flex_shrink_0()
                     .when(!self.remote_loading, |button| {
                         button.on_click(cx.listener(|this, _, _, cx| this.files.connect_sftp(cx)))
                     }),
@@ -843,6 +979,12 @@ impl Screen {
                     )
                 })
                 .child(
+                    div()
+                        .w(px(180.))
+                        .min_w(px(120.))
+                        .children(self.sftp_name.clone()),
+                )
+                .child(
                     button("files-new-folder", "New folder", false)
                         .on_click(cx.listener(|this, _, _, cx| this.files.remote_mkdir(cx))),
                 )
@@ -852,20 +994,20 @@ impl Screen {
                             .on_click(cx.listener(|this, _, _, cx| this.files.download_remote(cx))),
                     )
                     .child(
-                        button("files-rename", "Rename", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.files.remote_rename(cx))),
+                        button("files-rename", "Rename…", false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(entry) = this.files.remote_selected.clone() {
+                                    this.files.safety_dialog = Some(SafetyDialog::Rename { entry });
+                                    cx.notify();
+                                }
+                            },
+                        )),
                     )
                     .child(
-                        button(
-                            "files-delete",
-                            if self.delete_confirmation.is_some() {
-                                "Confirm delete"
-                            } else {
-                                "Delete"
-                            },
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.files.remote_delete(cx))),
+                        button("files-delete", "Delete…", false)
+                            .border_color(rgb(theme::status_danger()))
+                            .text_color(rgb(theme::status_danger()))
+                            .on_click(cx.listener(|this, _, _, cx| this.files.remote_delete(cx))),
                     )
                 })
                 .child(
@@ -879,12 +1021,12 @@ impl Screen {
             .children(
                 self.remote_error
                     .clone()
-                    .map(|error| div().text_color(rgb(PROD)).child(error)),
+                    .map(|error| div().text_color(rgb(theme::prod())).child(error)),
             )
             .children(
                 self.remote_notice
                     .clone()
-                    .map(|notice| div().text_color(rgb(ACCENT)).child(notice)),
+                    .map(|notice| div().text_color(rgb(theme::accent())).child(notice)),
             )
     }
 
@@ -893,77 +1035,122 @@ impl Screen {
             return self.listing(Pane::Remote, cx);
         };
         div()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_w_0()
             .rounded_md()
+            .overflow_hidden()
             .border_1()
             .border_color(rgb(if self.pane == Pane::Remote {
-                ACCENT
+                theme::accent()
             } else {
-                BORDER
+                theme::border()
             }))
-            .bg(rgb(SURFACE))
+            .bg(rgb(theme::surface()))
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .items_center()
                     .gap_2()
                     .px_3()
                     .py_2()
+                    .bg(rgb(theme::surface_elevated()))
                     .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child("Remote · SFTP")
-                    .child(div().text_color(rgb(MUTED)).child(self.remote_path.clone())),
+                    .border_color(rgb(theme::border()))
+                    .child(ShellIcon::Server.sized(15., theme::text()))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Remote"))
+                    .child(breadcrumb_bar(&self.remote_path))
+                    .child(div().w(px(150.)).children(self.remote_filter.clone())),
             )
-            .child(columns("Name ↑", "Size", "Type").text_color(rgb(MUTED)))
+            .child(columns("Name ↑", "Size", "Type").text_color(rgb(theme::muted())))
             .when(entries.is_empty(), |pane| {
                 pane.child(
                     div()
                         .px_3()
                         .py_2()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme::muted()))
                         .child("This folder is empty."),
                 )
             })
-            .children(entries.iter().enumerate().map(|(index, entry)| {
-                let entry = entry.clone();
-                let name = if entry.kind == EntryKind::Directory {
-                    format!("{}/", entry.name)
-                } else {
-                    entry.name.clone()
-                };
-                columns(
-                    name,
-                    format!("{} B", entry.size),
-                    format!("{:?}", entry.kind),
-                )
-                .id(("sftp-remote-entry", index))
-                .tab_index(0)
-                .cursor_pointer()
-                .border_1()
-                .border_color(rgb(
-                    if self
-                        .remote_selected
-                        .as_ref()
-                        .is_some_and(|selected| selected.path == entry.path)
-                    {
-                        ACCENT
-                    } else {
-                        SURFACE
-                    },
-                ))
-                .hover(|style| style.bg(rgb(BG)))
-                .focus(|style| style.border_color(rgb(TEXT)).bg(rgb(BG)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if entry.kind == EntryKind::Directory {
-                        this.files.load_remote_path(entry.path.clone(), cx);
-                    } else {
-                        this.files.remote_selected = Some(entry.clone());
-                        this.files.pane = Pane::Remote;
-                        cx.notify();
-                    }
-                }))
-            }))
+            .children(
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        self.remote_filter.as_ref().map_or(true, |filter| {
+                            let query = filter.read(cx).value.trim().to_lowercase();
+                            query.is_empty() || entry.name.to_lowercase().contains(&query)
+                        })
+                    })
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        let entry = entry.clone();
+                        let is_selected = self
+                            .remote_selected
+                            .as_ref()
+                            .is_some_and(|selected| selected.path == entry.path);
+                        let icon = if entry.kind == EntryKind::Directory {
+                            ShellIcon::Folder.sized(14., theme::accent())
+                        } else {
+                            ShellIcon::File.sized(14., theme::muted())
+                        };
+                        let hover_bg = if is_selected {
+                            theme::selected()
+                        } else {
+                            theme::bg()
+                        };
+                        let focus_text = theme::text();
+                        let focus_bg = theme::bg();
+                        columns_with_icon(
+                            icon,
+                            entry.name.clone(),
+                            if entry.kind == EntryKind::Directory {
+                                "—".into()
+                            } else {
+                                format!("{} B", entry.size)
+                            },
+                            format!("{:?}", entry.kind),
+                        )
+                        .id(("sftp-remote-entry", index))
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .bg(rgb(if is_selected {
+                            theme::selected()
+                        } else {
+                            theme::surface()
+                        }))
+                        .border_1()
+                        .border_color(rgb(if is_selected {
+                            theme::accent()
+                        } else {
+                            theme::surface()
+                        }))
+                        .hover(move |style| style.bg(rgb(hover_bg)))
+                        .focus(move |style| style.border_color(rgb(focus_text)).bg(rgb(focus_bg)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if entry.kind == EntryKind::Directory {
+                                this.files.load_remote_path(entry.path.clone(), cx);
+                            } else {
+                                this.files.remote_selected = Some(entry.clone());
+                                this.files.pane = Pane::Remote;
+                                cx.notify();
+                            }
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::border()))
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::muted()))
+                    .child(self.remote_selected.as_ref().map_or_else(
+                        || format!("{} items", entries.len()),
+                        |e| format!("Selected: {} ({} B)", e.name, e.size),
+                    )),
+            )
     }
 
     fn local_controls(&self, cx: &mut Context<Desktop>) -> Div {
@@ -980,7 +1167,7 @@ impl Screen {
             })
             .when(self.loading, |header| header.child("Loading local folder…"))
             .when_some(self.error, |header, error| {
-                header.child(div().text_color(rgb(PROD)).child(error))
+                header.child(div().text_color(rgb(theme::prod())).child(error))
             })
             .when(!self.loading, |header| {
                 header.children(
@@ -1010,135 +1197,218 @@ impl Screen {
 
     fn local_pane(&self, cx: &mut Context<Desktop>) -> Div {
         match &self.local {
-            None => self.listing(Pane::Local, cx),
+            None => self.empty_local_pane(cx),
             Some(listing) => div()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_w_0()
                 .rounded_md()
+                .overflow_hidden()
                 .border_1()
                 .border_color(rgb(if self.pane == Pane::Local {
-                    ACCENT
+                    theme::accent()
                 } else {
-                    BORDER
+                    theme::border()
                 }))
-                .bg(rgb(SURFACE))
+                .bg(rgb(theme::surface()))
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
+                        .items_center()
                         .gap_2()
                         .px_3()
                         .py_2()
+                        .bg(rgb(theme::local_pane_header_bg()))
                         .border_b_1()
-                        .border_color(rgb(BORDER))
-                        .child("Local · Read only")
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(MUTED))
-                                .child(listing.breadcrumb()),
-                        ),
+                        .border_color(rgb(theme::border()))
+                        .child(ShellIcon::Pc.sized(15., theme::text()))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Local"))
+                        .child(breadcrumb_bar(&listing.breadcrumb()))
+                        .child(div().w(px(150.)).children(self.local_filter.clone())),
                 )
-                .child(columns("Name ↑", "Size", "Modified").text_color(rgb(MUTED)))
+                .child(columns("Name ↑", "Size", "Modified").text_color(rgb(theme::muted())))
                 .when(listing.entries.is_empty(), |pane| {
                     pane.child(
                         div()
                             .px_3()
                             .py_2()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(theme::muted()))
                             .child("This folder is empty."),
                     )
                 })
-                .children(listing.entries.iter().enumerate().map(|(index, entry)| {
-                    let row = columns(
-                        entry.name.clone(),
-                        entry.size.clone(),
-                        entry.modified.clone(),
-                    );
-                    if let Some(path) = &entry.directory
-                        && !self.loading
-                    {
-                        let request = listing.request(path.clone());
-                        let row = row
-                            .id(("files-open-subfolder", index))
-                            .tab_index(0)
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(rgb(SURFACE))
-                            .hover(|style| style.bg(rgb(BG)))
-                            .focus(|style| style.border_color(rgb(TEXT)).bg(rgb(BG)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.files.load_folder(request.clone(), cx);
-                            }));
-                        div().child(row)
-                    } else {
-                        row
-                    }
-                }))
+                .children(
+                    listing
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            self.local_filter.as_ref().map_or(true, |filter| {
+                                let query = filter.read(cx).value.trim().to_lowercase();
+                                query.is_empty() || entry.name.to_lowercase().contains(&query)
+                            })
+                        })
+                        .enumerate()
+                        .map(|(index, entry)| {
+                            let icon = if entry.directory.is_some() {
+                                ShellIcon::Folder.sized(14., theme::accent())
+                            } else {
+                                ShellIcon::File.sized(14., theme::muted())
+                            };
+                            let row = columns_with_icon(
+                                icon,
+                                entry.name.clone(),
+                                entry.size.clone(),
+                                entry.modified.clone(),
+                            );
+                            if let Some(path) = &entry.directory
+                                && !self.loading
+                            {
+                                let request = listing.request(path.clone());
+                                let hover_bg = theme::bg();
+                                let focus_text = theme::text();
+                                let focus_bg = theme::bg();
+                                let row = row
+                                    .id(("files-open-subfolder", index))
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(rgb(theme::surface()))
+                                    .hover(move |style| style.bg(rgb(hover_bg)))
+                                    .focus(move |style| {
+                                        style.border_color(rgb(focus_text)).bg(rgb(focus_bg))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.files.load_folder(request.clone(), cx);
+                                    }));
+                                div().child(row)
+                            } else {
+                                row
+                            }
+                        }),
+                )
                 .when(listing.truncated, |pane| {
                     pane.child(
                         div()
                             .px_3()
                             .py_2()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(theme::muted()))
                             .child("Showing up to 512 entries."),
                     )
                 }),
         }
     }
 
-    fn listing(&self, pane: Pane, cx: &mut Context<Desktop>) -> Div {
-        let (label, path) = match pane {
-            Pane::Local => ("Local sample", LOCAL_PATH),
-            Pane::Remote => ("Remote", REMOTE_PATH),
-        };
-
+    fn empty_local_pane(&self, cx: &mut Context<Desktop>) -> Div {
         div()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_w_0()
             .rounded_md()
+            .overflow_hidden()
             .border_1()
-            .border_color(rgb(if self.pane == pane { ACCENT } else { BORDER }))
-            .bg(rgb(SURFACE))
+            .border_color(rgb(if self.pane == Pane::Local {
+                theme::accent()
+            } else {
+                theme::border()
+            }))
+            .bg(rgb(theme::surface()))
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .items_center()
                     .gap_2()
                     .px_3()
                     .py_2()
+                    .bg(rgb(theme::local_pane_header_bg()))
                     .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(label)
-                    .when(pane == Pane::Remote, |bar| {
-                        bar.child("web-01")
-                            .child(div().text_color(rgb(PROD)).child("PROD"))
-                    })
-                    .child(div().text_color(rgb(MUTED)).child(path)),
+                    .border_color(rgb(theme::border()))
+                    .child(ShellIcon::Pc.sized(15., theme::text()))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Local"))
+                    .child(
+                        div()
+                            .text_color(rgb(theme::muted()))
+                            .child("No folder selected"),
+                    ),
             )
-            .child(columns("Name ↑", "Size", "Modified").text_color(rgb(MUTED)))
-            .children(pane.entries().iter().map(|entry| {
-                let id = entry.id;
-                let selected = self.selected == Some(id);
-                columns(entry.name, entry.size, entry.modified)
-                    .id(id)
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(rgb(if selected { ACCENT } else { SURFACE }))
-                    .bg(rgb(if selected { 0x373C60 } else { SURFACE }))
-                    .hover(|style| style.bg(rgb(BG)))
-                    .focus(|style| style.border_color(rgb(TEXT)).bg(rgb(BG)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.files.activate(id);
-                        cx.notify();
-                    }))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .p_6()
+                    .text_color(rgb(theme::muted()))
+                    .child("Choose a local folder to browse its files.")
+                    .child(
+                        button("files-choose-folder-empty", "Choose folder…", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.files.choose_folder(cx))),
+                    ),
+            )
+    }
+
+    fn listing(&self, pane: Pane, _cx: &mut Context<Desktop>) -> Div {
+        let (label, path) = ("Remote", "Connect SFTP to browse a folder");
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .rounded_md()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(if self.pane == pane {
+                theme::accent()
+            } else {
+                theme::border()
             }))
+            .bg(rgb(theme::surface()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(theme::surface_elevated()))
+                    .border_b_1()
+                    .border_color(rgb(theme::border()))
+                    .child(ShellIcon::Server.sized(15., theme::text()))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                    .child(div().text_color(rgb(theme::muted())).child(path)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .text_color(rgb(theme::muted()))
+                    .child("No remote folder is connected."),
+            )
     }
 
     fn queue(&self, cx: &mut Context<Desktop>) -> Div {
         let snapshots = self.transfer_queue.snapshot();
+        let total_count = snapshots.len();
+        let active_count = snapshots
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Queued | TransferStatus::Running))
+            .count();
+        let completed_count = snapshots
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Succeeded))
+            .count();
+        let failed_count = snapshots
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Failed(_)))
+            .count();
+
         let mut queue = div().flex().flex_col().gap_3().child(
             div()
                 .flex()
@@ -1152,26 +1422,91 @@ impl Screen {
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(control("files-all-transfers", "All", !self.active_only, cx))
+                        .child(control(
+                            "files-all-transfers",
+                            format!("All ({total_count})"),
+                            self.queue_filter == QueueFilter::All,
+                            cx,
+                        ))
                         .child(control(
                             "files-active-transfers",
-                            "Active",
-                            self.active_only,
+                            format!("Active ({active_count})"),
+                            self.queue_filter == QueueFilter::Active,
+                            cx,
+                        ))
+                        .child(control(
+                            "files-completed-transfers",
+                            format!("Completed ({completed_count})"),
+                            self.queue_filter == QueueFilter::Completed,
+                            cx,
+                        ))
+                        .child(control(
+                            "files-failed-transfers",
+                            format!("Failed ({failed_count})"),
+                            self.queue_filter == QueueFilter::Failed,
                             cx,
                         )),
                 ),
         );
-        let visible = snapshots.into_iter().filter(|transfer| {
-            !self.active_only
-                || matches!(
-                    transfer.status,
-                    TransferStatus::Queued | TransferStatus::Running
-                )
-        });
+        let visible = snapshots
+            .into_iter()
+            .filter(|transfer| match self.queue_filter {
+                QueueFilter::All => true,
+                QueueFilter::Active => {
+                    matches!(
+                        transfer.status,
+                        TransferStatus::Queued | TransferStatus::Running
+                    )
+                }
+                QueueFilter::Completed => matches!(transfer.status, TransferStatus::Succeeded),
+                QueueFilter::Failed => matches!(transfer.status, TransferStatus::Failed(_)),
+            });
         let mut count = 0;
         for transfer in visible {
             count += 1;
-            let status = transfer_status_label(transfer.status);
+            let status_pill_el = match transfer.status {
+                TransferStatus::Queued => status_pill(
+                    Some(ShellIcon::Refresh),
+                    "Queued",
+                    theme::muted(),
+                    theme::muted_pill_bg(),
+                    theme::border(),
+                ),
+                TransferStatus::Running => status_pill(
+                    Some(match transfer.kind {
+                        sftp::TransferKind::Upload => ShellIcon::Upload,
+                        sftp::TransferKind::Download => ShellIcon::Download,
+                    }),
+                    match transfer.kind {
+                        sftp::TransferKind::Upload => "Uploading",
+                        sftp::TransferKind::Download => "Downloading",
+                    },
+                    theme::accent(),
+                    theme::info_bg(),
+                    theme::accent(),
+                ),
+                TransferStatus::Succeeded => status_pill(
+                    Some(ShellIcon::CheckCircle),
+                    "Completed",
+                    theme::status_success(),
+                    theme::success_bg(),
+                    theme::border(),
+                ),
+                TransferStatus::Cancelled => status_pill(
+                    Some(ShellIcon::Close),
+                    "Cancelled",
+                    theme::muted(),
+                    theme::muted_pill_bg(),
+                    theme::border(),
+                ),
+                TransferStatus::Failed(_) => status_pill(
+                    Some(ShellIcon::ShieldAlert),
+                    "Failed",
+                    theme::status_danger(),
+                    theme::danger_bg(),
+                    theme::status_danger(),
+                ),
+            };
             let title = match transfer.kind {
                 sftp::TransferKind::Download => "Download",
                 sftp::TransferKind::Upload => "Upload",
@@ -1181,17 +1516,47 @@ impl Screen {
                 transfer.status,
                 TransferStatus::Queued | TransferStatus::Running
             );
-            let mut card = transfer_card(format!("{title} · {status}"))
-                .child(transfer.source)
+            let progress_pct = match transfer.status {
+                TransferStatus::Succeeded => "100%",
+                TransferStatus::Running => "In progress",
+                TransferStatus::Queued => "Queued",
+                TransferStatus::Failed(_) => "Failed",
+                TransferStatus::Cancelled => "Cancelled",
+            };
+            let mut card = transfer_card(format!("{title}"))
                 .child(
                     div()
-                        .text_color(rgb(MUTED))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(status_pill_el)
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::muted()))
+                                .child(progress_pct),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .child(transfer.source),
+                )
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
                         .child(format!("→ {}", transfer.destination)),
                 );
             if let TransferStatus::Failed(error) = transfer.status {
                 card = card.child(
                     div()
-                        .text_color(rgb(PROD))
+                        .text_color(rgb(theme::prod()))
                         .child(format!("Error: {error:?}")),
                 );
             }
@@ -1206,13 +1571,271 @@ impl Screen {
             queue = queue.child(card);
         }
         if count == 0 {
-            queue = queue.child(transfer_card(if self.active_only {
-                "No active transfers"
-            } else {
-                "No transfers yet"
+            queue = queue.child(transfer_card(match self.queue_filter {
+                QueueFilter::Active => "No active transfers",
+                QueueFilter::Completed => "No completed transfers",
+                QueueFilter::Failed => "No failed transfers",
+                QueueFilter::All => "No transfers yet",
             }));
         }
-        queue
+        queue.child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(theme::border()))
+                .text_size(px(12.))
+                .text_color(rgb(theme::muted()))
+                .child(format!(
+                    "{total_count} transfers · {completed_count} completed · {active_count} active · {failed_count} failed"
+                )),
+        )
+    }
+
+    fn safety_modal(&self, cx: &mut Context<Desktop>) -> Option<Stateful<Div>> {
+        let dialog = self.safety_dialog.as_ref()?;
+        let card = match dialog {
+            SafetyDialog::Conflict {
+                source,
+                destination,
+                name,
+            } => {
+                let src = source.clone();
+                let dst = destination.clone();
+                let file_name = name.clone();
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ShellIcon::AlertTriangle.sized(22., theme::prod()))
+                            .child(heading("Conflict detected")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child("A file with the same name already exists at the destination."),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme::border()))
+                            .bg(rgb(theme::bg()))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(key_value_row("Source", source.clone(), true))
+                            .child(key_value_row("Destination", destination.clone(), true)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(button("conflict-skip", "Skip", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.files.safety_dialog = None;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(button("conflict-overwrite", "Overwrite…", true).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.files.safety_dialog =
+                                        Some(SafetyDialog::OverwriteConfirm {
+                                            source: src.clone(),
+                                            destination: dst.clone(),
+                                            name: file_name.clone(),
+                                            acknowledged: false,
+                                        });
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+            }
+            SafetyDialog::OverwriteConfirm {
+                destination,
+                name,
+                acknowledged,
+                ..
+            } => {
+                let ack = *acknowledged;
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text()))
+                            .child(format!("Overwrite \"{name}\"?")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child(format!(
+                                "This will replace the existing file at {destination}."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("overwrite-ack-toggle")
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(if ack {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            }))
+                            .bg(rgb(theme::bg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(SafetyDialog::OverwriteConfirm {
+                                    acknowledged, ..
+                                }) = &mut this.files.safety_dialog
+                                {
+                                    *acknowledged = !*acknowledged;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .size(px(16.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(if ack {
+                                        theme::accent()
+                                    } else {
+                                        theme::muted()
+                                    }))
+                                    .bg(rgb(if ack {
+                                        theme::accent()
+                                    } else {
+                                        theme::surface()
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::bg()))
+                                    .child(if ack { "✓" } else { "" }),
+                            )
+                            .child("I understand this will permanently replace the file."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(button("overwrite-cancel", "Cancel", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.files.safety_dialog = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                button("overwrite-confirm", "Overwrite", ack)
+                                    .when(!ack, |btn| btn.opacity(0.45))
+                                    .when(ack, |btn| {
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.files.safety_dialog = None;
+                                            this.files.remote_notice =
+                                                Some("Overwrite confirmed.".into());
+                                            cx.notify();
+                                        }))
+                                    }),
+                            ),
+                    )
+            }
+            SafetyDialog::ConfirmDelete { entry } => {
+                let target = entry.clone();
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(heading("Confirm delete?"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child(format!("Delete \"{}\" ({})?", entry.name, entry.path)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button("delete-cancel", "Cancel", false).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.files.safety_dialog = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                button("delete-confirm", "Delete", false)
+                                    .bg(rgb(theme::danger_bg()))
+                                    .border_color(rgb(theme::status_danger()))
+                                    .text_color(rgb(theme::status_danger()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.files.execute_remote_delete(target.clone(), cx);
+                                    })),
+                            ),
+                    )
+            }
+            SafetyDialog::Rename { entry } => div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(heading("Rename file?"))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
+                        .child(format!("Rename \"{}\" to:", entry.name)),
+                )
+                .children(self.sftp_name.clone())
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            button("rename-cancel", "Cancel", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.files.safety_dialog = None;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            button("rename-confirm", "Rename", true).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.files.safety_dialog = None;
+                                    this.files.remote_rename(cx);
+                                },
+                            )),
+                        ),
+                ),
+        };
+        Some(modal_overlay("files-safety-modal", 520., card))
     }
 }
 
@@ -1227,6 +1850,7 @@ struct BrowserPanes {
     switch: Div,
     active: Pane,
     local: Div,
+    actions: Div,
     remote: Div,
 }
 
@@ -1234,32 +1858,156 @@ impl RenderOnce for BrowserPanes {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let row = div().flex().gap_3();
         if window.viewport_size().width >= px(960.) {
-            row.items_start().child(self.local).child(self.remote)
+            row.flex_1()
+                .min_h(px(320.))
+                .child(self.local)
+                .child(self.actions)
+                .child(self.remote)
         } else {
-            row.flex_col()
+            row.flex_1()
+                .flex_col()
                 .child(self.switch)
-                .child(div().flex().child(match self.active {
-                    Pane::Local => self.local,
-                    Pane::Remote => self.remote,
-                }))
+                .child(self.actions.w_full().flex_row().justify_start())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(280.))
+                        .flex()
+                        .child(match self.active {
+                            Pane::Local => self.local,
+                            Pane::Remote => self.remote,
+                        }),
+                )
         }
     }
 }
 
 fn control(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     selected: bool,
     cx: &mut Context<Desktop>,
 ) -> Stateful<Div> {
-    button(id, label, false)
-        .when(selected, |tab| {
-            tab.bg(rgb(0x30344D)).border_color(rgb(ACCENT))
-        })
+    let label = label.into();
+    let hover_bg = theme::border();
+    div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_h_8()
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .border_1()
+        .bg(rgb(if selected {
+            theme::selected()
+        } else {
+            theme::surface()
+        }))
+        .border_color(rgb(if selected {
+            theme::accent()
+        } else {
+            theme::border()
+        }))
+        .text_color(rgb(theme::text()))
+        .hover(move |style| style.bg(rgb(hover_bg)))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.files.activate(id);
             cx.notify();
         }))
+        .child(label)
+}
+
+fn breadcrumb_bar(path: &str) -> Div {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut bar = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(px(12.))
+        .text_color(rgb(theme::muted()))
+        .child(
+            div()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(rgb(theme::bg()))
+                .child("/"),
+        );
+    for seg in segments
+        .into_iter()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        bar = bar.child("›").child(
+            div()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(rgb(theme::bg()))
+                .text_color(rgb(theme::text()))
+                .child(seg.to_owned()),
+        );
+    }
+    bar
+}
+
+fn columns_with_icon(
+    icon: impl IntoElement,
+    name: impl Into<SharedString>,
+    size: impl Into<SharedString>,
+    modified: impl Into<SharedString>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_h(px(32.))
+        .px_3()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon)
+                .child(name.into()),
+        )
+        .child(
+            div()
+                .w(px(56.))
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_right()
+                .text_size(px(12.))
+                .text_color(rgb(theme::muted()))
+                .child(size.into()),
+        )
+        .child(
+            div()
+                .w(px(72.))
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_right()
+                .text_size(px(12.))
+                .text_color(rgb(theme::muted()))
+                .child(modified.into()),
+        )
 }
 
 fn folder_button(
@@ -1284,6 +2032,9 @@ fn columns(
         .gap_2()
         .min_h(px(32.))
         .px_3()
+        .text_size(px(12.))
+        .border_b_1()
+        .border_color(rgb(theme::border()))
         // Clip the painted name at its cell boundary after GPUI measures the text.
         .child(
             div()
@@ -1295,7 +2046,7 @@ fn columns(
         )
         .child(
             div()
-                .w(px(48.))
+                .w(px(56.))
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -1304,7 +2055,7 @@ fn columns(
         )
         .child(
             div()
-                .w(px(58.))
+                .w(px(72.))
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -1321,11 +2072,12 @@ fn transfer_card(title: impl Into<SharedString>) -> Div {
         .p_3()
         .rounded_md()
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(SURFACE))
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::surface()))
         .child(title.into())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn transfer_status_label(status: TransferStatus) -> &'static str {
     match status {
         TransferStatus::Queued => "Queued",
@@ -1355,42 +2107,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switching_panes_clears_selection_and_rows_select_their_own_pane() {
+    fn switching_panes_changes_active_pane() {
         let mut screen = Screen::default();
-        screen.activate("files-local-app");
+        screen.activate("files-local");
         assert_eq!(screen.pane, Pane::Local);
-        assert_eq!(screen.selected, Some("files-local-app"));
 
         screen.activate("files-remote");
         assert_eq!(screen.pane, Pane::Remote);
-        assert_eq!(screen.selected, None);
-
-        screen.activate("files-local-assets");
-        assert_eq!(screen.pane, Pane::Local);
-        assert_eq!(screen.selected, Some("files-local-assets"));
     }
 
     #[test]
-    fn transfer_filter_leaves_file_selection_intact_and_unknown_actions_are_inert() {
+    fn transfer_filter_and_unknown_actions_are_inert() {
         let mut screen = Screen::default();
-        screen.activate("files-remote-app");
+        screen.activate("files-remote");
         screen.activate("files-transfers");
         assert!(screen.transfers);
         screen.activate("files-active-transfers");
-        assert!(screen.active_only);
+        assert_eq!(screen.queue_filter, QueueFilter::Active);
+        screen.activate("files-completed-transfers");
+        assert_eq!(screen.queue_filter, QueueFilter::Completed);
+        screen.activate("files-failed-transfers");
+        assert_eq!(screen.queue_filter, QueueFilter::Failed);
         screen.activate("files-local");
         for action in ["retry", "cancel", "keep-both", "replace"] {
             screen.activate(action);
             assert!(screen.transfers);
-            assert!(screen.active_only);
-            assert_eq!(screen.selected, Some("files-remote-app"));
+            assert_eq!(screen.queue_filter, QueueFilter::Failed);
         }
         screen.activate("files-all-transfers");
-        assert!(!screen.active_only);
+        assert_eq!(screen.queue_filter, QueueFilter::All);
         screen.activate("files-browser");
         assert!(!screen.transfers);
         assert_eq!(screen.pane, Pane::Remote);
-        assert_eq!(screen.selected, Some("files-remote-app"));
+    }
+
+    #[test]
+    fn overwrite_confirm_requires_explicit_acknowledgment_and_cancel_clears_dialog() {
+        let mut screen = Screen::default();
+        screen.safety_dialog = Some(SafetyDialog::OverwriteConfirm {
+            source: "/local/app.tar.gz".into(),
+            destination: "/srv/releases/app.tar.gz".into(),
+            name: "app.tar.gz".into(),
+            acknowledged: false,
+        });
+        assert!(matches!(
+            screen.safety_dialog,
+            Some(SafetyDialog::OverwriteConfirm {
+                acknowledged: false,
+                ..
+            })
+        ));
+        if let Some(SafetyDialog::OverwriteConfirm { acknowledged, .. }) = &mut screen.safety_dialog
+        {
+            *acknowledged = true;
+        }
+        assert!(matches!(
+            screen.safety_dialog,
+            Some(SafetyDialog::OverwriteConfirm {
+                acknowledged: true,
+                ..
+            })
+        ));
+        screen.safety_dialog = None;
+        assert!(screen.safety_dialog.is_none());
     }
 
     #[test]

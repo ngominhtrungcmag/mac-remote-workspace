@@ -1,8 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Loopback disposable fixture runner for NativeSSHTransport & NativeSSHHostTrust (Swift/macOS)
-# Runs strict host-key verification, unknown key approval, mismatch rejection, interactive PTY, resize, and cleanup.
+# Disposable loopback fixture for Rust SSH trust, PTY, diagnostics and local forwarding.
 
 if [[ "$(/usr/bin/id -u)" == "0" ]]; then
     printf '%s\n' 'Run this fixture as an unprivileged user; sudo is not supported.' >&2
@@ -66,8 +65,7 @@ cp "$fixture_dir/agent_key.pub" "$fixture_dir/authorized_keys"
 chmod 600 "$fixture_dir/authorized_keys"
 
 # TC-006: passphrase-protected client key + Keychain canary for askpass auth.
-# This passphrase and Keychain item are disposable fixture artifacts owned by
-# this run only; they are removed by the cleanup trap. They are not user secrets.
+# These values belong only to this disposable run and are deleted by cleanup.
 enc_key_passphrase="mrw-fixture-$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
 ssh-keygen -q -t ed25519 -N "$enc_key_passphrase" -C mrw-fixture-enc-agent -f "$fixture_dir/enc_agent_key" >/dev/null 2>&1
 cat "$fixture_dir/enc_agent_key.pub" >>"$fixture_dir/authorized_keys"
@@ -318,7 +316,8 @@ PY
 
 run_sftp_cli_fixture
 
-echo "Running Rust SSH trust and PTY fixture tests against the disposable loopback server..."
+echo "Running Rust SSH trust, PTY, diagnostics and tunnel tests on loopback..."
+MRW_RUST_TEST_ECHO_PORT="$target_port" \
 MRW_RUST_TEST_SSH_PORT="$fixture_port" \
 MRW_RUST_TEST_SSH_USER="$fixture_user" \
 SSH_AUTH_SOCK="$agent_sock" \

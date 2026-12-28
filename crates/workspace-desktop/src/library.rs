@@ -5,10 +5,13 @@ use gpui::{
 use std::sync::{Arc, LazyLock};
 
 use super::{
-    Desktop, MONO,
-    components::{ShellIcon, button, heading, library_caption, sidebar_group, sidebar_item},
+    Desktop,
+    components::{
+        ShellIcon, button, empty_state, heading, page_header, sidebar_group, sidebar_item,
+        sidebar_section_label,
+    },
     home::{self, Environment, Host, Load},
-    theme::{BORDER, MUTED, PROD, SELECTED, SURFACE, TEXT},
+    theme,
 };
 
 const PAGE_SIZE: usize = 48;
@@ -53,16 +56,25 @@ impl Screen {
         div()
             .id("library-groups")
             .overflow_y_scroll()
+            .flex_1()
             .min_h_0()
             .mt_2()
-            .pt_3()
+            .pt_1()
             .border_t_1()
-            .border_color(rgb(BORDER))
-            .child(sidebar_heading("FAVORITES"))
+            .border_color(rgb(theme::border()))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(sidebar_section_label("Filters"))
             .child(
                 sidebar_item(
                     "library-starred",
-                    sidebar_label(ShellIcon::Star, "Starred", favorite_count),
+                    sidebar_group(
+                        div().child(ShellIcon::Star.sized(14., theme::prod())),
+                        "Starred",
+                        favorite_count.to_string(),
+                        self.favorites_only,
+                    ),
                     self.favorites_only,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -71,17 +83,32 @@ impl Screen {
                     cx.notify();
                 })),
             )
-            .child(sidebar_heading("ENVIRONMENTS").pt_3())
+            .child(sidebar_section_label("Environments"))
             .children(environments().map(|environment| {
                 let label = environment_label(environment);
                 let count = home
                     .rdp_hosts()
                     .filter(|pc| environment.is_none_or(|value| value == pc.profile.environment))
                     .count();
+                let active = self.environment == environment;
+                let icon = match environment {
+                    None => div().child(ShellIcon::Folder.sized(14., theme::text())),
+                    Some(Environment::Production) => div()
+                        .size(px(8.))
+                        .rounded(px(999.))
+                        .bg(rgb(theme::status_success())),
+                    Some(Environment::Staging) => div()
+                        .size(px(8.))
+                        .rounded(px(999.))
+                        .bg(rgb(theme::accent())),
+                    Some(Environment::Development) => {
+                        div().size(px(8.)).rounded(px(999.)).bg(rgb(theme::muted()))
+                    }
+                };
                 sidebar_item(
                     label,
-                    sidebar_group(label, count.to_string(), environment.is_none()),
-                    self.environment == environment,
+                    sidebar_group(icon, label, count.to_string(), active),
+                    active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let library = &mut this.library;
@@ -91,7 +118,12 @@ impl Screen {
             }))
     }
 
-    pub(super) fn view(&self, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
+    pub(super) fn view(
+        &self,
+        home: &home::Screen,
+        compact: bool,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
         let total = home.rdp_hosts().count();
         let visible: Vec<_> = home.rdp_hosts().filter(|pc| self.shows(pc)).collect();
         let count = visible.len();
@@ -99,124 +131,154 @@ impl Screen {
         let page = self.page.min(pages - 1);
         let ready = home.load_state() == Load::Ready;
         let selected = self.selected(visible.iter().copied());
-        let library = div()
+
+        let subtitle = match home.load_state() {
+            Load::Loading => "Loading remote desktops…".to_owned(),
+            Load::Failed if total > 0 => "Showing the last successful load.".to_owned(),
+            Load::Failed => "Remote desktops unavailable".to_owned(),
+            Load::Ready => format!("{count} {}", if count == 1 { "PC" } else { "PCs" }),
+        };
+
+        let view_toggle = div()
             .flex()
-            .flex_col()
-            .min_w_0()
-            .px(px(20.))
-            .py(px(30.))
-            .gap_1()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::surface()))
+            .p(px(2.))
+            .gap(px(2.))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div().child(library_caption("Remote desktops")).child(
-                            div()
-                                .text_size(px(15.))
-                                .line_height(px(18.))
-                                .text_color(rgb(0xbcc5d9))
-                                .child(match home.load_state() {
-                                    Load::Loading => "Loading remote desktops…".into(),
-                                    Load::Failed if total > 0 => {
-                                        "Showing the last successful load.".into()
-                                    }
-                                    Load::Failed => "Remote desktops unavailable".into(),
-                                    Load::Ready => {
-                                        format!("{count} {}", if count == 1 { "PC" } else { "PCs" })
-                                    }
-                                }),
-                        ),
+                button("library-grid", "", !self.list)
+                    .min_h(px(26.))
+                    .h(px(26.))
+                    .px_2()
+                    .py_0()
+                    .border_0()
+                    .child(ShellIcon::Grid.sized(
+                        14.,
+                        if !self.list {
+                            theme::button_selected_fg()
+                        } else {
+                            theme::muted()
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.library.list = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                button("library-list", "", self.list)
+                    .min_h(px(26.))
+                    .h(px(26.))
+                    .px_2()
+                    .py_0()
+                    .border_0()
+                    .child(ShellIcon::List.sized(
+                        14.,
+                        if self.list {
+                            theme::button_selected_fg()
+                        } else {
+                            theme::muted()
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.library.list = true;
+                        cx.notify();
+                    })),
+            );
+
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(view_toggle)
+            .when(ready, |actions| {
+                actions.child(
+                    button("library-add", "+ Add PC", true)
+                        .on_click(cx.listener(|this, _, window, cx| this.add_pc(window, cx))),
+                )
+            });
+
+        let library =
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .p_5()
+                .gap_4()
+                .child(page_header("Remote desktops", subtitle, actions))
+                .when(ready && home.inventory_busy(), |view| {
+                    view.child(
+                        div()
+                            .text_color(rgb(theme::muted()))
+                            .child("Saving inventory…"),
                     )
-                    .child(
+                })
+                .when_some(home.load_error(), |view, error| {
+                    view.child(div().text_color(rgb(theme::prod())).child(error))
+                })
+                .when(home.load_state() == Load::Failed, |view| {
+                    view.child(div().child(
+                        button("library-retry", "Reload", false).on_click(
+                            cx.listener(|this, _, window, cx| this.reload_pcs(window, cx)),
+                        ),
+                    ))
+                })
+                .when(compact, |view| {
+                    view.child(
                         div()
                             .flex()
                             .flex_wrap()
+                            .items_center()
                             .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme::muted()))
+                                    .child("Environment"),
+                            )
+                            .children(environments().map(|environment| {
+                                let label = environment_label(environment);
+                                control(
+                                    label,
+                                    label,
+                                    environment == self.environment,
+                                    cx,
+                                    move |screen, _, _| {
+                                        screen.filter(environment, screen.favorites_only);
+                                    },
+                                )
+                            }))
                             .child(control(
-                                "library-grid",
-                                "Grid",
-                                !self.list,
+                                "library-favorites",
+                                "Favorites",
+                                self.favorites_only,
                                 cx,
-                                |screen, _, _| screen.list = false,
-                            ))
-                            .child(control(
-                                "library-list",
-                                "List",
-                                self.list,
-                                cx,
-                                |screen, _, _| screen.list = true,
-                            ))
-                            .when(ready, |actions| {
-                                actions.child(button("library-add", "Add PC", false).on_click(
-                                    cx.listener(|this, _, window, cx| this.add_pc(window, cx)),
-                                ))
-                            }),
-                    ),
-            )
-            .when(ready && home.inventory_busy(), |view| {
-                view.child(div().text_color(rgb(MUTED)).child("Saving inventory…"))
-            })
-            .when_some(home.load_error(), |view, error| {
-                view.child(div().text_color(rgb(PROD)).child(error))
-            })
-            .when(home.load_state() == Load::Failed, |view| {
-                view.child(
-                    div().child(
-                        button("library-retry", "Reload", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.reload_pcs(cx))),
-                    ),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child("Environment"))
-                    .children(environments().map(|environment| {
-                        let label = environment_label(environment);
-                        control(
-                            label,
-                            label,
-                            environment == self.environment,
-                            cx,
-                            move |screen, _, _| {
-                                screen.filter(environment, screen.favorites_only);
-                            },
+                                |screen, _, _| {
+                                    screen.filter(screen.environment, !screen.favorites_only);
+                                },
+                            )),
+                    )
+                })
+                .when(ready && count == 0, |view| {
+                    view.child(if total == 0 {
+                        empty_state(
+                            ShellIcon::Pc,
+                            "No remote desktops",
+                            "Add a PC to launch RDP sessions from your workspace.",
+                            Some(button("library-empty-add", "+ Add PC", true).on_click(
+                                cx.listener(|this, _, window, cx| this.add_pc(window, cx)),
+                            )),
                         )
-                    }))
-                    .child(control(
-                        "library-favorites",
-                        "Favorites",
-                        self.favorites_only,
-                        cx,
-                        |screen, _, _| {
-                            screen.filter(screen.environment, !screen.favorites_only);
-                        },
-                    )),
-            )
-            .when(ready && count == 0, |view| {
-                view.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap_2()
-                        .bg(rgb(SURFACE))
-                        .rounded_md()
-                        .p_4()
-                        .when(total == 0, |empty| {
-                            empty
-                                .child(heading("No remote desktops"))
-                                .child("Add a PC to get started.")
-                        })
-                        .when(total > 0, |empty| {
-                            empty.child(heading("No matching PCs")).child(control(
+                    } else {
+                        empty_state(
+                            ShellIcon::Pc,
+                            "No matching PCs",
+                            "No remote desktops match the current filters.",
+                            Some(control(
                                 "clear-library-filters",
                                 "Clear filters",
                                 false,
@@ -225,56 +287,56 @@ impl Screen {
                                     window.focus_prev();
                                     screen.filter(None, false);
                                 },
-                            ))
-                        }),
-                )
-            })
-            .when(pages > 1, |view| {
-                view.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(page > 0, |controls| {
-                            controls.child(control(
-                                "library-previous",
-                                "Previous",
-                                false,
-                                cx,
-                                move |screen, window, _| {
-                                    if page == 1 {
-                                        window.focus_next();
-                                    }
-                                    screen.page = page - 1;
-                                },
-                            ))
-                        })
-                        .child(format!("Page {} of {pages}", page + 1))
-                        .when(page + 1 < pages, |controls| {
-                            controls.child(control(
-                                "library-next",
-                                "Next",
-                                false,
-                                cx,
-                                move |screen, window, _| {
-                                    if page + 2 == pages {
-                                        window.focus_prev();
-                                    }
-                                    screen.page = page + 1;
-                                },
-                            ))
-                        }),
-                )
-            })
-            .child(
-                div().flex().flex_wrap().gap_x_4().gap_y(px(19.)).children(
-                    visible
-                        .into_iter()
-                        .skip(page * PAGE_SIZE)
-                        .take(PAGE_SIZE)
-                        .map(|pc| self.card(pc, ready, home.rdp_pending(), cx)),
-                ),
-            );
+                            )),
+                        )
+                    })
+                })
+                .when(pages > 1, |view| {
+                    view.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(page > 0, |controls| {
+                                controls.child(control(
+                                    "library-previous",
+                                    "Previous",
+                                    false,
+                                    cx,
+                                    move |screen, window, _| {
+                                        if page == 1 {
+                                            window.focus_next();
+                                        }
+                                        screen.page = page - 1;
+                                    },
+                                ))
+                            })
+                            .child(format!("Page {} of {pages}", page + 1))
+                            .when(page + 1 < pages, |controls| {
+                                controls.child(control(
+                                    "library-next",
+                                    "Next",
+                                    false,
+                                    cx,
+                                    move |screen, window, _| {
+                                        if page + 2 == pages {
+                                            window.focus_prev();
+                                        }
+                                        screen.page = page + 1;
+                                    },
+                                ))
+                            }),
+                    )
+                })
+                .child(
+                    div().flex().flex_wrap().gap_x_4().gap_y(px(19.)).children(
+                        visible
+                            .into_iter()
+                            .skip(page * PAGE_SIZE)
+                            .take(PAGE_SIZE)
+                            .map(|pc| self.card(pc, ready, home.rdp_pending(), cx)),
+                    ),
+                );
 
         div()
             .flex()
@@ -282,8 +344,8 @@ impl Screen {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .bg(rgb(0x161a23))
-            .text_color(rgb(0xf4f6ff))
+            .bg(rgb(theme::bg()))
+            .text_color(rgb(theme::text()))
             .child(
                 div()
                     .id("remote-desktop-library-scroll")
@@ -293,7 +355,7 @@ impl Screen {
                     .overflow_y_scroll()
                     .child(Layout {
                         library,
-                        panel: inspector(selected, home, cx),
+                        panel: selected.map(|pc| inspector(pc, home, cx)),
                         expanded: self.details_open && selected.is_some(),
                         toggle: selected.map(|_| {
                             button(
@@ -326,23 +388,28 @@ impl Screen {
         let environment = pc.profile.environment;
         let selection_id = pc.id.clone();
         let favorite_id = pc.id.clone();
+        let focus_text = theme::text();
         let tile = div()
             .id("library-tile")
             .flex()
             .items_center()
             .min_w_0()
-            .rounded(px(9.))
+            .rounded(px(8.))
             .overflow_hidden()
             .bg(rgb(if self.list && selected {
-                SELECTED
+                theme::selected()
             } else {
-                SURFACE
+                theme::surface()
             }))
             .shadow(vec![outline(
-                if selected { 0xa299ff } else { BORDER },
+                if selected {
+                    theme::accent()
+                } else {
+                    theme::border()
+                },
                 if selected { 2. } else { 1. },
             )])
-            .focus(|style| style.shadow(vec![outline(TEXT, 2.)]))
+            .focus(move |style| style.shadow(vec![outline(focus_text, 2.)]))
             .tab_index(0)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -378,7 +445,7 @@ impl Screen {
                                 .min_w_0()
                                 .truncate()
                                 .text_sm()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(theme::muted()))
                                 .child(endpoint(pc)),
                         )
                     }),
@@ -396,7 +463,7 @@ impl Screen {
                     .max_w_full()
             })
             .rounded_md()
-            .bg(rgb(SURFACE))
+            .bg(rgb(theme::surface()))
             .child(tile)
             .when(!self.list && selected && ready, |card| {
                 card.child(
@@ -427,7 +494,7 @@ impl Screen {
                             .size_8()
                             .p_0()
                             .text_lg()
-                            .border_color(rgb(SURFACE))
+                            .border_color(rgb(theme::surface()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 if this.home.inventory_busy() {
@@ -444,7 +511,7 @@ impl Screen {
                             .size_8()
                             .text_center()
                             .text_lg()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(theme::muted()))
                             .child(if favorite { "★" } else { "☆" })
                             .into_any_element()
                     }),
@@ -455,7 +522,7 @@ impl Screen {
 #[derive(gpui::IntoElement)]
 struct Layout {
     library: Div,
-    panel: Div,
+    panel: Option<Div>,
     expanded: bool,
     toggle: Option<Stateful<Div>>,
 }
@@ -467,10 +534,12 @@ impl RenderOnce for Layout {
             layout
                 .flex_col()
                 .children(self.toggle)
-                .when(self.expanded, |layout| layout.child(self.panel.w_full()))
+                .when(self.expanded, |layout| {
+                    layout.children(self.panel.map(|p| p.w_full()))
+                })
                 .child(self.library.flex_none())
         } else {
-            layout.child(self.library.flex_1()).child(self.panel)
+            layout.child(self.library.flex_1()).children(self.panel)
         }
     }
 }
@@ -481,25 +550,6 @@ fn environments() -> impl Iterator<Item = Option<Environment>> {
 
 fn environment_label(environment: Option<Environment>) -> &'static str {
     environment.map_or("All environments", Environment::label)
-}
-
-fn sidebar_heading(label: &'static str) -> Div {
-    div()
-        .px_3()
-        .font_family(MONO)
-        .text_color(rgb(MUTED))
-        .child(label)
-}
-
-fn sidebar_label(icon: ShellIcon, label: &'static str, count: usize) -> Div {
-    div()
-        .flex()
-        .flex_1()
-        .items_center()
-        .gap_3()
-        .child(icon.small())
-        .child(div().flex_1().child(label))
-        .child(div().text_color(rgb(MUTED)).child(count.to_string()))
 }
 
 fn outline(color: u32, spread: f32) -> BoxShadow {
@@ -563,24 +613,24 @@ fn monitor(width: f32) -> Div {
                 .h(px(width * 0.66))
                 .rounded_sm()
                 .border_1()
-                .border_color(rgb(TEXT)),
+                .border_color(rgb(theme::text())),
         )
-        .child(div().w(px(2.)).h(px(width * 0.15)).bg(rgb(TEXT)))
-        .child(div().w(px(width * 0.5)).h(px(1.)).bg(rgb(TEXT)))
+        .child(div().w(px(2.)).h(px(width * 0.15)).bg(rgb(theme::text())))
+        .child(div().w(px(width * 0.5)).h(px(1.)).bg(rgb(theme::text())))
 }
 
 fn badge(environment: Environment) -> Div {
     let (label, background, foreground) = match environment {
-        Environment::Production => ("PROD", 0x393126, PROD),
-        Environment::Development => ("DEV", 0x203548, 0x86d6ff),
-        Environment::Staging => ("STG", 0x2d324b, 0xc2caff),
+        Environment::Production => ("Prod", theme::warning_bg(), theme::prod()),
+        Environment::Development => ("Dev", theme::muted_pill_bg(), theme::muted()),
+        Environment::Staging => ("Staging", theme::info_bg(), theme::accent()),
     };
     div()
         .rounded_md()
         .bg(rgb(background))
         .px_2()
         .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(foreground))
         .child(label)
 }
@@ -625,30 +675,44 @@ fn connect_button(
     }))
 }
 
-fn inspector(pc: Option<&Host>, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
+fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
     let panel = div()
         .flex()
         .flex_col()
-        .w(px(268.))
+        .w(px(280.))
         .flex_shrink_0()
         .max_w_full()
         .gap_4()
         .border_l_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(0x1a1f29))
-        .p_4()
-        .pt(px(27.));
-
-    let Some(pc) = pc else {
-        return panel
-            .child(heading("PC details"))
-            .child("Select a PC to view its details.");
-    };
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::surface()))
+        .p_4();
 
     let id = pc.id.clone();
     let copy_id = pc.id.clone();
     let environment = pc.profile.environment;
     panel
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(heading("PC details"))
+                .child(
+                    button("library-inspector-close", "", false)
+                        .min_h(px(24.))
+                        .h(px(24.))
+                        .w(px(24.))
+                        .px_0()
+                        .py_0()
+                        .child(ShellIcon::Close.sized(13., theme::muted()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.library.selected = None;
+                            this.library.details_open = false;
+                            cx.notify();
+                        })),
+                ),
+        )
         .child(
             div()
                 .flex()
@@ -666,7 +730,7 @@ fn inspector(pc: Option<&Host>, home: &home::Screen, cx: &mut Context<Desktop>) 
                             div()
                                 .w_full()
                                 .truncate()
-                                .text_size(px(20.))
+                                .text_size(px(18.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(pc.profile.name.clone()),
                         )
@@ -691,9 +755,9 @@ fn inspector(pc: Option<&Host>, home: &home::Screen, cx: &mut Context<Desktop>) 
             .map(|(label, value)| {
                 div()
                     .border_t_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme::border()))
                     .pt_2()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(label))
+                    .child(div().text_sm().text_color(rgb(theme::muted())).child(label))
                     .child(div().text_sm().truncate().child(value))
             }),
         )
@@ -721,7 +785,12 @@ fn inspector(pc: Option<&Host>, home: &home::Screen, cx: &mut Context<Desktop>) 
             )
         })
         .when_some(home.rdp_status(pc), |panel, message| {
-            panel.child(div().text_sm().text_color(rgb(MUTED)).child(message))
+            panel.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(theme::muted()))
+                    .child(message),
+            )
         })
 }
 

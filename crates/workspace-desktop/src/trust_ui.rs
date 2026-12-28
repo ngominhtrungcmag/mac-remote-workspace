@@ -8,7 +8,7 @@ use gpui::{
 
 use crate::{
     components::{button, heading},
-    theme::{BORDER, MUTED, SURFACE, TEXT},
+    theme,
     trust_fixture::{Decision, DecisionOutcome, Endpoint, State, TrustSnapshot, TrustToken},
 };
 
@@ -132,7 +132,12 @@ fn detail(label: &'static str, value: String) -> Div {
         .flex()
         .flex_wrap()
         .gap_2()
-        .child(div().w(px(144.)).text_color(rgb(MUTED)).child(label))
+        .child(
+            div()
+                .w(px(144.))
+                .text_color(rgb(theme::muted()))
+                .child(label),
+        )
         .child(
             div()
                 .flex_grow()
@@ -165,14 +170,14 @@ pub(super) fn view(
         .p_4()
         .rounded_md()
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(SURFACE))
-        .text_color(rgb(TEXT))
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::surface()))
+        .text_color(rgb(theme::text()))
         .text_sm()
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme::muted()))
                 .child("Offline fixture"),
         );
 
@@ -192,7 +197,7 @@ pub(super) fn view(
                     .flex_wrap()
                     .justify_end()
                     .border_t_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme::border()))
                     .pt_3()
                     .gap_3()
                     .children(
@@ -238,10 +243,12 @@ pub(super) fn view(
                     div()
                         .rounded_md()
                         .border_1()
-                        .border_color(rgb(0x994548))
-                        .bg(rgb(0x301e25))
+                        .border_color(rgb(theme::status_danger()))
+                        .bg(rgb(theme::danger_bg()))
                         .p_3()
-                        .child(heading("Connection blocked").text_color(rgb(0xff9090)))
+                        .child(
+                            heading("Connection blocked").text_color(rgb(theme::status_danger())),
+                        )
                         .child("The certificate differs from the trusted certificate."),
                 )
                 .child(
@@ -249,7 +256,7 @@ pub(super) fn view(
                         .flex()
                         .justify_end()
                         .border_t_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(theme::border()))
                         .pt_3()
                         .child(guarded_button(
                             &route.input,

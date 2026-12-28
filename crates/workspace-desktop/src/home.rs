@@ -12,11 +12,36 @@ use gpui::{
 pub(super) use self::input::Input;
 use self::store::Change;
 use super::{
-    Desktop,
-    components::{button, heading},
-    theme::{ACCENT, BG, BORDER, MUTED, PROD, SURFACE, TEXT},
+    Desktop, MONO,
+    components::{
+        ShellIcon, button, callout_box, empty_state, heading, key_value_row, modal_overlay,
+        page_header, sidebar_group, sidebar_item, sidebar_section_label, status_pill,
+    },
+    theme,
 };
 pub(super) use store::{Host, Profile};
+
+impl Host {
+    pub(super) fn context_with_username(
+        &self,
+        username: &str,
+    ) -> Result<workspace_core::context::HostContext, &'static str> {
+        let protocol = match self.profile.protocol {
+            Protocol::Ssh => workspace_core::context::Protocol::Ssh,
+            Protocol::Rdp => workspace_core::context::Protocol::Rdp,
+        };
+        let context = workspace_core::context::HostContext {
+            host_id: self.id.clone(),
+            display_name: self.profile.name.clone(),
+            address: self.profile.address.clone(),
+            port: self.profile.port,
+            username: username.to_owned(),
+            environment: self.profile.environment.label().to_owned(),
+            protocol,
+        };
+        context.validate().map(|_| context)
+    }
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn ssh_trust_directory() -> Result<std::path::PathBuf, &'static str> {
@@ -115,11 +140,25 @@ pub(super) enum Load {
     Ready,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    List,
+    Grid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorSection {
+    Host,
+    Authentication,
+    Advanced,
+}
+
 struct Editor {
     target: Option<(String, i64)>,
     fields: [Entity<Input>; 4],
     protocol: Protocol,
     environment: Environment,
+    section: EditorSection,
     from_library: bool,
 }
 
@@ -164,6 +203,7 @@ impl Editor {
             .map(|(label, value, limit)| cx.new(|cx| Input::new(label, value, limit, cx))),
             protocol,
             environment,
+            section: EditorSection::Host,
             from_library,
         }
     }
@@ -211,6 +251,8 @@ pub(super) struct Screen {
     selected: Option<String>,
     load: Load,
     filter: Filter,
+    selected_tag: Option<String>,
+    view_mode: ViewMode,
     query: String,
     search: Entity<Input>,
     search_focus: FocusHandle,
@@ -223,6 +265,9 @@ pub(super) struct Screen {
     error: Option<&'static str>,
     rdp_launch: Option<Task<()>>,
     rdp_notice: Option<(String, i64, &'static str)>,
+    ssh_import: Option<Vec<workspace_core::ssh_config::SshConfigEntry>>,
+    ssh_import_selected: Vec<bool>,
+    ssh_import_error: Option<String>,
 }
 
 impl Screen {
@@ -247,6 +292,8 @@ impl Screen {
             selected: None,
             load: Load::Loading,
             filter: Filter::default(),
+            selected_tag: None,
+            view_mode: ViewMode::List,
             query: String::new(),
             search_focus: search.read(cx).focus.clone(),
             search,
@@ -259,18 +306,100 @@ impl Screen {
             error: None,
             rdp_launch: None,
             rdp_notice: None,
+            ssh_import: None,
+            ssh_import_selected: Vec::new(),
+            ssh_import_error: None,
         }
     }
 
-    pub(super) fn start_load(&mut self, cx: &mut Context<Desktop>) {
+    pub(super) fn start_load(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         if self.load == Load::Loading {
-            Self::load_hosts(cx);
+            Self::load_hosts(window, cx);
         }
+    }
+
+    fn import_ssh_config_preview(&mut self, cx: &mut Context<Desktop>) {
+        let task = cx.background_executor().spawn(async {
+            let path = dirs::home_dir()
+                .ok_or_else(|| "Home directory unavailable".to_owned())?
+                .join(".ssh/config");
+            workspace_core::ssh_config::read_config(&path).map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |desktop, cx| {
+                match result {
+                    Ok(entries) => {
+                        desktop.home.ssh_import_selected = vec![false; entries.len()];
+                        desktop.home.ssh_import = Some(entries);
+                        desktop.home.ssh_import_error = None;
+                    }
+                    Err(error) => desktop.home.ssh_import_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_selected_ssh_config(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        let Some(entries) = self.ssh_import.take() else {
+            return;
+        };
+        for (index, entry) in entries.into_iter().enumerate() {
+            if !self
+                .ssh_import_selected
+                .get(index)
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let mut profile = Profile {
+                name: entry.host.clone(),
+                address: entry.hostname,
+                port: entry.port,
+                protocol: Protocol::Ssh,
+                environment: Environment::Development,
+                tags: entry
+                    .proxy_jump
+                    .map(|jump| format!("ProxyJump {jump}"))
+                    .unwrap_or_default(),
+            };
+            if profile.validate().is_ok() {
+                self.persist(Change::Insert(profile), window, cx);
+            }
+        }
+        self.ssh_import_selected.clear();
+        self.ssh_import_error = None;
+    }
+
+    fn ssh_import_modal(&self, cx: &mut Context<Desktop>) -> Stateful<Div> {
+        let Some(entries) = &self.ssh_import else {
+            return div().id("ssh-import-empty");
+        };
+        let body = div().p_4().flex().flex_col().gap_2()
+            .child(heading("Import ~/.ssh/config"))
+            .child(note("Only Host, HostName, Port, User, and ProxyJump metadata is read. Private keys are never opened."))
+            .children(entries.iter().enumerate().map(|(index, entry)| {
+                let selected = self.ssh_import_selected.get(index).copied().unwrap_or(false);
+                div().id(("ssh-import-entry", index)).flex().items_center().gap_2().p_2().rounded_md().border_1().border_color(rgb(if selected { theme::accent() } else { theme::border() })).child(button("ssh-import-toggle", if selected { "✓" } else { "○" }, selected).id(("ssh-import-toggle", index)).on_click(cx.listener(move |desktop, _, _, cx| { if let Some(value) = desktop.home.ssh_import_selected.get_mut(index) { *value = !*value; } cx.notify(); }))).child(div().flex_1().child(format!("{} → {}:{} · user={} · jump={}", entry.host, entry.hostname, entry.port, entry.user.as_deref().unwrap_or("—"), entry.proxy_jump.as_deref().unwrap_or("—"))))
+            }))
+            .child(div().flex().justify_end().gap_2().child(button("ssh-import-cancel", "Cancel", false).on_click(cx.listener(|desktop, _, _, cx| { desktop.home.ssh_import = None; desktop.home.ssh_import_selected.clear(); cx.notify(); }))).child(button("ssh-import-confirm", "Import selected", true).on_click(cx.listener(|desktop, _, window, cx| desktop.home.import_selected_ssh_config(window, cx)))));
+        modal_overlay("ssh-config-import-modal", 720., body)
     }
 
     pub(super) fn focus_search(&self, window: &mut Window) {
         // The search control stays mounted while the inspector edits a host.
         window.focus(&self.search_focus);
+    }
+
+    pub(super) fn all_hosts_count(&self) -> usize {
+        self.hosts.len()
+    }
+
+    pub(super) fn all_hosts(&self) -> impl Iterator<Item = &Host> {
+        self.hosts.iter()
     }
 
     pub(super) fn rdp_hosts(&self) -> impl Iterator<Item = &Host> {
@@ -291,24 +420,24 @@ impl Screen {
         self.saving || self.metadata.review.is_some() || self.load != Load::Ready
     }
 
-    pub(super) fn reload(&mut self, cx: &mut Context<Desktop>) {
+    pub(super) fn reload(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         if !self.saving && self.metadata.review.is_none() && self.load != Load::Loading {
             self.load = Load::Loading;
             self.error = None;
-            Self::load_hosts(cx);
+            Self::load_hosts(window, cx);
             cx.notify();
         }
     }
 
-    fn load_hosts(cx: &mut Context<Desktop>) {
+    fn load_hosts(window: &mut Window, cx: &mut Context<Desktop>) {
         let task = cx.background_executor().spawn(async {
             let path =
                 store::path().ok_or("The OS did not provide a local inventory directory.")?;
             store::load(&path)
         });
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
-            let _ = view.update(cx, |desktop, cx| {
+            let _ = view.update_in(cx, |desktop, window, cx| {
                 let home = &mut desktop.home;
                 match result {
                     Ok(hosts) => {
@@ -323,6 +452,7 @@ impl Screen {
                     }
                 }
                 cx.notify();
+                window.refresh();
             });
         })
         .detach();
@@ -380,14 +510,30 @@ impl Screen {
     }
 
     fn visible_hosts(&self) -> impl Iterator<Item = &Host> {
-        self.hosts
-            .iter()
-            .filter(|host| self.filter.shows(host, &self.query))
+        self.hosts.iter().filter(|host| {
+            self.filter.shows(host, &self.query)
+                && self.selected_tag.as_deref().is_none_or(|tag| {
+                    host.profile
+                        .tags
+                        .split(',')
+                        .any(|value| value.trim().eq_ignore_ascii_case(tag))
+                })
+        })
     }
 
-    fn selected_host(&self) -> Option<&Host> {
+    pub(super) fn selected_host(&self) -> Option<&Host> {
         self.visible_hosts()
             .find(|host| Some(&host.id) == self.selected.as_ref())
+    }
+
+    pub(super) fn selected_workspace(
+        &self,
+        username: &str,
+    ) -> Result<workspace_core::context::WorkspaceSelection, &'static str> {
+        let host = self
+            .selected_host()
+            .ok_or("Select a host before opening a workspace.")?;
+        workspace_core::context::WorkspaceSelection::new(host.context_with_username(username)?)
     }
 
     fn keep_visible_selection(&mut self) {
@@ -452,6 +598,25 @@ impl Screen {
         }
     }
 
+    pub(super) fn toggle_favorite(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        let Some(host) = self.hosts.iter().find(|host| host.id == id) else {
+            return;
+        };
+        self.set_favorite(id, !host.favorite, window, cx);
+    }
+
+    pub(super) fn edit_host(&mut self, id: &str, window: &mut Window, cx: &mut Context<Desktop>) {
+        if self.hosts.iter().any(|host| host.id == id) {
+            self.selected = Some(id.to_owned());
+            self.open_editor(true, window, cx);
+        }
+    }
+
     fn set_favorite(
         &mut self,
         id: &str,
@@ -473,151 +638,392 @@ impl Screen {
         }
     }
 
-    pub(super) fn sidebar(&self, cx: &mut Context<Desktop>) -> Div {
+    pub(super) fn sidebar(&self, cx: &mut Context<Desktop>) -> Stateful<Div> {
+        let total = self.hosts.len();
+        let starred = self.hosts.iter().filter(|host| host.favorite).count();
+        let env_count = |env: Environment| {
+            self.hosts
+                .iter()
+                .filter(|host| host.profile.environment == env)
+                .count()
+        };
+
+        let all_active = self.filter.environment.is_none()
+            && !self.filter.favorites_only
+            && self.selected_tag.is_none();
+
         div()
+            .id("home-groups")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(2.))
+            .mt_2()
+            .pt_1()
+            .border_t_1()
+            .border_color(rgb(theme::border()))
+            .child(sidebar_section_label("Filters"))
             .child(
-                action(
+                sidebar_item(
                     "home-starred",
-                    "Starred",
+                    sidebar_group(
+                        div().child(ShellIcon::Star.sized(14., theme::prod())),
+                        "Starred",
+                        starred.to_string(),
+                        self.filter.favorites_only,
+                    ),
                     self.filter.favorites_only,
-                    cx,
-                    |home, _, _| {
-                        home.filter.favorites_only = !home.filter.favorites_only;
-                        home.keep_visible_selection();
-                    },
                 )
-                .justify_start(),
+                .on_click(cx.listener(|desktop, _, _, cx| {
+                    desktop.home.filter.favorites_only = !desktop.home.filter.favorites_only;
+                    desktop.home.keep_visible_selection();
+                    cx.notify();
+                })),
             )
-            .child(div().text_color(rgb(MUTED)).child("Environments"))
-            .children(
-                std::iter::once(None)
-                    .chain(Environment::ALL.map(Some))
-                    .map(|environment| {
-                        let label = environment.map_or("All environments", Environment::label);
-                        let id = match environment {
-                            None => "all-environments",
-                            Some(Environment::Development) => "filter-development",
-                            Some(Environment::Staging) => "filter-staging",
-                            Some(Environment::Production) => "filter-production",
-                        };
-                        action(
-                            id,
-                            label,
-                            self.filter.environment == environment,
-                            cx,
-                            move |home, _, _| {
-                                home.filter.environment = environment;
-                                home.keep_visible_selection();
-                            },
+            .child(sidebar_section_label("Environments"))
+            .child(
+                sidebar_item(
+                    "all-environments",
+                    sidebar_group(
+                        div().child(ShellIcon::Folder.sized(14., theme::text())),
+                        "All environments",
+                        total.to_string(),
+                        all_active,
+                    ),
+                    all_active,
+                )
+                .on_click(cx.listener(|desktop, _, _, cx| {
+                    desktop.home.filter.environment = None;
+                    desktop.home.filter.favorites_only = false;
+                    desktop.home.selected_tag = None;
+                    desktop.home.keep_visible_selection();
+                    cx.notify();
+                })),
+            )
+            .child(sidebar_section_label("Tags"))
+            .children({
+                let mut tags = std::collections::BTreeSet::new();
+                for host in &self.hosts {
+                    for tag in host
+                        .profile
+                        .tags
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|tag| !tag.is_empty())
+                    {
+                        tags.insert(tag.to_owned());
+                    }
+                }
+                tags.into_iter()
+                    .enumerate()
+                    .map(|(index, tag)| {
+                        let active = self
+                            .selected_tag
+                            .as_deref()
+                            .is_some_and(|selected| selected.eq_ignore_ascii_case(&tag));
+                        sidebar_item(
+                            "filter-tag",
+                            sidebar_group(div().child("#"), tag.clone(), String::new(), active),
+                            active,
                         )
-                        .justify_start()
-                    }),
-            )
+                        .id(("filter-tag", index))
+                        .on_click(cx.listener(move |desktop, _, _, cx| {
+                            desktop.home.selected_tag = if desktop
+                                .home
+                                .selected_tag
+                                .as_deref()
+                                .is_some_and(|selected| selected.eq_ignore_ascii_case(&tag))
+                            {
+                                None
+                            } else {
+                                Some(tag.clone())
+                            };
+                            desktop.home.keep_visible_selection();
+                            cx.notify();
+                        }))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .children(Environment::ALL.into_iter().map(|environment| {
+                let (id, dot_color) = match environment {
+                    Environment::Production => ("filter-production", theme::status_success()),
+                    Environment::Staging => ("filter-staging", theme::accent()),
+                    Environment::Development => ("filter-development", theme::muted()),
+                };
+                let active = self.filter.environment == Some(environment);
+                sidebar_item(
+                    id,
+                    sidebar_group(
+                        div().size(px(8.)).rounded(px(999.)).bg(rgb(dot_color)),
+                        environment.label(),
+                        env_count(environment).to_string(),
+                        active,
+                    ),
+                    active,
+                )
+                .on_click(cx.listener(move |desktop, _, _, cx| {
+                    desktop.home.filter.environment =
+                        if desktop.home.filter.environment == Some(environment) {
+                            None
+                        } else {
+                            Some(environment)
+                        };
+                    desktop.home.keep_visible_selection();
+                    cx.notify();
+                }))
+            }))
     }
 
     pub(super) fn view(&self, compact: bool, cx: &mut Context<Desktop>) -> Div {
         let count = self.visible_hosts().count();
         let editing = self.editor.is_some() || self.deleting.is_some();
+        let show_inspector = editing || self.selected_host().is_some();
+
+        // Editing is a focused workflow. Keeping the inventory mounted beside
+        // the form made the form narrow and left a large, mostly empty second
+        // column on wide windows. Give the editor its own centered surface so
+        // the user can complete the task without competing inventory controls.
+        if editing {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .bg(rgb(theme::bg()))
+                .text_color(rgb(theme::text()))
+                .child(
+                    div()
+                        .id("home-editor-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .p_5()
+                        .child(
+                            div().flex().justify_center().w_full().child(
+                                self.inspector(cx)
+                                    .flex_none()
+                                    .flex_basis(px(720.))
+                                    .w(px(720.))
+                                    .max_w_full(),
+                            ),
+                        ),
+                );
+        }
+
         let status = match self.load {
             Load::Loading => Some("Loading host inventory…"),
             Load::Failed if !self.hosts.is_empty() => Some("Showing the last successful load."),
-            Load::Ready if self.hosts.is_empty() => {
-                Some("No hosts yet. Add a host to get started.")
+            Load::Ready if !self.hosts.is_empty() && count == 0 => {
+                Some("No hosts match the search and filters.")
             }
-            Load::Ready if count == 0 => Some("No hosts match the search and filters."),
             _ => None,
         };
 
-        let mut toolbar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(heading("All hosts"));
-        if !self.inventory_busy() && !editing {
-            toolbar = toolbar.child(action(
-                "add-host",
-                "Add host",
-                true,
-                cx,
-                |home, window, cx| {
-                    home.open_editor(false, window, cx);
-                },
-            ));
-        }
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        actions = actions
+            .child(div().w(px(220.)).child(self.search.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::bg()))
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .child(
+                        button("home-view-list", "", self.view_mode == ViewMode::List)
+                            .min_h(px(26.))
+                            .h(px(26.))
+                            .px_2()
+                            .py_0()
+                            .border_0()
+                            .child(ShellIcon::List.sized(
+                                14.,
+                                if self.view_mode == ViewMode::List {
+                                    theme::button_selected_fg()
+                                } else {
+                                    theme::muted()
+                                },
+                            ))
+                            .on_click(cx.listener(|desktop, _, _, cx| {
+                                desktop.home.view_mode = ViewMode::List;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("home-view-grid", "", self.view_mode == ViewMode::Grid)
+                            .min_h(px(26.))
+                            .h(px(26.))
+                            .px_2()
+                            .py_0()
+                            .border_0()
+                            .child(ShellIcon::Grid.sized(
+                                14.,
+                                if self.view_mode == ViewMode::Grid {
+                                    theme::button_selected_fg()
+                                } else {
+                                    theme::muted()
+                                },
+                            ))
+                            .on_click(cx.listener(|desktop, _, _, cx| {
+                                desktop.home.view_mode = ViewMode::Grid;
+                                cx.notify();
+                            })),
+                    ),
+            );
         if self.load != Load::Loading && !self.saving && self.metadata.review.is_none() && !editing
         {
-            toolbar = toolbar.child(action(
+            actions = actions.child(action(
                 "reload-hosts",
                 "Reload",
                 false,
                 cx,
-                |home, _, cx| home.reload(cx),
+                |home, window, cx| home.reload(window, cx),
             ));
         }
+        if !self.inventory_busy() && !editing {
+            actions = actions.child(
+                action("add-host", "+ Add host", true, cx, |home, window, cx| {
+                    home.open_editor(false, window, cx);
+                })
+                .gap_1(),
+            );
+            actions = actions.child(
+                button("import-ssh-config", "Import ~/.ssh/config…", false).on_click(
+                    cx.listener(|desktop, _, _, cx| desktop.home.import_ssh_config_preview(cx)),
+                ),
+            );
+        }
 
-        let inventory = panel()
+        let subtitle = format!("{count} {}", if count == 1 { "host" } else { "hosts" });
+        let header = page_header("All hosts", subtitle, actions);
+
+        let inventory = div()
+            .flex()
+            .flex_col()
+            .gap_3()
             .flex_grow()
-            .flex_basis(px(400.))
+            .flex_basis(px(520.))
             .min_w_0()
-            .child(toolbar)
+            .child(header)
             .when(!editing, |inventory| {
                 inventory.child(self.metadata_controls(cx))
             })
-            .children(status.map(note))
+            .children(status.map(|message| {
+                note(message)
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::surface()))
+            }))
+            .when(
+                self.load == Load::Ready && self.hosts.is_empty() && !editing,
+                |inventory| {
+                    let add_cta = (!self.inventory_busy()).then(|| {
+                        action(
+                            "empty-add-host",
+                            "+ Add host",
+                            true,
+                            cx,
+                            |home, window, cx| {
+                                home.open_editor(false, window, cx);
+                            },
+                        )
+                    });
+                    inventory.child(
+                        empty_state(
+                            ShellIcon::Server,
+                            "No hosts yet",
+                            "Add an SSH or RDP host to get started",
+                            add_cta,
+                        )
+                        .flex_none(),
+                    )
+                },
+            )
             .when(!editing, |inventory| {
-                inventory.children(self.error.map(|error| note(error).text_color(rgb(PROD))))
+                inventory.children(self.error.map(|error| {
+                    note(error)
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::prod()))
+                        .text_color(rgb(theme::prod()))
+                }))
             })
-            .child(div().child("Search hosts").child(self.search.clone()))
-            .when(compact, |inventory| {
+            .when(compact && !self.hosts.is_empty(), |inventory| {
                 inventory.child(self.sidebar(cx).flex_row().flex_wrap())
             })
-            .child(
-                div()
-                    .id("home-protocol-filter")
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(note("Protocol"))
-                    .children(std::iter::once(None).chain(Protocol::ALL.map(Some)).map(
-                        |protocol| {
-                            let label = protocol.map_or("All protocols", Protocol::label);
-                            action(
-                                label,
-                                label,
-                                self.filter.protocol == protocol,
-                                cx,
-                                move |home, _, _| {
-                                    home.filter.protocol = protocol;
-                                    home.keep_visible_selection();
-                                },
-                            )
-                        },
-                    )),
-            )
-            .when(count > 0, |inventory| {
+            .when(!self.hosts.is_empty(), |inventory| {
+                inventory.child(
+                    div()
+                        .id("home-protocol-filter")
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(note("Protocol"))
+                        .children(std::iter::once(None).chain(Protocol::ALL.map(Some)).map(
+                            |protocol| {
+                                let label = protocol.map_or("All protocols", Protocol::label);
+                                action(
+                                    label,
+                                    label,
+                                    self.filter.protocol == protocol,
+                                    cx,
+                                    move |home, _, _| {
+                                        home.filter.protocol = protocol;
+                                        home.keep_visible_selection();
+                                    },
+                                )
+                            },
+                        )),
+                )
+            })
+            .when(count > 0 && self.view_mode == ViewMode::List, |inventory| {
                 inventory.child(
                     div()
                         .rounded_md()
                         .border_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(theme::border()))
+                        .overflow_hidden()
                         .child(
                             columns()
-                                .text_color(rgb(MUTED))
-                                .child(div().flex_1().child("Host"))
-                                .child(div().flex_1().child("Address"))
-                                .child(div().w(px(42.)).child("Type"))
-                                .child(div().w(px(50.)).child("Env.")),
+                                .bg(rgb(theme::surface_elevated()))
+                                .border_b_1()
+                                .border_color(rgb(theme::border()))
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::muted()))
+                                .child(div().w(px(22.)).child("★"))
+                                .child(div().flex_1().min_w(px(110.)).child("Name"))
+                                .child(div().flex_1().min_w(px(120.)).child("Address"))
+                                .child(div().w(px(106.)).child("Environment"))
+                                .child(div().w(px(136.)).child("Trust"))
+                                .child(div().w(px(72.)).child("Last seen"))
+                                .child(div().w(px(96.)).child("Details"))
+                                .child(div().w(px(24.))),
                         )
                         .children(self.visible_hosts().take(100).map(|host| {
                             host_row(host, self.selected.as_ref() == Some(&host.id), editing, cx)
                         })),
                 )
+            })
+            .when(count > 0 && self.view_mode == ViewMode::Grid, |inventory| {
+                inventory.child(div().flex().flex_wrap().gap_3().children(
+                    self.visible_hosts().take(100).map(|host| {
+                        host_card(host, self.selected.as_ref() == Some(&host.id), editing, cx)
+                    }),
+                ))
             })
             .when(count > 100, |inventory| {
                 inventory.child(note(format!(
@@ -625,31 +1031,37 @@ impl Screen {
                 )))
             });
 
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme::bg()))
+            .text_color(rgb(theme::text()))
             .text_sm()
             .child(
                 div()
                     .id("home-scroll")
                     .size_full()
                     .overflow_y_scroll()
-                    .p_4()
+                    .p_5()
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_start()
-                            .gap_3()
+                            .gap_4()
                             .when(editing, |body| body.child(self.inspector(cx)))
                             .child(inventory)
-                            .when(!editing, |body| body.child(self.inspector(cx))),
+                            .when(!editing && show_inspector, |body| {
+                                body.child(self.inspector(cx))
+                            }),
                     ),
-            )
+            );
+        if self.ssh_import.is_some() {
+            root = root.child(self.ssh_import_modal(cx));
+        }
+        root
     }
 
     pub(super) fn rdp_pending(&self) -> bool {
@@ -721,7 +1133,10 @@ impl Screen {
                     "Delete {} ({}:{}) from this inventory?",
                     host.profile.name, host.profile.address, host.profile.port
                 ))
-                .children(self.error.map(|error| note(error).text_color(rgb(PROD))))
+                .children(
+                    self.error
+                        .map(|error| note(error).text_color(rgb(theme::prod()))),
+                )
                 .child(self.commit_buttons("Delete host", cx, |home, window, cx| {
                     if let Some(target) = home.deleting.as_ref() {
                         home.persist(
@@ -738,11 +1153,30 @@ impl Screen {
         let Some(host) = self.selected_host() else {
             return panel
                 .child(heading("Host details"))
-                .child(note("Select a host."));
+                .child(note("Select a host"));
         };
         let profile = &host.profile;
         panel
-            .child(heading("Host details"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(heading("Host details"))
+                    .child(
+                        button("home-inspector-close", "", false)
+                            .min_h(px(24.))
+                            .h(px(24.))
+                            .w(px(24.))
+                            .px_0()
+                            .py_0()
+                            .child(ShellIcon::Close.sized(13., theme::muted()))
+                            .on_click(cx.listener(|desktop, _, _, cx| {
+                                desktop.home.selected = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .text_lg()
@@ -758,15 +1192,37 @@ impl Screen {
                     .child(
                         div()
                             .text_color(rgb(if profile.environment == Environment::Production {
-                                PROD
+                                theme::prod()
                             } else {
-                                TEXT
+                                theme::text()
                             }))
                             .child(profile.environment.label()),
                     ),
             )
             .child(format!("Address: {}", profile.address))
             .child(format!("Port: {}", profile.port))
+            .when(profile.protocol == Protocol::Ssh, |panel| {
+                panel.child(
+                    note("SSH host-key verification is enforced before authentication.")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg())),
+                )
+            })
+            .when(profile.environment == Environment::Production, |panel| {
+                panel.child(
+                    note("Production environment")
+                        .text_color(rgb(theme::prod()))
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::prod())),
+                )
+            })
             .when(!profile.tags.is_empty(), |panel| {
                 panel.child(format!("Tags: {}", profile.tags))
             })
@@ -820,6 +1276,22 @@ impl Screen {
                         .children(self.rdp_status(host).map(note))
                 },
             )
+            .child({
+                let host = host.clone();
+                button("open-files-sftp", "Open in Files (SFTP)", false).on_click(cx.listener(
+                    move |desktop, _, window, cx| {
+                        desktop.open_files_for_host(&host, window, cx);
+                    },
+                ))
+            })
+            .child({
+                let host = host.clone();
+                button("add-host-tunnel", "Add Tunnel", false).on_click(cx.listener(
+                    move |desktop, _, window, cx| {
+                        desktop.open_tunnel_for_host(&host, window, cx);
+                    },
+                ))
+            })
             .when(!self.inventory_busy(), |panel| {
                 panel.child(
                     div()
@@ -869,84 +1341,280 @@ impl Screen {
         if self.saving {
             return panel.child(heading("Saving host…"));
         }
-        panel
-            .child(heading(if editor.target.is_some() {
-                if editor.from_library {
-                    "Edit PC"
-                } else {
-                    "Edit host"
-                }
-            } else if editor.from_library {
-                "Add PC"
+        let title = if editor.target.is_some() {
+            if editor.from_library {
+                "Edit PC"
             } else {
-                "New host"
-            }))
-            .children(
-                ["Name", "Hostname or IP", "Port", "Tags"]
-                    .into_iter()
-                    .zip(editor.fields.iter())
-                    .map(|(label, field)| {
+                "Edit SSH host"
+            }
+        } else if editor.from_library {
+            "Add PC"
+        } else {
+            "Add SSH host"
+        };
+
+        let section_button = |section: EditorSection,
+                              icon: ShellIcon,
+                              label: &'static str,
+                              cx: &mut Context<Desktop>| {
+            let active = editor.section == section;
+            div()
+                .id(label)
+                .tab_index(0)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(6.))
+                .bg(rgb(if active {
+                    theme::selected()
+                } else {
+                    theme::surface()
+                }))
+                .border_1()
+                .border_color(rgb(if active {
+                    theme::accent()
+                } else {
+                    theme::surface()
+                }))
+                .text_size(px(12.))
+                .text_color(rgb(if active {
+                    theme::text()
+                } else {
+                    theme::muted()
+                }))
+                .on_click(cx.listener(move |desktop, _, _, cx| {
+                    if let Some(editor) = &mut desktop.home.editor {
+                        editor.section = section;
+                        cx.notify();
+                    }
+                }))
+                .child(icon.sized(
+                    14.,
+                    if active {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    },
+                ))
+                .child(label)
+        };
+
+        let [name_input, addr_input, port_input, tags_input] = &editor.fields;
+
+        let section_body = match editor.section {
+            EditorSection::Host => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child("Name")
+                        .child(name_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child("Address")
+                        .child(addr_input.clone())
+                        .child(note("Hostname or IP only · no URL, username, or port").text_size(px(11.))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child("Port")
+                        .child(div().w(px(110.)).child(port_input.clone())),
+                )
+                .when(!editor.from_library, |form| {
+                    form.child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(label)
-                            .child(field.clone())
-                    }),
-            )
-            .when(!editor.from_library, |panel| {
-                panel.child(
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(note("Protocol"))
+                            .children(Protocol::ALL.map(|protocol| {
+                                action(
+                                    protocol.label(),
+                                    protocol.label(),
+                                    editor.protocol == protocol,
+                                    cx,
+                                    move |home, _, cx| {
+                                        if let Some(editor) = &mut home.editor {
+                                            editor.set_protocol(protocol, cx);
+                                        }
+                                    },
+                                )
+                            })),
+                    )
+                })
+                .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_2()
                         .items_center()
-                        .child(note("Protocol"))
-                        .children(Protocol::ALL.map(|protocol| {
+                        .child(note("Environment"))
+            .children(Environment::ALL.into_iter().map(|environment| {
+                            let dot = match environment {
+                                Environment::Production => theme::status_success(),
+                                Environment::Staging => theme::accent(),
+                                Environment::Development => theme::muted(),
+                            };
+                            let active = editor.environment == environment;
                             action(
-                                protocol.label(),
-                                protocol.label(),
-                                editor.protocol == protocol,
+                                environment.label(),
+                                environment.label(),
+                                false,
                                 cx,
-                                move |home, _, cx| {
+                                move |home, _, _| {
                                     if let Some(editor) = &mut home.editor {
-                                        editor.set_protocol(protocol, cx);
+                                        editor.environment = environment;
                                     }
                                 },
                             )
+                            .when(active, |btn| {
+                                btn.bg(rgb(theme::selected()))
+                                    .border_color(rgb(theme::accent()))
+                                    .text_color(rgb(theme::text()))
+                            })
+                            .gap(px(6.))
+                            .child(div().size(px(7.)).rounded(px(999.)).bg(rgb(dot)))
                         })),
+                ),
+            EditorSection::Authentication => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(callout_box(
+                    ShellIcon::Lock,
+                    theme::accent(),
+                    theme::info_bg(),
+                    theme::border(),
+                    "Authentication happens when you connect",
+                    "Save this host first, then open its SSH terminal to enter a username and choose SSH agent or a one-shot password.",
+                ))
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg()))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(key_value_row("Username", "Entered before connecting", false))
+                        .child(key_value_row("Auth method", "SSH agent or one-shot password", false))
+                        .child(key_value_row("Saved secrets", "Never stored in the host profile", false)),
+                ),
+            EditorSection::Advanced => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child("Tags")
+                        .child(tags_input.clone()),
                 )
-            })
+                .child(callout_box(
+                    ShellIcon::ShieldAlert,
+                    theme::status_success(),
+                    theme::success_bg(),
+                    theme::border(),
+                    "Strict host-key verification",
+                    "Unknown or changed SSH host keys are always verified before authentication.",
+                )),
+        };
+
+        let commit_label = if editor.target.is_some() {
+            "Save host"
+        } else {
+            "Add host"
+        };
+
+        let subtitle = if editor.from_library {
+            "Save the Windows endpoint once, then launch it in the external client."
+        } else {
+            "Save the endpoint once. Username and authentication are requested when you connect."
+        };
+
+        panel
+            .child(heading(title))
+            .child(note(subtitle))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(note("Environment"))
-                    .children(Environment::ALL.map(|environment| {
-                        action(
-                            environment.label(),
-                            environment.label(),
-                            editor.environment == environment,
-                            cx,
-                            move |home, _, _| {
-                                if let Some(editor) = &mut home.editor {
-                                    editor.environment = environment;
-                                }
-                            },
-                        )
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(148.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .pr_2()
+                            .border_r_1()
+                            .border_color(rgb(theme::border()))
+                            .child(section_button(
+                                EditorSection::Host,
+                                ShellIcon::Server,
+                                "Host",
+                                cx,
+                            ))
+                            .child(section_button(
+                                EditorSection::Authentication,
+                                ShellIcon::Key,
+                                "Authentication",
+                                cx,
+                            ))
+                            .child(section_button(
+                                EditorSection::Advanced,
+                                ShellIcon::Settings,
+                                "Advanced",
+                                cx,
+                            )),
+                    )
+                    .child(div().flex_1().min_w(px(220.)).child(section_body)),
+            )
+            .children(self.error.map(|error| {
+                note(error)
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::prod()))
+                    .bg(rgb(theme::warning_bg()))
+                    .text_color(rgb(theme::prod()))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::border()))
+                    .child(self.commit_buttons(commit_label, cx, |home, window, cx| {
+                        if let Some(editor) = &home.editor {
+                            match editor.change(cx) {
+                                Ok(change) => home.persist(change, window, cx),
+                                Err(error) => home.error = Some(error),
+                            }
+                        }
                     })),
             )
-            .children(self.error.map(|error| note(error).text_color(rgb(PROD))))
-            .child(self.commit_buttons("Save host", cx, |home, window, cx| {
-                if let Some(editor) = &home.editor {
-                    match editor.change(cx) {
-                        Ok(change) => home.persist(change, window, cx),
-                        Err(error) => home.error = Some(error),
-                    }
-                }
-            }))
     }
 
     fn commit_buttons(
@@ -987,7 +1655,7 @@ impl Screen {
             .child(action(
                 "save-host-change",
                 label,
-                label == "Save host",
+                label == "Save host" || label == "Add host",
                 cx,
                 commit,
             ))
@@ -1016,16 +1684,80 @@ fn panel() -> Div {
         .p_3()
         .rounded_md()
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(SURFACE))
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::surface()))
 }
 
 fn note(text: impl Into<gpui::SharedString>) -> Div {
-    div().text_color(rgb(MUTED)).child(text.into())
+    div().text_color(rgb(theme::muted())).child(text.into())
 }
 
 fn columns() -> Div {
     div().flex().items_center().gap_2().min_h(px(32.)).px_2()
+}
+
+fn host_action_key(id: &str) -> u64 {
+    id.bytes().fold(1469598103934665603u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(1099511628211)
+    })
+}
+
+fn host_quick_actions(host: &Host, cx: &mut Context<Desktop>) -> Div {
+    let id = host.id.clone();
+    let key = host_action_key(&id);
+    let host_for_ssh = host.clone();
+    let host_for_files = host.clone();
+    let host_for_tunnel = host.clone();
+    let ssh = button("host-ssh", "SSH", false)
+        .id(("host-ssh", key))
+        .on_click(cx.listener(move |desktop, _, window, cx| {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            desktop.open_ssh(&host_for_ssh, window, cx);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let _ = (&host_for_ssh, window);
+                desktop.select(Tab::Terminal, window, cx);
+            }
+        }));
+    let sftp = button("host-sftp", "SFTP", false)
+        .id(("host-sftp", key))
+        .on_click(cx.listener(move |desktop, _, window, cx| {
+            desktop.open_files_for_host(&host_for_files, window, cx)
+        }));
+    let rdp = button("host-rdp", "RDP", false)
+        .id(("host-rdp", key))
+        .on_click(cx.listener({
+            let host = host.clone();
+            move |desktop, _, _, cx| desktop.launch_pc(&host.id, cx)
+        }));
+    let edit = button("host-edit", "Edit", false)
+        .id(("host-edit", key))
+        .on_click(cx.listener({
+            let id = id.clone();
+            move |desktop, _, window, cx| desktop.home.edit_host(&id, window, cx)
+        }));
+    let star = button(
+        "host-star",
+        if host.favorite { "Unstar" } else { "Star" },
+        false,
+    )
+    .id(("host-star", key))
+    .on_click(
+        cx.listener(move |desktop, _, window, cx| desktop.home.toggle_favorite(&id, window, cx)),
+    );
+    let tunnel = button("host-tunnel", "Tunnel", false)
+        .id(("host-tunnel", key))
+        .on_click(cx.listener(move |desktop, _, window, cx| {
+            desktop.open_tunnel_for_host(&host_for_tunnel, window, cx)
+        }));
+    div().flex().flex_wrap().items_center().gap_1().children([
+        ssh.into_any_element(),
+        sftp.into_any_element(),
+        rdp.into_any_element(),
+        edit.into_any_element(),
+        star.into_any_element(),
+        tunnel.into_any_element(),
+    ])
 }
 
 fn host_row(
@@ -1036,46 +1768,110 @@ fn host_row(
 ) -> Stateful<Div> {
     let id = host.id.clone();
     let profile = &host.profile;
+    let trust_pill = match profile.protocol {
+        Protocol::Ssh => status_pill(
+            Some(ShellIcon::AlertTriangle),
+            "Verify on connect",
+            theme::prod(),
+            theme::warning_bg(),
+            theme::border(),
+        ),
+        Protocol::Rdp => status_pill(
+            Some(ShellIcon::Pc),
+            "External RDP",
+            theme::muted(),
+            theme::muted_pill_bg(),
+            theme::border(),
+        ),
+    };
+    let details = format!(
+        "{} :{}",
+        profile.protocol.label().to_lowercase(),
+        profile.port
+    );
+    let hover_bg = if selected {
+        theme::selected()
+    } else {
+        theme::bg()
+    };
+    let focus_border = theme::text();
+
     columns()
         .id(gpui::SharedString::from(id.clone()))
         .min_w_0()
-        .border_1()
-        .border_color(rgb(if selected { ACCENT } else { BORDER }))
-        .bg(rgb(if selected { BG } else { SURFACE }))
+        .border_t_1()
+        .border_color(rgb(if selected {
+            theme::accent()
+        } else {
+            theme::border()
+        }))
+        .bg(rgb(if selected {
+            theme::selected()
+        } else {
+            theme::surface()
+        }))
+        .child(
+            div()
+                .w(px(22.))
+                .text_color(rgb(if host.favorite {
+                    theme::prod()
+                } else {
+                    theme::muted()
+                }))
+                .child(if host.favorite { "★" } else { "☆" }),
+        )
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(110.))
                 .overflow_hidden()
+                .font_weight(FontWeight::MEDIUM)
                 .child(profile.name.clone()),
         )
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(120.))
                 .overflow_hidden()
-                .child(profile.address.clone()),
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(rgb(theme::muted()))
+                .child(format!("{}:{}", profile.address, profile.port)),
         )
-        .child(div().w(px(42.)).child(profile.protocol.label()))
         .child(
             div()
-                .w(px(50.))
-                .text_color(rgb(if profile.environment == Environment::Production {
-                    PROD
-                } else {
-                    TEXT
-                }))
-                .child(match profile.environment {
-                    Environment::Development => "DEV",
-                    Environment::Staging => "STG",
-                    Environment::Production => "PROD",
-                }),
+                .w(px(106.))
+                .child(environment_badge(profile.environment)),
         )
+        .child(div().w(px(136.)).child(trust_pill))
+        .child(
+            div()
+                .w(px(72.))
+                .text_size(px(12.))
+                .text_color(rgb(theme::muted()))
+                .child("—"),
+        )
+        .child(
+            div()
+                .w(px(96.))
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(rgb(theme::muted()))
+                .child(details),
+        )
+        .child(
+            div()
+                .w(px(24.))
+                .flex()
+                .justify_end()
+                .child(ShellIcon::More.sized(14., theme::muted())),
+        )
+        .child(host_quick_actions(host, cx))
         .when(!editing, |row| {
             row.tab_index(0)
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(BG)))
-                .focus(|style| style.border_color(rgb(TEXT)))
+                .hover(move |style| style.bg(rgb(hover_bg)))
+                .focus(move |style| style.border_color(rgb(focus_border)))
                 .on_click(cx.listener(move |desktop, _, _, cx| {
                     if desktop.home.visible_hosts().any(|host| host.id == id) {
                         desktop.home.selected = Some(id.clone());
@@ -1083,6 +1879,107 @@ fn host_row(
                     }
                 }))
         })
+}
+
+fn host_card(
+    host: &Host,
+    selected: bool,
+    editing: bool,
+    cx: &mut Context<Desktop>,
+) -> Stateful<Div> {
+    let id = host.id.clone();
+    let profile = &host.profile;
+    let card_hover = theme::surface_elevated();
+    div()
+        .id(gpui::SharedString::from(format!("card-{id}")))
+        .w(px(240.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(if selected {
+            theme::accent()
+        } else {
+            theme::border()
+        }))
+        .bg(rgb(if selected {
+            theme::selected()
+        } else {
+            theme::bg()
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::text()))
+                        .child(profile.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(if host.favorite {
+                            theme::prod()
+                        } else {
+                            theme::muted()
+                        }))
+                        .child(if host.favorite { "★" } else { "☆" }),
+                ),
+        )
+        .child(
+            div()
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(rgb(theme::muted()))
+                .child(format!("{}:{}", profile.address, profile.port)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(environment_badge(profile.environment))
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::muted()))
+                        .child(profile.protocol.label()),
+                ),
+        )
+        .child(host_quick_actions(host, cx))
+        .when(!editing, |card| {
+            card.tab_index(0)
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(card_hover)))
+                .on_click(cx.listener(move |desktop, _, _, cx| {
+                    if desktop.home.visible_hosts().any(|host| host.id == id) {
+                        desktop.home.selected = Some(id.clone());
+                        cx.notify();
+                    }
+                }))
+        })
+}
+
+fn environment_badge(environment: Environment) -> Div {
+    let (background, foreground) = match environment {
+        Environment::Development => (theme::muted_pill_bg(), theme::muted()),
+        Environment::Staging => (theme::info_bg(), theme::accent()),
+        Environment::Production => (theme::success_bg(), theme::status_success()),
+    };
+    status_pill(
+        None,
+        environment.label(),
+        foreground,
+        background,
+        theme::border(),
+    )
 }
 
 #[cfg(test)]

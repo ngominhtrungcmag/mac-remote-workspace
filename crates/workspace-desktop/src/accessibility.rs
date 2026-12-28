@@ -17,6 +17,35 @@ pub(super) enum Control {
     RecentHosts,
 }
 
+/// User-facing lifecycle labels used by VoiceOver announcements and status text.
+/// These labels intentionally describe presentation state without exposing transport errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TerminalLifecycle {
+    Connected,
+    Interrupted,
+    Reconnecting,
+    Closing,
+    Closed,
+    Failed,
+}
+
+impl TerminalLifecycle {
+    pub(super) fn announcement(self) -> &'static str {
+        match self {
+            Self::Connected => "Terminal connected",
+            Self::Interrupted => "Terminal interrupted. Input disabled",
+            Self::Reconnecting => "Terminal reconnecting. Input disabled",
+            Self::Closing => "Terminal closing. Input disabled",
+            Self::Closed => "Terminal closed. Reconnect is available",
+            Self::Failed => "Terminal connection failed. Reconnect is available",
+        }
+    }
+
+    pub(super) fn accepts_input(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
     Button,
@@ -59,7 +88,7 @@ pub(super) fn snapshot(live: LiveControls<'_>) -> Vec<Node> {
         .map(|mounted| {
             let (role, name) = match mounted.control {
                 Control::Home => (Role::Button, "All hosts"),
-                Control::Terminal => (Role::Button, "Local terminal"),
+                Control::Terminal => (Role::Button, "Terminal session"),
                 Control::RemoteDesktops => (Role::Button, "Remote desktops"),
                 Control::Files => (Role::Button, "Files"),
                 Control::Network => (Role::Button, "Network"),
@@ -224,6 +253,29 @@ mod tests {
         assert!(nodes[0].selected);
         assert!(nodes[0].focused);
         assert_eq!(nodes[0].generation, 4);
+    }
+
+    #[test]
+    fn terminal_lifecycle_announcements_are_truthful_and_disable_input_when_needed() {
+        assert_eq!(
+            TerminalLifecycle::Connected.announcement(),
+            "Terminal connected"
+        );
+        for state in [
+            TerminalLifecycle::Interrupted,
+            TerminalLifecycle::Reconnecting,
+            TerminalLifecycle::Closing,
+            TerminalLifecycle::Closed,
+            TerminalLifecycle::Failed,
+        ] {
+            assert!(!state.accepts_input());
+            assert!(
+                state.announcement().contains("Input disabled")
+                    || state == TerminalLifecycle::Closed
+                    || state == TerminalLifecycle::Failed
+            );
+        }
+        assert!(TerminalLifecycle::Connected.accepts_input());
     }
 
     #[test]

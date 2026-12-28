@@ -7,6 +7,7 @@ mod library;
 mod network;
 mod rdp_launch;
 mod replay;
+mod session_persistence;
 mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ssh_ui;
@@ -148,7 +149,7 @@ mod trust_window {
             let snapshot = self.state.read(cx).snapshot();
             div()
                 .size_full()
-                .bg(gpui::rgb(super::BG))
+                .bg(gpui::rgb(super::theme::bg()))
                 .occlude()
                 .capture_key_down(cx.listener(
                     move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -210,7 +211,7 @@ use std::{
     time::Duration,
 };
 
-use components::{ShellIcon, button, heading, session_tab, sidebar_item};
+use components::{ShellIcon, button, count_badge, heading, sidebar_item, sidebar_section_label};
 use gpui::{
     App, Application, Bounds, Context, Div, EntityInputHandler, FocusHandle, FontWeight,
     KeyBinding, KeyDownEvent, Menu, MenuItem, ObjectFit, Pixels, Point, RenderImage, SharedString,
@@ -219,11 +220,11 @@ use gpui::{
 };
 use replay::{FRAME_COUNT, HEIGHT, WIDTH};
 use smol::channel::{Receiver, Sender};
-use theme::{
-    BG, BORDER, COLLAPSE_WIDTH, MUTED, SHELL_ACCENT, SIDEBAR_WIDTH, SURFACE, TAB_BOTTOM,
-    TAB_HEIGHT, TEXT,
+use theme::{COLLAPSE_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
+use workspace_core::{
+    quick_connect,
+    terminal::{Snapshot, Status, Terminal},
 };
-use workspace_core::terminal::{Snapshot, Status, Terminal};
 
 actions!(
     workspace,
@@ -261,7 +262,7 @@ enum Tab {
 }
 
 impl Tab {
-    const PRIMARY: [Self; 3] = [Self::Home, Self::Library, Self::Files];
+    const PRIMARY: [Self; 4] = [Self::Home, Self::Library, Self::Files, Self::Network];
     const COUNT: usize = Self::Network as usize + 1;
 
     const SESSIONS: [Self; 2] = [Self::Terminal, Self::Replay];
@@ -315,6 +316,65 @@ impl ReplayShutdown {
     }
 }
 
+struct RestoredSession {
+    metadata: session_persistence::SessionMetadata,
+}
+
+const DEFAULT_PALETTE_SNIPPETS: [(&str, &str); 3] = [
+    ("Check nginx status", "systemctl status nginx --no-pager"),
+    ("Disk & memory summary", "df -h && free -h"),
+    ("Tail system journal", "journalctl -n 50 --no-pager"),
+];
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct UserSnippet {
+    label: String,
+    command: String,
+}
+
+fn snippets_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|dir| dir.join("Remote Workspace Rust").join("snippets.json"))
+}
+fn default_snippets() -> Vec<UserSnippet> {
+    DEFAULT_PALETTE_SNIPPETS
+        .into_iter()
+        .map(|(label, command)| UserSnippet {
+            label: label.into(),
+            command: command.into(),
+        })
+        .collect()
+}
+fn load_snippets() -> Vec<UserSnippet> {
+    snippets_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .filter(|snippets: &Vec<UserSnippet>| {
+            snippets.len() <= 100
+                && snippets.iter().all(|snippet| {
+                    snippet.label.len() <= 120
+                        && snippet.command.len() <= 8192
+                        && !snippet.label.chars().any(char::is_control)
+                        && !snippet.command.chars().any(char::is_control)
+                })
+        })
+        .unwrap_or_else(default_snippets)
+}
+fn save_snippets(snippets: &[UserSnippet]) {
+    if let Some(path) = snippets_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(data) = serde_json::to_vec(snippets) {
+            let _ = std::fs::write(&path, data);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
 struct Desktop {
     tab: Tab,
     home: home::Screen,
@@ -324,12 +384,26 @@ struct Desktop {
     library: library::Screen,
     sidebar_preference: Option<bool>,
     split_preview: bool,
+    palette_open: bool,
+    palette_query: gpui::Entity<home::Input>,
+    palette_snippet: Option<usize>,
+    palette_snippet_label: Option<gpui::Entity<home::Input>>,
+    palette_snippet_command: Option<gpui::Entity<home::Input>>,
+    palette_snippet_params: Vec<(String, gpui::Entity<home::Input>)>,
+    palette_run_after_confirm: bool,
+    palette_notice: Option<&'static str>,
+    snippets: Vec<UserSnippet>,
+    toast: Option<String>,
+    toast_generation: u64,
+    restored_open: bool,
+    restored_sessions: Vec<RestoredSession>,
     focus: FocusHandle,
     route_focus: [FocusHandle; Tab::COUNT],
     terminal_focus: FocusHandle,
     terminal: Option<Terminal>,
     terminal_watch: Option<Task<()>>,
     terminal_host: Option<String>,
+    quick_host: Option<home::Host>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ssh: Option<ssh_ui::Connection>,
     snapshot: Option<Snapshot>,
@@ -345,6 +419,14 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn localized(&self, english: &'static str, vietnamese: &'static str) -> &'static str {
+        if self.settings.is_vietnamese() {
+            vietnamese
+        } else {
+            english
+        }
+    }
+
     fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -408,6 +490,8 @@ impl Desktop {
 
         cx.on_app_quit(|this, cx| {
             this.home.cancel_rdp_launch();
+            this.network.stop_tunnels();
+            this.save_restored_sessions();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             this.ssh.take();
             let terminal = this.terminal.take();
@@ -430,6 +514,8 @@ impl Desktop {
                 .update(cx, |this, cx| {
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     this.ssh.take();
+                    this.network.stop_tunnels();
+                    this.save_restored_sessions();
                     this.invalidate_terminal_input();
                     if this
                         .terminal
@@ -451,11 +537,20 @@ impl Desktop {
             false
         });
 
+        let palette_query = cx.new(|cx| {
+            home::Input::new(
+                "Search commands, snippets, and sessions",
+                String::new(),
+                120,
+                cx,
+            )
+        });
+
         let mut desktop = Self {
             tab: Tab::initial(smoke_replay),
             home: home::Screen::new(cx, smoke_replay),
             files: files::Screen::new(cx),
-            network: network::Screen::default(),
+            network: network::Screen::new(cx),
             settings: if smoke_replay {
                 settings::Screen::default()
             } else {
@@ -464,6 +559,22 @@ impl Desktop {
             library: library::Screen::default(),
             sidebar_preference: None,
             split_preview: false,
+            palette_open: false,
+            palette_query,
+            palette_snippet: None,
+            palette_snippet_label: None,
+            palette_snippet_command: None,
+            palette_snippet_params: Vec::new(),
+            palette_run_after_confirm: false,
+            palette_notice: None,
+            snippets: load_snippets(),
+            toast: None,
+            toast_generation: 0,
+            restored_open: false,
+            restored_sessions: session_persistence::load()
+                .into_iter()
+                .map(|metadata| RestoredSession { metadata })
+                .collect(),
             focus,
             route_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             terminal_focus,
@@ -471,6 +582,7 @@ impl Desktop {
             terminal: None,
             terminal_watch: None,
             terminal_host: None,
+            quick_host: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             ssh: None,
             snapshot: None,
@@ -484,7 +596,7 @@ impl Desktop {
             playback: None,
         };
         if !smoke_replay {
-            desktop.home.start_load(cx);
+            desktop.home.start_load(window, cx);
         }
         desktop
     }
@@ -507,10 +619,20 @@ impl Desktop {
     }
 
     fn search_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.select(Tab::Home, window, cx);
-        if self.tab == Tab::Home {
-            self.home.focus_search(window);
+        if self.smoke_paint.is_some() {
+            return;
         }
+        self.restored_open = false;
+        self.palette_open = !self.palette_open;
+        self.clear_snippet_selection();
+        self.palette_notice = None;
+        if self.palette_open {
+            let focus = self.palette_query.read(cx).focus.clone();
+            window.focus(&focus);
+        } else {
+            window.focus(&self.route_focus[self.tab as usize]);
+        }
+        cx.notify();
     }
 
     fn add_pc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -530,11 +652,174 @@ impl Desktop {
     }
 
     fn launch_pc(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.settings
+            .record_activity("RDP", "Launch handoff", "Requested");
         self.home.launch_rdp(id, cx);
     }
 
+    fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_generation = self.toast_generation.wrapping_add(1);
+        let generation = self.toast_generation;
+        self.toast = Some(message.into());
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let _ = view.update(cx, |desktop, cx| {
+                if desktop.toast_generation == generation {
+                    desktop.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn copy_pc_endpoint(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.settings
+            .record_activity("RDP", "Endpoint copied", "Clipboard");
         self.home.copy_pc_endpoint(id, cx);
+        self.show_toast("RDP endpoint copied", cx);
+    }
+
+    fn open_quick_connect(
+        &mut self,
+        target: quick_connect::QuickConnect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let address = target.host.clone();
+        let port = target.port;
+        let user = target.user.unwrap_or_default();
+        let host = home::Host {
+            id: format!("quick-{address}-{port}"),
+            revision: 0,
+            favorite: false,
+            profile: home::Profile {
+                name: address.clone(),
+                address,
+                port,
+                protocol: home::Protocol::Ssh,
+                environment: home::Environment::Development,
+                tags: String::new(),
+            },
+        };
+        self.quick_host = Some(host.clone());
+        self.open_ssh(&host, window, cx);
+        if let Some(connection) = self.ssh.as_ref() {
+            connection.username.update(cx, |input, cx| {
+                input.value = user;
+                cx.notify();
+            });
+        }
+    }
+
+    fn open_files_for_host(
+        &mut self,
+        host: &home::Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.files
+            .prefill_host(&host.profile.address, host.profile.port, None, cx);
+        self.select(Tab::Files, window, cx);
+    }
+
+    fn open_tunnel_for_host(
+        &mut self,
+        host: &home::Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.network
+            .prefill_tunnel(&host.profile.address, host.profile.port, cx);
+        self.select(Tab::Network, window, cx);
+    }
+
+    fn remember_ssh_session(
+        &mut self,
+        label: String,
+        address: String,
+        port: u16,
+        user: String,
+        cx: &mut Context<Self>,
+    ) {
+        let row = session_persistence::SessionMetadata {
+            label,
+            address,
+            port,
+            user,
+        };
+        let mut rows = self
+            .restored_sessions
+            .iter()
+            .map(|item| item.metadata.clone())
+            .collect::<Vec<_>>();
+        match session_persistence::upsert(&mut rows, row) {
+            Ok(()) => {
+                self.restored_sessions = rows
+                    .into_iter()
+                    .map(|metadata| RestoredSession { metadata })
+                    .collect();
+            }
+            Err(error) => {
+                self.show_toast(error, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_restored_sessions(&self) {
+        let rows = self
+            .restored_sessions
+            .iter()
+            .map(|item| item.metadata.clone())
+            .collect::<Vec<_>>();
+        let _ = session_persistence::save(&rows);
+    }
+
+    fn reconnect_restored(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.restored_sessions.get(index) else {
+            return;
+        };
+        let metadata = item.metadata.clone();
+        let host = home::Host {
+            id: format!("restored-{}-{}", metadata.address, metadata.port),
+            revision: 0,
+            favorite: false,
+            profile: home::Profile {
+                name: metadata.label.clone(),
+                address: metadata.address.clone(),
+                port: metadata.port,
+                protocol: home::Protocol::Ssh,
+                environment: home::Environment::Development,
+                tags: String::new(),
+            },
+        };
+        self.open_ssh(&host, window, cx);
+        if let Some(connection) = self.ssh.as_ref() {
+            connection.username.update(cx, |input, cx| {
+                input.value = metadata.user;
+                cx.notify();
+            });
+        }
+    }
+
+    fn discard_restored(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.restored_sessions.len() {
+            return;
+        }
+        self.restored_sessions.remove(index);
+        let rows = self
+            .restored_sessions
+            .iter()
+            .map(|item| item.metadata.clone())
+            .collect::<Vec<_>>();
+        if let Err(error) = session_persistence::save(&rows) {
+            self.show_toast(error, cx);
+        }
+        cx.notify();
     }
 
     fn set_pc_favorite(
@@ -547,8 +832,8 @@ impl Desktop {
         self.home.set_pc_favorite(id, favorite, window, cx);
     }
 
-    fn reload_pcs(&mut self, cx: &mut Context<Self>) {
-        self.home.reload(cx);
+    fn reload_pcs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.home.reload(window, cx);
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -560,11 +845,35 @@ impl Desktop {
             return;
         }
         match Terminal::start() {
-            Ok(terminal) => self.attach_terminal(terminal, None, window, cx),
+            Ok(terminal) => {
+                self.settings
+                    .record_activity("Local terminal", "Shell started", "Running");
+                self.attach_terminal(terminal, None, window, cx)
+            }
             Err(_) => {
+                self.settings
+                    .record_activity("Local terminal", "Shell start", "Failed");
                 self.error = Some("Could not start the local terminal worker.");
                 cx.notify();
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_serial_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.network.selected_serial_path() else {
+            self.show_toast("Select a serial device first", cx);
+            return;
+        };
+        if self.terminal.as_ref().is_some_and(Terminal::is_active) || self.ssh.is_some() {
+            self.show_toast("Stop the current terminal before opening serial", cx);
+            return;
+        }
+        match Terminal::start_serial(&path) {
+            Ok(terminal) => {
+                self.attach_terminal(terminal, Some(format!("Serial · {path}")), window, cx)
+            }
+            Err(error) => self.show_toast(format!("Could not open serial port: {error}"), cx),
         }
     }
 
@@ -623,6 +932,11 @@ impl Desktop {
             terminal.stop();
             self.stopping = true;
             self.preedit = None;
+            self.settings.record_activity(
+                self.terminal_host.as_deref().unwrap_or("Local terminal"),
+                "Session stopped",
+                "Stopping",
+            );
             cx.notify();
         }
     }
@@ -636,6 +950,66 @@ impl Desktop {
         self.preedit = None;
         self.error = None;
         self.stopping = false;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn has_ssh_session(&self) -> bool {
+        self.ssh.is_some()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn has_ssh_session(&self) -> bool {
+        false
+    }
+
+    fn run_confirmed_snippet(
+        &mut self,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_open = false;
+        let input = match workspace_core::snippets::terminal_input(&command) {
+            Ok(input) => input,
+            Err(message) => {
+                self.show_toast(message, cx);
+                return;
+            }
+        };
+        if self.terminal_host.is_some() || self.has_ssh_session() {
+            self.show_toast(
+                "Close the SSH session before opening a local terminal for this snippet",
+                cx,
+            );
+            return;
+        }
+        if self.terminal.as_ref().is_some_and(Terminal::is_active) {
+            if let Some(terminal) = &self.terminal {
+                match terminal.send(&input) {
+                    Ok(()) => {
+                        self.select(Tab::Terminal, window, cx);
+                        return;
+                    }
+                    Err(message) => {
+                        self.show_toast(format!("Could not send snippet: {message}"), cx);
+                        return;
+                    }
+                }
+            }
+            self.show_toast("Could not find the active terminal", cx);
+            return;
+        }
+        match Terminal::start() {
+            Ok(terminal) => {
+                if let Err(message) = terminal.send(&input) {
+                    terminal.stop();
+                    self.show_toast(format!("Could not send snippet: {message}"), cx);
+                    return;
+                }
+                self.attach_terminal(terminal, None, window, cx);
+            }
+            Err(error) => self.show_toast(format!("Could not start terminal: {error}"), cx),
+        }
     }
 
     fn invalidate_terminal_input(&self) {
@@ -736,81 +1110,134 @@ impl Desktop {
         if self.terminal_host.is_some() {
             return match status {
                 Some(Status::Starting | Status::Running) if self.stopping => {
-                    ("Disconnecting…".into(), MUTED)
+                    ("Disconnecting…".into(), theme::muted())
                 }
-                Some(Status::Running) => ("SSH client running".into(), TEXT),
-                Some(Status::Exited(code)) => (format!("SSH client exited · {code}").into(), MUTED),
-                Some(Status::Stopped) => ("SSH stopped".into(), MUTED),
-                Some(Status::Failed(_)) => ("SSH client error".into(), 0xffabaa),
-                _ => ("Starting SSH client…".into(), MUTED),
+                Some(Status::Running) => ("SSH client running".into(), theme::text()),
+                Some(Status::Exited(code)) => {
+                    (format!("SSH client exited · {code}").into(), theme::muted())
+                }
+                Some(Status::Stopped) => ("SSH stopped".into(), theme::muted()),
+                Some(Status::Failed(_)) => ("SSH client error".into(), theme::status_danger()),
+                _ => ("Starting SSH client…".into(), theme::muted()),
             };
         }
         match status {
             Some(Status::Starting | Status::Running) if self.stopping => {
-                ("Stopping…".into(), MUTED)
+                ("Stopping…".into(), theme::muted())
             }
-            Some(Status::Running) => ("Shell running".into(), 0x7de092),
-            Some(Status::Starting) => ("Starting shell…".into(), MUTED),
-            Some(Status::Exited(code)) => (format!("Shell exited · {code}").into(), MUTED),
-            Some(Status::Stopped) => ("Shell stopped".into(), MUTED),
-            Some(Status::Failed(_)) => ("Shell error".into(), 0xffabaa),
-            None if self.terminal.is_some() => ("Starting shell…".into(), MUTED),
-            None => ("Shell idle".into(), MUTED),
+            Some(Status::Running) => ("Shell running".into(), theme::status_success()),
+            Some(Status::Starting) => ("Starting shell…".into(), theme::muted()),
+            Some(Status::Exited(code)) => (format!("Shell exited · {code}").into(), theme::muted()),
+            Some(Status::Stopped) => ("Shell stopped".into(), theme::muted()),
+            Some(Status::Failed(_)) => ("Shell error".into(), theme::status_danger()),
+            None if self.terminal.is_some() => ("Starting shell…".into(), theme::muted()),
+            None => ("Shell idle".into(), theme::muted()),
         }
     }
 
     fn route_button(&self, tab: Tab, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (id, label, short) = match tab {
-            Tab::Home => ("home-tab", "All hosts", "Hosts"),
-            Tab::Terminal => ("terminal-tab", self.terminal_title(), ""),
-            Tab::Files => ("files-tab", "Files", "Files"),
-            Tab::Library => ("library-tab", "Remote desktops", "RDP"),
-            Tab::Settings => ("settings-tab", "Settings", "Settings"),
-            Tab::Network => ("network-tab", "Network", "Network"),
-            Tab::Replay => ("replay-tab", "Offline replay · RDP", ""),
+        let (id, label, icon) = match tab {
+            Tab::Home => (
+                "home-tab",
+                self.localized("All hosts", "Tất cả máy chủ"),
+                ShellIcon::Server,
+            ),
+            Tab::Terminal => ("terminal-tab", self.terminal_title(), ShellIcon::Terminal),
+            Tab::Files => (
+                "files-tab",
+                self.localized("Files", "Tệp"),
+                ShellIcon::Transfer,
+            ),
+            Tab::Library => (
+                "library-tab",
+                self.localized("Remote desktops", "Máy tính từ xa"),
+                ShellIcon::Pc,
+            ),
+            Tab::Settings => (
+                "settings-tab",
+                self.localized("Settings", "Cài đặt"),
+                ShellIcon::Settings,
+            ),
+            Tab::Network => (
+                "network-tab",
+                self.localized("Network", "Mạng"),
+                ShellIcon::Network,
+            ),
+            Tab::Replay => (
+                "replay-tab",
+                self.localized("Offline replay", "Phát lại ngoại tuyến"),
+                ShellIcon::Activity,
+            ),
         };
         let selected = self.tab == tab;
-        let item = if Tab::SESSIONS.contains(&tab) {
-            session_tab(id, label, selected).h(px(TAB_HEIGHT)).ml_1()
-        } else if compact {
-            sidebar_item(id, short, selected)
-                .px_0()
-                .justify_center()
-                .text_size(px(13.))
+        let item = if compact {
+            sidebar_item(
+                id,
+                icon.sized(
+                    18.,
+                    if selected {
+                        theme::accent()
+                    } else {
+                        theme::text()
+                    },
+                ),
+                selected,
+            )
+            .w(px(40.))
+            .h(px(40.))
+            .min_h(px(40.))
+            .px_0()
+            .justify_center()
         } else {
-            let icon = match tab {
-                Tab::Home => ShellIcon::Terminal,
-                Tab::Library => ShellIcon::Pc,
-                Tab::Files => ShellIcon::Transfer,
-                Tab::Network => ShellIcon::Network,
-                Tab::Settings => ShellIcon::Settings,
-                _ => unreachable!(),
-            };
+            let ready = self.home.load_state() == home::Load::Ready;
+            let terminal_active = self.terminal.is_some()
+                && self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|state| state.status.active());
             let row = div()
                 .flex()
                 .flex_1()
+                .min_w_0()
                 .items_center()
-                .child(icon.sidebar().mr(px(17.)))
-                .child(div().flex_1().child(label))
-                .when(
-                    tab == Tab::Library && self.home.load_state() == home::Load::Ready,
-                    |row| {
-                        row.child(
-                            div()
-                                .ml_auto()
-                                .min_w(px(21.))
-                                .px_1()
-                                .rounded(px(6.))
-                                .text_center()
-                                .text_size(px(14.))
-                                .line_height(px(19.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .bg(rgb(SHELL_ACCENT))
-                                .text_color(rgb(0x14162c))
-                                .child(self.home.rdp_hosts().count().to_string()),
-                        )
-                    },
-                );
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .min_w_0()
+                        .child(icon.sized(
+                            16.,
+                            if selected {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            },
+                        ))
+                        .child(div().truncate().child(label)),
+                )
+                .when(tab == Tab::Home && ready, |row| {
+                    row.child(count_badge(
+                        self.home.all_hosts_count().to_string(),
+                        selected,
+                    ))
+                })
+                .when(tab == Tab::Library && ready, |row| {
+                    row.child(count_badge(
+                        self.home.rdp_hosts().count().to_string(),
+                        selected,
+                    ))
+                })
+                .when(tab == Tab::Terminal && terminal_active, |row| {
+                    row.child(
+                        div()
+                            .size(px(7.))
+                            .rounded(px(999.))
+                            .bg(rgb(theme::status_success())),
+                    )
+                });
             sidebar_item(id, row, selected)
         };
         item.track_focus(&self.route_focus[tab as usize])
@@ -830,70 +1257,101 @@ impl Desktop {
     }
 
     fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        div()
+        let base = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(if compact { 80. } else { SIDEBAR_WIDTH }))
-            .pt_2()
-            .pb(px(if compact { 10. } else { 3. }))
-            .px(px(if compact { 4. } else { 8. }))
-            .gap(px(components::ROW_GAP))
-            .bg(rgb(SURFACE))
+            .w(px(if compact {
+                SIDEBAR_COLLAPSED_WIDTH
+            } else {
+                SIDEBAR_WIDTH
+            }))
+            .bg(rgb(theme::surface()))
             .border_r_1()
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .px(px(14.))
-                    .pb(px(8.))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
-                    .child(if compact { "" } else { "WORKSPACE" }),
+            .border_color(rgb(theme::border()));
+
+        if compact {
+            return base
+                .items_center()
+                .py_2()
+                .gap(px(components::ROW_GAP))
+                .children(
+                    Tab::PRIMARY
+                        .into_iter()
+                        .map(|tab| self.route_button(tab, true, cx)),
+                )
+                .child(div().h(px(1.)).w(px(32.)).my_1().bg(rgb(theme::border())))
+                .children(
+                    Tab::SESSIONS
+                        .into_iter()
+                        .map(|tab| self.route_button(tab, true, cx)),
+                )
+                .child(
+                    div()
+                        .mt_auto()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(theme::border()))
+                        .child(self.route_button(Tab::Settings, true, cx)),
+                );
+        }
+
+        base.px(px(8.))
+            .py_2()
+            .gap(px(components::ROW_GAP))
+            .child(sidebar_section_label("Workspace").pt(px(4.)))
+            .children(
+                Tab::PRIMARY
+                    .into_iter()
+                    .map(|tab| self.route_button(tab, false, cx)),
             )
-            .child(
-                div()
+            .child(sidebar_section_label("Sessions"))
+            .children(
+                Tab::SESSIONS
+                    .into_iter()
+                    .map(|tab| self.route_button(tab, false, cx)),
+            )
+            .child(match self.tab {
+                Tab::Home => div()
                     .flex()
                     .flex_col()
-                    .flex_shrink_0()
-                    .gap(px(components::ROW_GAP))
-                    .children(
-                        Tab::PRIMARY
-                            .into_iter()
-                            .map(|tab| self.route_button(tab, compact, cx)),
-                    ),
-            )
-            .when(!compact && self.tab == Tab::Home, |sidebar| {
-                sidebar.child(self.home.sidebar(cx))
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.home.sidebar(cx))
+                    .into_any_element(),
+                Tab::Library => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.library.sidebar(&self.home, cx))
+                    .into_any_element(),
+                _ => div().flex_1().into_any_element(),
             })
-            .when(!compact && self.tab == Tab::Library, |sidebar| {
-                sidebar.child(self.library.sidebar(&self.home, cx))
-            })
-            .child(self.route_button(Tab::Network, compact, cx))
             .child(
                 div()
                     .mt_auto()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
                     .pt_2()
-                    .child(self.route_button(Tab::Settings, compact, cx)),
+                    .border_t_1()
+                    .border_color(rgb(theme::border()))
+                    .child(self.route_button(Tab::Settings, false, cx)),
             )
     }
 
     fn replay_panel(&self, cx: &mut Context<Self>) -> Div {
         let panel = panel(
-            "Frame replay",
+            "Offline replay",
             "Offline RDP test frames decoded by the local helper.",
         );
         let frames = match &self.frames {
             Some(Ok(frames)) => frames,
             Some(Err(error)) => {
-                return panel.child(div().text_color(rgb(0xffabaa)).child(*error));
+                return panel.child(div().text_color(rgb(theme::status_danger())).child(*error));
             }
             None => {
                 return panel.child(
                     div()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme::muted()))
                         .child("Loading offline replay…"),
                 );
             }
@@ -907,10 +1365,15 @@ impl Desktop {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                        "{WIDTH} × {HEIGHT} · Frame {} of {FRAME_COUNT}",
-                        self.frame_index + 1
-                    )))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(theme::muted()))
+                            .child(format!(
+                                "{WIDTH} × {HEIGHT} · Frame {} of {FRAME_COUNT}",
+                                self.frame_index + 1
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
@@ -947,7 +1410,7 @@ impl Desktop {
                     .rounded_md()
                     .bg(rgb(TERMINAL_BG))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme::border()))
                     .child(
                         canvas(
                             |_, _, _| (),
@@ -1085,11 +1548,29 @@ impl EntityInputHandler for Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = match self.settings.theme_mode() {
+            theme::ThemeMode::Dark => true,
+            theme::ThemeMode::Light => false,
+            theme::ThemeMode::System => matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            ),
+        };
+        theme::set_runtime_theme(is_dark, self.settings.accent_color());
+
         let collapsed = sidebar_collapsed(window.viewport_size().width, self.sidebar_preference);
-        div()
+        let mut root = div()
+            .relative()
             .track_focus(&self.focus)
             .key_context("Workspace")
             .tab_group()
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && (this.palette_open || this.restored_open) {
+                    this.palette_open = false;
+                    this.restored_open = false;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| {
                 this.select(Tab::Terminal, window, cx)
             }))
@@ -1112,35 +1593,56 @@ impl Render for Desktop {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme::bg()))
+            .text_color(rgb(theme::text()))
             .text_size(px(13.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_shrink_0()
-                    .h(px(40.))
+                    .h(px(42.))
                     .pl(px(if cfg!(target_os = "macos") { 84. } else { 12. }))
                     .pr_3()
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(theme::surface()))
                     .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme::border()))
                     .child(
-                        button("toggle-sidebar", "MRW", false)
-                            .w(px(112.))
-                            .min_h(px(28.))
-                            .h(px(28.))
-                            .py_0()
+                        div()
+                            .flex()
+                            .items_center()
                             .gap_2()
-                            .rounded(px(5.))
-                            .bg(rgb(0x1d222d))
-                            .font_weight(FontWeight::NORMAL)
-                            .child(if collapsed { "›" } else { "⌄" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.sidebar_preference = Some(!collapsed);
-                                cx.notify();
-                            })),
+                            .child(
+                                button("toggle-sidebar", "", false)
+                                    .w(px(28.))
+                                    .min_h(px(28.))
+                                    .h(px(28.))
+                                    .px_0()
+                                    .py_0()
+                                    .child(ShellIcon::Split.sized(15., theme::muted()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sidebar_preference = Some(!collapsed);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .window_control_area(gpui::WindowControlArea::Drag)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(ShellIcon::BrandLogo.sized(16., theme::text()))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::text()))
+                                            .child(self.localized(
+                                                "Remote Workspace",
+                                                "Không gian làm việc từ xa",
+                                            )),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -1149,27 +1651,47 @@ impl Render for Desktop {
                             .h_full()
                             .items_center()
                             .justify_center()
-                            .px_3()
-                            .when(window.viewport_size().width >= px(1100.), |bar| {
-                                bar.pl(px(134.))
-                            })
+                            .px_4()
+                            .window_control_area(gpui::WindowControlArea::Drag)
                             .child(
-                                button("search-hosts", "Search hosts", false)
+                                button("search-hosts", "", false)
                                     .w_full()
-                                    .max_w(px(490.))
-                                    .min_h(px(30.))
-                                    .h(px(30.))
+                                    .max_w(px(420.))
+                                    .min_h(px(28.))
+                                    .h(px(28.))
+                                    .px_3()
                                     .py_0()
-                                    .font_family(MONO)
-                                    .font_weight(FontWeight::NORMAL)
-                                    .bg(rgb(BG))
-                                    .border_color(rgb(BORDER))
-                                    .child(if cfg!(target_os = "macos") {
-                                        "⌘K"
-                                    } else {
-                                        "Ctrl+Shift+K"
-                                    })
-                                    .gap_2()
+                                    .justify_between()
+                                    .bg(rgb(theme::bg()))
+                                    .border_color(rgb(theme::border()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_color(rgb(theme::muted()))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .child(ShellIcon::Search.sized(13., theme::muted()))
+                                            .child(self.localized(
+                                                "Search hosts and commands",
+                                                "Tìm máy chủ và lệnh",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(4.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(theme::muted_pill_bg()))
+                                            .font_family(MONO)
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::muted()))
+                                            .child(if cfg!(target_os = "macos") {
+                                                "⌘K"
+                                            } else {
+                                                "Ctrl+Shift+K"
+                                            }),
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.search_hosts(window, cx);
                                     })),
@@ -1177,11 +1699,43 @@ impl Render for Desktop {
                     )
                     .child(
                         div()
-                            .w(px(112.))
-                            .window_control_area(gpui::WindowControlArea::Drag)
-                            .text_color(rgb(MUTED))
-                            .text_size(px(12.))
-                            .child("LOCAL WORKSPACE"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(self.terminal.is_some(), |right| {
+                                let (status, color) = self.status();
+                                right.child(
+                                    button("titlebar-terminal-status", "", false)
+                                        .min_h(px(28.))
+                                        .h(px(28.))
+                                        .py_0()
+                                        .gap(px(6.))
+                                        .child(div().size(px(7.)).rounded(px(999.)).bg(rgb(color)))
+                                        .child(div().text_size(px(12.)).child(status))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.select(Tab::Terminal, window, cx);
+                                        })),
+                                )
+                            })
+                            .child({
+                                let sessions_fg = if self.restored_open {
+                                    theme::button_selected_fg()
+                                } else {
+                                    theme::muted()
+                                };
+                                button("open-restored-sessions", "", self.restored_open)
+                                    .min_h(px(28.))
+                                    .h(px(28.))
+                                    .py_0()
+                                    .gap(px(6.))
+                                    .child(ShellIcon::History.sized(14., sessions_fg))
+                                    .child(self.localized("Sessions", "Phiên"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.palette_open = false;
+                                        this.restored_open = !this.restored_open;
+                                        cx.notify();
+                                    }))
+                            }),
                     ),
             )
             .child(
@@ -1197,67 +1751,6 @@ impl Render for Desktop {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_end()
-                                    .pt(px(3.))
-                                    .bg(rgb(SURFACE))
-                                    .gap_1()
-                                    .px_2()
-                                    .flex_shrink_0()
-                                    .border_b_1()
-                                    .border_color(rgb(BORDER))
-                                    .when(!Tab::SESSIONS.contains(&self.tab), |tabs| {
-                                        let title = match self.tab {
-                                            Tab::Home => "Home",
-                                            Tab::Files => "Files",
-                                            Tab::Library => {
-                                                return tabs
-                                                    .child(components::library_caption(
-                                                        "Remote desktops",
-                                                    ))
-                                                    .child(components::new_tab_slot());
-                                            }
-                                            Tab::Settings => "Settings",
-                                            Tab::Network => "Network",
-                                            _ => unreachable!(),
-                                        };
-                                        tabs.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .h(px(TAB_HEIGHT))
-                                                .min_w(px(204.))
-                                                .text_size(px(14.))
-                                                .rounded_t_md()
-                                                .px_3()
-                                                .bg(rgb(TAB_BOTTOM))
-                                                .border_t_2()
-                                                .border_color(rgb(SHELL_ACCENT))
-                                                .child(title),
-                                        )
-                                    })
-                                    .children(
-                                        Tab::SESSIONS
-                                            .into_iter()
-                                            .map(|tab| self.route_button(tab, false, cx)),
-                                    )
-                                    .when(
-                                        self.tab != Tab::Terminal && self.terminal.is_some(),
-                                        |tabs| {
-                                            let (status, color) = self.status();
-                                            tabs.child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(rgb(color))
-                                                    .child(status),
-                                            )
-                                        },
-                                    ),
-                            )
                             .child(match self.tab {
                                 Tab::Home => self.home.view(collapsed, cx),
                                 Tab::Terminal => {
@@ -1271,13 +1764,680 @@ impl Render for Desktop {
                                     terminal_ui::view(self, window, cx)
                                 }
                                 Tab::Files => self.files.view(cx),
-                                Tab::Library => self.library.view(&self.home, cx),
-                                Tab::Settings => self.settings.view(cx),
+                                Tab::Library => self.library.view(&self.home, collapsed, cx),
+                                Tab::Settings => self.settings.view(&self.home, cx),
                                 Tab::Network => self.network.view(cx),
                                 Tab::Replay => self.replay_panel(cx),
+                            })
+                            .child({
+                                let (status, color) = self.status();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_shrink_0()
+                                    .h(px(24.))
+                                    .px(px(12.))
+                                    .border_t_1()
+                                    .border_color(rgb(theme::border()))
+                                    .bg(rgb(theme::surface()))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(ShellIcon::Lock.sized(11., theme::muted()))
+                                            .child(self.localized(
+                                                "Local-first · Encrypted transports",
+                                                "Ưu tiên cục bộ · Kết nối mã hóa",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_color(rgb(color)).child(status))
+                                            .child("·")
+                                            .child("⌘, Settings"),
+                                    )
                             }),
                     ),
+            );
+        if self.palette_open {
+            root = root.child(self.palette_modal(cx));
+        }
+        if self.restored_open {
+            root = root.child(self.restored_modal(cx));
+        }
+        if let Some(message) = &self.toast {
+            root = root.child(
+                div()
+                    .absolute()
+                    .right(px(16.))
+                    .bottom(px(34.))
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::accent()))
+                    .bg(rgb(theme::surface_elevated()))
+                    .text_color(rgb(theme::text()))
+                    .child(message.clone()),
+            );
+        }
+        root
+    }
+}
+
+impl Desktop {
+    fn clear_snippet_selection(&mut self) {
+        self.palette_snippet = None;
+        self.palette_snippet_label = None;
+        self.palette_snippet_command = None;
+        self.palette_snippet_params.clear();
+    }
+
+    fn sync_snippet_params(&mut self, template: &str, cx: &mut Context<Self>) {
+        let Ok(names) = workspace_core::snippets::parameters(template) else {
+            self.palette_snippet_params.clear();
+            return;
+        };
+        let mut next = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some((_, existing)) = self
+                .palette_snippet_params
+                .iter()
+                .find(|(existing_name, _)| existing_name == &name)
+            {
+                next.push((name, existing.clone()));
+            } else {
+                let input =
+                    cx.new(|cx| home::Input::new("Enter parameter value", String::new(), 512, cx));
+                cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                next.push((name, input));
+            }
+        }
+        self.palette_snippet_params = next;
+    }
+
+    fn select_snippet(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(snippet) = self.snippets.get(index).cloned() else {
+            self.clear_snippet_selection();
+            return;
+        };
+        self.palette_snippet = Some(index);
+        self.palette_notice = None;
+        let label_input = cx.new(|cx| home::Input::new("Snippet label", snippet.label, 120, cx));
+        let cmd_input =
+            cx.new(|cx| home::Input::new("Command template", snippet.command.clone(), 4096, cx));
+        cx.observe(&label_input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&cmd_input, |this, input, cx| {
+            let template = input.read(cx).value.clone();
+            this.sync_snippet_params(&template, cx);
+            cx.notify();
+        })
+        .detach();
+        self.palette_snippet_label = Some(label_input);
+        self.palette_snippet_command = Some(cmd_input);
+        self.palette_snippet_params.clear();
+        self.sync_snippet_params(&snippet.command, cx);
+        cx.notify();
+    }
+
+    fn save_selected_snippet(&mut self, index: usize, cx: &mut Context<Self>) {
+        let (Some(label_input), Some(cmd_input)) =
+            (&self.palette_snippet_label, &self.palette_snippet_command)
+        else {
+            return;
+        };
+        let label = label_input.read(cx).value.trim().to_owned();
+        let command = cmd_input.read(cx).value.trim().to_owned();
+        if label.is_empty() || workspace_core::snippets::parameters(&command).is_err() {
+            self.show_toast("Enter a snippet label and valid {{param}} template.", cx);
+            return;
+        }
+        if let Some(snippet) = self.snippets.get_mut(index) {
+            snippet.label = label;
+            snippet.command = command.clone();
+            save_snippets(&self.snippets);
+            self.sync_snippet_params(&command, cx);
+            self.show_toast("Snippet saved", cx);
+        }
+    }
+
+    fn add_snippet(&mut self, cx: &mut Context<Self>) {
+        self.snippets.push(UserSnippet {
+            label: "New snippet".into(),
+            command: "echo {{value}}".into(),
+        });
+        save_snippets(&self.snippets);
+        let idx = self.snippets.len() - 1;
+        self.select_snippet(idx, cx);
+    }
+
+    fn delete_snippet(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.snippets.len() <= 1 || index >= self.snippets.len() {
+            return;
+        }
+        self.snippets.remove(index);
+        save_snippets(&self.snippets);
+        self.clear_snippet_selection();
+        cx.notify();
+    }
+
+    fn palette_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let query = self.palette_query.read(cx).value.trim().to_lowercase();
+        let commands = [
+            (
+                "cmd-hosts",
+                self.localized("All hosts inventory", "Danh sách máy chủ"),
+                "Home",
+                Tab::Home,
+            ),
+            (
+                "cmd-terminal",
+                self.localized("SSH / Local terminal", "Terminal SSH / cục bộ"),
+                "⌘1",
+                Tab::Terminal,
+            ),
+            (
+                "cmd-files",
+                self.localized("SFTP file manager", "Trình quản lý tệp SFTP"),
+                "Files",
+                Tab::Files,
+            ),
+            (
+                "cmd-network",
+                self.localized(
+                    "RDP, Tunnels, ProxyJump & Diagnostics",
+                    "RDP, đường hầm, ProxyJump & chẩn đoán",
+                ),
+                "Network",
+                Tab::Network,
+            ),
+            (
+                "cmd-settings",
+                self.localized("Settings & Accessibility", "Cài đặt & trợ năng"),
+                "⌘,",
+                Tab::Settings,
+            ),
+        ];
+        let filtered_commands: Vec<_> = commands
+            .into_iter()
+            .filter(|(_, label, _, _)| query.is_empty() || label.to_lowercase().contains(&query))
+            .collect();
+        let filtered_snippets: Vec<_> = self
+            .snippets
+            .iter()
+            .enumerate()
+            .filter(|(_, snippet)| {
+                let label = &snippet.label;
+                let cmd = &snippet.command;
+                query.is_empty()
+                    || label.to_lowercase().contains(&query)
+                    || cmd.to_lowercase().contains(&query)
+            })
+            .collect();
+
+        let mut card = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(components::heading(
+                        self.localized("Command palette", "Bảng lệnh"),
+                    ))
+                    .child(
+                        button("close-palette", "Esc", false)
+                            .min_h(px(24.))
+                            .py_0()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.palette_open = false;
+                                cx.notify();
+                            })),
+                    ),
             )
+            .child(self.palette_query.clone())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::muted()))
+                    .child("Commands"),
+            )
+            .when(quick_connect::parse(query.trim()).is_ok(), |card| {
+                let target = quick_connect::parse(query.trim()).expect("validated quick connect");
+                card.child(
+                    div()
+                        .id("palette-quick-connect")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::accent()))
+                        .bg(rgb(theme::info_bg()))
+                        .child(format!("Quick connect {}:{}", target.host, target.port))
+                        .child(
+                            button("quick-connect", "Connect…", true).on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.palette_open = false;
+                                    this.open_quick_connect(target.clone(), window, cx);
+                                },
+                            )),
+                        ),
+                )
+            })
+            .children(
+                filtered_commands
+                    .into_iter()
+                    .map(|(id, label, shortcut, tab)| {
+                        div()
+                            .id(id)
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(theme::bg()))
+                            .border_1()
+                            .border_color(rgb(theme::border()))
+                            .hover(|s| s.border_color(rgb(theme::accent())))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.palette_open = false;
+                                this.select(tab, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(ShellIcon::Command.sized(14., theme::accent()))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(shortcut),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::muted()))
+                    .child("Snippets — confirm before run")
+                    .child(
+                        button("add-snippet", "+ Add", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.add_snippet(cx))),
+                    ),
+            )
+            .children(filtered_snippets.into_iter().map(|(index, snippet)| {
+                let label = snippet.label.clone();
+                let selected = self.palette_snippet == Some(index);
+                div()
+                    .id(("palette-snippet", index))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(if selected {
+                        theme::selected()
+                    } else {
+                        theme::bg()
+                    }))
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_snippet(index, cx);
+                    }))
+                    .child(label)
+                    .child(components::status_pill(
+                        None,
+                        "snippet",
+                        theme::accent(),
+                        theme::info_bg(),
+                        theme::border(),
+                    ))
+            }));
+
+        if let Some(idx) = self.palette_snippet {
+            let template = self
+                .palette_snippet_command
+                .as_ref()
+                .map(|input| input.read(cx).value.clone())
+                .unwrap_or_else(|| self.snippets[idx].command.clone());
+            let param_values: Vec<(String, String)> = self
+                .palette_snippet_params
+                .iter()
+                .map(|(name, input)| (name.clone(), input.read(cx).value.trim().to_owned()))
+                .collect();
+            let all_filled = param_values.iter().all(|(_, value)| !value.is_empty());
+            let rendered = if all_filled {
+                workspace_core::snippets::render(&template, &param_values)
+            } else {
+                Err("Fill all snippet parameters above to preview and confirm.")
+            };
+            let checked = self.palette_run_after_confirm;
+            let can_confirm = rendered.is_ok();
+            let preview_text = match &rendered {
+                Ok(cmd) => format!("$ {cmd}"),
+                Err(err) => (*err).to_owned(),
+            };
+            let confirm_cmd = rendered.ok();
+
+            let mut draft = div()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::bg()))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Draft command"),
+                        )
+                        .child(
+                            div()
+                                .id("palette-confirm-checkbox")
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(12.))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.palette_run_after_confirm =
+                                        !this.palette_run_after_confirm;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(14.))
+                                        .rounded(px(3.))
+                                        .border_1()
+                                        .border_color(rgb(if checked {
+                                            theme::accent()
+                                        } else {
+                                            theme::border()
+                                        }))
+                                        .bg(rgb(if checked {
+                                            theme::accent()
+                                        } else {
+                                            theme::surface()
+                                        }))
+                                        .when(checked, |box_el| {
+                                            box_el.child(
+                                                ShellIcon::CheckCircle
+                                                    .sized(10., theme::button_selected_fg()),
+                                            )
+                                        }),
+                                )
+                                .child("Copy & open terminal"),
+                        ),
+                );
+
+            if let (Some(label_input), Some(cmd_input)) =
+                (&self.palette_snippet_label, &self.palette_snippet_command)
+            {
+                draft = draft.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(170.)).child(label_input.clone()))
+                        .child(div().flex_1().child(cmd_input.clone()))
+                        .child(button("save-snippet", "Save", false).on_click(
+                            cx.listener(move |this, _, _, cx| this.save_selected_snippet(idx, cx)),
+                        )),
+                );
+            }
+
+            if !self.palette_snippet_params.is_empty() {
+                draft = draft.child(div().flex().flex_wrap().gap_2().children(
+                    self.palette_snippet_params.iter().map(|(name, input)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(format!("{name}:")),
+                            )
+                            .child(div().w(px(210.)).child(input.clone()))
+                    }),
+                ));
+            }
+
+            draft = draft
+                .child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::surface()))
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(if can_confirm {
+                            theme::text()
+                        } else {
+                            theme::muted()
+                        }))
+                        .child(preview_text),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::muted()))
+                                .child("You'll review and confirm before any command runs"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(button("draft-cancel", "Cancel", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.clear_snippet_selection();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button("delete-snippet", "Delete", false).on_click(
+                                    cx.listener(move |this, _, _, cx| this.delete_snippet(idx, cx)),
+                                ))
+                                .child(
+                                    button("draft-confirm", "Confirm…", can_confirm)
+                                        .when(!can_confirm, |btn| {
+                                            btn.opacity(0.45).cursor_default()
+                                        })
+                                        .when_some(confirm_cmd, |btn, cmd| {
+                                            btn.on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(cmd.clone()),
+                                                );
+                                                this.palette_notice =
+                                                    Some("Draft command copied to clipboard");
+                                                if this.palette_run_after_confirm {
+                                                    this.run_confirmed_snippet(
+                                                        cmd.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.show_toast(
+                                                        "Snippet command copied to clipboard",
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                ),
+                        ),
+                );
+            card = card.child(draft);
+        }
+        if let Some(notice) = self.palette_notice {
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::status_success()))
+                    .child(notice),
+            );
+        }
+
+        components::modal_overlay("command-palette-modal", 620., card)
+    }
+
+    fn restored_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut card = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ShellIcon::History.sized(20., theme::accent()))
+                            .child(components::heading("Restored sessions")),
+                    )
+                    .child(
+                        button("close-restored", "Close", false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.restored_open = false;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::muted()))
+                    .child(
+                        "Previously open tabs are restored disconnected and never auto-connect.",
+                    ),
+            );
+
+        if self.restored_sessions.is_empty() {
+            card = card.child(
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::bg()))
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::muted()))
+                    .child("No disconnected sessions from a previous launch"),
+            );
+        } else {
+            for (index, item) in self.restored_sessions.iter().enumerate() {
+                let metadata = item.metadata.clone();
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg()))
+                        .child(
+                            div().flex().flex_col().child(metadata.label.clone()).child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(format!(
+                                        "{}@{}:{}",
+                                        metadata.user, metadata.address, metadata.port
+                                    )),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(components::status_pill(
+                                    None,
+                                    "Disconnected",
+                                    theme::muted(),
+                                    theme::muted_pill_bg(),
+                                    theme::border(),
+                                ))
+                                .child(
+                                    button("restore-reconnect", "Reconnect", true)
+                                        .id(("restore-reconnect", index))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.reconnect_restored(index, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    button("restore-discard", "Discard", false)
+                                        .id(("restore-discard", index))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.discard_restored(index, cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        components::modal_overlay("restored-sessions-modal", 560., card)
     }
 }
 
@@ -1295,7 +2455,7 @@ fn panel(title: &'static str, text: &'static str) -> Div {
                 .flex_col()
                 .gap_1()
                 .child(heading(title))
-                .child(div().text_sm().text_color(rgb(MUTED)).child(text)),
+                .child(div().text_sm().text_color(rgb(theme::muted())).child(text)),
         )
 }
 
@@ -1351,7 +2511,7 @@ fn main() {
                     MenuItem::action("Quit Workspace", Quit),
                 ],
             }]);
-            let bounds = Bounds::centered(None, size(px(1060.), px(730.)), cx);
+            let bounds = Bounds::centered(None, size(px(1220.), px(780.)), cx);
             let result = cx.open_window(
                 WindowOptions {
                     #[cfg(target_os = "macos")]
@@ -1361,7 +2521,7 @@ fn main() {
                         traffic_light_position: Some(gpui::point(px(15.), px(16.))),
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(690.), px(490.))),
+                    window_min_size: Some(size(px(960.), px(620.))),
                     ..Default::default()
                 },
                 |window, cx| {
@@ -1414,7 +2574,7 @@ mod tests {
         let mut focus_slots = [false; Tab::COUNT];
         for route in Tab::PRIMARY
             .into_iter()
-            .chain([Tab::Network, Tab::Settings])
+            .chain([Tab::Settings])
             .chain(Tab::SESSIONS)
         {
             assert!(!std::mem::replace(&mut focus_slots[route as usize], true));

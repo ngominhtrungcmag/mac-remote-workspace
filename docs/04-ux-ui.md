@@ -119,4 +119,48 @@ Typography: system sans (SF Pro hệ thống, fallback), terminal monospace hệ
 - UXT-04: Failed transfer shows destination path, reason, and safe retry action.
 - UXT-05: Cancel dialog preserves previous host edit values.
 
+## 10. Terminal Atlas visual design reference
+
+The following concept boards define the selected Terminal Atlas direction for the Rust/GPUI application. They are visual design references for layout, hierarchy, state treatment, and component composition. The images are illustrative and do not represent runtime data, protocol evidence, or acceptance screenshots.
+
+### 10.1 Inventory and security
+
+This board covers workspace and environment navigation, host inventory, host creation, Keychain references, trust review, and the blocked host-key mismatch state.
+
+![Terminal Atlas inventory and security screens](design/terminal-atlas/01-inventory-security.png)
+
+### 10.2 SSH session lifecycle
+
+This board covers connected SSH, the host inspector, interrupted sessions, disabled input, retry, reconnecting, and clean session closure.
+
+![Terminal Atlas SSH session lifecycle screens](design/terminal-atlas/02-ssh-lifecycle.png)
+
+### 10.3 SFTP and transfer safety
+
+This board covers the dual-pane SFTP browser, local and remote breadcrumbs, transfer progress, completed and failed queue entries, conflict review, overwrite, rename, and delete confirmation.
+
+![Terminal Atlas SFTP and transfer safety screens](design/terminal-atlas/03-sftp-transfers.png)
+
+### 10.4 Workflow additions
+
+This board covers the external RDP launcher, missing-client guidance, loopback-only SSH tunnels, ProxyJump hop trust, and redacted DNS/TCP/SSH diagnostics.
+
+![Terminal Atlas workflow addition screens](design/terminal-atlas/04-workflow-additions.png)
+
+### 10.5 Quality and preferences
+
+This board covers the command palette, user-confirmed snippets, disconnected restored sessions, settings, accessibility preferences, and redacted error details with remediation.
+
+![Terminal Atlas quality and preferences screens](design/terminal-atlas/05-quality-preferences.png)
+
+### 10.6 Design decisions carried into GPUI
+
+- The terminal remains the primary content surface, with host context and trust status visible beside it.
+- Host, workspace, environment, and session identity remain visible across terminal and SFTP flows.
+- Security states use text, icon, and color together. Unknown or changed host keys always expose an explicit review or blocked state.
+- Transfer conflicts identify the exact source and destination before a destructive action.
+- Interrupted, reconnecting, restored, and closed sessions are distinct states with explicit actions.
+- RDP, tunnels, ProxyJump, diagnostics, command drafts, and settings use the same dark graphite surfaces, thin dividers, mono technical metadata, and cyan focus accent.
+- These references do not add cloud sync, unattended commands, secret persistence, or automatic trust decisions.
+
 

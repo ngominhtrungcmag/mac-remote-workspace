@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui::{Context, Div, Entity, FocusHandle, Task, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, Entity, FocusHandle, FontWeight, Task, Window, div, prelude::*, px, rgb};
 use workspace_core::{
     ssh::{self, Endpoint, HostKey, HostTrust},
     terminal::Terminal,
@@ -11,9 +11,9 @@ use workspace_core::{
 
 use super::{
     Desktop, Tab,
-    components::{button, heading},
+    components::{ShellIcon, button, callout_box, heading, key_value_row, status_pill},
     home::{Host, Input, ssh_trust_directory},
-    theme::{BORDER, MUTED, PROD, SURFACE},
+    theme,
 };
 
 enum Phase {
@@ -22,6 +22,12 @@ enum Phase {
     Review(HostKey),
     Changed { expected: String, observed: String },
     Saving,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AuthMode {
+    Agent,
+    Password,
 }
 
 enum Checked {
@@ -34,7 +40,9 @@ pub(super) struct Connection {
     label: String,
     address: String,
     endpoint: Endpoint,
-    username: Entity<Input>,
+    pub(super) username: Entity<Input>,
+    password: Entity<Input>,
+    auth_mode: AuthMode,
     cancel_focus: FocusHandle,
     phase: Phase,
     message: Option<(&'static str, bool)>,
@@ -70,6 +78,8 @@ impl Desktop {
             format!("{}:{}", profile.address, profile.port)
         };
         let username = cx.new(|cx| Input::new("Username", String::new(), 128, cx));
+        let password =
+            cx.new(|cx| Input::new_secret("Password (one-shot)", String::new(), 64 * 1024, cx));
         window.focus(&username.read(cx).focus);
         self.clear_terminal();
         self.ssh = Some(Connection {
@@ -77,6 +87,8 @@ impl Desktop {
             address,
             endpoint,
             username,
+            password,
+            auth_mode: AuthMode::Agent,
             cancel_focus: cx.focus_handle().tab_stop(true),
             phase: Phase::Ready,
             message: None,
@@ -94,9 +106,29 @@ impl Desktop {
             return;
         }
         let user = setup.username.read(cx).value.clone();
+        let mut secret = (setup.auth_mode == AuthMode::Password)
+            .then(|| setup.password.read(cx).value.as_bytes().to_vec());
+        if setup.auth_mode == AuthMode::Password && secret.as_ref().is_some_and(Vec::is_empty) {
+            setup.message = Some(("Enter a password or choose SSH agent authentication.", true));
+            cx.notify();
+            return;
+        }
         setup.message = None;
         if let Err(error) = ssh::validate_user(&user) {
             setup.message = Some((error, true));
+            cx.notify();
+            return;
+        }
+        // Validate the selected host through the shared, secret-free workspace context
+        // before starting any trust probe or authentication work.
+        if self.home.selected_workspace(&user).is_err()
+            && self
+                .quick_host
+                .as_ref()
+                .and_then(|host| host.context_with_username(&user).ok())
+                .is_none()
+        {
+            setup.message = Some(("Select a host before opening an SSH session.", true));
             cx.notify();
             return;
         }
@@ -109,7 +141,18 @@ impl Desktop {
             let store = ssh_trust_directory()?;
             match ssh::probe(&store, &endpoint)? {
                 HostTrust::Trusted => {
-                    ssh::connect(&store, &endpoint, &user, cancelled).map(Checked::Started)
+                    let result = ssh::connect_with_secret(
+                        &store,
+                        &endpoint,
+                        &user,
+                        secret.as_deref(),
+                        cancelled,
+                    )
+                    .map(Checked::Started);
+                    if let Some(secret) = secret.as_mut() {
+                        secret.fill(0);
+                    }
+                    result
                 }
                 HostTrust::Unknown(key) => Ok(Checked::Review(key)),
                 HostTrust::Changed { expected, observed } => {
@@ -134,6 +177,10 @@ impl Desktop {
                 match result {
                     Ok(Checked::Started(terminal)) => {
                         let label = setup.label.clone();
+                        let address = setup.endpoint.address().to_owned();
+                        let port = setup.endpoint.port();
+                        let username = setup.username.read(cx).value.trim().to_owned();
+                        this.remember_ssh_session(label.clone(), address, port, username, cx);
                         this.ssh = None;
                         this.attach_terminal(terminal, Some(label), window, cx);
                     }
@@ -201,29 +248,180 @@ impl Connection {
                 .gap_2()
                 .child("SSH username")
                 .child(self.username.clone())
-                .child(div().text_color(rgb(MUTED)).child("Authentication uses identities in your SSH agent.")),
-            Phase::Checking => div().child("Checking the SSH host key…"),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(button(
+                            "ssh-auth-agent",
+                            "SSH agent",
+                            self.auth_mode == AuthMode::Agent,
+                        ).on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(setup) = this.ssh.as_mut() {
+                                setup.auth_mode = AuthMode::Agent;
+                                cx.notify();
+                            }
+                        })))
+                        .child(button(
+                            "ssh-auth-password",
+                            "One-shot password",
+                            self.auth_mode == AuthMode::Password,
+                        ).on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(setup) = this.ssh.as_mut() {
+                                setup.auth_mode = AuthMode::Password;
+                                cx.notify();
+                            }
+                        }))),
+                )
+                .when(self.auth_mode == AuthMode::Password, |view| {
+                    view.child(self.password.clone())
+                        .child(div().text_color(rgb(theme::muted())).child("Password is used once and is never saved."))
+                })
+                .when(self.auth_mode == AuthMode::Agent, |view| {
+                    view.child(div().text_color(rgb(theme::muted())).child("Authentication uses identities in your SSH agent."))
+                }),
+            Phase::Checking => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::bg()))
+                .child(ShellIcon::Refresh.sized(16., theme::muted()))
+                .child("Checking the SSH host key…"),
             Phase::Review(key) => div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .child(heading("Verify the SSH host key"))
-                .child("Compare this fingerprint with one received from the server administrator through a trusted channel.")
-                .child(div().font_family(super::MONO).child(key.fingerprint().to_owned())),
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(ShellIcon::ShieldAlert.sized(32., theme::prod()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::text()))
+                                        .child("Verify SSH host key"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::prod()))
+                                        .child("Unknown host — review fingerprint before connecting"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg()))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(key_value_row("Hostname:port", self.address.clone(), true))
+                        .child(key_value_row("Algorithm", "SSH host key", false))
+                        .child(key_value_row(
+                            "SHA256 fingerprint",
+                            key.fingerprint().to_owned(),
+                            true,
+                        )),
+                )
+                .child(callout_box(
+                    ShellIcon::AlertTriangle,
+                    theme::prod(),
+                    theme::warning_bg(),
+                    theme::border(),
+                    "Verify out-of-band",
+                    "Compare this fingerprint with one received from the server administrator through a trusted channel.",
+                )),
             Phase::Changed { expected, observed } => div()
                 .flex()
                 .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(ShellIcon::ShieldAlert.sized(32., theme::status_danger()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::text()))
+                                        .child("Host key mismatch"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::status_danger()))
+                                        .child("Authentication blocked"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg()))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(key_value_row("Hostname:port", self.address.clone(), true))
+                        .child(key_value_row("Saved fingerprint", expected.clone(), true))
+                        .child(key_value_row("Observed fingerprint", observed.clone(), true)),
+                )
+                .child(callout_box(
+                    ShellIcon::ShieldAlert,
+                    theme::status_danger(),
+                    theme::danger_bg(),
+                    theme::status_danger(),
+                    "Host key mismatch",
+                    "The presented host key does not match the saved key for this host. Authentication is blocked until verified with the server administrator.",
+                )),
+            Phase::Saving => div()
+                .flex()
+                .items_center()
                 .gap_2()
-                .text_color(rgb(PROD))
-                .child(heading("SSH host key changed"))
-                .child("Authentication blocked. Verify the change with the server administrator.")
-                .child(format!("Saved fingerprint · {expected}"))
-                .child(format!("Observed fingerprint · {observed}")),
-            Phase::Saving => div().child("Saving the verified host key…"),
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::bg()))
+                .child(ShellIcon::Lock.sized(16., theme::status_success()))
+                .child("Saving the verified host key…"),
         };
-        let controls = div().flex().flex_wrap().gap_2().when(
-            !matches!(self.phase, Phase::Saving),
-            |controls| {
+        let controls = div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(theme::border()))
+            .when(!matches!(self.phase, Phase::Saving), |controls| {
                 controls.child(
                     button("cancel-ssh-setup", "Cancel", false)
                         .track_focus(&self.cancel_focus)
@@ -232,8 +430,7 @@ impl Connection {
                             this.select(Tab::Home, window, cx);
                         })),
                 )
-            },
-        );
+            });
         let controls = match self.phase {
             Phase::Ready | Phase::Changed { .. } => controls.child(
                 button(
@@ -248,7 +445,10 @@ impl Connection {
                 .on_click(cx.listener(|this, _, window, cx| this.check_ssh(window, cx))),
             ),
             Phase::Review(_) => controls.child(
-                button("trust-ssh-key", "Trust verified host key", false)
+                button("trust-ssh-key", "✓ Trust and save", false)
+                    .bg(rgb(theme::success_bg()))
+                    .border_color(rgb(theme::status_success()))
+                    .text_color(rgb(theme::status_success()))
                     .on_click(cx.listener(|this, _, window, cx| this.trust_ssh_key(window, cx))),
             ),
             Phase::Checking | Phase::Saving => controls,
@@ -263,17 +463,30 @@ impl Connection {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .p_3()
+                .p_4()
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(SURFACE))
-                .child(heading("SSH connection"))
-                .child(format!("{} · {}", self.label, self.address))
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::surface()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(heading("Trust review"))
+                        .child(status_pill(
+                            Some(ShellIcon::Terminal),
+                            format!("{} · {}", self.label, self.address),
+                            theme::muted(),
+                            theme::bg(),
+                            theme::border(),
+                        )),
+                )
                 .child(content)
                 .children(self.message.map(|(message, error)| {
                     div()
-                        .text_color(rgb(if error { PROD } else { MUTED }))
+                        .text_color(rgb(if error { theme::prod() } else { theme::muted() }))
                         .child(message)
                 }))
                 .child(controls),

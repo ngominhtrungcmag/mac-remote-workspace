@@ -1,12 +1,14 @@
 //! Direct SSH through the system OpenSSH client and a Rust-managed host-key store.
 
 use std::{
-    env, fs,
+    env,
+    ffi::CString,
+    fs,
     io::{self, Read, Write},
     net::IpAddr,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -19,6 +21,7 @@ use std::{
 };
 
 use portable_pty::CommandBuilder;
+use sha2::{Digest, Sha256};
 
 use crate::terminal::Terminal;
 
@@ -75,6 +78,14 @@ impl Endpoint {
     /// Returns the Rust-managed known-hosts file used by strict SSH and SFTP clients.
     pub fn known_hosts_file(&self, store: &Path) -> PathBuf {
         self.port_dir(store).join(&self.address)
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 }
 
@@ -174,7 +185,24 @@ pub fn connect(
     user: &str,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Terminal, &'static str> {
+    connect_with_secret(store, endpoint, user, None, cancelled)
+}
+
+/// Starts SSH with an optional one-shot password/passphrase delivered through
+/// an ephemeral FIFO. The secret is never placed in argv or environment.
+pub fn connect_with_secret(
+    store: &Path,
+    endpoint: &Endpoint,
+    user: &str,
+    secret: Option<&[u8]>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Terminal, &'static str> {
     validate_user(user)?;
+    if let Some(secret) = secret {
+        if secret.is_empty() || secret.len() > 64 * 1024 || secret.contains(&0) {
+            return Err("The SSH credential is invalid.");
+        }
+    }
     if cancelled.load(Ordering::Relaxed) {
         return Err("SSH connection cancelled.");
     }
@@ -191,8 +219,10 @@ pub fn connect(
         .filter(|socket| Path::new(socket).is_absolute())
         .filter(|socket| {
             fs::metadata(socket).is_ok_and(|metadata| metadata.file_type().is_socket())
-        })
-        .ok_or("Start an SSH agent and load a key before connecting.")?;
+        });
+    if secret.is_none() && agent.is_none() {
+        return Err("Start an SSH agent and load a key before connecting.");
+    }
     let home = tempfile::tempdir().map_err(|_| "Could not create an isolated SSH session.")?;
     fs::OpenOptions::new()
         .write(true)
@@ -201,12 +231,26 @@ pub fn connect(
         .open(home.path().join("known_hosts"))
         .and_then(|mut file| file.write_all(key.entry.as_bytes()))
         .map_err(|_| "Could not pin the SSH host key for this session.")?;
-    let mut command = ssh_command(endpoint, user, home.path());
-    command.env("SSH_AUTH_SOCK", agent);
-    Terminal::start_ssh(command, home, cancelled).map_err(|_| "Could not start the SSH terminal.")
+    let askpass = secret
+        .map(|secret| prepare_askpass(home.path(), secret))
+        .transpose()?;
+    let mut command = ssh_command(endpoint, user, home.path(), askpass.is_some());
+    if let Some(agent) = agent {
+        command.env("SSH_AUTH_SOCK", agent);
+    }
+    let terminal = Terminal::start_ssh(command, home, cancelled)
+        .map_err(|_| "Could not start the SSH terminal.")?;
+    if let Some((fifo, secret)) = askpass {
+        thread::spawn(move || {
+            if let Ok(mut file) = fs::OpenOptions::new().write(true).open(fifo) {
+                let _ = file.write_all(&secret);
+            }
+        });
+    }
+    Ok(terminal)
 }
 
-fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path) -> CommandBuilder {
+fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path, askpass: bool) -> CommandBuilder {
     let mut command = CommandBuilder::new("/usr/bin/ssh");
     command.env_clear();
     command.cwd(home);
@@ -214,10 +258,21 @@ fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path) -> CommandBuilder {
     command.env("PATH", "/usr/bin:/bin");
     command.env("LANG", "C");
     command.env("TERM", "xterm");
-    command.env("SSH_ASKPASS_REQUIRE", "never");
+    command.env(
+        "SSH_ASKPASS_REQUIRE",
+        if askpass { "force" } else { "never" },
+    );
+    if askpass {
+        command.env("SSH_ASKPASS", home.join("askpass.sh"));
+        command.env("DISPLAY", "workspace");
+    }
     command.args(["-F", "/dev/null", "-tt", "-e", "none"]);
     for option in [
-        "BatchMode=yes",
+        if askpass {
+            "BatchMode=no"
+        } else {
+            "BatchMode=yes"
+        },
         "CanonicalizeHostname=no",
         "CheckHostIP=no",
         "ClearAllForwardings=yes",
@@ -234,9 +289,17 @@ fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path) -> CommandBuilder {
         "IdentityAgent=SSH_AUTH_SOCK",
         "IdentityFile=none",
         "KbdInteractiveAuthentication=no",
-        "PasswordAuthentication=no",
+        if askpass {
+            "PasswordAuthentication=yes"
+        } else {
+            "PasswordAuthentication=no"
+        },
         "PermitLocalCommand=no",
-        "PreferredAuthentications=publickey",
+        if askpass {
+            "PreferredAuthentications=publickey,password"
+        } else {
+            "PreferredAuthentications=publickey"
+        },
         "ServerAliveCountMax=2",
         "ServerAliveInterval=15",
         "StrictHostKeyChecking=yes",
@@ -255,6 +318,23 @@ fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path) -> CommandBuilder {
         &endpoint.address,
     ]);
     command
+}
+
+fn prepare_askpass(home: &Path, secret: &[u8]) -> Result<(PathBuf, Vec<u8>), &'static str> {
+    let fifo = home.join("askpass.fifo");
+    let path = CString::new(fifo.as_os_str().as_encoded_bytes())
+        .map_err(|_| "Invalid SSH credential path.")?;
+    // SAFETY: path is a NUL-free path owned by this process and mode is restrictive.
+    let result = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+    if result != 0 {
+        return Err("Could not create the SSH credential channel.");
+    }
+    let script = home.join("askpass.sh");
+    fs::write(&script, "#!/bin/sh\nexec /bin/cat \"$HOME/askpass.fifo\"\n")
+        .map_err(|_| "Could not create the SSH credential helper.")?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
+        .map_err(|_| "Could not protect the SSH credential helper.")?;
+    Ok((fifo, secret.to_vec()))
 }
 
 fn inspect(store: &Path, endpoint: &Endpoint) -> Result<(HostKey, Option<String>), &'static str> {
@@ -376,6 +456,82 @@ fn fingerprint_at(entry: &str, deadline: Instant) -> io::Result<String> {
         .ok_or_else(|| io::Error::other("Invalid fingerprint"))
 }
 
+/// Computes an OpenSSH-style `SHA256:...` fingerprint from a base64 public key blob.
+pub fn openssh_sha256_fingerprint(key_base64: &str) -> Option<String> {
+    let bytes = decode_base64(key_base64)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(&bytes);
+    Some(format!("SHA256:{}", encode_base64_unpadded(&digest)))
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let input = input.trim();
+    if input.is_empty() || !input.len().is_multiple_of(4) {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let padding = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3 - padding);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == bytes.len() / 4;
+        let mut vals = [0u8; 4];
+        let mut pad_count = 0usize;
+        for (pos, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if !is_last || pos < 2 || (pos == 2 && chunk[3] != b'=') {
+                    return None;
+                }
+                pad_count += 1;
+                vals[pos] = 0;
+            } else {
+                vals[pos] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return None,
+                };
+            }
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad_count < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad_count == 0 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Some(out)
+}
+
+fn encode_base64_unpadded(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
 fn limited_output(command: &mut Command, deadline: Instant) -> io::Result<String> {
     let mut child = command
         .env_clear()
@@ -494,7 +650,7 @@ mod tests {
     #[test]
     fn uses_only_managed_strict_pins_and_local_agent() {
         let endpoint = Endpoint::new("localhost", 2200).unwrap();
-        let command = ssh_command(&endpoint, "operator", Path::new("/example"));
+        let command = ssh_command(&endpoint, "operator", Path::new("/example"), false);
         let args = command.get_argv();
         assert_eq!(&args[0..3], ["/usr/bin/ssh", "-F", "/dev/null"]);
         assert!(
@@ -516,6 +672,38 @@ mod tests {
         assert_eq!(
             command.get_env("SSH_ASKPASS_REQUIRE"),
             Some("never".as_ref())
+        );
+    }
+
+    #[test]
+    fn askpass_uses_fifo_and_never_puts_secret_in_command() {
+        let home = tempfile::tempdir().unwrap();
+        let (fifo, secret) = prepare_askpass(home.path(), b"canary-password").unwrap();
+        assert!(fifo.exists());
+        assert_eq!(secret, b"canary-password");
+        let script = fs::read_to_string(home.path().join("askpass.sh")).unwrap();
+        assert!(!script.contains("canary-password"));
+        let endpoint = Endpoint::new("localhost", 2200).unwrap();
+        let command = ssh_command(&endpoint, "operator", home.path(), true);
+        assert_eq!(
+            command.get_env("SSH_ASKPASS"),
+            Some(home.path().join("askpass.sh").as_os_str())
+        );
+        assert_eq!(
+            command.get_env("SSH_ASKPASS_REQUIRE"),
+            Some("force".as_ref())
+        );
+        assert!(
+            command
+                .get_argv()
+                .iter()
+                .any(|arg| arg == "PasswordAuthentication=yes")
+        );
+        assert!(
+            !command
+                .get_argv()
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("canary-password"))
         );
     }
 
@@ -561,17 +749,53 @@ mod tests {
     #[test]
     #[ignore = "requires an explicitly configured disposable loopback sshd and SSH agent"]
     fn loopback_agent_pty() {
+        use crate::{
+            diagnostics::{self, StageStatus},
+            tunnel::{ForwardTarget, LocalForward, SshTunnel, SshTunnelStatus},
+        };
+        use std::net::{TcpListener, TcpStream};
         let port = env::var("MRW_RUST_TEST_SSH_PORT").unwrap().parse().unwrap();
         let user = env::var("MRW_RUST_TEST_SSH_USER").unwrap();
         let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
         let parent = tempfile::tempdir().unwrap();
         let store = parent.path().join("host-keys");
+        let report = diagnostics::probe("127.0.0.1", port, Duration::from_secs(3)).unwrap();
+        assert_eq!(report.results().len(), 3);
+        assert!(
+            report
+                .results()
+                .iter()
+                .all(|r| r.status == StageStatus::Succeeded)
+        );
+        assert!(!format!("{report:?}").contains("127.0.0.1"));
+        let echo_port = env::var("MRW_RUST_TEST_ECHO_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let reserved = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let local = reserved.local_addr().unwrap();
+        let forward = LocalForward::new(
+            local.port(),
+            ForwardTarget::new("127.0.0.1", echo_port).unwrap(),
+        )
+        .unwrap();
+        let tunnel = || {
+            SshTunnel::start(
+                &store,
+                "127.0.0.1",
+                port,
+                &user,
+                &forward,
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
         let start = || connect(&store, &endpoint, &user, Arc::new(AtomicBool::new(false)));
         let HostTrust::Unknown(candidate) = probe(&store, &endpoint).unwrap() else {
             panic!("expected explicit trust on first use");
         };
         assert!(candidate.fingerprint().starts_with("SHA256:"));
         assert_eq!(start().err(), Some(ACCEPT_FIRST));
+        assert!(tunnel().unwrap_err().contains("approve"));
         assert!(!store.exists());
         accept(&store, &candidate).unwrap();
         assert!(matches!(
@@ -579,6 +803,53 @@ mod tests {
             HostTrust::Trusted
         ));
 
+        let occupied = tunnel().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match occupied.status() {
+                SshTunnelStatus::Failed(_) => break,
+                SshTunnelStatus::Stopped => panic!("occupied tunnel stopped unexpectedly"),
+                SshTunnelStatus::Running if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                status => panic!("occupied tunnel did not fail: {status:?}"),
+            }
+        }
+        drop(occupied);
+        drop(reserved);
+        let running = tunnel().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            match TcpStream::connect_timeout(&local, Duration::from_millis(100)) {
+                Ok(stream) => break stream,
+                Err(error) if Instant::now() < deadline => {
+                    if let SshTunnelStatus::Failed(message) = running.status() {
+                        panic!("tunnel failed before listener became ready: {message}");
+                    }
+                    assert!(
+                        matches!(error.kind(), std::io::ErrorKind::ConnectionRefused),
+                        "unexpected tunnel connection error: {error}"
+                    );
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => panic!("tunnel listener did not become ready: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let payload = b"mrw-loopback-echo\x00\xff";
+        stream.write_all(payload).unwrap();
+        let mut echoed = [0; 19];
+        stream.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, payload);
+        drop(stream);
+        running.stop();
+        drop(running);
+        assert!(TcpStream::connect(local).is_err());
+        eprintln!(
+            "LOOPBACK_OK: redacted DNS/TCP/SSH, occupied port, binary echo, listener cleanup"
+        );
         let terminal = start().unwrap();
         terminal.send(b"echo rust-ssh-fixture-ok; exit\r").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -617,7 +888,20 @@ mod tests {
             HostTrust::Changed { .. }
         ));
         assert_eq!(start().err(), Some(CHANGED));
+        assert_eq!(tunnel().unwrap_err(), CHANGED);
         assert_eq!(accept(&store, &candidate), Err(CHANGED));
         assert_eq!(fs::read_to_string(entry).unwrap(), modified);
+    }
+
+    #[test]
+    fn computes_openssh_sha256_fingerprint_for_valid_base64() {
+        // SHA256(b"\x00\x00\x00") = 66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925
+        assert_eq!(
+            openssh_sha256_fingerprint("AAAA").as_deref(),
+            Some("SHA256:cJ6AyISHokEeHuTfufIqhhSS0gxHZRUMDHlKvXD4FHw")
+        );
+        assert_eq!(openssh_sha256_fingerprint(""), None);
+        assert_eq!(openssh_sha256_fingerprint("not-base64!"), None);
+        assert_eq!(openssh_sha256_fingerprint("A==="), None);
     }
 }

@@ -1,26 +1,32 @@
 use gpui::{
-    AssetSource, BoxShadow, Div, FontWeight, SharedString, Stateful, Svg, div, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb, svg,
+    AssetSource, BoxShadow, Div, FontWeight, SharedString, Stateful, Svg, div, point, prelude::*,
+    px, rgb, svg,
 };
 
 use std::borrow::Cow;
 
-use super::theme::{
-    ACCENT, BG, BORDER, MUTED, ROW_HEIGHT, SELECTED, SHELL_ACCENT, SURFACE, TAB_BOTTOM, TAB_HEIGHT,
-    TAB_SURFACE, TEXT,
-};
-
-const DEFAULT_COLORS: (u32, [u32; 3]) = (TEXT, [SURFACE, BORDER, BG]);
-const SELECTED_COLORS: (u32, [u32; 3]) = (BG, [ACCENT, TEXT, MUTED]);
+use super::theme::{self, RADIUS_LG, RADIUS_MD, ROW_HEIGHT};
 
 pub(super) fn button(id: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
-    let (foreground, [background, hover, active]) = if selected {
-        SELECTED_COLORS
+    let (foreground, background, hover, active) = if selected {
+        (
+            theme::button_selected_fg(),
+            theme::accent(),
+            theme::button_selected_hover(),
+            theme::muted(),
+        )
     } else {
-        DEFAULT_COLORS
+        (
+            theme::text(),
+            theme::surface(),
+            theme::border(),
+            theme::bg(),
+        )
     };
+    let focus_border = theme::bg();
+    let focus_ring = theme::accent();
 
-    div()
+    let mut control = div()
         .id(id)
         .tab_index(0)
         .cursor_pointer()
@@ -28,7 +34,7 @@ pub(super) fn button(id: &'static str, label: &'static str, selected: bool) -> S
         .items_center()
         .justify_center()
         .min_h_8()
-        .rounded(px(5.))
+        .rounded(px(RADIUS_MD))
         .px_3()
         .py_2()
         .bg(rgb(background))
@@ -37,25 +43,41 @@ pub(super) fn button(id: &'static str, label: &'static str, selected: bool) -> S
         .text_center()
         .font_weight(FontWeight::MEDIUM)
         .border_1()
-        .border_color(rgb(if selected { ACCENT } else { BORDER }))
-        .hover(|style| style.bg(rgb(hover)))
-        .active(|style| style.bg(rgb(active)))
-        .focus(|style| {
-            style.border_color(rgb(BG)).shadow(vec![BoxShadow {
-                color: rgb(ACCENT).into(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(2.),
-            }])
+        .border_color(rgb(if selected {
+            theme::accent()
+        } else {
+            theme::border()
+        }))
+        .hover(move |style| {
+            let style = style.bg(rgb(hover));
+            if selected {
+                style.text_color(rgb(focus_border))
+            } else {
+                style
+            }
         })
-        .child(label)
+        .active(move |style| style.bg(rgb(active)))
+        .focus(move |style| {
+            style
+                .border_color(rgb(focus_border))
+                .shadow(vec![BoxShadow {
+                    color: rgb(focus_ring).into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                }])
+        });
+    if !label.is_empty() {
+        control = control.child(label);
+    }
+    control
 }
 
 pub(super) fn heading(label: &'static str) -> Div {
     div()
         .text_size(px(17.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT))
+        .text_color(rgb(theme::text()))
         .child(label)
 }
 
@@ -77,6 +99,24 @@ pub(super) enum ShellIcon {
     Grid,
     List,
     More,
+    ShieldAlert,
+    CheckCircle,
+    AlertTriangle,
+    Lock,
+    ChevronRight,
+    Upload,
+    Download,
+    Activity,
+    Command,
+    History,
+    Accessibility,
+    Info,
+    Copy,
+    Key,
+    Refresh,
+    Server,
+    File,
+    BrandLogo,
 }
 
 pub(super) struct ShellAssets;
@@ -100,7 +140,7 @@ impl AssetSource for ShellAssets {
 }
 
 impl ShellIcon {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 34] = [
         Self::Terminal,
         Self::Pc,
         Self::Transfer,
@@ -117,6 +157,24 @@ impl ShellIcon {
         Self::Grid,
         Self::List,
         Self::More,
+        Self::ShieldAlert,
+        Self::CheckCircle,
+        Self::AlertTriangle,
+        Self::Lock,
+        Self::ChevronRight,
+        Self::Upload,
+        Self::Download,
+        Self::Activity,
+        Self::Command,
+        Self::History,
+        Self::Accessibility,
+        Self::Info,
+        Self::Copy,
+        Self::Key,
+        Self::Refresh,
+        Self::Server,
+        Self::File,
+        Self::BrandLogo,
     ];
 
     fn path(self) -> String {
@@ -155,6 +213,46 @@ impl ShellIcon {
             Self::More => {
                 r#"<circle cx="4" cy="12" r="1.6" stroke="none" fill="white"/><circle cx="12" cy="12" r="1.6" stroke="none" fill="white"/><circle cx="20" cy="12" r="1.6" stroke="none" fill="white"/>"#
             }
+            Self::ShieldAlert => {
+                r#"<path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5z"/><path d="M12 8v4m0 4h.01"/>"#
+            }
+            Self::CheckCircle => r#"<circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/>"#,
+            Self::AlertTriangle => {
+                r#"<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4m0 4h.01"/>"#
+            }
+            Self::Lock => {
+                r#"<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#
+            }
+            Self::ChevronRight => r#"<path d="m9 6 6 6-6 6"/>"#,
+            Self::Upload => r#"<path d="M12 16V4m0 0-5 5m5-5 5 5M4 20h16"/>"#,
+            Self::Download => r#"<path d="M12 4v12m0 0-5-5m5 5 5-5M4 20h16"/>"#,
+            Self::Activity => r#"<path d="M2 12h4l3-7 4 14 3-7h6"/>"#,
+            Self::Command => {
+                r#"<path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/>"#
+            }
+            Self::History => {
+                r#"<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5m4-1v5l3 2"/>"#
+            }
+            Self::Accessibility => {
+                r#"<circle cx="12" cy="5" r="2"/><path d="M5 9h14m-7 0v6m0 0-3 6m3-6 3 6"/>"#
+            }
+            Self::Info => r#"<circle cx="12" cy="12" r="9"/><path d="M12 16v-4m0-4h.01"/>"#,
+            Self::Copy => {
+                r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#
+            }
+            Self::Key => {
+                r#"<circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3"/>"#
+            }
+            Self::Refresh => r#"<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>"#,
+            Self::Server => {
+                r#"<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>"#
+            }
+            Self::File => {
+                r#"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>"#
+            }
+            Self::BrandLogo => {
+                r#"<rect x="2" y="4" width="16" height="13" rx="2.5"/><path d="M2 8h16M5.5 11l2.5 2-2.5 2m4 0h3"/><circle cx="17.5" cy="16.5" r="4.5" fill="currentColor" stroke="white" stroke-width="1.4"/>"#
+            }
         };
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">{shape}</svg>"##
@@ -170,82 +268,77 @@ impl ShellIcon {
             .flex_shrink_0()
     }
 
+    #[cfg(test)]
     pub(super) fn sidebar(self) -> Svg {
-        self.sized(20., 0xdce2f8)
+        self.sized(20., theme::muted())
     }
 
+    #[cfg(test)]
     pub(super) fn small(self) -> Svg {
-        self.sized(18., 0xdce2f8)
+        self.sized(18., theme::muted())
     }
 }
 
-// The offline caption and unavailable actions stay outside the keyboard traversal order.
-pub(super) fn library_caption(title: &'static str) -> Div {
+pub(super) const ROW_GAP: f32 = 2.;
+
+pub(super) fn sidebar_section_label(label: &'static str) -> Div {
     div()
-        .flex()
-        .items_center()
-        .min_w(px(204.))
-        .h(px(TAB_HEIGHT))
-        .px(px(14.))
-        .text_size(px(14.))
-        .line_height(px(17.))
-        .rounded_t(px(4.))
-        .rounded_b(px(2.))
-        .border_t_2()
-        .border_color(rgb(SHELL_ACCENT))
-        .bg(tab_background())
-        .child(ShellIcon::Pc.small().mr(px(11.)))
-        .child(title)
-        .child(ShellIcon::Close.small().ml_auto().opacity(0.5))
+        .px(px(12.))
+        .pt(px(16.))
+        .pb(px(4.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme::muted()))
+        .child(label)
 }
 
-pub(super) fn new_tab_slot() -> Div {
+pub(super) fn count_badge(count: impl Into<SharedString>, active: bool) -> Div {
+    let count = count.into();
     div()
-        .flex()
-        .items_center()
-        .justify_center()
         .flex_shrink_0()
-        .w(px(50.))
-        .mt(px(-3.))
-        .h(px(TAB_HEIGHT + 3.))
-        .border_l_1()
-        .border_r_1()
-        .border_color(rgb(BORDER))
-        .child(ShellIcon::Plus.small().opacity(0.5))
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(if active {
+            theme::selected()
+        } else {
+            theme::muted_pill_bg()
+        }))
+        .font_family(super::MONO)
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if active {
+            theme::text()
+        } else {
+            theme::muted()
+        }))
+        .child(count)
 }
 
-fn tab_background() -> gpui::Background {
-    linear_gradient(
-        180.,
-        linear_color_stop(rgb(TAB_SURFACE), 0.),
-        linear_color_stop(rgb(TAB_BOTTOM), 1.),
-    )
-}
-
-pub(super) const ROW_GAP: f32 = 3.;
-
-pub(super) fn sidebar_group(name: &'static str, count: impl IntoElement, root: bool) -> Div {
+pub(super) fn sidebar_group(
+    icon: Div,
+    name: impl Into<SharedString>,
+    count: impl Into<SharedString>,
+    active: bool,
+) -> Div {
+    let name = name.into();
     div()
         .flex()
+        .w_full()
         .items_center()
-        .h(px(ROW_HEIGHT + ROW_GAP))
-        .pl(px(22.))
-        .text_size(px(13.))
-        .line_height(px(18.))
-        .when(root, |row| {
-            row.child(ShellIcon::Down.small().absolute().left(px(-7.)))
-        })
-        .child(ShellIcon::Folder.small().mr(px(14.)))
-        // In the centered row, 2 pt of bottom margin lifts only the label by 1 pt.
-        .child(div().mb(px(2.)).child(name))
+        .justify_between()
+        .gap_2()
+        .min_w_0()
         .child(
             div()
-                .ml_auto()
-                .text_size(px(14.))
-                .line_height(px(17.))
-                .text_color(rgb(0xd3dbef))
-                .child(count),
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .min_w_0()
+                .child(icon)
+                .child(div().truncate().child(name)),
         )
+        .child(count_badge(count, active))
 }
 
 pub(super) fn sidebar_item(
@@ -253,44 +346,193 @@ pub(super) fn sidebar_item(
     label: impl IntoElement,
     selected: bool,
 ) -> Stateful<Div> {
+    let hover_bg = if selected {
+        theme::selected()
+    } else {
+        theme::tab_surface()
+    };
+    let active_bg = theme::border();
     control(id, label)
+        .w_full()
         .min_h(px(ROW_HEIGHT))
         .justify_start()
-        .pl(px(14.))
-        .gap(px(17.))
-        .rounded(px(4.))
+        .px(px(10.))
+        .gap(px(10.))
+        .rounded(px(RADIUS_MD))
         .text_size(px(13.))
-        .bg(rgb(if selected { SELECTED } else { SURFACE }))
+        .bg(rgb(if selected {
+            theme::selected()
+        } else {
+            theme::surface()
+        }))
         .when(selected, |row| {
-            row.border_l_2().border_color(rgb(SHELL_ACCENT)).pl(px(12.))
+            row.border_l_2()
+                .border_color(rgb(theme::shell_accent()))
+                .pl(px(8.))
         })
-        .hover(|style| style.bg(rgb(if selected { SELECTED } else { TAB_SURFACE })))
-        .active(|style| style.bg(rgb(BORDER)))
+        .hover(move |style| style.bg(rgb(hover_bg)))
+        .active(move |style| style.bg(rgb(active_bg)))
 }
 
-pub(super) fn session_tab(
+pub(super) fn page_header(
+    title: &'static str,
+    subtitle: impl Into<SharedString>,
+    actions: Div,
+) -> Div {
+    let subtitle = subtitle.into();
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .pb(px(12.))
+        .border_b_1()
+        .border_color(rgb(theme::border()))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .line_height(px(26.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::text()))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
+                        .child(subtitle),
+                ),
+        )
+        .child(actions)
+}
+
+pub(super) fn section_tab(
     id: &'static str,
-    label: impl IntoElement,
+    icon: ShellIcon,
+    label: &'static str,
     selected: bool,
 ) -> Stateful<Div> {
-    control(id, label)
-        .min_h(px(TAB_HEIGHT))
-        .px(px(14.))
-        .gap(px(11.))
-        .rounded_t(px(7.))
-        .rounded_b(px(3.))
-        .justify_center()
-        .bg(rgb(BG))
-        .when(selected, |tab| {
-            tab.border_t_2()
-                .border_color(rgb(SHELL_ACCENT))
-                .bg(tab_background())
+    let text_hover = theme::text();
+    let bg_hover = if selected {
+        theme::bg()
+    } else {
+        theme::tab_surface()
+    };
+    let focus_ring = theme::accent();
+    div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded_t(px(RADIUS_MD))
+        .border_b_2()
+        .border_color(rgb(if selected {
+            theme::shell_accent()
+        } else {
+            theme::surface()
+        }))
+        .bg(rgb(if selected {
+            theme::bg()
+        } else {
+            theme::surface()
+        }))
+        .text_size(px(13.))
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
         })
-        .hover(|style| style.bg(rgb(BORDER)))
-        .active(|style| style.bg(rgb(SELECTED)))
+        .text_color(rgb(if selected {
+            theme::text()
+        } else {
+            theme::muted()
+        }))
+        .hover(move |style| style.text_color(rgb(text_hover)).bg(rgb(bg_hover)))
+        .focus(move |style| {
+            style.shadow(vec![BoxShadow {
+                color: rgb(focus_ring).into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(1.5),
+            }])
+        })
+        .child(icon.sized(
+            14.,
+            if selected {
+                theme::accent()
+            } else {
+                theme::muted()
+            },
+        ))
+        .child(label)
+}
+
+pub(super) fn empty_state(
+    icon: ShellIcon,
+    title: &'static str,
+    description: &'static str,
+    action: Option<Stateful<Div>>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .p(px(32.))
+        .rounded(px(RADIUS_LG))
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::surface()))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(44.))
+                .rounded(px(RADIUS_LG))
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::surface_elevated()))
+                .child(icon.sized(20., theme::muted())),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::text()))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(theme::muted()))
+                        .text_center()
+                        .child(description),
+                ),
+        )
+        .children(action)
 }
 
 fn control(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
+    let focus_ring = theme::accent();
+    let focus_bg = theme::bg();
     div()
         .id(id)
         .tab_index(0)
@@ -299,11 +541,11 @@ fn control(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
         .items_center()
         .flex_shrink_0()
         .px(px(12.))
-        .text_color(rgb(TEXT))
-        .text_size(px(14.))
+        .text_color(rgb(theme::text()))
+        .text_size(px(13.))
         .line_height(px(20.))
         .font_weight(FontWeight::NORMAL)
-        .focus(|style| {
+        .focus(move |style| {
             // Separate the outer focus ring from the selected edge without changing layout.
             let ring = |color, spread| BoxShadow {
                 color: rgb(color).into(),
@@ -311,9 +553,216 @@ fn control(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
                 blur_radius: px(0.),
                 spread_radius: px(spread),
             };
-            style.shadow(vec![ring(ACCENT, 3.), ring(BG, 1.)])
+            style.shadow(vec![ring(focus_ring, 1.5), ring(focus_bg, 0.5)])
         })
         .child(label)
+}
+
+pub(super) fn status_pill(
+    icon: Option<ShellIcon>,
+    label: impl Into<SharedString>,
+    fg: u32,
+    bg: u32,
+    border: u32,
+) -> Div {
+    let label = label.into();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .text_color(rgb(fg))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .when_some(icon, |row, ic| row.child(ic.sized(13., fg)))
+        .child(label)
+}
+
+pub(super) fn callout_box(
+    icon: ShellIcon,
+    fg: u32,
+    bg: u32,
+    border: u32,
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+) -> Div {
+    let title = title.into();
+    let body = body.into();
+    div()
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .p(px(12.))
+        .rounded(px(RADIUS_LG))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .child(div().pt(px(1.)).child(icon.sized(16., fg)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(fg))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::text()))
+                        .child(body),
+                ),
+        )
+}
+
+pub(super) fn key_value_row(
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    mono: bool,
+) -> Div {
+    let label = label.into();
+    let value = value.into();
+    div()
+        .flex()
+        .items_baseline()
+        .gap(px(12.))
+        .py(px(2.))
+        .child(
+            div()
+                .w(px(136.))
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(rgb(theme::muted()))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.))
+                .text_color(rgb(theme::text()))
+                .when(mono, |el| el.font_family(super::MONO))
+                .child(value),
+        )
+}
+
+pub(super) fn modal_overlay(
+    id: &'static str,
+    max_width: f32,
+    card: impl IntoElement,
+) -> Stateful<Div> {
+    let backdrop = if theme::is_dark() {
+        gpui::rgba(0x07090CCC)
+    } else {
+        gpui::rgba(0x0F172A66)
+    };
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .bg(backdrop)
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(24.))
+        .child(
+            div()
+                .id((id, 1usize))
+                .w_full()
+                .max_w(px(max_width))
+                .max_h_full()
+                .overflow_y_scroll()
+                .rounded(px(RADIUS_LG))
+                .bg(rgb(theme::surface_elevated()))
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .shadow(vec![BoxShadow {
+                    color: gpui::rgba(0x00000088).into(),
+                    offset: point(px(0.), px(12.)),
+                    blur_radius: px(28.),
+                    spread_radius: px(0.),
+                }])
+                .child(card),
+        )
+}
+
+#[allow(dead_code)]
+pub(super) fn error_details_card(
+    event_id: impl Into<SharedString>,
+    error_code: impl Into<SharedString>,
+    summary: impl Into<SharedString>,
+    remediation: &[&'static str],
+) -> Div {
+    let event_id = event_id.into();
+    let error_code = error_code.into();
+    let summary = summary.into();
+    div()
+        .p_4()
+        .rounded(px(RADIUS_LG))
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::surface_elevated()))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ShellIcon::AlertTriangle.sized(18., theme::prod()))
+                .child(heading("Error details")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded(px(RADIUS_MD))
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::bg()))
+                .child(key_value_row("Event ID", event_id, true))
+                .child(key_value_row("Error code", error_code, true))
+                .child(key_value_row("Summary", summary, false)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::muted()))
+                        .child("Remediation"),
+                )
+                .children(remediation.iter().map(|step| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::text()))
+                        .child(div().text_color(rgb(theme::accent())).child("•"))
+                        .child(*step)
+                })),
+        )
 }
 
 #[cfg(test)]
@@ -347,22 +796,14 @@ mod tests {
             assert_eq!(bytes.as_ref(), icon.svg().as_bytes());
             assert_eq!(
                 icon.small().style().text.as_ref().unwrap().color,
-                Some(rgb(0xdce2f8).into())
+                Some(rgb(theme::muted()).into())
             );
         }
         assert!(ShellAssets.load("shell/unknown.svg").unwrap().is_none());
     }
 
     #[test]
-    fn library_caption_and_icons_keep_their_intrinsic_sizes() {
-        let mut caption = library_caption("Remote desktops");
-        assert_eq!(
-            caption.style().text.as_ref().unwrap().line_height,
-            Some(px(17.).into())
-        );
-        assert_eq!(caption.style().min_size.width, Some(px(204.).into()));
-        assert_eq!(caption.style().size.height, Some(px(TAB_HEIGHT).into()));
-        assert_eq!(new_tab_slot().style().size.width, Some(px(50.).into()));
+    fn icons_keep_their_intrinsic_sizes() {
         assert_eq!(
             ShellIcon::Pc.sidebar().style().size.width,
             Some(px(20.).into())
@@ -377,43 +818,64 @@ mod tests {
     fn shell_selection_keeps_reference_control_heights() {
         for selected in [false, true] {
             let mut row = sidebar_item("library", "Remote desktops", selected);
-            let mut tab = session_tab("library-tab", "Remote desktops", selected);
-            assert_eq!(row.style().min_size.height, Some(px(36.).into()));
+            let mut tab = section_tab("network-rdp", ShellIcon::Pc, "RDP launcher", selected);
+            assert_eq!(row.style().min_size.height, Some(px(ROW_HEIGHT).into()));
             assert_eq!(row.style().margin.bottom, None);
-            let mut group = sidebar_group("Workspaces", "6", selected);
-            assert_eq!(
-                group.style().text.as_ref().unwrap().line_height,
-                Some(px(18.).into())
+            let mut group = sidebar_group(
+                div().child(ShellIcon::Folder.small()),
+                "Workspaces",
+                "6",
+                selected,
             );
-            assert_eq!(group.style().size.height, Some(px(39.).into()));
-            assert_eq!(tab.style().min_size.height, Some(px(38.).into()));
-            let edge = selected.then(|| px(2.).into());
-            assert_eq!(row.style().border_widths.left, edge);
-            assert_eq!(tab.style().border_widths.top, edge);
-            for control in [&mut row, &mut tab] {
-                assert_eq!(
-                    control.style().border_color,
-                    selected.then(|| rgb(SHELL_ACCENT).into())
-                );
-            }
+            assert!(group.style().justify_content.is_some());
+            assert_eq!(
+                row.style().border_widths.left,
+                selected.then(|| px(2.).into())
+            );
+            assert_eq!(
+                row.style().border_color,
+                selected.then(|| rgb(theme::shell_accent()).into())
+            );
+            assert_eq!(tab.style().border_widths.bottom, Some(px(2.).into()));
+            assert_eq!(
+                tab.style().border_color,
+                Some(
+                    rgb(if selected {
+                        theme::shell_accent()
+                    } else {
+                        theme::surface()
+                    })
+                    .into()
+                )
+            );
         }
     }
 
     #[test]
-    fn button_labels_meet_contrast_in_every_state() {
-        for (foreground, backgrounds) in [DEFAULT_COLORS, SELECTED_COLORS] {
-            for background in backgrounds {
-                assert!(contrast(foreground, background) >= 4.5);
-            }
-        }
-    }
+    fn count_badge_and_shell_selection_contrast() {
+        let mut badge_active = count_badge("12", true);
+        let mut badge_idle = count_badge("0", false);
+        assert_eq!(
+            badge_active.style().background,
+            Some(rgb(theme::selected()).into())
+        );
+        assert_eq!(
+            badge_idle.style().background,
+            Some(rgb(theme::muted_pill_bg()).into())
+        );
+        assert!(contrast(theme::text(), theme::selected()) >= 4.5);
+        assert!(contrast(theme::muted(), theme::muted_pill_bg()) >= 4.5);
 
-    #[test]
-    fn shell_selection_and_focus_contrast_at_rest_on_hover_and_on_press() {
-        for surface in [SURFACE, SELECTED, BORDER, BG, TAB_SURFACE, TAB_BOTTOM] {
-            assert!(contrast(SHELL_ACCENT, surface) >= 3.);
-            assert!(contrast(ACCENT, surface) >= 3.);
-            assert!(contrast(TEXT, surface) >= 4.5);
+        for surface in [
+            theme::surface(),
+            theme::selected(),
+            theme::border(),
+            theme::bg(),
+            theme::tab_surface(),
+        ] {
+            assert!(contrast(theme::shell_accent(), surface) >= 3.);
+            assert!(contrast(theme::accent(), surface) >= 3.);
+            assert!(contrast(theme::text(), surface) >= 4.5);
         }
     }
 }

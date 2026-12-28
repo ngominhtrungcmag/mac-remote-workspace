@@ -12,6 +12,7 @@ The D01–D16 working documents below preserve the original requirement IDs and 
 - [D02 — Software requirements](02-srs.md)
 - [D03 — User journeys and states](03-user-journeys.md)
 - [D04 — UX/UI](04-ux-ui.md)
+- [Terminal Atlas visual design boards](design/terminal-atlas/README.md)
 
 ## Architecture and security
 
@@ -34,5 +35,7 @@ The D01–D16 working documents below preserve the original requirement IDs and 
 ## Project instructions
 
 - [Implementation playbook](implementation/IMPLEMENTATION_PLAYBOOK.md)
+- [Reference adoption plan](implementation/REFERENCE-ADOPTION-PLAN.md)
+- [AI implementation specification](implementation/AI-IMPLEMENTATION-SPEC.md)
 
 Earlier prototype history is not published. ADRs and design documents predate the move of the Swift package to the repository root, may reference old `apps/macos/` or Tauri-prototype paths, and are partly written in Vietnamese.

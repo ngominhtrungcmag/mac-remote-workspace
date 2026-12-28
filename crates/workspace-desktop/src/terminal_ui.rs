@@ -10,9 +10,114 @@ use workspace_core::terminal::{COLS, ROWS, Status};
 
 use super::{
     Desktop, MONO, TERMINAL_BG,
-    components::button,
-    theme::{ACCENT, BORDER, MUTED, PROD, SURFACE},
+    components::{ShellIcon, button, callout_box, key_value_row, status_pill},
+    theme,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LifecycleState {
+    Idle,
+    Connecting,
+    Connected,
+    Interrupted,
+    Reconnecting,
+    Closing,
+    Closed,
+    Failed,
+}
+
+fn lifecycle_state(
+    status: Option<Status>,
+    stopping: bool,
+    is_remote: bool,
+    has_terminal: bool,
+) -> LifecycleState {
+    if stopping {
+        return LifecycleState::Closing;
+    }
+    if !has_terminal && status.is_none() {
+        return LifecycleState::Idle;
+    }
+    match status {
+        Some(Status::Starting) | None => {
+            if is_remote {
+                LifecycleState::Reconnecting
+            } else {
+                LifecycleState::Connecting
+            }
+        }
+        Some(Status::Running) => LifecycleState::Connected,
+        Some(Status::Stopped) | Some(Status::Exited(_)) => LifecycleState::Closed,
+        Some(Status::Failed(_)) => {
+            if is_remote {
+                LifecycleState::Interrupted
+            } else {
+                LifecycleState::Failed
+            }
+        }
+    }
+}
+
+fn lifecycle_pill(state: LifecycleState) -> Div {
+    match state {
+        LifecycleState::Connected => status_pill(
+            Some(ShellIcon::CheckCircle),
+            "Connected",
+            theme::status_success(),
+            theme::success_bg(),
+            theme::status_success(),
+        ),
+        LifecycleState::Interrupted => status_pill(
+            Some(ShellIcon::AlertTriangle),
+            "Interrupted",
+            theme::prod(),
+            theme::warning_bg(),
+            theme::prod(),
+        ),
+        LifecycleState::Reconnecting => status_pill(
+            Some(ShellIcon::Refresh),
+            "Reconnecting",
+            theme::cyan_accent(),
+            theme::info_bg(),
+            theme::cyan_accent(),
+        ),
+        LifecycleState::Connecting => status_pill(
+            Some(ShellIcon::Refresh),
+            "Connecting",
+            theme::muted(),
+            theme::muted_pill_bg(),
+            theme::border(),
+        ),
+        LifecycleState::Closing => status_pill(
+            Some(ShellIcon::Close),
+            "Closing",
+            theme::muted(),
+            theme::muted_pill_bg(),
+            theme::border(),
+        ),
+        LifecycleState::Closed => status_pill(
+            Some(ShellIcon::CheckCircle),
+            "Session closed",
+            theme::muted(),
+            theme::muted_pill_bg(),
+            theme::border(),
+        ),
+        LifecycleState::Failed => status_pill(
+            Some(ShellIcon::ShieldAlert),
+            "Failed",
+            theme::status_danger(),
+            theme::info_bg(),
+            theme::status_danger(),
+        ),
+        LifecycleState::Idle => status_pill(
+            None,
+            "Idle",
+            theme::muted(),
+            theme::muted_pill_bg(),
+            theme::border(),
+        ),
+    }
+}
 
 fn pane_header(title: impl Into<SharedString>) -> Div {
     div()
@@ -23,9 +128,9 @@ fn pane_header(title: impl Into<SharedString>) -> Div {
         .gap_2()
         .px_3()
         .py_1()
-        .bg(rgb(SURFACE))
+        .bg(rgb(theme::surface()))
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(theme::border()))
         .text_size(px(13.))
         .line_height(px(20.))
         .child(title.into())
@@ -34,6 +139,17 @@ fn pane_header(title: impl Into<SharedString>) -> Div {
 pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desktop>) -> Div {
     let (status, color) = desktop.status();
     let remote = desktop.terminal_host.as_deref();
+    let production = desktop
+        .home
+        .selected_host()
+        .is_some_and(|host| host.profile.environment.label() == "Production")
+        && remote.is_some();
+    let state = lifecycle_state(
+        desktop.snapshot.as_ref().map(|snapshot| snapshot.status),
+        desktop.stopping,
+        remote.is_some(),
+        desktop.terminal.is_some(),
+    );
     let active = desktop.terminal.is_some()
         && desktop
             .snapshot
@@ -53,16 +169,18 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         )
         .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
     } else if remote.is_some() {
-        button("close-ssh-terminal", "Close SSH terminal", false).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.clear_terminal();
-                cx.notify();
-            },
-        ))
+        button("close-ssh-terminal", "Close", false).on_click(cx.listener(|this, _, _, cx| {
+            this.clear_terminal();
+            cx.notify();
+        }))
     } else {
         button("shell-control", "Start local shell", true)
             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
     };
+    let dimmed = matches!(
+        state,
+        LifecycleState::Interrupted | LifecycleState::Closed | LifecycleState::Failed
+    );
     let output = div()
         .id("terminal-output")
         .track_focus(&desktop.terminal_focus)
@@ -76,11 +194,12 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .min_h_0()
         .min_w_0()
         .bg(rgb(TERMINAL_BG))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .rounded_md()
-        .p_2()
-        .focus(|style| style.border_color(rgb(ACCENT)))
+        .p_3()
+        .when(dimmed, |el| el.opacity(0.65))
+        .focus({
+            let focus_accent = theme::accent();
+            move |style| style.border_t_1().border_color(rgb(focus_accent))
+        })
         .child(terminal_contents(desktop, window, cx));
     let error = desktop.error.or_else(|| {
         if let Some(Status::Failed(message)) = desktop.snapshot.as_ref().map(|state| state.status) {
@@ -89,6 +208,195 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             None
         }
     });
+
+    let center_overlay = match state {
+        LifecycleState::Reconnecting if remote.is_some() => Some(
+            div()
+                .p_4()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme::cyan_accent()))
+                .bg(rgb(theme::surface_elevated()))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(ShellIcon::Refresh.sized(24., theme::cyan_accent()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::text()))
+                                        .child("Reconnecting"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(format!(
+                                            "Creating a new SSH session to {}…",
+                                            remote.unwrap_or("host")
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pl_2()
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_color(rgb(theme::status_success()))
+                                .child(ShellIcon::CheckCircle.sized(13., theme::status_success()))
+                                .child("Resolving host"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_color(rgb(theme::status_success()))
+                                .child(ShellIcon::CheckCircle.sized(13., theme::status_success()))
+                                .child("Establishing network connection"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_color(rgb(theme::cyan_accent()))
+                                .child(ShellIcon::Refresh.sized(13., theme::cyan_accent()))
+                                .child("Starting new session…"),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(theme::border()))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::muted()))
+                        .child(ShellIcon::Info.sized(13., theme::muted()))
+                        .child(
+                            "A new session is being created. No previous input will be replayed.",
+                        ),
+                ),
+        ),
+        LifecycleState::Closed => Some(
+            div()
+                .p_4()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::surface_elevated()))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(ShellIcon::CheckCircle.sized(24., theme::muted()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::text()))
+                                        .child("Session closed"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(if remote.is_some() {
+                                            "The SSH session has been closed."
+                                        } else {
+                                            "The local shell session has ended."
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg()))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(key_value_row(
+                            "Session",
+                            remote.unwrap_or("Local shell").to_owned(),
+                            false,
+                        ))
+                        .child(key_value_row(
+                            "Transport",
+                            if remote.is_some() {
+                                "SSH / PTY"
+                            } else {
+                                "Local PTY"
+                            },
+                            false,
+                        ))
+                        .child(key_value_row(
+                            "Reason",
+                            "Session ended by user or remote host",
+                            false,
+                        )),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        button(
+                            "closed-session-action",
+                            if remote.is_some() {
+                                "Close"
+                            } else {
+                                "Start local shell"
+                            },
+                            remote.is_none(),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if this.terminal_host.is_some() {
+                                    this.clear_terminal();
+                                    cx.notify();
+                                } else {
+                                    this.start(window, cx);
+                                }
+                            },
+                        )),
+                    ),
+                ),
+        ),
+        _ => None,
+    };
+
     div()
         .flex()
         .flex_col()
@@ -99,17 +407,74 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .child(
             div()
                 .flex()
+                .items_center()
+                .gap_1()
+                .border_b_1()
+                .border_color(rgb(theme::border()))
+                .children([
+                    button("session-local", "Local", remote.is_none()).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.clear_terminal();
+                            this.select(super::Tab::Terminal, window, cx);
+                            cx.notify();
+                        },
+                    )),
+                    button("session-ssh", "SSH", remote.is_some()).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.select(super::Tab::Home, window, cx);
+                            cx.notify();
+                        },
+                    )),
+                ]),
+        )
+        .when(production, |panel| {
+            panel.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::prod()))
+                    .bg(rgb(theme::warning_bg()))
+                    .text_color(rgb(theme::prod()))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("PROD · Verify every command before running"),
+            )
+        })
+        .child(
+            div()
+                .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::surface()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(ShellIcon::Terminal.sized(15., theme::text()))
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::text()))
+                                .child(if remote.is_some() { "SSH" } else { "Local" }),
+                        ),
+                )
+                .child(lifecycle_pill(state))
                 .child(
                     div()
                         .flex_1()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
                         .child(remote.map_or_else(
-                            || "Local shell · Disposable home and working directory".into(),
-                            |host| format!("{host} · SSH"),
+                            || "Disposable home and working directory".into(),
+                            |host| format!("{host} · PTY"),
                         )),
                 )
                 .when(remote.is_none(), |toolbar| {
@@ -134,8 +499,98 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 })
                 .child(control),
         )
-        .when_some(error, |panel, error| {
-            panel.child(div().text_sm().text_color(rgb(0xffabaa)).child(error))
+        .when(state == LifecycleState::Interrupted, |panel| {
+            panel.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::prod()))
+                    .bg(rgb(theme::warning_bg()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ShellIcon::AlertTriangle.sized(18., theme::prod()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::text()))
+                                            .child("Interrupted"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(theme::muted()))
+                                            .child(
+                                                error.unwrap_or(
+                                                    "The SSH connection was interrupted.",
+                                                ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("retry-ssh-session", "Retry", false)
+                                    .border_color(rgb(theme::cyan_accent()))
+                                    .text_color(rgb(theme::cyan_accent()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(host) = this.home.selected_host().cloned() {
+                                            this.open_ssh(&host, window, cx);
+                                        } else {
+                                            this.clear_terminal();
+                                            this.select(super::Tab::Home, window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                button("close-interrupted-session", "Close", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.clear_terminal();
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+        })
+        .when(state == LifecycleState::Failed, |panel| {
+            panel.children(error.map(|err| {
+                callout_box(
+                    ShellIcon::ShieldAlert,
+                    theme::status_danger(),
+                    theme::info_bg(),
+                    theme::status_danger(),
+                    "Session failed",
+                    err,
+                )
+            }))
+        })
+        .when(state == LifecycleState::Closing, |panel| {
+            panel.child(callout_box(
+                ShellIcon::Close,
+                theme::muted(),
+                theme::surface(),
+                theme::border(),
+                "Closing session",
+                "Stopping the session. Terminal input is disabled.",
+            ))
         })
         .child(
             div()
@@ -149,16 +604,43 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         .flex_col()
                         .flex_1()
                         .min_w_0()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .bg(rgb(TERMINAL_BG))
                         .child(
                             pane_header(if remote.is_some() {
                                 "Remote SSH · PTY"
                             } else {
                                 "Local machine · PTY"
                             })
-                            .child(div().text_color(rgb(color)).child(status)),
+                            .child(div().text_color(rgb(color)).child(status.clone())),
                         )
-                        .child(output),
+                        .children(center_overlay)
+                        .child(output)
+                        .when(state == LifecycleState::Interrupted, |pane| {
+                            pane.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(theme::border()))
+                                    .bg(rgb(theme::surface()))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(ShellIcon::Lock.sized(13., theme::muted()))
+                                    .child("Terminal input disabled (connection interrupted)"),
+                            )
+                        }),
                 )
+                .when_some(remote, |layout, host| {
+                    layout.child(host_inspector(host, state, status.clone(), color))
+                })
                 .when(remote.is_none() && desktop.split_preview, |panes| {
                     panes.child(
                         div()
@@ -167,33 +649,33 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             .flex_1()
                             .min_w_0()
                             .border_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(theme::border()))
                             .rounded_md()
+                            .overflow_hidden()
                             .bg(rgb(TERMINAL_BG))
                             .child(
-                                pane_header("web-01 · SSH").child(
-                                    div()
-                                        .rounded_sm()
-                                        .bg(rgb(0x403125))
-                                        .px_1()
-                                        .text_color(rgb(PROD))
-                                        .child("PROD"),
-                                ),
+                                pane_header("web-01 · SSH")
+                                    .child(
+                                        div()
+                                            .rounded_sm()
+                                            .bg(rgb(theme::warning_bg()))
+                                            .px_1()
+                                            .text_color(rgb(theme::prod()))
+                                            .child("Prod"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(theme::muted()))
+                                            .child("Disconnected · Offline fixture"),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_1()
-                                    .text_size(px(13.))
-                                    .line_height(px(20.))
-                                    .text_color(rgb(MUTED))
-                                    .bg(rgb(SURFACE))
-                                    .child("Disconnected")
-                                    .child("·")
-                                    .child("Offline fixture"),
+                                    .flex_1()
+                                    .p_3()
+                                    .text_sm()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("Offline split preview pane."),
                             ),
                     )
                 }),
@@ -202,10 +684,112 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             panel.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child("Shift+Esc moves focus to the Terminal tab."),
             )
         })
+}
+
+fn host_inspector(
+    host: &str,
+    state: LifecycleState,
+    status: SharedString,
+    status_color: u32,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w(px(268.))
+        .min_h_0()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::surface()))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(theme::border()))
+                .child(ShellIcon::Info.sized(14., theme::muted()))
+                .child("Host inspector")
+                .child(div().ml_auto().child(lifecycle_pill(state))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_3()
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(ShellIcon::Server.sized(16., theme::accent()))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::text()))
+                                .child(host.to_owned()),
+                        ),
+                )
+                .child(inspector_row("Protocol", "SSH"))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_color(rgb(theme::muted())).child("Status"))
+                        .child(div().text_color(rgb(status_color)).child(status)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_color(rgb(theme::muted())).child("Trust"))
+                        .child(status_pill(
+                            Some(ShellIcon::CheckCircle),
+                            "Trusted",
+                            theme::status_success(),
+                            theme::success_bg(),
+                            theme::border(),
+                        )),
+                )
+                .child(inspector_row("Transport", "SSH / PTY"))
+                .child(inspector_row("Secrets", "Keychain / agent"))
+                .child(
+                    div()
+                        .mt_2()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(rgb(theme::border()))
+                        .text_color(rgb(theme::muted()))
+                        .child("Trust changes always block authentication."),
+                ),
+        )
+}
+
+fn inspector_row(label: &'static str, value: &'static str) -> Div {
+    div()
+        .flex()
+        .justify_between()
+        .gap_2()
+        .child(div().text_color(rgb(theme::muted())).child(label))
+        .child(
+            div()
+                .text_color(rgb(theme::text()))
+                .text_right()
+                .child(value),
+        )
 }
 
 fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) -> AnyElement {
@@ -242,7 +826,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .left(left)
                             .w(px(2.))
                             .h(line_height - px(5.))
-                            .bg(rgb(ACCENT)),
+                            .bg(rgb(theme::accent())),
                     )
                 },
             )
@@ -256,7 +840,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .h(line_height)
                             .whitespace_nowrap()
                             .bg(rgb(TERMINAL_BG))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(theme::accent()))
                             .underline()
                             .child(String::from_utf16_lossy(text)),
                     )
@@ -297,7 +881,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
         };
         div()
             .text_sm()
-            .text_color(rgb(MUTED))
+            .text_color(rgb(theme::MUTED))
             .child(label)
             .into_any_element()
     }
