@@ -469,6 +469,18 @@ fn ssh_command_with_options(
     command
 }
 
+/// OpenSSH splits this option on spaces and expands `%`, even from argv; the
+/// macOS store lives under "Application Support".
+pub(crate) fn known_hosts_option(path: &Path) -> String {
+    let path = path
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("UserKnownHostsFile=\"{path}\"")
+}
+
 pub(crate) struct JumpRoute {
     pub config: PathBuf,
     pub argument: String,
@@ -1305,7 +1317,8 @@ mod tests {
         let jump = Endpoint::new("127.0.0.1", port("MRW_RUST_TEST_JUMP_PORT")).unwrap();
         let user = env::var("MRW_RUST_TEST_SSH_USER").unwrap();
         let parent = tempfile::tempdir_in(fixture).unwrap();
-        let store = parent.path().join("pins");
+        // Like the real store, the path has a space.
+        let store = parent.path().join("Application Support 100%");
         let HostTrust::Unknown(jump_candidate) = probe(&store, &jump).unwrap() else {
             panic!("expected unknown fixture jump pin")
         };
@@ -1580,6 +1593,25 @@ mod tests {
                 .list(parent.path().to_str().unwrap()),
             Err(sftp::Error::Remote)
         );
+        let direct_tunnel = SshTunnel::start(
+            &store,
+            destination.address(),
+            destination.port(),
+            &user,
+            &forward,
+            Arc::default(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while TcpStream::connect(local).is_err() {
+            assert!(
+                Instant::now() < deadline && direct_tunnel.status() == SshTunnelStatus::Running,
+                "{:?}",
+                direct_tunnel.status()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(direct_tunnel);
         let overly_broad = parent.path().join("not-a-key");
         fs::write(&overly_broad, b"placeholder").unwrap();
         fs::set_permissions(&overly_broad, fs::Permissions::from_mode(0o644)).unwrap();

@@ -367,10 +367,7 @@ fn tunnel_arguments(
         args.extend(["-J".into(), route.argument.clone()]);
     }
     if route.is_none() {
-        args.extend([
-            "-o".into(),
-            format!("UserKnownHostsFile={}", known_hosts.display()),
-        ]);
+        args.extend(["-o".into(), crate::ssh::known_hosts_option(&known_hosts)]);
     }
     args.extend([
         "-p".into(),

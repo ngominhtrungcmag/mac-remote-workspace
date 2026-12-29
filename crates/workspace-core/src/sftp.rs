@@ -513,10 +513,7 @@ impl SftpClient {
         if let Some(route) = &route {
             command.args(["-J", &route.argument]);
         } else {
-            command.args([
-                "-o",
-                &format!("UserKnownHostsFile={}", self.known_hosts.display()),
-            ]);
+            command.args(["-o", &ssh::known_hosts_option(&self.known_hosts)]);
         }
         command.args(["--", &destination]);
         command
