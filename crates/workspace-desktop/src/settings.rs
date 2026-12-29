@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{
-    AppContext, Context, Div, InteractiveElement, ParentElement, Stateful,
+    AppContext, Context, Div, FontWeight, InteractiveElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, rgb,
 };
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     Desktop, MONO,
     components::{
-        ShellIcon, button, empty_state, focus_ring, page_header, section_card, section_tab,
+        ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, page_header,
+        section_card, section_tab, text_tooltip,
     },
     home::{self, Environment, Protocol},
     theme::{self, ACCENT, CYAN_ACCENT, ThemeMode, t},
@@ -115,10 +116,25 @@ static NEXT_CREDENTIAL_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct KnownHostRow {
+    endpoint_id: String,
     host: String,
+    address: String,
+    port: u16,
     algorithm: String,
     key_preview: String,
-    raw_line: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrustFileIssue {
+    relative_path: String,
+    reason: &'static str,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TrustStoreSnapshot {
+    rows: Vec<KnownHostRow>,
+    issues: Vec<TrustFileIssue>,
+    truncated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -157,9 +173,11 @@ pub(super) struct Screen {
     a11y_focus_ring: bool,
     a11y_reduce_motion: bool,
     known_hosts: Vec<KnownHostRow>,
+    known_hosts_issues: Vec<TrustFileIssue>,
+    known_hosts_truncated: bool,
     known_hosts_search: Option<gpui::Entity<home::Input>>,
     known_hosts_error: Option<&'static str>,
-    revoke_pending: Option<String>,
+    revoke_pending: Option<KnownHostRow>,
     agent_keys: Option<Vec<String>>,
     agent_loading: bool,
     activity_log: Vec<ActivityEntry>,
@@ -186,6 +204,8 @@ impl Default for Screen {
             a11y_focus_ring: true,
             a11y_reduce_motion: false,
             known_hosts: Vec::new(),
+            known_hosts_issues: Vec::new(),
+            known_hosts_truncated: false,
             known_hosts_search: None,
             known_hosts_error: None,
             revoke_pending: None,
@@ -235,11 +255,16 @@ impl Screen {
                     settings.a11y_reduce_motion = prefs.a11y_reduce_motion;
                 }
                 match known_hosts_result {
-                    Ok(rows) => {
-                        settings.known_hosts = rows;
+                    Ok(snapshot) => {
+                        settings.known_hosts = snapshot.rows;
+                        settings.known_hosts_issues = snapshot.issues;
+                        settings.known_hosts_truncated = snapshot.truncated;
                         settings.known_hosts_error = None;
                     }
                     Err(error) => {
+                        settings.known_hosts.clear();
+                        settings.known_hosts_issues.clear();
+                        settings.known_hosts_truncated = false;
                         settings.known_hosts_error = Some(error);
                     }
                 }
@@ -391,11 +416,16 @@ impl Screen {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
                 match result {
-                    Ok(rows) => {
-                        this.settings.known_hosts = rows;
+                    Ok(snapshot) => {
+                        this.settings.known_hosts = snapshot.rows;
+                        this.settings.known_hosts_issues = snapshot.issues;
+                        this.settings.known_hosts_truncated = snapshot.truncated;
                         this.settings.known_hosts_error = None;
                     }
                     Err(error) => {
+                        this.settings.known_hosts.clear();
+                        this.settings.known_hosts_issues.clear();
+                        this.settings.known_hosts_truncated = false;
                         this.settings.known_hosts_error = Some(error);
                     }
                 }
@@ -405,19 +435,28 @@ impl Screen {
         .detach();
     }
 
-    fn remove_known_host(&mut self, raw_line: String, host: String, cx: &mut Context<Desktop>) {
+    fn remove_known_host(&mut self, row: KnownHostRow, cx: &mut Context<Desktop>) {
+        let address = row.address.clone();
+        let port = row.port;
+        let host = row.host.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { remove_known_host_from_store(&raw_line) });
+            .spawn(async move { remove_known_host_from_store(&address, port) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
                 match result {
-                    Ok(rows) => {
-                        this.settings.known_hosts = rows;
+                    Ok(snapshot) => {
+                        this.settings.known_hosts = snapshot.rows;
+                        this.settings.known_hosts_issues = snapshot.issues;
+                        this.settings.known_hosts_truncated = snapshot.truncated;
                         this.settings.known_hosts_error = None;
                         this.settings
                             .record_activity(host, "Host key pin removed", "Removed");
+                        this.show_toast(
+                            t("SSH host key revoked", "Đã thu hồi khóa máy chủ SSH"),
+                            cx,
+                        );
                     }
                     Err(error) => {
                         this.settings.known_hosts_error = Some(error);
@@ -1142,8 +1181,8 @@ impl Screen {
             .child(section_card(
                 t("Trusted SSH host keys", "Khóa máy chủ SSH đã tin cậy"),
                 Some(t(
-                    "Pinned host keys stored in the local ssh-host-trust known_hosts file.",
-                    "Các khóa máy chủ đã ghim trong tệp ssh-host-trust/known_hosts cục bộ.",
+                    "Per-host pinned SSH keys stored under ssh-host-trust/<port>/<address>.",
+                    "Các khóa SSH đã ghim theo từng máy lưu trong ssh-host-trust/<port>/<address>.",
                 )),
                 div()
                     .flex()
@@ -1165,7 +1204,145 @@ impl Screen {
                             ),
                     )
                     .when_some(self.known_hosts_error, |panel, error| {
-                        panel.child(note(error).text_color(rgb(theme::prod())))
+                        panel.child(callout_box(
+                            ShellIcon::AlertTriangle,
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                            t("Trust store unavailable", "Không thể đọc kho khóa tin cậy"),
+                            error,
+                        ))
+                    })
+                    .when(self.known_hosts_truncated, |panel| {
+                        panel.child(callout_box(
+                            ShellIcon::AlertTriangle,
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                            t(
+                                "Trust store file limit reached",
+                                "Đạt giới hạn số tệp trong kho khóa tin cậy",
+                            ),
+                            if theme::is_vi() {
+                                format!(
+                                    "Chỉ quét tối đa {MAX_TRUST_FILES} tệp trong ssh-host-trust để giữ giao diện phản hồi nhanh."
+                                )
+                            } else {
+                                format!(
+                                    "Scanning stopped after {MAX_TRUST_FILES} files under ssh-host-trust to keep the workspace responsive."
+                                )
+                            },
+                        ))
+                    })
+                    .when(!self.known_hosts_issues.is_empty(), |panel| {
+                        let details = self
+                            .known_hosts_issues
+                            .iter()
+                            .take(5)
+                            .map(|issue| format!("{}: {}", issue.relative_path, issue.reason))
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let suffix = if self.known_hosts_issues.len() > 5 {
+                            format!(" (+{} more)", self.known_hosts_issues.len() - 5)
+                        } else {
+                            String::new()
+                        };
+                        panel.child(callout_box(
+                            ShellIcon::AlertTriangle,
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                            t(
+                                "Skipped invalid or corrupted trust files",
+                                "Đã bỏ qua tệp tin cậy lỗi hoặc hỏng",
+                            ),
+                            format!("{details}{suffix}"),
+                        ))
+                    })
+                    .when_some(self.revoke_pending.clone(), |panel, pending_row| {
+                        let confirm_row = pending_row.clone();
+                        panel.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_3()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(theme::status_danger()))
+                                .bg(rgb(theme::danger_bg()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::status_danger()))
+                                        .child(
+                                            ShellIcon::AlertTriangle
+                                                .sized(15., theme::status_danger()),
+                                        )
+                                        .child(if theme::is_vi() {
+                                            format!(
+                                                "Thu hồi khóa SSH đã tin cậy cho \"{}\"?",
+                                                pending_row.host
+                                            )
+                                        } else {
+                                            format!(
+                                                "Revoke trusted SSH host key for \"{}\"?",
+                                                pending_row.host
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::text()))
+                                        .child(if theme::is_vi() {
+                                            format!(
+                                                "Thao tác này sẽ xóa tệp {}. Lần kết nối SSH hoặc SFTP tiếp theo tới {} sẽ yêu cầu xác minh lại dấu vân tay khóa.",
+                                                pending_row.endpoint_id, pending_row.host
+                                            )
+                                        } else {
+                                            format!(
+                                                "This removes {}. Your next SSH or SFTP connection to {} will require verifying its host key fingerprint again.",
+                                                pending_row.endpoint_id, pending_row.host
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            button(
+                                                "cancel-revoke-known-host",
+                                                t("Cancel", "Hủy"),
+                                                false,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.revoke_pending = None;
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            button(
+                                                "confirm-revoke-known-host",
+                                                t("Revoke key", "Thu hồi khóa"),
+                                                false,
+                                            )
+                                            .border_color(rgb(theme::status_danger()))
+                                            .text_color(rgb(theme::status_danger()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.revoke_pending = None;
+                                                this.settings
+                                                    .remove_known_host(confirm_row.clone(), cx);
+                                            })),
+                                        ),
+                                ),
+                        )
                     })
                     .child(if self.known_hosts.is_empty() {
                         empty_state(
@@ -1193,10 +1370,10 @@ impl Screen {
                                     .bg(rgb(theme::surface_elevated()))
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::muted()))
-                                    .child(div().flex_1().min_w(px(140.)).child(t("Host", "Máy chủ")))
-                                    .child(div().w(px(110.)).child(t("Algorithm", "Thuật toán")))
-                                    .child(div().flex_1().min_w(px(160.)).child(t("Key", "Khóa")))
-                                    .child(div().w(px(136.)).text_right().child(t("Action", "Hành động"))),
+                                    .child(div().flex_1().min_w_0().child(t("Host", "Máy chủ")))
+                                    .child(div().w(px(108.)).flex_shrink_0().child(t("Algorithm", "Thuật toán")))
+                                    .child(div().flex_1().min_w_0().child(t("Fingerprint", "Dấu vân tay")))
+                                    .child(div().w(px(96.)).flex_shrink_0().text_right().child(t("Action", "Hành động"))),
                             )
                             .children(
                                 self.known_hosts
@@ -1209,13 +1386,17 @@ impl Screen {
                                         );
                                         query.is_empty()
                                             || row.host.to_lowercase().contains(&query)
+                                            || row.address.to_lowercase().contains(&query)
                                             || row.key_preview.to_lowercase().contains(&query)
                                     })
                                     .map(|(idx, row)| {
-                                        let raw_line = row.raw_line.clone();
-                                        let host = row.host.clone();
-                                        let pending = self.revoke_pending.as_deref()
-                                            == Some(raw_line.as_str());
+                                        let row_for_click = row.clone();
+                                        let pending = self
+                                            .revoke_pending
+                                            .as_ref()
+                                            .is_some_and(|p| p.endpoint_id == row.endpoint_id);
+                                        let full_host = row.host.clone();
+                                        let full_fp = row.key_preview.clone();
                                         div()
                                             .flex()
                                             .gap_2()
@@ -1224,37 +1405,55 @@ impl Screen {
                                             .items_center()
                                             .border_t_1()
                                             .border_color(rgb(theme::border()))
+                                            .when(pending, |el| el.bg(rgb(theme::danger_bg())))
                                             .child(
                                                 div()
+                                                    .id(("trust-host", idx))
                                                     .flex_1()
-                                                    .min_w(px(140.))
-                                                    .truncate()
-                                                    .child(row.host.clone()),
+                                                    .min_w_0()
+                                                    .tooltip(move |_, cx| {
+                                                        text_tooltip(full_host.clone(), cx)
+                                                    })
+                                                    .child(ellipsis_text(
+                                                        row.host.clone(),
+                                                        theme::text(),
+                                                        13.,
+                                                        FontWeight::MEDIUM,
+                                                        false,
+                                                    )),
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(110.))
+                                                    .w(px(108.))
+                                                    .flex_shrink_0()
                                                     .font_family(MONO)
                                                     .text_size(px(12.))
                                                     .child(row.algorithm.clone()),
                                             )
                                             .child(
                                                 div()
+                                                    .id(("trust-fp", idx))
                                                     .flex_1()
-                                                    .min_w(px(160.))
-                                                    .font_family(MONO)
-                                                    .text_size(px(12.))
-                                                    .truncate()
-                                                    .child(row.key_preview.clone()),
+                                                    .min_w_0()
+                                                    .tooltip(move |_, cx| {
+                                                        text_tooltip(full_fp.clone(), cx)
+                                                    })
+                                                    .child(ellipsis_text(
+                                                        row.key_preview.clone(),
+                                                        theme::muted(),
+                                                        12.,
+                                                        FontWeight::NORMAL,
+                                                        true,
+                                                    )),
                                             )
                                             .child(
-                                                div().w(px(136.)).flex().justify_end().child(
+                                                div().w(px(96.)).flex_shrink_0().flex().justify_end().child(
                                                     button(
                                                         "remove-known-host",
                                                         if pending {
-                                                            t("Confirm revoke", "Xác nhận thu hồi")
+                                                            t("Pending…", "Đang chờ…")
                                                         } else {
-                                                            t("Revoke", "Thu hồi")
+                                                            t("Revoke…", "Thu hồi…")
                                                         },
                                                         false,
                                                     )
@@ -1266,27 +1465,9 @@ impl Screen {
                                                             .text_color(rgb(theme::status_danger()))
                                                     })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if this.settings.revoke_pending.as_deref()
-                                                            == Some(raw_line.as_str())
-                                                        {
-                                                            this.settings.revoke_pending = None;
-                                                            this.settings.remove_known_host(
-                                                                raw_line.clone(),
-                                                                host.clone(),
-                                                                cx,
-                                                            );
-                                                            this.show_toast(
-                                                                t(
-                                                                    "SSH host key revoked",
-                                                                    "Đã thu hồi khóa máy chủ SSH",
-                                                                ),
-                                                                cx,
-                                                            );
-                                                        } else {
-                                                            this.settings.revoke_pending =
-                                                                Some(raw_line.clone());
-                                                            cx.notify();
-                                                        }
+                                                        this.settings.revoke_pending =
+                                                            Some(row_for_click.clone());
+                                                        cx.notify();
                                                     })),
                                                 ),
                                             )
@@ -1880,85 +2061,353 @@ fn credential_error_message(error: workspace_core::vault::Error) -> String {
     }
 }
 
+const MAX_TRUST_FILES: usize = 2000;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn known_hosts_path() -> Result<PathBuf, &'static str> {
-    Ok(home::ssh_trust_directory()?.join("known_hosts"))
+const TRUST_KEY_LIMIT: usize = 1024;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_private_owned(meta: &fs::Metadata, expected_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == expected_uid && meta.mode() & 0o077 == 0
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn parse_known_hosts(content: &str) -> Vec<KnownHostRow> {
-    content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.is_empty() && !trimmed.starts_with('#')
-        })
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let host = parts.next()?.to_owned();
-            let algorithm = parts.next()?.to_owned();
-            let key = parts.next()?;
-            let key_preview =
-                workspace_core::ssh::openssh_sha256_fingerprint(key).unwrap_or_else(|| {
-                    if key.len() > 20 {
-                        format!("{}…{}", &key[..10], &key[key.len() - 8..])
-                    } else {
-                        key.to_owned()
-                    }
+fn expected_known_host(endpoint: &workspace_core::ssh::Endpoint) -> String {
+    if endpoint.port() == 22 {
+        endpoint.address().to_owned()
+    } else {
+        format!("[{}]:{}", endpoint.address(), endpoint.port())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn parse_trust_file_entry(
+    content: &str,
+    endpoint: &workspace_core::ssh::Endpoint,
+) -> Option<KnownHostRow> {
+    let mut lines = content.lines().filter(|line| !line.trim().is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let expected_host = expected_known_host(endpoint);
+    let mut parts = line.split_ascii_whitespace();
+    let host = parts.next()?;
+    let algorithm = parts.next()?;
+    let key = parts.next()?;
+    if parts.next().is_some() || host != expected_host {
+        return None;
+    }
+    if !algorithm.starts_with("ssh-") && !algorithm.starts_with("ecdsa-") {
+        return None;
+    }
+    let key_preview = workspace_core::ssh::openssh_sha256_fingerprint(key)?;
+    Some(KnownHostRow {
+        endpoint_id: format!("{}/{}", endpoint.port(), endpoint.address()),
+        host: expected_host,
+        address: endpoint.address().to_owned(),
+        port: endpoint.port(),
+        algorithm: algorithm.to_owned(),
+        key_preview,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_trust_store_bounded(
+    store: &Path,
+    max_files: usize,
+) -> Result<TrustStoreSnapshot, &'static str> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let store_meta = match fs::symlink_metadata(store) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(TrustStoreSnapshot::default());
+        }
+        Err(_) => return Err("Could not inspect the SSH host-key trust directory."),
+    };
+    if !store_meta.is_dir() {
+        return Err("SSH host-key trust path is not a directory.");
+    }
+    if store_meta.mode() & 0o077 != 0 {
+        return Err("SSH host-key trust directory permissions are too broad.");
+    }
+    let owner_uid = store_meta.uid();
+
+    let mut snapshot = TrustStoreSnapshot::default();
+    let mut scanned_files = 0usize;
+    let port_entries =
+        fs::read_dir(store).map_err(|_| "Could not read the SSH host-key trust directory.")?;
+    for port_entry in port_entries {
+        let Ok(port_entry) = port_entry else {
+            snapshot.issues.push(TrustFileIssue {
+                relative_path: "<port-dir>".into(),
+                reason: "Could not inspect directory entry.",
+            });
+            continue;
+        };
+        let port_name = port_entry.file_name().to_string_lossy().into_owned();
+        if port_name == ".DS_Store" {
+            continue;
+        }
+        let port_path = port_entry.path();
+        let port_meta = match fs::symlink_metadata(&port_path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: port_name,
+                    reason: "Could not inspect trust entry.",
                 });
-            Some(KnownHostRow {
-                host,
-                algorithm,
-                key_preview,
-                raw_line: line.to_owned(),
-            })
-        })
-        .collect()
+                continue;
+            }
+        };
+        if port_meta.file_type().is_symlink() {
+            snapshot.issues.push(TrustFileIssue {
+                relative_path: port_name,
+                reason: "Symlink skipped (not followed).",
+            });
+            continue;
+        }
+        if !port_meta.is_dir() {
+            snapshot.issues.push(TrustFileIssue {
+                relative_path: port_name,
+                reason: "Unexpected non-directory entry in trust store.",
+            });
+            continue;
+        }
+        if !is_private_owned(&port_meta, owner_uid) {
+            snapshot.issues.push(TrustFileIssue {
+                relative_path: port_name,
+                reason: "Port directory permissions or owner are invalid.",
+            });
+            continue;
+        }
+        let Some(port) = port_name.parse::<u16>().ok().filter(|p| *p > 0) else {
+            snapshot.issues.push(TrustFileIssue {
+                relative_path: port_name,
+                reason: "Invalid port directory name.",
+            });
+            continue;
+        };
+        let host_entries = match fs::read_dir(&port_path) {
+            Ok(entries) => entries,
+            Err(_) => {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: port_name,
+                    reason: "Could not read port trust directory.",
+                });
+                continue;
+            }
+        };
+        for host_entry in host_entries {
+            if scanned_files >= max_files {
+                snapshot.truncated = true;
+                break;
+            }
+            let Ok(host_entry) = host_entry else {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: format!("{port}/<entry>"),
+                    reason: "Could not inspect trust file entry.",
+                });
+                continue;
+            };
+            let addr_name = host_entry.file_name().to_string_lossy().into_owned();
+            if addr_name == ".DS_Store" {
+                continue;
+            }
+            scanned_files += 1;
+            let rel = format!("{port}/{addr_name}");
+            let file_path = host_entry.path();
+            let lstat = match fs::symlink_metadata(&file_path) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    snapshot.issues.push(TrustFileIssue {
+                        relative_path: rel,
+                        reason: "Could not inspect trust file.",
+                    });
+                    continue;
+                }
+            };
+            if lstat.file_type().is_symlink() {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: rel,
+                    reason: "Symlink skipped (not followed).",
+                });
+                continue;
+            }
+            if !lstat.is_file() {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: rel,
+                    reason: "Not a regular trust file.",
+                });
+                continue;
+            }
+            if !is_private_owned(&lstat, owner_uid) {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: rel,
+                    reason: "Trust file permissions or owner are invalid.",
+                });
+                continue;
+            }
+            let Ok(endpoint) = workspace_core::ssh::Endpoint::new(&addr_name, port) else {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: rel,
+                    reason: "Invalid host filename.",
+                });
+                continue;
+            };
+            if endpoint.address() != addr_name {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: rel,
+                    reason: "Non-canonical host filename.",
+                });
+                continue;
+            }
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(target_os = "macos")]
+            options.custom_flags(0x0100 | 0x0004);
+            let file = match options.open(&file_path) {
+                Ok(file) => file,
+                Err(_) => {
+                    snapshot.issues.push(TrustFileIssue {
+                        relative_path: rel,
+                        reason: "Could not open trust file.",
+                    });
+                    continue;
+                }
+            };
+            let opened_meta = match file.metadata() {
+                Ok(meta) => meta,
+                Err(_) => {
+                    snapshot.issues.push(TrustFileIssue {
+                        relative_path: rel,
+                        reason: "Could not verify trust file metadata.",
+                    });
+                    continue;
+                }
+            };
+            if !opened_meta.is_file()
+                || opened_meta.dev() != lstat.dev()
+                || opened_meta.ino() != lstat.ino()
+                || !is_private_owned(&opened_meta, owner_uid)
+            {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: rel,
+                    reason: "Trust file changed or is not private.",
+                });
+                continue;
+            }
+            let mut content = String::new();
+            if file
+                .take((TRUST_KEY_LIMIT + 1) as u64)
+                .read_to_string(&mut content)
+                .is_err()
+            {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: rel,
+                    reason: "Corrupted or unreadable trust file.",
+                });
+                continue;
+            }
+            if content.len() > TRUST_KEY_LIMIT {
+                snapshot.issues.push(TrustFileIssue {
+                    relative_path: rel,
+                    reason: "Trust file exceeds size limit.",
+                });
+                continue;
+            }
+            match parse_trust_file_entry(&content, &endpoint) {
+                Some(row) => snapshot.rows.push(row),
+                None => snapshot.issues.push(TrustFileIssue {
+                    relative_path: rel,
+                    reason: "Corrupted or mismatched host key entry.",
+                }),
+            }
+        }
+        if snapshot.truncated {
+            break;
+        }
+    }
+    snapshot
+        .rows
+        .sort_by(|a, b| a.address.cmp(&b.address).then_with(|| a.port.cmp(&b.port)));
+    snapshot
+        .issues
+        .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(snapshot)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn read_known_hosts_from_store() -> Result<Vec<KnownHostRow>, &'static str> {
-    let path = known_hosts_path()?;
-    match fs::read_to_string(&path) {
-        Ok(content) => Ok(parse_known_hosts(&content)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(_) => Err("Could not read the local SSH known_hosts file."),
+fn remove_trusted_host_from_dir(
+    store: &Path,
+    address: &str,
+    port: u16,
+) -> Result<TrustStoreSnapshot, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+
+    let endpoint = workspace_core::ssh::Endpoint::new(address, port)?;
+    let store_meta =
+        fs::symlink_metadata(store).map_err(|_| "Could not access SSH host-key trust store.")?;
+    if !store_meta.is_dir() || store_meta.mode() & 0o077 != 0 {
+        return Err("SSH host-key trust directory is invalid.");
     }
+    let owner_uid = store_meta.uid();
+    let file_path = endpoint.known_hosts_file(store);
+    let port_dir = file_path
+        .parent()
+        .ok_or("Invalid SSH host-key trust path.")?;
+    let port_meta =
+        fs::symlink_metadata(port_dir).map_err(|_| "Trusted host directory was not found.")?;
+    if !port_meta.is_dir() || !is_private_owned(&port_meta, owner_uid) {
+        return Err("Refusing to modify an untrusted port directory.");
+    }
+    let file_meta = match fs::symlink_metadata(&file_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err("Trusted host key file was already removed.");
+        }
+        Err(_) => return Err("Could not inspect trusted host key file."),
+    };
+    if file_meta.file_type().is_symlink()
+        || !file_meta.is_file()
+        || !is_private_owned(&file_meta, owner_uid)
+    {
+        return Err("Refusing to remove a symlinked or non-private trust file.");
+    }
+    fs::remove_file(&file_path).map_err(|_| "Could not remove trusted host key file.")?;
+    let _ = fs::remove_dir(port_dir);
+    read_trust_store_bounded(store, MAX_TRUST_FILES)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn remove_known_host_from_store(target_line: &str) -> Result<Vec<KnownHostRow>, &'static str> {
-    let path = known_hosts_path()?;
-    let content = fs::read_to_string(&path).map_err(|_| "Could not read known_hosts.")?;
-    let remaining: Vec<&str> = content
-        .lines()
-        .filter(|line| *line != target_line)
-        .collect();
-    let directory = path.parent().ok_or("Invalid known_hosts path.")?;
-    fs::create_dir_all(directory).map_err(|_| "Could not access trust directory.")?;
-    let mut file =
-        tempfile::NamedTempFile::new_in(directory).map_err(|_| "Could not update known_hosts.")?;
-    for line in &remaining {
-        writeln!(file, "{line}").map_err(|_| "Could not write known_hosts.")?;
-    }
-    file.as_file()
-        .sync_all()
-        .map_err(|_| "Could not sync known_hosts.")?;
-    file.persist(&path)
-        .map_err(|_| "Could not save known_hosts.")?;
-    Ok(parse_known_hosts(&remaining.join("\n")))
+fn read_known_hosts_from_store() -> Result<TrustStoreSnapshot, &'static str> {
+    let store = home::ssh_trust_directory()?;
+    read_trust_store_bounded(&store, MAX_TRUST_FILES)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn remove_known_host_from_store(
+    address: &str,
+    port: u16,
+) -> Result<TrustStoreSnapshot, &'static str> {
+    let store = home::ssh_trust_directory()?;
+    remove_trusted_host_from_dir(&store, address, port)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const TRUST_STORE_UNAVAILABLE: &str = "SSH host-key trust store is unavailable on this platform.";
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn read_known_hosts_from_store() -> Result<Vec<KnownHostRow>, &'static str> {
+fn read_known_hosts_from_store() -> Result<TrustStoreSnapshot, &'static str> {
     Err(TRUST_STORE_UNAVAILABLE)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn remove_known_host_from_store(_target_line: &str) -> Result<Vec<KnownHostRow>, &'static str> {
+fn remove_known_host_from_store(
+    _address: &str,
+    _port: u16,
+) -> Result<TrustStoreSnapshot, &'static str> {
     Err(TRUST_STORE_UNAVAILABLE)
 }
 
@@ -2130,8 +2579,6 @@ fn note(text: &'static str) -> Div {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    use super::parse_known_hosts;
     use super::{
         CREDENTIAL_METADATA_VERSION, CREDENTIAL_SERVICE, CredentialMetadataFile,
         CredentialReference, DEFAULT_FONT_SIZE, Language, Preferences, Screen, Section, ThemeMode,
@@ -2142,6 +2589,8 @@ mod tests {
     use super::{
         TRUST_STORE_UNAVAILABLE, read_known_hosts_from_store, remove_known_host_from_store,
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::{read_trust_store_bounded, remove_trusted_host_from_dir};
 
     #[test]
     fn terminal_size_defaults_and_persists_across_reads() {
@@ -2186,23 +2635,87 @@ mod tests {
             Some(TRUST_STORE_UNAVAILABLE)
         );
         assert_eq!(
-            remove_known_host_from_store("fixture").err(),
+            remove_known_host_from_store("example.test", 22).err(),
             Some(TRUST_STORE_UNAVAILABLE)
         );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn known_hosts_parser_ignores_comments_and_computes_sha256_fingerprint() {
-        let content = "# comment\n\n[127.0.0.1]:2222 ssh-ed25519 AAAA\n";
-        let rows = parse_known_hosts(content);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].host, "[127.0.0.1]:2222");
-        assert_eq!(rows[0].algorithm, "ssh-ed25519");
+    fn trust_store_reads_per_host_files_revokes_exact_host_and_reports_corrupted_or_symlinked_files()
+     {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("ssh-host-trust");
+        let port22 = store.join("22");
+        let port2222 = store.join("2222");
+        for dir in [&store, &port22, &port2222] {
+            std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let write_private = |path: &std::path::Path, content: &str| {
+            std::fs::write(path, content).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+
+        let host_a = port22.join("api-01.prod.mrw.test");
+        let host_b = port2222.join("db-01.prod.mrw.test");
+        write_private(&host_a, "api-01.prod.mrw.test ssh-ed25519 AAAA\n");
+        write_private(&host_b, "[db-01.prod.mrw.test]:2222 ssh-ed25519 AAAA\n");
+
+        // Corrupted file, oversized file, and symlink must be reported individually without hiding valid keys.
+        let corrupt = port22.join("broken.mrw.test");
+        write_private(&corrupt, "broken.mrw.test not-a-key !!!\n");
+        let oversized = port22.join("huge.mrw.test");
+        write_private(&oversized, &"A".repeat(2048));
+        let external = root.path().join("outside-secret");
+        write_private(&external, "symlink.mrw.test ssh-ed25519 AAAA\n");
+        let link_path = port22.join("symlink.mrw.test");
+        symlink(&external, &link_path).unwrap();
+
+        let snapshot = read_trust_store_bounded(&store, 100).unwrap();
+        assert_eq!(snapshot.rows.len(), 2);
+        assert_eq!(snapshot.rows[0].host, "api-01.prod.mrw.test");
         assert_eq!(
-            rows[0].key_preview,
+            snapshot.rows[0].key_preview,
             "SHA256:cJ6AyISHokEeHuTfufIqhhSS0gxHZRUMDHlKvXD4FHw"
         );
+        assert_eq!(snapshot.rows[1].host, "[db-01.prod.mrw.test]:2222");
+        assert_eq!(snapshot.issues.len(), 3);
+        assert!(
+            snapshot
+                .issues
+                .iter()
+                .any(|i| i.relative_path == "22/broken.mrw.test")
+        );
+        assert!(
+            snapshot
+                .issues
+                .iter()
+                .any(|i| i.relative_path == "22/huge.mrw.test")
+        );
+        assert!(
+            snapshot
+                .issues
+                .iter()
+                .any(|i| i.relative_path == "22/symlink.mrw.test")
+        );
+
+        // File count limit truncates cleanly instead of scanning unbounded files.
+        let bounded = read_trust_store_bounded(&store, 1).unwrap();
+        assert!(bounded.truncated);
+
+        // Revoking host_a deletes ONLY 22/api-01.prod.mrw.test and keeps host_b untouched.
+        let after_revoke =
+            remove_trusted_host_from_dir(&store, "api-01.prod.mrw.test", 22).unwrap();
+        assert!(!host_a.exists());
+        assert!(host_b.exists());
+        assert_eq!(after_revoke.rows.len(), 1);
+        assert_eq!(after_revoke.rows[0].host, "[db-01.prod.mrw.test]:2222");
+
+        // Refuses to follow or delete a symlinked trust file.
+        assert!(remove_trusted_host_from_dir(&store, "symlink.mrw.test", 22).is_err());
+        assert!(external.exists());
     }
 
     #[test]

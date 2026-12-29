@@ -3,11 +3,12 @@ use gpui::{
     SharedString, UTF16Selection, Window, canvas, div, font, prelude::*, px, rgb,
 };
 use std::{
+    cell::Cell,
     ops::Range,
     rc::{Rc, Weak},
 };
 use workspace_core::ai::AiTask;
-use workspace_core::terminal::{Color, Status};
+use workspace_core::terminal::{Color, Snapshot, Status, Terminal};
 
 type Position = (usize, u16);
 #[derive(Default)]
@@ -72,17 +73,321 @@ impl Viewport {
     }
 }
 
+/// Sessions in the order they were opened. Every change of the selected session
+/// rotates `input`, so platform input handlers created for another session are stale.
+pub(super) struct Tabs<T> {
+    items: Vec<(u64, T)>,
+    selected: Option<u64>,
+    last: u64,
+    pub(super) input: Rc<Cell<u64>>,
+}
+
+impl<T> Default for Tabs<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            selected: None,
+            last: 0,
+            input: Rc::default(),
+        }
+    }
+}
+
+impl<T> Tabs<T> {
+    pub(super) fn invalidate_input(&self) {
+        self.input.set(self.input.get().wrapping_add(1));
+    }
+
+    fn set_selected(&mut self, id: Option<u64>) {
+        if self.selected != id {
+            self.selected = id;
+            self.invalidate_input();
+        }
+    }
+
+    pub(super) fn push(&mut self, item: T, select: bool) -> u64 {
+        self.last += 1;
+        self.items.push((self.last, item));
+        if select || self.selected.is_none() {
+            self.set_selected(Some(self.last));
+        }
+        self.last
+    }
+
+    pub(super) fn selected(&self) -> Option<u64> {
+        self.selected
+    }
+
+    pub(super) fn get(&self, id: u64) -> Option<&T> {
+        self.items.iter().find(|(i, _)| *i == id).map(|(_, t)| t)
+    }
+
+    pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut T> {
+        self.items
+            .iter_mut()
+            .find(|(i, _)| *i == id)
+            .map(|(_, t)| t)
+    }
+
+    pub(super) fn current(&self) -> Option<&T> {
+        self.get(self.selected?)
+    }
+
+    pub(super) fn current_mut(&mut self) -> Option<&mut T> {
+        self.get_mut(self.selected?)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
+        self.items.iter().map(|(id, item)| (*id, item))
+    }
+
+    pub(super) fn select(&mut self, id: u64) -> bool {
+        let found = self.get(id).is_some();
+        if found {
+            self.set_selected(Some(id));
+        }
+        found
+    }
+
+    /// Closing the selected tab selects its right neighbour, else its left one.
+    pub(super) fn close(&mut self, id: u64) -> Option<T> {
+        let position = self.items.iter().position(|(i, _)| *i == id)?;
+        let (_, item) = self.items.remove(position);
+        if self.selected == Some(id) {
+            let next = self.items.get(position).or_else(|| self.items.last());
+            self.set_selected(next.map(|(i, _)| *i));
+        }
+        Some(item)
+    }
+
+    pub(super) fn cycle(&self, back: bool) -> Option<u64> {
+        let len = self.items.len();
+        let current = self
+            .items
+            .iter()
+            .position(|(i, _)| Some(*i) == self.selected)?;
+        let step = if back { len - 1 } else { 1 };
+        Some(self.items[(current + step) % len].0)
+    }
+
+    /// One-based position, as on the number row.
+    pub(super) fn nth(&self, number: usize) -> Option<u64> {
+        self.items.get(number.checked_sub(1)?).map(|(id, _)| *id)
+    }
+}
+
+/// Everything that belongs to one PTY.
+pub(super) struct Session {
+    pub(super) terminal: Terminal,
+    pub(super) snapshot: Option<Snapshot>,
+    pub(super) status: Status,
+    seen: u64,
+    pub(super) new_output: bool,
+    pub(super) stopping: bool,
+    pub(super) view: Viewport,
+    pub(super) host: Option<String>,
+    /// The inventory entry (and so the endpoint) this session was opened from.
+    pub(super) retry_host: Option<super::home::Host>,
+    pub(super) environment: Option<super::home::Environment>,
+    pub(super) error: Option<&'static str>,
+}
+
+impl Session {
+    pub(super) fn new(terminal: Terminal, host: Option<String>) -> Self {
+        Self {
+            terminal,
+            snapshot: None,
+            status: Status::Starting,
+            seen: 0,
+            new_output: false,
+            stopping: false,
+            view: Viewport::default(),
+            host,
+            retry_host: None,
+            environment: None,
+            error: None,
+        }
+    }
+
+    pub(super) fn production(&self) -> bool {
+        self.environment == Some(super::home::Environment::Production)
+    }
+
+    pub(super) fn name(&self) -> String {
+        self.host
+            .clone()
+            .unwrap_or_else(|| theme::t("Local", "Cục bộ").into())
+    }
+
+    fn label(&self) -> String {
+        let state = match self.status {
+            status if self.stopping && status.active() => theme::t("Stopping", "Đang dừng"),
+            Status::Starting => theme::t("Starting", "Đang mở"),
+            Status::Running => theme::t("Running", "Đang chạy"),
+            Status::Stopped => theme::t("Stopped", "Đã dừng"),
+            Status::Exited(_) => theme::t("Exited", "Đã thoát"),
+            Status::Failed(_) => theme::t("Failed", "Lỗi"),
+        };
+        let production = if self.production() { "PROD · " } else { "" };
+        let output = if self.new_output { "● " } else { "" };
+        format!("{output}{production}{} · {state}", self.name())
+    }
+
+    /// Call when the session stops being the visible one.
+    pub(super) fn leave(&mut self) {
+        self.seen = self.terminal.state().0;
+        self.view.anchor = None;
+        self.view.reported_buttons = 0;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Poll {
+    pub(super) changed: bool,
+    pub(super) active: bool,
+    pub(super) selected_ended: bool,
+}
+
+/// The selected session gets a full snapshot; the others only report status and new output.
+pub(super) fn poll(tabs: &mut Tabs<Session>) -> Poll {
+    let mut tick = Poll::default();
+    let selected = tabs.selected;
+    for (id, session) in &mut tabs.items {
+        if Some(*id) == selected {
+            tick.changed |= std::mem::take(&mut session.new_output);
+            let revision = session.snapshot.as_ref().map_or(0, |s| s.revision);
+            if let Some(next) = session.terminal.snapshot(revision) {
+                tick.selected_ended |= !next.status.active();
+                session
+                    .view
+                    .retain_selection(session.snapshot.as_ref(), &next);
+                session.status = next.status;
+                session.seen = next.revision;
+                session.snapshot = Some(next);
+                tick.changed = true;
+            }
+        } else {
+            let (revision, status) = session.terminal.state();
+            if revision != session.seen {
+                session.seen = revision;
+                tick.changed |= !std::mem::replace(&mut session.new_output, true);
+            }
+            if status != session.status {
+                session.status = status;
+                tick.changed = true;
+            }
+        }
+        if session.status.active() {
+            tick.active = true;
+        } else {
+            session.view.pending = None;
+        }
+    }
+    tick
+}
+
+pub(super) type Probe = Box<dyn Fn() -> bool>;
+
+/// Ask every session to stop and return the workers that are still running,
+/// including those of tabs that were already closed.
+pub(super) fn stop_all(tabs: &mut Tabs<Session>, retiring: &mut Vec<Probe>) -> Vec<Probe> {
+    let mut running = std::mem::take(retiring);
+    for (_, session) in &mut tabs.items {
+        session.terminal.stop();
+        session.stopping = true;
+        session.view.pending = None;
+        running.push(Box::new(session.terminal.activity()));
+    }
+    running.retain(|active| active());
+    running
+}
+
+pub(super) async fn wait_stopped(running: Vec<Probe>, executor: gpui::BackgroundExecutor) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while running.iter().any(|active| active()) && std::time::Instant::now() < deadline {
+        executor.timer(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Retry goes to the host stored with that session, or nowhere.
+pub(super) fn retry_target(tabs: &Tabs<Session>, id: u64) -> Option<super::home::Host> {
+    tabs.get(id)?.retry_host.clone()
+}
+
+/// A paste confirmation is only honoured while its own session is still selected.
+pub(super) fn take_pending_paste(tabs: &mut Tabs<Session>, id: u64) -> Option<String> {
+    if tabs.selected != Some(id) {
+        return None;
+    }
+    tabs.current_mut()?.view.pending.take()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TabCommand {
+    New,
+    Close,
+    Nth(usize),
+    Cycle { back: bool },
+}
+
+/// macOS uses Cmd; elsewhere Ctrl+Shift, so the shell keeps its Ctrl and Alt keys.
+pub(super) fn tab_command(key: &gpui::Keystroke, mac: bool) -> Option<TabCommand> {
+    let mods = key.modifiers;
+    if key.key == "tab" {
+        return (mods.control && !mods.alt && !mods.platform)
+            .then_some(TabCommand::Cycle { back: mods.shift });
+    }
+    let primary = if mac {
+        mods.platform && !mods.control && !mods.shift
+    } else {
+        mods.control && mods.shift && !mods.platform
+    };
+    if !primary || mods.alt {
+        return None;
+    }
+    match key.key.as_str() {
+        "t" => Some(TabCommand::New),
+        "w" => Some(TabCommand::Close),
+        digit => match digit.parse() {
+            Ok(number @ 1..=9) => Some(TabCommand::Nth(number)),
+            _ => None,
+        },
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CloseTarget {
+    PendingSsh,
+    Session(u64),
+    Nothing,
+}
+
+/// Close acts on what is on screen: a visible SSH setup, else the selected tab.
+pub(super) fn close_target(setup_visible: bool, selected: Option<u64>) -> CloseTarget {
+    match selected {
+        _ if setup_visible => CloseTarget::PendingSsh,
+        Some(id) => CloseTarget::Session(id),
+        None => CloseTarget::Nothing,
+    }
+}
+
 impl Desktop {
     pub(super) fn open_terminal_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal_view.find.is_none() {
-            self.terminal_view.pending = None;
-            self.terminal_view.clear_selection();
+        let Some(id) = self.sessions.selected() else {
+            return;
+        };
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        if session.view.find.is_none() {
+            session.view.pending = None;
+            session.view.clear_selection();
             let input =
                 cx.new(|cx| super::home::Input::new("Find in terminal", String::new(), 256, cx));
-            let subscription = cx.observe(&input, |this, _, cx| {
-                this.search_terminal(None, cx);
+            let subscription = cx.observe(&input, move |this, _, cx| {
+                this.search_terminal(id, None, cx);
             });
-            self.terminal_view.find = Some(Find {
+            session.view.find = Some(Find {
                 input,
                 _subscription: subscription,
                 task: None,
@@ -92,21 +397,33 @@ impl Desktop {
                 message: "Find in scrollback".into(),
             });
         }
-        if let Some(find) = &self.terminal_view.find {
+        if let Some(find) = &session.view.find {
             window.focus(&find.input.read(cx).focus);
         }
         cx.notify();
     }
 
     fn close_terminal_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminal_view.find = None;
-        self.terminal_view.clear_selection();
+        if let Some(session) = self.sessions.current_mut() {
+            session.view.find = None;
+            session.view.clear_selection();
+        }
         window.focus(&self.terminal_focus);
         cx.notify();
     }
 
-    fn search_terminal(&mut self, next: Option<bool>, cx: &mut Context<Self>) {
-        let (Some(term), Some(find)) = (&self.terminal, &mut self.terminal_view.find) else {
+    fn search_current(&mut self, next: bool, cx: &mut Context<Self>) {
+        if let Some(id) = self.sessions.selected() {
+            self.search_terminal(id, Some(next), cx);
+        }
+    }
+
+    fn search_terminal(&mut self, id: u64, next: Option<bool>, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let term = &session.terminal;
+        let Some(find) = &mut session.view.find else {
             return;
         };
         let query = find.input.read(cx).value.clone();
@@ -123,7 +440,7 @@ impl Desktop {
             _ => 0,
         };
         find.task = None;
-        self.terminal_view.selection = None;
+        session.view.selection = None;
         if query.is_empty() {
             find.count = 0;
             find.message = "Find in scrollback".into();
@@ -142,20 +459,22 @@ impl Desktop {
             for job in jobs {
                 let result = background.spawn(async move { job() }).await;
                 let done = view.update(cx, |this, cx| {
-                    let (Some(term), Some(find)) = (&this.terminal, &mut this.terminal_view.find)
-                    else {
+                    let Some(session) = this.sessions.get_mut(id) else {
+                        return true;
+                    };
+                    let Some(find) = &mut session.view.find else {
                         return true;
                     };
                     let Some(result) = result else { return false };
                     if result.count == 0 {
                         find.count = 0;
                         find.message = "No matches".into();
-                    } else if let Some((row, first, last)) = term.reveal(&result) {
+                    } else if let Some((row, first, last)) = session.terminal.reveal(&result) {
                         find.count = result.count;
                         find.index = result.index;
                         find.message = format!("{} / {}", result.index + 1, result.count);
-                        this.snapshot = term.snapshot(0);
-                        this.terminal_view.selection = Some(((row, first), (row, last)));
+                        session.snapshot = session.terminal.snapshot(0);
+                        session.view.selection = Some(((row, first), (row, last)));
                     } else {
                         return false;
                     }
@@ -167,7 +486,11 @@ impl Desktop {
                 }
             }
             let _ = view.update(cx, |this, cx| {
-                if let Some(find) = &mut this.terminal_view.find {
+                if let Some(find) = this
+                    .sessions
+                    .get_mut(id)
+                    .and_then(|session| session.view.find.as_mut())
+                {
                     find.message = "Output changed. Press Enter to retry.".into();
                     cx.notify();
                 }
@@ -177,7 +500,9 @@ impl Desktop {
     }
 
     pub(super) fn copy_selection(&self, cx: &mut Context<Self>) {
-        if let (Some(frame), Some((a, b))) = (&self.snapshot, self.terminal_view.selection) {
+        if let Some(session) = self.sessions.current()
+            && let (Some(frame), Some((a, b))) = (&session.snapshot, session.view.selection)
+        {
             let text = frame.selected(a, b);
             if !text.is_empty() {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
@@ -195,13 +520,14 @@ impl Desktop {
             return;
         }
         self.terminal_ai.invalidate_preview();
-        self.terminal_view.pending = None;
         self.error = None;
-        if let Some(term) = &self.terminal {
-            match term.paste(&text, confirmed) {
-                Ok(false) => self.terminal_view.pending = Some(text),
-                Ok(true) => self.terminal_view.clear_selection(),
-                Err(e) => self.error = Some(e),
+        if let Some(session) = self.sessions.current_mut() {
+            session.view.pending = None;
+            session.error = None;
+            match session.terminal.paste(&text, confirmed) {
+                Ok(false) => session.view.pending = Some(text),
+                Ok(true) => session.view.clear_selection(),
+                Err(e) => session.error = Some(e),
             }
         }
         cx.notify();
@@ -222,46 +548,108 @@ impl Desktop {
             gpui::MouseButton::Right => (MouseButton::Right, 4),
             gpui::MouseButton::Navigate(_) => return false,
         };
+        let accepts = self.accepts_terminal_input();
+        let Some(session) = self.sessions.current_mut() else {
+            return false;
+        };
         if released {
-            if self.terminal_view.reported_buttons & mask == 0 {
+            if session.view.reported_buttons & mask == 0 {
                 return false;
             }
-            self.terminal_view.reported_buttons &= !mask;
-        } else if modifiers.shift || self.terminal_view.pending.is_some() {
+            session.view.reported_buttons &= !mask;
+        } else if modifiers.shift || session.view.pending.is_some() {
             return false;
         }
-        if !self.accepts_terminal_input() {
+        if !accepts {
             return false;
         }
-        let Some(bytes) = self.terminal.as_ref().and_then(|term| {
-            term.button_input(
-                button,
-                (pos.0 as u16, pos.1),
-                released,
-                modifiers.alt,
-                modifiers.control,
-            )
-        }) else {
+        let Some(bytes) = session.terminal.button_input(
+            button,
+            (pos.0 as u16, pos.1),
+            released,
+            modifiers.alt,
+            modifiers.control,
+        ) else {
             return false;
         };
         self.send_terminal_input(&bytes, cx);
-        if !released && self.error.is_none() {
-            self.terminal_view.reported_buttons |= mask;
+        if !released
+            && let Some(session) = self.sessions.current_mut()
+            && session.error.is_none()
+        {
+            session.view.reported_buttons |= mask;
         }
         true
     }
 
     pub(super) fn scroll_terminal(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(term) = &self.terminal {
-            term.scroll(delta);
-            self.terminal_view.clear_selection();
-            // Only closed sessions have no frame watcher left.
-            if self.snapshot.as_ref().is_some_and(|s| s.status.closed()) {
-                self.snapshot = term.snapshot(0);
+        if let Some(session) = self.sessions.current_mut() {
+            session.terminal.scroll(delta);
+            session.view.clear_selection();
+            // Closed sessions may have no watcher left.
+            if session.status.closed() {
+                session.snapshot = session.terminal.snapshot(0);
             }
             cx.notify();
         }
     }
+}
+
+pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl IntoElement {
+    let setup = desktop.ssh_visible();
+    let selected = desktop.sessions.selected();
+    let tabs =
+        desktop.sessions.iter().map(|(id, session)| {
+            let border = if session.production() {
+                theme::prod()
+            } else {
+                theme::border()
+            };
+            div()
+                .id(("session-tab-slot", id))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .border_b_2()
+                .border_color(rgb(border))
+                .child(
+                    button("session-tab", "", !setup && selected == Some(id))
+                        .child(div().max_w(px(220.)).truncate().child(session.label()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_terminal(id, window, cx)
+                        })),
+                )
+                .child(button("session-tab-close", "×", false).on_click(
+                    cx.listener(move |this, _, window, cx| this.request_close(id, window, cx)),
+                ))
+        });
+    div()
+        .id("terminal-tabs")
+        .flex()
+        .flex_shrink_0()
+        .min_w_0()
+        .items_center()
+        .gap_1()
+        .overflow_x_scroll()
+        .children(tabs)
+        .children(desktop.pending_ssh_label().map(|label| {
+            button("pending-ssh-tab", "", setup)
+                .flex_shrink_0()
+                .child(div().max_w(px(220.)).truncate().child(label))
+                .on_click(cx.listener(|this, _, window, cx| this.show_ssh_setup(window, cx)))
+        }))
+        .child(
+            button("new-local-tab", theme::t("+ Local", "+ Cục bộ"), false)
+                .flex_shrink_0()
+                .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+        )
+        .child(
+            button("new-ssh-tab", "+ SSH", false)
+                .flex_shrink_0()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select(super::Tab::Home, window, cx);
+                })),
+        )
 }
 
 fn terminal_bg() -> u32 {
@@ -423,23 +811,22 @@ fn pane_header(title: impl Into<SharedString>) -> Div {
 
 pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desktop>) -> Div {
     let (status, color) = desktop.status();
-    let remote = desktop.terminal_host.as_deref();
-    let production = desktop.ssh_environment == Some(super::home::Environment::Production);
+    let session = desktop.sessions.current();
+    // Controls act on the session they were drawn for, never on a later selection.
+    let id = desktop.sessions.selected().unwrap_or_default();
+    let remote = session.and_then(|session| session.host.as_deref());
+    let production = session.is_some_and(Session::production);
+    let stopping = session.is_some_and(|session| session.stopping);
     let state = lifecycle_state(
-        desktop.snapshot.as_ref().map(|snapshot| snapshot.status),
-        desktop.stopping,
+        session.and_then(|s| s.snapshot.as_ref().map(|snapshot| snapshot.status)),
+        stopping && session.is_some_and(|s| s.status.active()),
         remote.is_some(),
-        desktop.terminal.is_some(),
+        session.is_some(),
     );
-    let active = desktop.terminal.is_some()
-        && desktop
-            .snapshot
-            .as_ref()
-            .is_none_or(|state| state.status.active());
-    let control = if active {
+    let control = if session.is_some_and(|session| session.status.active()) {
         button(
             "shell-control",
-            if desktop.stopping {
+            if stopping {
                 "Stopping…"
             } else if remote.is_some() {
                 "Disconnect SSH"
@@ -448,12 +835,13 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             },
             false,
         )
-        .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+        .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
     } else if remote.is_some() {
-        button("close-ssh-terminal", "Close", false).on_click(cx.listener(|this, _, _, cx| {
-            this.clear_terminal();
-            cx.notify();
-        }))
+        button("close-ssh-terminal", "Close", false).on_click(cx.listener(
+            move |this, _, window, cx| {
+                this.request_close(id, window, cx);
+            },
+        ))
     } else {
         button("shell-control", "Start local shell", true)
             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
@@ -483,13 +871,13 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             move |style| style.border_t_1().border_color(rgb(focus_accent))
         })
         .child(terminal_contents(desktop, window, cx));
-    let error = desktop.error.or_else(|| {
-        if let Some(Status::Failed(message)) = desktop.snapshot.as_ref().map(|state| state.status) {
-            Some(message)
-        } else {
-            None
-        }
-    });
+    let error = desktop
+        .error
+        .or_else(|| session.and_then(|session| session.error))
+        .or_else(|| match session.map(|session| session.status) {
+            Some(Status::Failed(message)) => Some(message),
+            _ => None,
+        });
 
     let center_overlay = match state {
         LifecycleState::Reconnecting if remote.is_some() => Some(
@@ -665,9 +1053,8 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         )
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                if this.terminal_host.is_some() {
-                                    this.clear_terminal();
-                                    cx.notify();
+                                if this.sessions.get(id).is_some_and(|s| s.host.is_some()) {
+                                    this.request_close(id, window, cx);
                                 } else {
                                     this.start(window, cx);
                                 }
@@ -686,29 +1073,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .min_h_0()
         .gap_2()
         .p_2()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .border_b_1()
-                .border_color(rgb(theme::border()))
-                .children([
-                    button("session-local", "Local", remote.is_none()).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.clear_terminal();
-                            this.select(super::Tab::Terminal, window, cx);
-                            cx.notify();
-                        },
-                    )),
-                    button("session-ssh", "SSH", remote.is_some()).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.select(super::Tab::Home, window, cx);
-                            cx.notify();
-                        },
-                    )),
-                ]),
-        )
+        .child(terminal_tabs(desktop, cx))
         .when(production, |panel| {
             panel.child(
                 div()
@@ -759,26 +1124,6 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             |host| format!("{host} · PTY"),
                         )),
                 )
-                .when(remote.is_none(), |toolbar| {
-                    toolbar.child(
-                        button(
-                            "terminal-split",
-                            if desktop.split_preview {
-                                "Close preview split"
-                            } else {
-                                "Preview split"
-                            },
-                            desktop.split_preview,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.split_preview = !this.split_preview;
-                            if this.accepts_terminal_input() {
-                                window.focus(&this.terminal_focus);
-                            }
-                            cx.notify();
-                        })),
-                    )
-                })
                 .when(
                     desktop.ai_eligible() && !desktop.terminal_ai.open(),
                     |bar| {
@@ -857,20 +1202,14 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                 button("retry-ssh-session", "Retry", false)
                                     .border_color(rgb(theme::cyan_accent()))
                                     .text_color(rgb(theme::cyan_accent()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(host) = this.home.selected_host().cloned() {
-                                            this.open_ssh(&host, window, cx);
-                                        } else {
-                                            this.clear_terminal();
-                                            this.select(super::Tab::Home, window, cx);
-                                        }
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.retry_session(id, window, cx);
                                     })),
                             )
                             .child(
                                 button("close-interrupted-session", "Close", false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.clear_terminal();
-                                        cx.notify();
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.request_close(id, window, cx);
                                     }),
                                 ),
                             ),
@@ -925,7 +1264,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             .child(div().text_color(rgb(color)).child(status.clone())),
                         )
                         .children(center_overlay)
-                        .when(desktop.terminal_view.pending.is_some(), |el| {
+                        .when(session.is_some_and(|s| s.view.pending.is_some()), |el| {
                             el.child(
                                 div()
                                     .flex()
@@ -935,23 +1274,27 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                     .text_color(rgb(theme::text()))
                                     .child("Multiple lines may execute commands. Paste?")
                                     .child(button("paste-confirm", "Paste lines", true).on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            if let Some(text) = this.terminal_view.pending.take() {
+                                        cx.listener(move |this, _, window, cx| {
+                                            if let Some(text) =
+                                                take_pending_paste(&mut this.sessions, id)
+                                            {
                                                 this.paste_clipboard(text, true, cx);
                                             }
                                             window.focus(&this.terminal_focus);
                                         }),
                                     ))
                                     .child(button("paste-cancel", "Cancel", false).on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.terminal_view.pending = None;
+                                        cx.listener(move |this, _, window, cx| {
+                                            if let Some(session) = this.sessions.get_mut(id) {
+                                                session.view.pending = None;
+                                            }
                                             window.focus(&this.terminal_focus);
                                             cx.notify();
                                         }),
                                     )),
                             )
                         })
-                        .when_some(desktop.terminal_view.find.as_ref(), |el, find| {
+                        .when_some(session.and_then(|s| s.view.find.as_ref()), |el, find| {
                             el.child(find_bar(find, cx))
                         })
                         .child(output)
@@ -976,44 +1319,6 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 )
                 .when_some(remote, |layout, host| {
                     layout.child(host_inspector(host, state, status.clone(), color))
-                })
-                .when(remote.is_none() && desktop.split_preview, |panes| {
-                    panes.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .border_1()
-                            .border_color(rgb(theme::border()))
-                            .rounded_md()
-                            .overflow_hidden()
-                            .bg(rgb(TERMINAL_BG))
-                            .child(
-                                pane_header("web-01 · SSH")
-                                    .child(
-                                        div()
-                                            .rounded_sm()
-                                            .bg(rgb(theme::warning_bg()))
-                                            .px_1()
-                                            .text_color(rgb(theme::prod()))
-                                            .child("Prod"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(rgb(theme::muted()))
-                                            .child("Disconnected · Offline fixture"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .p_3()
-                                    .text_sm()
-                                    .text_color(rgb(theme::MUTED))
-                                    .child("Offline split preview pane."),
-                            ),
-                    )
                 }),
         )
         .when(desktop.accepts_terminal_input(), |panel| {
@@ -1141,7 +1446,7 @@ fn find_bar(find: &Find, cx: &mut Context<Desktop>) -> Div {
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
             match event.keystroke.key.as_str() {
                 "escape" => this.close_terminal_find(window, cx),
-                "enter" => this.search_terminal(Some(!event.keystroke.modifiers.shift), cx),
+                "enter" => this.search_current(!event.keystroke.modifiers.shift, cx),
                 _ => return,
             }
             window.prevent_default();
@@ -1151,11 +1456,11 @@ fn find_bar(find: &Find, cx: &mut Context<Desktop>) -> Div {
         .child(div().child(find.message.clone()))
         .child(
             button("find-terminal-previous", "Previous", false)
-                .on_click(cx.listener(|this, _, _, cx| this.search_terminal(Some(false), cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.search_current(false, cx))),
         )
         .child(
             button("find-terminal-next", "Next", false)
-                .on_click(cx.listener(|this, _, _, cx| this.search_terminal(Some(true), cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.search_current(true, cx))),
         )
         .child(
             button("find-terminal-close", "Close", false)
@@ -1164,7 +1469,10 @@ fn find_bar(find: &Find, cx: &mut Context<Desktop>) -> Div {
 }
 
 fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) -> AnyElement {
-    if let Some(snapshot) = &desktop.snapshot {
+    if let Some(session) = desktop.sessions.current()
+        && let Some(snapshot) = &session.snapshot
+    {
+        let id = desktop.sessions.selected().unwrap_or_default();
         let font_size = desktop.settings.terminal_font_size();
         let line_height = px(font_size + 6.);
         let text = window.text_system();
@@ -1175,35 +1483,45 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
         let top = line_height * f32::from(row);
         let left = cell_width * f32::from(col);
         let (rows, cols) = snapshot.size;
+        // None once another session is selected: a late pointer event is dropped.
         let hit = move |this: &Desktop, p: Point<Pixels>| {
-            let origin = this.terminal_view.origin.get();
-            (
+            let origin = (this.sessions.selected() == Some(id))
+                .then(|| this.sessions.get(id))
+                .flatten()?
+                .view
+                .origin
+                .get();
+            Some((
                 (((p.y - origin.y) / line_height) as usize).min(rows as usize - 1),
                 (((p.x - origin.x) / cell_width) as u16).min(cols - 1),
-            )
+            ))
         };
         div()
             .on_scroll_wheel(
                 cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
-                    this.terminal_view.wheel +=
-                        event.delta.pixel_delta(line_height).y / line_height;
-                    let delta = this.terminal_view.wheel as isize;
-                    this.terminal_view.wheel -= delta as f32;
+                    let Some((row, col)) = hit(this, event.position) else {
+                        return;
+                    };
+                    let accepts = this.accepts_terminal_input();
+                    let selecting = this.terminal_ai.selecting();
+                    let Some(session) = this.sessions.current_mut() else {
+                        return;
+                    };
+                    session.view.wheel += event.delta.pixel_delta(line_height).y / line_height;
+                    let delta = session.view.wheel as isize;
+                    session.view.wheel -= delta as f32;
                     if delta != 0 {
-                        let (row, col) = hit(this, event.position);
-                        let bytes = if this.accepts_terminal_input()
+                        let bytes = if accepts
                             && !event.modifiers.shift
-                            && !this.terminal_ai.selecting()
-                            && this.terminal_view.pending.is_none()
+                            && !selecting
+                            && session.view.pending.is_none()
                         {
-                            this.terminal.as_ref().and_then(|term| {
-                                term.wheel_input(
-                                    delta,
-                                    (row as u16, col),
-                                    event.modifiers.alt,
-                                    event.modifiers.control,
-                                )
-                            })
+                            session.terminal.wheel_input(
+                                delta,
+                                (row as u16, col),
+                                event.modifiers.alt,
+                                event.modifiers.control,
+                            )
                         } else {
                             None
                         };
@@ -1224,7 +1542,9 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                               event: &gpui::MouseUpEvent,
                               _: &mut Window,
                               cx: &mut Context<Desktop>| {
-                            let pos = hit(this, event.position);
+                            let Some(pos) = hit(this, event.position) else {
+                                return;
+                            };
                             if this.report_terminal_button(
                                 event.button,
                                 pos,
@@ -1234,8 +1554,10 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             ) {
                                 cx.stop_propagation();
                             }
-                            if event.button == Left {
-                                this.terminal_view.anchor = None;
+                            if event.button == Left
+                                && let Some(session) = this.sessions.current_mut()
+                            {
+                                session.view.anchor = None;
                             }
                         };
                     el = el
@@ -1246,7 +1568,9 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     el = el.on_mouse_down(
                         button,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            let pos = hit(this, event.position);
+                            let Some(pos) = hit(this, event.position) else {
+                                return;
+                            };
                             if this.report_terminal_button(
                                 event.button,
                                 pos,
@@ -1264,7 +1588,9 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         window.focus(&this.terminal_focus);
-                        let pos = hit(this, event.position);
+                        let Some(pos) = hit(this, event.position) else {
+                            return;
+                        };
                         if this.report_terminal_button(
                             event.button,
                             pos,
@@ -1275,9 +1601,13 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             cx.stop_propagation();
                             return;
                         }
-                        this.terminal_view.anchor = Some(pos);
-                        this.terminal_view.selection = if event.click_count == 2 {
-                            this.snapshot
+                        let Some(session) = this.sessions.current_mut() else {
+                            return;
+                        };
+                        session.view.anchor = Some(pos);
+                        session.view.selection = if event.click_count == 2 {
+                            session
+                                .snapshot
                                 .as_ref()
                                 .and_then(|s| s.word(pos.0, pos.1))
                                 .map(|(a, b)| ((pos.0, a), (pos.0, b)))
@@ -1290,13 +1620,13 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 .on_mouse_move(cx.listener(
                     move |this, event: &gpui::MouseMoveEvent, _, cx| {
                         if event.dragging()
-                            && let Some(a) = this.terminal_view.anchor
+                            && let Some(b) = hit(this, event.position)
+                            && let Some(session) = this.sessions.current_mut()
+                            && let Some(a) = session.view.anchor
+                            && a != b
                         {
-                            let b = hit(this, event.position);
-                            if a != b {
-                                this.terminal_view.selection = Some((a, b));
-                                cx.notify();
-                            }
+                            session.view.selection = Some((a, b));
+                            cx.notify();
                         }
                     },
                 ))
@@ -1312,9 +1642,9 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), _, cx| {
-                        view.read(cx).terminal_view.origin.set(bounds.origin);
-                        if let Some(term) = &view.read(cx).terminal {
-                            term.resize(
+                        if let Some(session) = view.read(cx).sessions.current() {
+                            session.view.origin.set(bounds.origin);
+                            session.terminal.resize(
                                 (bounds.size.height / line_height) as u16,
                                 (bounds.size.width / cell_width) as u16,
                             );
@@ -1359,19 +1689,16 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .when(s.underline, |el| el.underline())
                             .child(run.text.clone())
                     }))
-                    .when_some(
-                        desktop.terminal_view.highlight(index, cols),
-                        |el, (col, width)| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .left(cell_width * f32::from(col))
-                                    .w(cell_width * f32::from(width))
-                                    .h(line_height)
-                                    .bg(gpui::rgba(0x528fff66)),
-                            )
-                        },
-                    )
+                    .when_some(session.view.highlight(index, cols), |el, (col, width)| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(cell_width * f32::from(col))
+                                .w(cell_width * f32::from(width))
+                                .h(line_height)
+                                .bg(gpui::rgba(0x528fff66)),
+                        )
+                    })
             }))
             .when(
                 snapshot.cursor.is_some() && desktop.preedit.is_none(),
@@ -1404,7 +1731,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 });
                 let view = cx.entity();
                 let focus = desktop.terminal_focus.clone();
-                let generation = Rc::downgrade(&desktop.input_generation);
+                let generation = Rc::downgrade(&desktop.sessions.input);
                 let token = desktop.terminal_input_token();
                 panel.child(
                     canvas(
@@ -1431,7 +1758,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
             })
             .into_any_element()
     } else {
-        let label = if desktop.terminal.is_some() {
+        let label = if desktop.sessions.current().is_some() {
             "Opening PTY…"
         } else {
             "Start a local shell to open a terminal."
@@ -1550,6 +1877,241 @@ impl InputHandler for RegisteredInput {
 
 #[cfg(test)]
 mod tests {
+    use super::{CloseTarget, TabCommand, Tabs, close_target, tab_command};
+    #[cfg(unix)]
+    use super::{Session, poll, retry_target, stop_all, take_pending_paste};
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
+    #[cfg(unix)]
+    use workspace_core::terminal::Status;
+    #[cfg(unix)]
+    use workspace_core::terminal::Terminal;
+
+    #[cfg(unix)]
+    fn wait(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Real local shells, so lifecycle assertions cover actual workers.
+    #[cfg(unix)]
+    fn shells(count: usize) -> (Tabs<Session>, Vec<u64>) {
+        let mut tabs = Tabs::default();
+        let ids = (0..count)
+            .map(|_| tabs.push(Session::new(Terminal::start().unwrap(), None), true))
+            .collect::<Vec<_>>();
+        wait("shells start", || {
+            poll(&mut tabs);
+            ids.iter()
+                .all(|id| tabs.get(*id).unwrap().terminal.accepts_input())
+        });
+        (tabs, ids)
+    }
+
+    #[cfg(unix)]
+    fn output(session: &Session) -> String {
+        session.terminal.snapshot(0).unwrap().lines.join("\n")
+    }
+
+    #[test]
+    fn order_is_fixed_and_cycles_both_ways() {
+        let mut tabs = Tabs::default();
+        let [a, b, c] = ["a", "b", "c"].map(|name| tabs.push(name, true));
+        let order = |tabs: &Tabs<&str>| tabs.iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert!(tabs.select(a));
+        assert_eq!(order(&tabs), [a, b, c]);
+        assert_eq!(
+            [tabs.nth(1), tabs.nth(3), tabs.nth(4), tabs.nth(0)],
+            [Some(a), Some(c), None, None]
+        );
+        for expected in [b, c, a] {
+            tabs.select(tabs.cycle(false).unwrap());
+            assert_eq!(tabs.selected(), Some(expected));
+        }
+        for expected in [c, b, a] {
+            tabs.select(tabs.cycle(true).unwrap());
+            assert_eq!(tabs.selected(), Some(expected));
+        }
+        tabs.select(b);
+        tabs.close(b);
+        assert_eq!(tabs.selected(), Some(c));
+        tabs.close(c);
+        assert_eq!(tabs.selected(), Some(a));
+        tabs.close(a);
+        assert_eq!((tabs.selected(), tabs.cycle(false)), (None, None));
+    }
+
+    #[test]
+    fn input_token_is_stale_after_every_change_of_session() {
+        let mut tabs = Tabs::default();
+        let a = tabs.push("a", true);
+        let mut token = tabs.input.get();
+        let mut rotated = |tabs: &Tabs<&str>| {
+            let changed = tabs.input.get() != token;
+            token = tabs.input.get();
+            changed
+        };
+        let b = tabs.push("b", true);
+        assert!(rotated(&tabs));
+        tabs.select(a);
+        assert!(rotated(&tabs));
+        tabs.close(a);
+        assert!(rotated(&tabs));
+        // A background arrival or close leaves the visible session alone.
+        let c = tabs.push("c", false);
+        tabs.close(c);
+        assert_eq!(tabs.selected(), Some(b));
+        assert!(!rotated(&tabs));
+    }
+
+    #[test]
+    fn tab_keys_leave_the_shell_its_control_and_alt_keys() {
+        let key = |text: &str| gpui::Keystroke::parse(text).unwrap();
+        assert_eq!(tab_command(&key("cmd-t"), true), Some(TabCommand::New));
+        assert_eq!(tab_command(&key("cmd-w"), true), Some(TabCommand::Close));
+        assert_eq!(tab_command(&key("cmd-3"), true), Some(TabCommand::Nth(3)));
+        assert_eq!(
+            tab_command(&key("ctrl-tab"), true),
+            Some(TabCommand::Cycle { back: false })
+        );
+        assert_eq!(
+            tab_command(&key("ctrl-shift-tab"), false),
+            Some(TabCommand::Cycle { back: true })
+        );
+        assert_eq!(
+            tab_command(&key("ctrl-shift-w"), false),
+            Some(TabCommand::Close)
+        );
+        for shell in ["ctrl-t", "ctrl-w", "alt-1", "ctrl-1", "cmd-w", "tab", "w"] {
+            assert_eq!(tab_command(&key(shell), false), None, "{shell}");
+        }
+        for shell in ["ctrl-t", "ctrl-w", "tab", "cmd-shift-t"] {
+            assert_eq!(tab_command(&key(shell), true), None, "{shell}");
+        }
+    }
+
+    #[test]
+    fn close_shown_prefers_the_visible_ssh_setup() {
+        assert_eq!(close_target(true, Some(1)), CloseTarget::PendingSsh);
+        assert_eq!(close_target(false, Some(1)), CloseTarget::Session(1));
+        assert_eq!(close_target(false, None), CloseTarget::Nothing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_one_session_leaves_the_others_running() {
+        let (mut tabs, ids) = shells(3);
+        drop(tabs.close(ids[1]));
+        for id in [ids[0], ids[2]] {
+            assert!(tabs.get(id).unwrap().terminal.accepts_input());
+        }
+        // Late results addressed to the closed session find nothing.
+        assert!(tabs.get_mut(ids[1]).is_none());
+        assert!(!tabs.select(ids[1]));
+        assert!(take_pending_paste(&mut tabs, ids[1]).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_and_pending_paste_stay_with_their_session() {
+        let (mut tabs, ids) = shells(2);
+        let (a, b) = (ids[0], ids[1]);
+        tabs.select(a);
+        tabs.current_mut().unwrap().view.pending = Some("echo pasted".into());
+        tabs.select(b);
+        assert!(take_pending_paste(&mut tabs, a).is_none());
+        assert!(tabs.current().unwrap().view.pending.is_none());
+        tabs.current()
+            .unwrap()
+            .terminal
+            .send(b"echo only-$((40+2))\r")
+            .unwrap();
+        wait("output in b", || {
+            output(tabs.get(b).unwrap()).contains("only-42")
+        });
+        assert!(!output(tabs.get(a).unwrap()).contains("only-42"));
+        tabs.select(a);
+        assert_eq!(
+            take_pending_paste(&mut tabs, a).as_deref(),
+            Some("echo pasted")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_session_reports_output_and_exit() {
+        let (mut tabs, ids) = shells(2);
+        let a = ids[0];
+        tabs.select(a);
+        poll(&mut tabs);
+        tabs.get_mut(a).unwrap().leave();
+        tabs.select(ids[1]);
+        wait("idle", || !poll(&mut tabs).changed);
+        tabs.get(a).unwrap().terminal.send(b"exit 3\r").unwrap();
+        wait("exit seen", || {
+            poll(&mut tabs);
+            tabs.get(a).unwrap().status == Status::Exited(3)
+        });
+        let session = tabs.get(a).unwrap();
+        assert!(session.new_output && session.snapshot.as_ref().unwrap().status == Status::Running);
+        assert!(!poll(&mut tabs).changed, "no repaint without news");
+        tabs.select(a);
+        poll(&mut tabs);
+        let session = tabs.get(a).unwrap();
+        assert!(!session.new_output);
+        assert_eq!(session.snapshot.as_ref().unwrap().status, Status::Exited(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_stops_every_session_even_if_the_selected_one_ended() {
+        let (mut tabs, ids) = shells(3);
+        let closed = tabs.close(ids[0]).unwrap();
+        let mut retiring: Vec<super::Probe> = vec![Box::new(closed.terminal.activity())];
+        drop(closed);
+        tabs.current_mut().unwrap().terminal.stop();
+        tabs.current_mut().unwrap().stopping = true;
+        assert!(
+            !tabs.get(ids[1]).unwrap().stopping,
+            "stopping is per session"
+        );
+        let running = stop_all(&mut tabs, &mut retiring);
+        assert!(!running.is_empty() && retiring.is_empty());
+        wait("all stopped", || !running.iter().any(|active| active()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_uses_the_host_of_that_session() {
+        let (mut tabs, ids) = shells(2);
+        let host = super::super::home::Host {
+            id: "a".into(),
+            revision: 1,
+            favorite: false,
+            profile: super::super::home::Profile {
+                name: "db".into(),
+                address: "db.test".into(),
+                port: 2222,
+                protocol: super::super::home::Protocol::Ssh,
+                environment: super::super::home::Environment::Production,
+                tags: String::new(),
+            },
+        };
+        let session = tabs.get_mut(ids[0]).unwrap();
+        session.retry_host = Some(host);
+        session.environment = Some(super::super::home::Environment::Production);
+        assert!(session.label().contains("PROD"));
+        let target = retry_target(&tabs, ids[0]).unwrap();
+        assert_eq!(
+            (target.profile.address.as_str(), target.profile.port),
+            ("db.test", 2222)
+        );
+        assert!(retry_target(&tabs, ids[1]).is_none());
+    }
+
     #[test]
     fn light_ansi_text_meets_aa_on_terminal_background() {
         let luminance = |color: u32| {
