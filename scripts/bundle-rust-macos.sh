@@ -83,6 +83,8 @@ cat > "$app/Contents/Info.plist" <<EOF
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>Mac Remote Workspace</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
 	<key>CFBundleExecutable</key>
 	<string>workspace-desktop</string>
 	<key>CFBundleIconFile</key>
@@ -93,6 +95,11 @@ cat > "$app/Contents/Info.plist" <<EOF
 	<string>org.macremoteworkspace.desktop</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>vi</string>
+	</array>
 	<key>CFBundleName</key>
 	<string>Mac Remote Workspace</string>
 	<key>CFBundlePackageType</key>
