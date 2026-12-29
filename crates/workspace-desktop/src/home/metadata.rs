@@ -132,6 +132,7 @@ fn preview_at(database: &Path, source: &Path) -> Result<Preview, &'static str> {
             .map(|host| (*host).clone());
         duplicates += usize::from(expected.is_some());
         rows.push(store::ImportRow {
+            options: None,
             id: incoming.id.clone(),
             profile,
             favorite: incoming.favorite,

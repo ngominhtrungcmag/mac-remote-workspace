@@ -17,7 +17,7 @@ use super::{
         section_tab, status_pill,
     },
     home::Input,
-    rdp_launch,
+    rdp_launch, route,
     theme::{self, t},
 };
 
@@ -64,6 +64,51 @@ const TABS: [(Section, &str, &str, ShellIcon); 5] = [
     ),
 ];
 
+/// Blocking: resolves the saved route and requires every key already trusted.
+fn start_tunnel(
+    id: Option<String>,
+    host: &str,
+    port: u16,
+    user: &str,
+    forward: &LocalForward,
+    cancelled: Arc<AtomicBool>,
+) -> Result<SshTunnel, String> {
+    let fail = |error| route::explain(error).to_owned();
+    let store = super::home::ssh_trust_directory().map_err(fail)?;
+    let endpoint = workspace_core::ssh::Endpoint::new(host, port).map_err(fail)?;
+    let plan = route::plan(
+        super::home::saved_hosts(),
+        id.as_deref(),
+        false,
+        &endpoint,
+        user,
+    )
+    .map_err(fail)?;
+    let chain = route::trusted(route::verify(
+        &endpoint,
+        user,
+        plan.chain,
+        route::probe(&store, &cancelled),
+    ))?;
+    SshTunnel::start_with_options(
+        &store,
+        endpoint.address(),
+        port,
+        user,
+        forward,
+        plan.identity.as_deref(),
+        chain.as_ref(),
+        cancelled,
+    )
+    .map_err(|error| {
+        format!(
+            "{}{}",
+            route::explain(error),
+            route::batch_limits(&plan.options)
+        )
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Screen {
     section: Section,
@@ -90,6 +135,8 @@ pub(super) struct Screen {
     tunnel_cancelled: Vec<Option<Arc<AtomicBool>>>,
     tunnel_tasks: Vec<Option<Task<()>>>,
     tunnel_error: Option<String>,
+    /// The saved host this form was prefilled from; picks its route.
+    tunnel_host_id: Option<String>,
     // ProxyJump
     jump_host: Option<Entity<Input>>,
     jump_user: Option<Entity<Input>>,
@@ -139,6 +186,10 @@ impl Screen {
         self.tunnel_error = None;
     }
 
+    pub(super) fn set_tunnel_host(&mut self, id: &str) {
+        self.tunnel_host_id = Some(id.to_owned());
+    }
+
     pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
         let serial_ports = scan_serial_ports();
         let selected_serial_port = serial_ports.first().cloned();
@@ -172,6 +223,7 @@ impl Screen {
             tunnel_cancelled: Vec::new(),
             tunnel_tasks: Vec::new(),
             tunnel_error: None,
+            tunnel_host_id: None,
             jump_host: Some(cx.new(|cx| Input::new("bastion.internal", String::new(), 253, cx))),
             jump_user: Some(cx.new(|cx| Input::new("ops", "ops".into(), 64, cx))),
             jump_port: Some(cx.new(|cx| Input::new("22", "22".into(), 5, cx))),
@@ -315,9 +367,9 @@ impl Screen {
         self.tunnel_starting[index] = true;
         self.tunnel_cancelled[index] = Some(cancelled.clone());
         self.tunnel_error = None;
+        let id = self.tunnel_host_id.clone();
         let task = cx.background_executor().spawn(async move {
-            let store = super::home::ssh_trust_directory()?;
-            SshTunnel::start(&store, &host, ssh_port, &ssh_user, &forward, cancelled)
+            start_tunnel(id, &host, ssh_port, &ssh_user, &forward, cancelled)
         });
         self.tunnel_tasks[index] = Some(cx.spawn(async move |view, cx| {
             let result = task.await;
@@ -343,7 +395,7 @@ impl Screen {
                     }
                     Err(error) => {
                         network.tunnel_running[index] = false;
-                        network.tunnel_error = Some(error.to_owned());
+                        network.tunnel_error = Some(error);
                     }
                 }
                 cx.notify();

@@ -477,6 +477,45 @@ pub struct ProxyJumpChain {
 }
 
 impl ProxyJumpChain {
+    /// Parses OpenSSH's comma-separated jump addresses. A missing user reuses
+    /// the destination login, not the local OS account. A missing port means 22.
+    pub fn parse(spec: &str, destination_user: &str) -> Result<Self, &'static str> {
+        const INVALID: &str = "Invalid ProxyJump address.";
+        if spec.len() > 2048 || spec.chars().any(char::is_control) {
+            return Err(INVALID);
+        }
+        let mut hops = Vec::new();
+        for part in spec.split(',').map(str::trim) {
+            if hops.len() == 8 {
+                return Err("ProxyJump requires between 1 and 8 jump hosts.");
+            }
+            let (user, address) = part.split_once('@').unwrap_or((destination_user, part));
+            let (host, port) = if let Some(ipv6) = address.strip_prefix('[') {
+                let (ip, suffix) = ipv6.split_once(']').ok_or(INVALID)?;
+                ip.parse::<std::net::Ipv6Addr>().map_err(|_| INVALID)?;
+                (
+                    ip,
+                    if suffix.is_empty() {
+                        "22"
+                    } else {
+                        suffix.strip_prefix(':').ok_or(INVALID)?
+                    },
+                )
+            } else {
+                address.split_once(':').unwrap_or((address, "22"))
+            };
+            if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(INVALID);
+            }
+            hops.push(ProxyJumpHop::new(
+                host,
+                port.parse().map_err(|_| INVALID)?,
+                user,
+            )?);
+        }
+        Self::new(hops)
+    }
+
     pub fn new(hops: Vec<ProxyJumpHop>) -> Result<Self, &'static str> {
         if hops.is_empty() || hops.len() > 8 {
             return Err("ProxyJump requires between 1 and 8 jump hosts.");

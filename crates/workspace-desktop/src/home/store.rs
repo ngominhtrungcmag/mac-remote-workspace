@@ -79,6 +79,7 @@ pub(crate) struct Host {
     pub revision: i64,
     pub favorite: bool,
     pub profile: Profile,
+    pub options: ConnectionOptions,
 }
 
 pub(super) enum Change {
@@ -119,6 +120,7 @@ pub(super) struct ImportRow {
     pub(super) profile: Profile,
     pub(super) favorite: bool,
     pub(super) expected: Option<Host>,
+    pub(super) options: Option<ConnectionOptions>,
 }
 
 type Failure = &'static str;
@@ -262,7 +264,7 @@ fn open(path: &Path) -> Result<Connection, Failure> {
 
 fn read(connection: &Connection) -> Result<Vec<Host>, Failure> {
     let mut stmt = connection
-        .prepare("SELECT id, revision, name, address, port, protocol, environment, tags, favorite FROM hosts ORDER BY name COLLATE NOCASE, id LIMIT ?1")
+        .prepare("SELECT id, revision, name, address, port, protocol, environment, tags, favorite, identity_path, proxy_jump FROM hosts ORDER BY name COLLATE NOCASE, id LIMIT ?1")
         .map_err(|_| READ_ERROR)?;
     let rows = stmt
         .query_map([MAX_HOSTS + 1], |row| {
@@ -276,13 +278,26 @@ fn read(connection: &Connection) -> Result<Vec<Host>, Failure> {
                 row.get::<_, String>(6)?,
                 row.get(7)?,
                 row.get::<_, i64>(8)?,
+                row.get::<_, Option<String>>(9)?.map(PathBuf::from),
+                row.get(10)?,
             ))
         })
         .map_err(|_| READ_ERROR)?;
     let mut records = Vec::new();
     for row in rows {
-        let (id, revision, name, address, port, protocol, environment, tags, favorite) =
-            row.map_err(|_| READ_ERROR)?;
+        let (
+            id,
+            revision,
+            name,
+            address,
+            port,
+            protocol,
+            environment,
+            tags,
+            favorite,
+            identity_path,
+            proxy_jump,
+        ) = row.map_err(|_| READ_ERROR)?;
         let favorite = match favorite {
             0 => false,
             1 => true,
@@ -302,6 +317,10 @@ fn read(connection: &Connection) -> Result<Vec<Host>, Failure> {
             revision,
             favorite,
             profile,
+            options: ConnectionOptions {
+                identity_path,
+                proxy_jump,
+            },
         });
     }
     if records.len() > MAX_HOSTS as usize {
@@ -314,63 +333,41 @@ pub(super) fn load(path: &Path) -> Result<Vec<Host>, Failure> {
     read(&open(path)?)
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct ConnectionOptions {
+pub(crate) struct ConnectionOptions {
     pub identity_path: Option<PathBuf>,
     pub proxy_jump: Option<String>,
 }
 
-/// Reads only connection metadata. Private-key bytes and passphrases never enter SQLite.
-#[allow(dead_code)]
-pub(super) fn connection_options(path: &Path, id: &str) -> Result<ConnectionOptions, Failure> {
-    let connection = open(path)?;
-    connection
-        .query_row(
-            "SELECT identity_path, proxy_jump FROM hosts WHERE id=?1",
-            [id],
-            |row| {
-                Ok(ConnectionOptions {
-                    identity_path: row.get::<_, Option<String>>(0)?.map(PathBuf::from),
-                    proxy_jump: row.get(1)?,
-                })
-            },
-        )
-        .map_err(|_| READ_ERROR)
-}
-
-/// Atomically stores a key path and ProxyJump metadata; this never opens the key.
-#[allow(dead_code)]
-pub(super) fn set_connection_options(
-    path: &Path,
-    id: &str,
-    revision: i64,
-    options: &ConnectionOptions,
-) -> Result<Vec<Host>, Failure> {
-    if options
+fn apply_options(tx: &Connection, id: &str, options: &ConnectionOptions) -> Result<(), Failure> {
+    let identity = options
         .identity_path
         .as_ref()
-        .is_some_and(|path| path.as_os_str().is_empty())
-        || options
-            .proxy_jump
-            .as_deref()
-            .is_some_and(|value| value.len() > 2048 || value.chars().any(char::is_control))
-    {
-        return Err(WRITE_ERROR);
+        .map(|path| {
+            path.to_str()
+                .filter(|value| {
+                    path.is_absolute()
+                        && value.len() <= 4096
+                        && !value.contains(['%', '$'])
+                        && !value.chars().any(char::is_control)
+                })
+                .ok_or("Enter an absolute SSH key file path without tokens.")
+        })
+        .transpose()?;
+    if let Some(proxy) = &options.proxy_jump {
+        workspace_core::tunnel::ProxyJumpChain::parse(proxy, "destination")?;
     }
-    let mut connection = open(path)?;
-    let tx = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| WRITE_ERROR)?;
-    if tx.execute(
-        "UPDATE hosts SET identity_path=?1, proxy_jump=?2, revision=revision+1 WHERE id=?3 AND revision=?4",
-        params![options.identity_path.as_ref().map(|path| path.to_string_lossy().into_owned()), options.proxy_jump, id, revision],
-    ).map_err(|_| WRITE_ERROR)? != 1 {
+    if tx
+        .execute(
+            "UPDATE hosts SET identity_path=?1, proxy_jump=?2 WHERE id=?3",
+            params![identity, options.proxy_jump, id],
+        )
+        .map_err(|_| WRITE_ERROR)?
+        != 1
+    {
         return Err(STALE);
     }
-    let records = read(&tx)?;
-    tx.commit().map_err(|_| WRITE_ERROR)?;
-    Ok(records)
+    Ok(())
 }
 
 pub(super) fn read_snapshot(path: &Path) -> Result<Vec<Host>, Failure> {
@@ -397,6 +394,14 @@ pub(super) fn read_snapshot(path: &Path) -> Result<Vec<Host>, Failure> {
 }
 
 pub(super) fn write(path: &Path, change: Change) -> Result<(Vec<Host>, Option<String>), Failure> {
+    write_with_options(path, change, None)
+}
+
+pub(super) fn write_with_options(
+    path: &Path,
+    change: Change,
+    options: Option<&ConnectionOptions>,
+) -> Result<(Vec<Host>, Option<String>), Failure> {
     let mut connection = open(path)?;
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -467,6 +472,9 @@ pub(super) fn write(path: &Path, change: Change) -> Result<(Vec<Host>, Option<St
             None
         }
     };
+    if let (Some(id), Some(options)) = (&target, options) {
+        apply_options(&tx, id, options)?;
+    }
     let records = read(&tx)?;
     tx.commit().map_err(|_| WRITE_ERROR)?;
     Ok((records, target))
@@ -545,6 +553,9 @@ pub(super) fn import_batch(
     let mut result = ImportResult::default();
     for mut row in rows {
         row.profile.validate()?;
+        let options = row
+            .options
+            .or_else(|| row.expected.as_ref().map(|host| host.options.clone()));
         let insert_id = match (row.expected, policy) {
             (Some(_), ConflictPolicy::Skip) => {
                 result.skipped += 1;
@@ -558,6 +569,9 @@ pub(super) fn import_batch(
                     &row.profile,
                     Some(row.favorite),
                 )?;
+                if let Some(options) = options.as_ref() {
+                    apply_options(&tx, &row.id, options)?;
+                }
                 result.updated += 1;
                 continue;
             }
@@ -573,10 +587,10 @@ pub(super) fn import_batch(
         let profile = row.profile;
         let protocol = profile.protocol.label();
         let environment = profile.environment.label();
-        if let Some(id) = insert_id {
-            tx.execute(
+        let inserted: String = if let Some(id) = insert_id {
+            tx.query_row(
                 "INSERT INTO hosts (id, name, address, port, protocol, environment, tags, favorite)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
                 params![
                     id,
                     profile.name,
@@ -587,11 +601,12 @@ pub(super) fn import_batch(
                     profile.tags,
                     row.favorite
                 ],
+                |row| row.get(0),
             )
         } else {
-            tx.execute(
+            tx.query_row(
                 "INSERT INTO hosts (name, address, port, protocol, environment, tags, favorite)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id",
                 params![
                     profile.name,
                     profile.address,
@@ -601,9 +616,13 @@ pub(super) fn import_batch(
                     profile.tags,
                     row.favorite
                 ],
+                |row| row.get(0),
             )
         }
         .map_err(|_| WRITE_ERROR)?;
+        if let Some(options) = options.as_ref() {
+            apply_options(&tx, &inserted, options)?;
+        }
         result.added += 1;
     }
     let hosts = if result.added + result.updated == 0 {
@@ -703,7 +722,7 @@ mod tests {
         drop(connection);
         assert_eq!(load(&path).unwrap(), hosts);
         assert_eq!(
-            connection_options(&path, &hosts[0].id).unwrap(),
+            load(&path).unwrap()[0].options,
             ConnectionOptions::default()
         );
         let connection = Connection::open(&path).unwrap();
@@ -727,13 +746,43 @@ mod tests {
         let host = load(&path).unwrap().pop().unwrap();
         assert_eq!(id.as_deref(), Some(host.id.as_str()));
         let options = ConnectionOptions {
-            identity_path: Some(PathBuf::from("/Users/test/.ssh/id_ed25519")),
+            identity_path: Some(root.path().join("id_ed25519")),
             proxy_jump: Some("jump.example.test:22".into()),
         };
-        set_connection_options(&path, &host.id, host.revision, &options).unwrap();
-        assert_eq!(connection_options(&path, &host.id).unwrap(), options);
-        let encoded = format!("{:?}", connection_options(&path, &host.id).unwrap());
-        assert!(!encoded.contains("private"));
+        let change = || Change::Update {
+            id: host.id.clone(),
+            revision: host.revision,
+            profile: host.profile.clone(),
+        };
+        let mut invalid = options.clone();
+        invalid.proxy_jump = Some("hop:0".into());
+        assert!(write_with_options(&path, change(), Some(&invalid)).is_err());
+        assert_eq!(load(&path).unwrap(), vec![host.clone()]);
+        let (hosts, _) = write_with_options(&path, change(), Some(&options)).unwrap();
+        assert_eq!(hosts[0].options, options);
+        assert_eq!(hosts[0].revision, host.revision + 1);
+        write(
+            &path,
+            Change::SetFavorite {
+                id: host.id,
+                revision: hosts[0].revision,
+                favorite: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(load(&path).unwrap()[0].options, options);
+        // An edit that carries no options (metadata import, favorites) keeps them.
+        let current = load(&path).unwrap().pop().unwrap();
+        write(
+            &path,
+            Change::Update {
+                id: current.id,
+                revision: current.revision,
+                profile: current.profile,
+            },
+        )
+        .unwrap();
+        assert_eq!(load(&path).unwrap()[0].options, options);
     }
 
     #[test]

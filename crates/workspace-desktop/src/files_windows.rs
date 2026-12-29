@@ -7,6 +7,7 @@ impl Screen {
     pub(super) fn new(_cx: &mut Context<Desktop>) -> Self {
         Self
     }
+    pub(super) fn set_host_id(&mut self, _id: &str, _address: &str, _port: u16) {}
     pub(super) fn set_pending_host_identity(
         &mut self,
         _name: &str,

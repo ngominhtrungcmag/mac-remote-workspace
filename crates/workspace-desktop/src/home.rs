@@ -21,7 +21,7 @@ use super::{
     },
     theme::{self, t},
 };
-pub(super) use store::{Host, Profile};
+pub(super) use store::{ConnectionOptions, Host, Profile};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Host {
@@ -50,6 +50,12 @@ impl Host {
 pub(super) fn ssh_trust_directory() -> Result<std::path::PathBuf, &'static str> {
     let inventory = store::path().ok_or("The OS did not provide a local storage directory.")?;
     Ok(inventory.with_file_name("ssh-host-trust"))
+}
+
+/// A fresh read for connection routing; call it off the UI thread.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn saved_hosts() -> Result<Vec<Host>, &'static str> {
+    store::read_snapshot(&store::path().ok_or("The OS did not provide a local storage directory.")?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +180,8 @@ struct EditorSnapshot {
     address: String,
     port: String,
     tags: String,
+    proxy_jump: String,
+    identity_path: String,
     protocol: Protocol,
     environment: Environment,
 }
@@ -194,7 +202,8 @@ fn editor_dismiss_outcome(dirty: bool, from_library: bool) -> DismissOutcome {
 
 struct Editor {
     target: Option<(String, i64)>,
-    fields: [Entity<Input>; 4],
+    fields: [Entity<Input>; 6],
+    option_error: Option<(usize, &'static str)>,
     protocol: Protocol,
     environment: Environment,
     section: EditorSection,
@@ -233,11 +242,19 @@ impl Editor {
                 )
             },
         );
+        let options = host.map(|host| host.options.clone()).unwrap_or_default();
+        let proxy_jump = options.proxy_jump.unwrap_or_default();
+        let identity_path = options
+            .identity_path
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let initial = EditorSnapshot {
             name: name.clone(),
             address: address.clone(),
             port: port.clone(),
             tags: tags.clone(),
+            proxy_jump: proxy_jump.clone(),
+            identity_path: identity_path.clone(),
             protocol,
             environment,
         };
@@ -251,6 +268,13 @@ impl Editor {
                 tags,
                 240,
             ),
+            ("user@bastion:22", "tài-khoản@bastion:22", proxy_jump, 2048),
+            (
+                "Absolute path to SSH key",
+                "Đường dẫn tuyệt đối đến khóa SSH",
+                identity_path,
+                4096,
+            ),
         ]
         .map(|(label, label_vi, value, limit)| {
             let input =
@@ -258,6 +282,7 @@ impl Editor {
             cx.observe(&input, |desktop, _, _| {
                 if let Some(editor) = &mut desktop.home.editor {
                     editor.discard_confirm = false;
+                    editor.option_error = None;
                 }
             })
             .detach();
@@ -266,6 +291,7 @@ impl Editor {
         Self {
             target: host.map(|host| (host.id.clone(), host.revision)),
             fields,
+            option_error: None,
             protocol,
             environment,
             section: EditorSection::Host,
@@ -276,7 +302,7 @@ impl Editor {
     }
 
     fn snapshot(&self, cx: &Context<Desktop>) -> EditorSnapshot {
-        let [name, address, port, tags] = self
+        let [name, address, port, tags, proxy_jump, identity_path] = self
             .fields
             .each_ref()
             .map(|field| field.read(cx).value.clone());
@@ -285,6 +311,8 @@ impl Editor {
             address,
             port,
             tags,
+            proxy_jump,
+            identity_path,
             protocol: self.protocol,
             environment: self.environment,
         }
@@ -301,7 +329,7 @@ impl Editor {
     }
 
     fn change(&self, cx: &Context<Desktop>) -> Result<Change, &'static str> {
-        let [name, address, port, tags] = self
+        let [name, address, port, tags, ..] = self
             .fields
             .each_ref()
             .map(|field| field.read(cx).value.clone());
@@ -326,6 +354,91 @@ impl Editor {
             },
             None => Change::Insert(profile),
         })
+    }
+
+    fn options(&self, cx: &Context<Desktop>) -> Result<ConnectionOptions, (usize, &'static str)> {
+        if self.protocol != Protocol::Ssh {
+            return Ok(ConnectionOptions::default());
+        }
+        let proxy = self.fields[4].read(cx).value.trim();
+        if !proxy.is_empty()
+            && workspace_core::tunnel::ProxyJumpChain::parse(proxy, "destination").is_err()
+        {
+            return Err((
+                4,
+                t(
+                    "Use [user@]host[:port], separated by commas; put IPv6 in brackets.",
+                    "Dùng [tài-khoản@]máy[:cổng], ngăn bằng dấu phẩy; đặt IPv6 trong ngoặc vuông.",
+                ),
+            ));
+        }
+        let path = self.fields[5].read(cx).value.as_str();
+        if !path.is_empty()
+            && (!Path::new(path).is_absolute()
+                || path.contains(['%', '$'])
+                || path.chars().any(char::is_control))
+        {
+            return Err((
+                5,
+                t(
+                    "Choose an absolute key path without SSH tokens.",
+                    "Chọn đường dẫn tuyệt đối tới khóa, không dùng token SSH.",
+                ),
+            ));
+        }
+        Ok(ConnectionOptions {
+            proxy_jump: (!proxy.is_empty()).then(|| proxy.to_owned()),
+            identity_path: (!path.is_empty()).then(|| path.into()),
+        })
+    }
+
+    fn choose_key(field: Entity<Input>, cx: &mut Context<Desktop>) {
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            directories: false,
+            files: true,
+            multiple: false,
+            prompt: Some(t("Choose SSH key file", "Chọn tệp khóa SSH").into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let selection = picker.await;
+            let _ = view.update(cx, |this, cx| {
+                let Some(editor) = this
+                    .home
+                    .editor
+                    .as_mut()
+                    .filter(|editor| editor.fields[5] == field)
+                else {
+                    return;
+                };
+                match selection {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first().and_then(|path| path.to_str()) {
+                            field.update(cx, |input, cx| {
+                                input.value = path.to_owned();
+                                cx.notify();
+                            });
+                        } else {
+                            editor.option_error = Some((
+                                5,
+                                t("Unsupported key path.", "Đường dẫn khóa không được hỗ trợ."),
+                            ));
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        editor.option_error = Some((
+                            5,
+                            t(
+                                "Could not open the file picker.",
+                                "Không thể mở trình chọn tệp.",
+                            ),
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_protocol(&mut self, protocol: Protocol, cx: &mut Context<Desktop>) {
@@ -522,7 +635,6 @@ impl Screen {
             .iter()
             .filter(|selected| **selected)
             .count();
-        let has_proxy_jump = ssh_import_has_proxy_jump(entries);
         let saving = self.saving;
         let body = div()
             .max_h(px(540.))
@@ -569,25 +681,9 @@ impl Screen {
                     .flex_col()
                     .gap_3()
                     .child(note(t(
-                        "Only Host, HostName, Port, User, and ProxyJump metadata is read. Private keys are never opened. Existing matching hosts are skipped automatically.",
-                        "Chỉ đọc siêu dữ liệu Host, HostName, Port, User và ProxyJump. Không bao giờ mở khóa riêng tư. Máy chủ đã có sẵn sẽ tự động được bỏ qua.",
+                        "Supported ProxyJump routes and key paths are saved. Unsupported rows cannot be imported. Existing hosts are skipped.",
+                        "Lưu tuyến ProxyJump và đường dẫn khóa được hỗ trợ. Không thể nhập hàng không được hỗ trợ. Bỏ qua máy chủ đã có sẵn.",
                     )))
-                    .when(has_proxy_jump, |col| {
-                        col.child(callout_box(
-                            ShellIcon::AlertTriangle,
-                            theme::prod(),
-                            theme::warning_bg(),
-                            theme::prod(),
-                            t(
-                                "ProxyJump is not saved as connection config yet",
-                                "ProxyJump chưa được lưu thành cấu hình kết nối",
-                            ),
-                            t(
-                                "Host profiles do not store active ProxyJump chains yet. Entries with ProxyJump are tagged for reference only; configure jump hops separately in Network → ProxyJump.",
-                                "Hồ sơ máy chủ hiện chưa lưu chuỗi ProxyJump đang hoạt động. Các mục có ProxyJump chỉ được gắn thẻ tham chiếu; hãy cấu hình chặng trung gian riêng trong Mạng → ProxyJump.",
-                            ),
-                        ))
-                    })
                     .children(self.ssh_import_modal_error.as_ref().map(|error| {
                         callout_box(
                             ShellIcon::AlertTriangle,
@@ -618,7 +714,8 @@ impl Screen {
                                     .unwrap_or(false);
                                 let already_exists =
                                     find_existing_ssh_host(&self.hosts, entry).is_some();
-                                let has_jump = entry.proxy_jump.is_some();
+                                let blocked = entry.warning.is_some_and(blocks_import);
+                                let warning = entry.warning.map(import_warning);
                                 div()
                                     .id(("ssh-import-entry", index))
                                     .flex()
@@ -648,8 +745,8 @@ impl Screen {
                                         .w(px(28.))
                                         .px_0()
                                         .py_0()
-                                        .when(saving, |btn| btn.opacity(0.45).cursor_default())
-                                        .when(!saving, |btn| {
+                                        .when(saving || blocked, |btn| btn.opacity(0.45).cursor_default())
+                                        .when(!saving && !blocked, |btn| {
                                             btn.on_click(cx.listener(
                                                 move |desktop, _, _, cx| {
                                                     if let Some(value) = desktop
@@ -679,17 +776,9 @@ impl Screen {
                                             12.,
                                             FontWeight::NORMAL,
                                             true,
-                                        )),
-                                    )
-                                    .when(has_jump, |row| {
-                                        row.child(status_pill(
-                                            Some(ShellIcon::AlertTriangle),
-                                            t("Jump tag only", "Chỉ gắn thẻ Jump"),
-                                            theme::prod(),
-                                            theme::warning_bg(),
-                                            theme::prod(),
                                         ))
-                                    })
+                                        .children(warning.map(|warning| note(warning).text_color(rgb(theme::prod())))),
+                                    )
                                     .when(already_exists, |row| {
                                         row.child(status_pill(
                                             None,
@@ -944,6 +1033,16 @@ impl Screen {
     }
 
     fn persist(&mut self, change: Change, window: &mut Window, cx: &mut Context<Desktop>) {
+        self.persist_with_options(change, None, window, cx);
+    }
+
+    fn persist_with_options(
+        &mut self,
+        change: Change,
+        options: Option<ConnectionOptions>,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
         if self.inventory_busy() {
             return;
         }
@@ -956,10 +1055,22 @@ impl Screen {
                 .as_ref()
                 .is_some_and(|editor| editor.from_library);
         cx.notify();
-        let task = cx.background_executor().spawn(async {
+        let task = cx.background_executor().spawn(async move {
             let path =
                 store::path().ok_or("The OS did not provide a local inventory directory.")?;
-            store::write(&path, change)
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Some(key) = options
+                .as_ref()
+                .and_then(|options| options.identity_path.as_deref())
+            {
+                workspace_core::ssh::validate_identity_file(key)
+                    .map_err(|_| "invalid-ssh-key-file")?;
+            }
+            if let Some(options) = options.as_ref() {
+                store::write_with_options(&path, change, Some(options))
+            } else {
+                store::write(&path, change)
+            }
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
@@ -984,6 +1095,12 @@ impl Screen {
                             } else {
                                 home.focus_search(window);
                             }
+                        }
+                    }
+                    Err("invalid-ssh-key-file") => {
+                        if let Some(editor) = home.editor.as_mut() {
+                            editor.section = EditorSection::Host;
+                            editor.option_error = Some((5, t("Use an accessible regular key file, not a link. If permissions are too broad, run chmod 600 on the file.", "Dùng tệp khóa thường có thể truy cập, không dùng liên kết. Nếu quyền quá rộng, chạy chmod 600 cho tệp.")));
                         }
                     }
                     Err(error) => home.error = Some(error),
@@ -1026,17 +1143,6 @@ impl Screen {
     pub(super) fn selected_host(&self) -> Option<&Host> {
         self.visible_hosts()
             .find(|host| Some(&host.id) == self.selected.as_ref())
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(super) fn selected_workspace(
-        &self,
-        username: &str,
-    ) -> Result<workspace_core::context::WorkspaceSelection, &'static str> {
-        let host = self
-            .selected_host()
-            .ok_or("Select a host before opening a workspace.")?;
-        workspace_core::context::WorkspaceSelection::new(host.context_with_username(username)?)
     }
 
     fn keep_visible_selection(&mut self) {
@@ -2322,7 +2428,14 @@ impl Screen {
                 .child(label)
         };
 
-        let [name_input, addr_input, port_input, tags_input] = &editor.fields;
+        let [
+            name_input,
+            addr_input,
+            port_input,
+            tags_input,
+            proxy,
+            identity,
+        ] = &editor.fields;
 
         let section_body = match editor.section {
             EditorSection::Host => div()
@@ -2382,6 +2495,22 @@ impl Screen {
                                 )
                             })),
                     )
+                })
+                .when(editor.protocol == Protocol::Ssh, |form| {
+                    let picker_field = identity.clone();
+                    let field_error = |index| editor.option_error.filter(|(field, _)| *field == index)
+                        .map(|(_, message)| note(message).text_color(rgb(theme::prod())));
+                    form.child(div().flex().flex_col().gap_1()
+                        .child(t("ProxyJump (optional)", "ProxyJump (tùy chọn)"))
+                        .child(proxy.clone())
+                        .child(note(t("Hop without a username uses the destination login. All hops require SSH agent.", "Hop không có tên đăng nhập sẽ dùng tên đăng nhập máy đích. Mọi hop cần SSH agent.")))
+                        .children(field_error(4)))
+                        .child(div().flex().flex_col().gap_1()
+                        .child(t("SSH key file (optional)", "Tệp khóa SSH (tùy chọn)"))
+                        .child(div().flex().flex_wrap().gap_2().child(div().flex_1().min_w(px(180.)).child(identity.clone()))
+                            .child(button("choose-ssh-key", t("Choose file…", "Chọn tệp…"), false)
+                                .on_click(cx.listener(move |_, _, _, cx| Editor::choose_key(picker_field.clone(), cx)))))
+                        .children(field_error(5)))
                 })
                 .child(
                     div()
@@ -2659,7 +2788,13 @@ impl Screen {
                         self.commit_buttons(commit_label, true, cx, |home, window, cx| {
                             if let Some(editor) = &home.editor {
                                 match editor.change(cx) {
-                                    Ok(change) => home.persist(change, window, cx),
+                                    Ok(change) => match editor.options(cx) {
+                                        Ok(options) => home.persist_with_options(change, Some(options), window, cx),
+                                        Err(error) => if let Some(editor) = home.editor.as_mut() {
+                                            editor.section = EditorSection::Host;
+                                            editor.option_error = Some(error);
+                                        },
+                                    },
                                     Err(error) => home.error = Some(error),
                                 }
                             }
@@ -3276,30 +3411,74 @@ fn find_existing_ssh_host<'a>(
     })
 }
 
-fn ssh_import_has_proxy_jump(entries: &[workspace_core::ssh_config::SshConfigEntry]) -> bool {
-    entries.iter().any(|entry| entry.proxy_jump.is_some())
+fn import_warning(warning: workspace_core::ssh_config::ImportWarning) -> &'static str {
+    use workspace_core::ssh_config::ImportWarning::*;
+    match warning {
+        MultipleIdentityFiles => t(
+            "Multiple IdentityFile entries are not supported.",
+            "Không hỗ trợ nhiều mục IdentityFile.",
+        ),
+        IdentityPath => t(
+            "Unsupported IdentityFile path or token (for example %h).",
+            "Không hỗ trợ đường dẫn hoặc token IdentityFile (ví dụ %h).",
+        ),
+        ProxySyntax => t(
+            "Unsupported ProxyJump syntax.",
+            "Cú pháp ProxyJump không được hỗ trợ.",
+        ),
+        ProxyAlias => t(
+            "ProxyJump Host aliases are not supported; use the actual address and port.",
+            "Không hỗ trợ bí danh Host trong ProxyJump; hãy dùng địa chỉ và cổng thật.",
+        ),
+        ProxyCommand => t(
+            "ProxyCommand is not supported.",
+            "Không hỗ trợ ProxyCommand.",
+        ),
+        Context => t(
+            "Shared rules (Include, Match, Host *), which may add a bastion or key, are NOT imported. Check this host after importing.",
+            "Quy tắc dùng chung (Include, Match, Host *), có thể gồm bastion hoặc khóa, KHÔNG được nhập. Hãy kiểm tra lại máy chủ sau khi nhập.",
+        ),
+    }
+}
+
+fn blocks_import(warning: workspace_core::ssh_config::ImportWarning) -> bool {
+    warning != workspace_core::ssh_config::ImportWarning::Context
 }
 
 fn ssh_import_profile(entry: &workspace_core::ssh_config::SshConfigEntry) -> Profile {
-    let tags = entry
-        .proxy_jump
-        .as_deref()
-        .map(|jump| {
-            let mut value = format!("ProxyJump {jump}");
-            if value.len() > 240 {
-                value.truncate(value.floor_char_boundary(240));
-            }
-            value
-        })
-        .unwrap_or_default();
     Profile {
         name: entry.host.clone(),
         address: entry.hostname.clone(),
         port: entry.port,
         protocol: Protocol::Ssh,
         environment: Environment::Development,
-        tags,
+        tags: String::new(),
     }
+}
+
+fn ssh_import_options(
+    entry: &workspace_core::ssh_config::SshConfigEntry,
+) -> Result<ConnectionOptions, &'static str> {
+    if let Some(warning) = entry.warning.filter(|warning| blocks_import(*warning)) {
+        return Err(import_warning(warning));
+    }
+    let identity_path = entry
+        .identity_file
+        .as_deref()
+        .map(|path| -> Result<std::path::PathBuf, &'static str> {
+            if let Some(relative) = path.strip_prefix("~/") {
+                Ok(dirs::home_dir()
+                    .ok_or("Could not locate the home directory for IdentityFile.")?
+                    .join(relative))
+            } else {
+                Ok(path.into())
+            }
+        })
+        .transpose()?;
+    Ok(ConnectionOptions {
+        identity_path,
+        proxy_jump: entry.proxy_jump.clone(),
+    })
 }
 
 fn execute_ssh_config_import(
@@ -3328,6 +3507,7 @@ fn execute_ssh_config_import(
         }
         let favorite = existing.as_ref().is_some_and(|host| host.favorite);
         rows.push(store::ImportRow {
+            options: Some(ssh_import_options(entry)?),
             id,
             profile,
             favorite,
@@ -3494,6 +3674,7 @@ mod tests {
     #[test]
     fn matching_hosts_ranks_prefix_and_favorites_and_respects_limit() {
         let mk = |id: &str, name: &str, addr: &str, favorite: bool| Host {
+            options: Default::default(),
             id: id.into(),
             revision: 1,
             favorite,
@@ -3547,6 +3728,7 @@ mod tests {
     #[test]
     fn starred_hosts_still_follow_the_query() {
         let mut host = Host {
+            options: Default::default(),
             id: "host".into(),
             revision: 1,
             favorite: false,
@@ -3576,6 +3758,8 @@ mod tests {
             address: "10.0.1.15".into(),
             port: "22".into(),
             tags: "core".into(),
+            proxy_jump: String::new(),
+            identity_path: String::new(),
             protocol: Protocol::Ssh,
             environment: Environment::Production,
         };
@@ -3678,6 +3862,42 @@ mod tests {
     }
 
     #[test]
+    fn ssh_config_persists_route_and_key_path_without_opening_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/inventory.sqlite3");
+        let mut entries = workspace_core::ssh_config::parse_config(
+            "Host target\n HostName target.example.test\n ProxyJump ops@jump.example.test:2200\n IdentityFile ~/unread-key\n",
+        ).unwrap();
+        // Supply a deterministic absolute path on every platform; no key is created.
+        let key = dir.path().join("missing-key");
+        entries[0].identity_file = Some(key.to_str().unwrap().to_owned());
+        let (hosts, _) = execute_ssh_config_import(&path, &entries, &[true], &[]).unwrap();
+        assert_eq!(hosts[0].options.identity_path.as_ref(), Some(&key));
+        assert_eq!(
+            hosts[0].options.proxy_jump.as_deref(),
+            Some("ops@jump.example.test:2200")
+        );
+        assert!(hosts[0].profile.tags.is_empty());
+        assert!(!key.exists());
+    }
+
+    #[test]
+    fn ssh_config_with_include_is_still_importable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/inventory.sqlite3");
+        let entries = workspace_core::ssh_config::parse_config(
+            "Include ~/.orbstack/ssh/config\nHost target\n HostName target.example.test\n ProxyJump jump.example.test\nHost cmd\n ProxyCommand nc %h %p\n",
+        )
+        .unwrap();
+        let (hosts, _) = execute_ssh_config_import(&path, &entries, &[true, false], &[]).unwrap();
+        assert_eq!(
+            hosts[0].options.proxy_jump.as_deref(),
+            Some("jump.example.test")
+        );
+        assert!(execute_ssh_config_import(&path, &entries, &[false, true], &[]).is_err());
+    }
+
+    #[test]
     fn ssh_config_reimport_skips_duplicates_and_reports_added_and_skipped_counts() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("private/inventory.sqlite3");
@@ -3701,7 +3921,7 @@ mod tests {
              Host beta\n HostName beta.example.test\n",
         )
         .unwrap();
-        assert!(ssh_import_has_proxy_jump(&entries));
+        assert!(entries.iter().any(|entry| entry.proxy_jump.is_some()));
 
         // First import: manual-web is skipped, alpha & beta are added in one transaction.
         let (hosts_after_first, first_summary) =
@@ -3753,6 +3973,7 @@ mod tests {
     fn host_list_supports_1000_hosts_and_scrolls_to_selected_index() {
         let hosts: Vec<Host> = (0..1000)
             .map(|i| Host {
+                options: Default::default(),
                 id: format!("host-{i:04}"),
                 revision: 1,
                 favorite: i % 50 == 0,

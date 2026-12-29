@@ -7,6 +7,7 @@ impl Screen {
     pub(super) fn new(_cx: &mut Context<Desktop>) -> Self {
         Self
     }
+    pub(super) fn set_tunnel_host(&mut self, _id: &str) {}
     pub(super) fn prefill_tunnel(
         &mut self,
         _address: &str,

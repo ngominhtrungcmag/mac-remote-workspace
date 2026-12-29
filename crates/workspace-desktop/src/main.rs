@@ -16,6 +16,8 @@ mod network;
 mod network;
 mod rdp_launch;
 mod replay;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod route;
 mod session_persistence;
 mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -816,6 +818,7 @@ impl Desktop {
         let address = target.host.clone();
         let port = target.port;
         let host = home::Host {
+            options: Default::default(),
             id: format!("quick-{address}-{port}"),
             revision: 0,
             favorite: false,
@@ -849,6 +852,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.files
+            .set_host_id(&host.id, &host.profile.address, host.profile.port);
+        self.files
             .prefill_host(&host.profile.address, host.profile.port, None, cx);
         self.select(Tab::Files, window, cx);
     }
@@ -859,6 +864,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.network.set_tunnel_host(&host.id);
         self.network
             .prefill_tunnel(&host.profile.address, host.profile.port, cx);
         self.select(Tab::Network, window, cx);
@@ -913,6 +919,7 @@ impl Desktop {
         };
         let metadata = item.metadata.clone();
         let host = home::Host {
+            options: Default::default(),
             id: format!("restored-{}-{}", metadata.address, metadata.port),
             revision: 0,
             favorite: false,
@@ -3768,6 +3775,7 @@ mod tests {
     fn sample_hosts() -> Vec<home::Host> {
         vec![
             home::Host {
+                options: Default::default(),
                 id: "h-prod".into(),
                 revision: 1,
                 favorite: true,
@@ -3781,6 +3789,7 @@ mod tests {
                 },
             },
             home::Host {
+                options: Default::default(),
                 id: "h-staging".into(),
                 revision: 1,
                 favorite: false,
