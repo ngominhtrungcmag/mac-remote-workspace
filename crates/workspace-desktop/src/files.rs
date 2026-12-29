@@ -2075,7 +2075,7 @@ impl Screen {
                         sftp::TransferKind::Download => ShellIcon::Download,
                     }),
                     match transfer.kind {
-                        sftp::TransferKind::Upload => t("Uploading", "Đang tải lên"),
+                        sftp::TransferKind::Upload => t("Active", "Đang chạy"),
                         sftp::TransferKind::Download => t("Downloading", "Đang tải xuống"),
                     },
                     theme::accent(),
@@ -2118,13 +2118,8 @@ impl Screen {
                 TransferStatus::Queued | TransferStatus::Running
             );
             let filename = file_basename(&transfer.source);
-            let progress_pct = match transfer.status {
-                TransferStatus::Succeeded => "100%",
-                TransferStatus::Running => t("In progress", "Đang truyền"),
-                TransferStatus::Queued => t("Queued", "Đang chờ"),
-                TransferStatus::Failed(_) => t("Failed", "Thất bại"),
-                TransferStatus::Cancelled => t("Cancelled", "Đã hủy"),
-            };
+            let progress_text = format_transfer_progress(&transfer, theme::is_vi());
+            let progress_pct = transfer_progress_percent(&transfer);
             let host_pill = self.transfer_hosts.get(&id).map(|host| {
                 if host.is_production() {
                     status_pill(
@@ -2177,13 +2172,13 @@ impl Screen {
                                 .items_center()
                                 .gap_2()
                                 .flex_shrink_0()
-                                .child(
+                                .children(progress_text.map(|label| {
                                     div()
                                         .font_family(MONO)
                                         .text_size(px(12.))
                                         .text_color(rgb(theme::muted()))
-                                        .child(progress_pct),
-                                )
+                                        .child(label)
+                                }))
                                 .when(active, |right| {
                                     right.child(
                                         button("files-cancel-transfer", t("Cancel", "Hủy"), false)
@@ -2196,6 +2191,25 @@ impl Screen {
                                     )
                                 }),
                         ),
+                )
+                .when_some(
+                    progress_pct.filter(|_| matches!(transfer.status, TransferStatus::Running)),
+                    |card, pct| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded(px(2.))
+                                .bg(rgb(theme::muted_pill_bg()))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(f32::from(pct) / 100.0))
+                                        .bg(rgb(theme::accent())),
+                                ),
+                        )
+                    },
                 )
                 .child(
                     div()
@@ -2959,6 +2973,63 @@ fn file_basename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+fn transfer_progress_percent(transfer: &sftp::TransferSnapshot) -> Option<u8> {
+    if transfer.kind == sftp::TransferKind::Upload
+        && !matches!(transfer.status, TransferStatus::Succeeded)
+    {
+        return None;
+    }
+    match transfer.status {
+        TransferStatus::Running => match (transfer.bytes_transferred, transfer.total_bytes) {
+            (Some(done), Some(total)) if total > 0 => {
+                Some(((u128::from(done.min(total)) * 100) / u128::from(total)) as u8)
+            }
+            _ => None,
+        },
+        TransferStatus::Succeeded => match (transfer.bytes_transferred, transfer.total_bytes) {
+            (Some(_), Some(_)) => Some(100),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn format_transfer_progress(transfer: &sftp::TransferSnapshot, vi: bool) -> Option<String> {
+    match transfer.status {
+        TransferStatus::Running => match transfer.kind {
+            sftp::TransferKind::Upload => Some(match transfer.total_bytes {
+                Some(total) => format!(
+                    "{} · {}",
+                    if vi { "Đang tải lên" } else { "Uploading" },
+                    format_size(total)
+                ),
+                None => (if vi { "Đang tải lên" } else { "Uploading" }).to_owned(),
+            }),
+            sftp::TransferKind::Download => {
+                match (transfer.bytes_transferred, transfer.total_bytes) {
+                    (Some(done), Some(total)) if total > 0 => {
+                        let pct = ((u128::from(done.min(total)) * 100) / u128::from(total)) as u8;
+                        Some(format!(
+                            "{pct}% · {} / {}",
+                            format_size(done),
+                            format_size(total)
+                        ))
+                    }
+                    (Some(done), _) => Some(format_size(done)),
+                    (None, Some(total)) => Some(format_size(total)),
+                    (None, None) => None,
+                }
+            }
+        },
+        TransferStatus::Succeeded => transfer
+            .total_bytes
+            .or(transfer.bytes_transferred)
+            .map(format_size),
+        TransferStatus::Queued => transfer.total_bytes.map(format_size),
+        TransferStatus::Failed(_) | TransferStatus::Cancelled => None,
+    }
+}
+
 fn format_size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -3239,5 +3310,59 @@ mod tests {
         assert_eq!(screen.active_host, Some(host_b));
         assert_ne!(screen.host_generation, gen_a);
         assert_eq!(screen.transfer_hosts.get(&42), Some(&host_a));
+    }
+
+    #[test]
+    fn transfer_progress_shows_percent_only_when_both_download_sizes_known_and_never_fakes_upload_percent()
+     {
+        let dl_known = sftp::TransferSnapshot {
+            id: 1,
+            kind: sftp::TransferKind::Download,
+            source: "/srv/file.bin".into(),
+            destination: "/tmp/file.bin".into(),
+            status: TransferStatus::Running,
+            bytes_transferred: Some(5 * 1024 * 1024),
+            total_bytes: Some(10 * 1024 * 1024),
+        };
+        assert_eq!(transfer_progress_percent(&dl_known), Some(50));
+        assert_eq!(
+            format_transfer_progress(&dl_known, false).as_deref(),
+            Some("50% · 5.0 MB / 10.0 MB")
+        );
+
+        let dl_unknown_total = sftp::TransferSnapshot {
+            total_bytes: None,
+            ..dl_known.clone()
+        };
+        assert_eq!(transfer_progress_percent(&dl_unknown_total), None);
+        let text = format_transfer_progress(&dl_unknown_total, false).unwrap();
+        assert!(!text.contains('%'));
+        assert!(text.contains("5.0 MB"));
+
+        let ul_running = sftp::TransferSnapshot {
+            id: 2,
+            kind: sftp::TransferKind::Upload,
+            source: "/tmp/release.tar.gz".into(),
+            destination: "/srv/release.tar.gz".into(),
+            status: TransferStatus::Running,
+            bytes_transferred: None,
+            total_bytes: Some(4 * 1024 * 1024),
+        };
+        assert_eq!(transfer_progress_percent(&ul_running), None);
+        let en = format_transfer_progress(&ul_running, false).unwrap();
+        let vi = format_transfer_progress(&ul_running, true).unwrap();
+        assert!(!en.contains('%') && en.contains("Uploading") && en.contains("4.0 MB"));
+        assert!(!vi.contains('%') && vi.contains("Đang tải lên") && vi.contains("4.0 MB"));
+
+        let failed = sftp::TransferSnapshot {
+            status: TransferStatus::Failed(sftp::Error::Timeout),
+            ..ul_running.clone()
+        };
+        let cancelled = sftp::TransferSnapshot {
+            status: TransferStatus::Cancelled,
+            ..ul_running
+        };
+        assert_eq!(format_transfer_progress(&failed, false), None);
+        assert_eq!(format_transfer_progress(&cancelled, false), None);
     }
 }
