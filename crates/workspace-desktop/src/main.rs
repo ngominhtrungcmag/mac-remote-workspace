@@ -2,9 +2,17 @@
 mod accessibility;
 mod ai_ui;
 mod components;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod files;
+#[cfg(target_os = "windows")]
+#[path = "files_windows.rs"]
 mod files;
 mod home;
 mod library;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod network;
+#[cfg(target_os = "windows")]
+#[path = "network_windows.rs"]
 mod network;
 mod rdp_launch;
 mod replay;
@@ -12,6 +20,22 @@ mod session_persistence;
 mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ssh_ui;
+#[cfg(target_os = "windows")]
+mod ssh_ui {
+    use super::{Desktop, home::Host};
+    use gpui::{Context, Window};
+
+    impl Desktop {
+        pub(super) fn open_ssh(
+            &mut self,
+            _host: &Host,
+            _window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            self.show_toast("SSH sessions are unavailable on Windows.", cx);
+        }
+    }
+}
 mod terminal_ui;
 mod theme;
 #[cfg(test)]
@@ -495,6 +519,7 @@ impl Desktop {
             this.terminal_ai = Default::default();
             this.network.reset_ai();
             this.home.cancel_rdp_launch();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             this.network.stop_tunnels();
             this.save_restored_sessions();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -520,6 +545,7 @@ impl Desktop {
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     this.ssh.take();
                     this.network.reset_ai();
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     this.network.stop_tunnels();
                     this.save_restored_sessions();
                     this.invalidate_terminal_input();
@@ -704,7 +730,6 @@ impl Desktop {
     ) {
         let address = target.host.clone();
         let port = target.port;
-        let user = target.user.unwrap_or_default();
         let host = home::Host {
             id: format!("quick-{address}-{port}"),
             revision: 0,
@@ -720,9 +745,10 @@ impl Desktop {
         };
         self.quick_host = Some(host.clone());
         self.open_ssh(&host, window, cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(connection) = self.ssh.as_ref() {
             connection.username.update(cx, |input, cx| {
-                input.value = user;
+                input.value = target.user.unwrap_or_default();
                 cx.notify();
             });
         }
@@ -750,6 +776,7 @@ impl Desktop {
         self.select(Tab::Network, window, cx);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn remember_ssh_session(
         &mut self,
         label: String,
@@ -811,6 +838,7 @@ impl Desktop {
             },
         };
         self.open_ssh(&host, window, cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(connection) = self.ssh.as_ref() {
             connection.username.update(cx, |input, cx| {
                 input.value = metadata.user;

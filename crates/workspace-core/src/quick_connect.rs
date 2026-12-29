@@ -16,15 +16,14 @@ pub fn parse(input: &str) -> Result<QuickConnect, &'static str> {
     let (user, endpoint) = input
         .rsplit_once('@')
         .map_or((None, input), |(u, e)| (Some(u), e));
-    if let Some(user) = user {
-        if user.is_empty()
+    if let Some(user) = user
+        && (user.is_empty()
             || user.len() > 128
             || !user
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return Err("Invalid username.");
-        }
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    {
+        return Err("Invalid username.");
     }
     let (host, port) = if endpoint.starts_with('[') {
         let close = endpoint.find(']').ok_or("Invalid bracketed host.")?;

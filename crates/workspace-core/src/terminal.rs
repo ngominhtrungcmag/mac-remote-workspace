@@ -643,12 +643,8 @@ fn run_serial(
         done.store(true, Ordering::Relaxed);
         result
     })
-    .map_err(|error| error)
     // Keep the guard alive until both I/O workers have stopped.
-    .map(|status| {
-        drop(restore);
-        status
-    })
+    .inspect(|_| drop(restore))
 }
 
 #[cfg(unix)]

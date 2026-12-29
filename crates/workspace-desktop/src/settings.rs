@@ -1666,11 +1666,7 @@ fn known_hosts_path() -> Result<PathBuf, &'static str> {
     Ok(home::ssh_trust_directory()?.join("known_hosts"))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn known_hosts_path() -> Result<PathBuf, &'static str> {
-    Err("SSH host-key trust store is unavailable on this platform.")
-}
-
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn parse_known_hosts(content: &str) -> Vec<KnownHostRow> {
     content
         .lines()
@@ -1701,6 +1697,7 @@ fn parse_known_hosts(content: &str) -> Vec<KnownHostRow> {
         .collect()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_known_hosts_from_store() -> Result<Vec<KnownHostRow>, &'static str> {
     let path = known_hosts_path()?;
     match fs::read_to_string(&path) {
@@ -1710,6 +1707,7 @@ fn read_known_hosts_from_store() -> Result<Vec<KnownHostRow>, &'static str> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn remove_known_host_from_store(target_line: &str) -> Result<Vec<KnownHostRow>, &'static str> {
     let path = known_hosts_path()?;
     let content = fs::read_to_string(&path).map_err(|_| "Could not read known_hosts.")?;
@@ -1730,6 +1728,19 @@ fn remove_known_host_from_store(target_line: &str) -> Result<Vec<KnownHostRow>, 
     file.persist(&path)
         .map_err(|_| "Could not save known_hosts.")?;
     Ok(parse_known_hosts(&remaining.join("\n")))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const TRUST_STORE_UNAVAILABLE: &str = "SSH host-key trust store is unavailable on this platform.";
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_known_hosts_from_store() -> Result<Vec<KnownHostRow>, &'static str> {
+    Err(TRUST_STORE_UNAVAILABLE)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn remove_known_host_from_store(_target_line: &str) -> Result<Vec<KnownHostRow>, &'static str> {
+    Err(TRUST_STORE_UNAVAILABLE)
 }
 
 fn read_agent_keys() -> Vec<String> {
@@ -1897,12 +1908,17 @@ fn note(text: &'static str) -> Div {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::parse_known_hosts;
     use super::{
         CREDENTIAL_METADATA_VERSION, CREDENTIAL_SERVICE, CredentialMetadataFile,
         CredentialReference, DEFAULT_FONT_SIZE, Language, Preferences, Screen, Section, ThemeMode,
-        parse_known_hosts, read_font_size, read_preferences, valid_credential_label,
-        valid_credential_reference, validate_credential_references, write_font_size,
-        write_preferences,
+        read_font_size, read_preferences, valid_credential_label, valid_credential_reference,
+        validate_credential_references, write_font_size, write_preferences,
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    use super::{
+        TRUST_STORE_UNAVAILABLE, read_known_hosts_from_store, remove_known_host_from_store,
     };
 
     #[test]
@@ -1940,6 +1956,20 @@ mod tests {
         assert_eq!(read_preferences(&path).unwrap(), prefs);
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn unsupported_trust_store_rejects_reads_and_removals() {
+        assert_eq!(
+            read_known_hosts_from_store().err(),
+            Some(TRUST_STORE_UNAVAILABLE)
+        );
+        assert_eq!(
+            remove_known_host_from_store("fixture").err(),
+            Some(TRUST_STORE_UNAVAILABLE)
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn known_hosts_parser_ignores_comments_and_computes_sha256_fingerprint() {
         let content = "# comment\n\n[127.0.0.1]:2222 ssh-ed25519 AAAA\n";
