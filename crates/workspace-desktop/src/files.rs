@@ -146,6 +146,8 @@ struct TransferContext {
     kind: sftp::TransferKind,
     source: String,
     destination: String,
+    /// Listed size of a regular file being downloaded.
+    size: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -619,6 +621,95 @@ impl Screen {
         cx.notify();
     }
 
+    /// Queue a transfer again with the client, and so the host, route and key,
+    /// that it was first queued with, whatever host is being browsed now.
+    fn enqueue_context(
+        &mut self,
+        context: &TransferContext,
+        policy: sftp::ConflictPolicy,
+    ) -> Result<u64, sftp::Error> {
+        let client = context.client.clone();
+        let id = match context.kind {
+            sftp::TransferKind::Download => self.transfer_queue.enqueue_download(
+                client,
+                &context.source,
+                std::path::Path::new(&context.destination),
+                policy,
+            ),
+            sftp::TransferKind::Upload => self.transfer_queue.enqueue_upload(
+                client,
+                std::path::Path::new(&context.source),
+                &context.destination,
+                policy,
+            ),
+        }?;
+        self.transfer_hosts.insert(id, context.host.clone());
+        self.transfer_contexts.insert(id, context.clone());
+        Ok(id)
+    }
+
+    fn can_retry(&self, transfer: &sftp::TransferSnapshot) -> bool {
+        matches!(
+            transfer.status,
+            TransferStatus::Failed(sftp::Error::Timeout | sftp::Error::Remote)
+        ) && self.transfer_contexts.contains_key(&transfer.id)
+    }
+
+    /// Never overwrites: a destination that now exists asks again.
+    fn requeue_failed(
+        &mut self,
+        failed: &sftp::TransferSnapshot,
+    ) -> Option<Result<(u64, HostTarget), sftp::Error>> {
+        if !self.can_retry(failed) {
+            return None;
+        }
+        let id = failed.id;
+        let context = self.transfer_contexts.get(&id)?.clone();
+        let result = self.enqueue_context(&context, sftp::ConflictPolicy::Reject);
+        if result.is_ok() {
+            // One retry per failed row; the new row carries the context.
+            self.transfer_contexts.remove(&id);
+        }
+        Some(result.map(|new_id| (new_id, context.host)))
+    }
+
+    fn retry_transfer(&mut self, id: u64, cx: &mut Context<Desktop>) {
+        let rows = self.transfer_queue.snapshot();
+        let Some(failed) = rows.iter().find(|row| row.id == id) else {
+            return;
+        };
+        match self.requeue_failed(failed) {
+            Some(Ok((new_id, host))) => {
+                let label = host.display_label();
+                self.remote_error = None;
+                self.remote_notice = Some(if theme::is_vi() {
+                    format!("Đang thử lại trên {label} ({new_id}).")
+                } else {
+                    format!("Retrying on {label} ({new_id}).")
+                });
+                self.schedule_queue_refresh(cx);
+            }
+            Some(Err(error)) => self.remote_error = Some(format_sftp_error(error).to_owned()),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// Newest first, with the listed size filled in while a download runs.
+    fn queue_rows(&self) -> Vec<sftp::TransferSnapshot> {
+        let mut rows = self.transfer_queue.snapshot();
+        rows.reverse();
+        for row in &mut rows {
+            if row.kind == sftp::TransferKind::Download && row.total_bytes.is_none() {
+                row.total_bytes = self
+                    .transfer_contexts
+                    .get(&row.id)
+                    .and_then(|context| context.size);
+            }
+        }
+        rows
+    }
+
     fn execute_confirmed_overwrite(&mut self, cx: &mut Context<Desktop>) {
         let confirmed = matches!(
             self.safety_dialog,
@@ -637,24 +728,9 @@ impl Screen {
         };
         match action {
             OverwriteAction::Transfer(ctx) => {
-                let result = match ctx.kind {
-                    sftp::TransferKind::Download => self.transfer_queue.enqueue_download(
-                        ctx.client.clone(),
-                        &ctx.source,
-                        std::path::Path::new(&ctx.destination),
-                        sftp::ConflictPolicy::Replace,
-                    ),
-                    sftp::TransferKind::Upload => self.transfer_queue.enqueue_upload(
-                        ctx.client.clone(),
-                        std::path::Path::new(&ctx.source),
-                        &ctx.destination,
-                        sftp::ConflictPolicy::Replace,
-                    ),
-                };
+                let result = self.enqueue_context(&ctx, sftp::ConflictPolicy::Replace);
                 match result {
                     Ok(id) => {
-                        self.transfer_hosts.insert(id, ctx.host.clone());
-                        self.transfer_contexts.insert(id, ctx.clone());
                         self.remote_error = None;
                         self.remote_notice = Some(if theme::is_vi() {
                             format!(
@@ -1010,7 +1086,7 @@ impl Screen {
 
     fn cancel_transfer(&mut self, id: u64, cx: &mut Context<Desktop>) {
         if self.transfer_queue.cancel(id) {
-            self.remote_notice = Some(format!("Cancellation requested for transfer {id}."));
+            self.remote_notice = Some(cancellation_notice(id, theme::is_vi()));
             self.schedule_queue_refresh(cx);
             cx.notify();
         }
@@ -1067,6 +1143,7 @@ impl Screen {
                                         kind: sftp::TransferKind::Download,
                                         source: entry.path.clone(),
                                         destination: path.to_string_lossy().into_owned(),
+                                        size: (entry.kind == EntryKind::File).then_some(entry.size),
                                     },
                                 );
                             }
@@ -1145,6 +1222,7 @@ impl Screen {
                                             kind: sftp::TransferKind::Upload,
                                             source: local.to_string_lossy().into_owned(),
                                             destination: remote,
+                                            size: None,
                                         },
                                     );
                                 }
@@ -2445,7 +2523,7 @@ impl Screen {
     }
 
     fn queue(&self, cx: &mut Context<Desktop>) -> Div {
-        let snapshots = self.transfer_queue.snapshot();
+        let snapshots = self.queue_rows();
         let total_count = snapshots.len();
         let active_count = snapshots
             .iter()
@@ -2571,6 +2649,7 @@ impl Screen {
                 transfer.status,
                 TransferStatus::Queued | TransferStatus::Running
             );
+            let can_retry = self.can_retry(&transfer);
             let filename = file_basename(&transfer.source);
             let progress_text = format_transfer_progress(&transfer, theme::is_vi());
             let progress_pct = transfer_progress_percent(&transfer);
@@ -2706,6 +2785,17 @@ impl Screen {
                                 .text_color(rgb(theme::prod()))
                                 .child(format_sftp_error(error)),
                         )
+                        .when(can_retry, |row| {
+                            row.child(
+                                button("files-retry-transfer", t("Retry", "Thử lại"), false)
+                                    .id(("files-retry-transfer", id))
+                                    .min_h(px(26.))
+                                    .py_0()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.files.retry_transfer(id, cx);
+                                    })),
+                            )
+                        })
                         .when(can_retry_overwrite, |row| {
                             row.child(
                                 button(
@@ -2784,15 +2874,10 @@ impl Screen {
                 .border_color(rgb(theme::border()))
                 .text_size(px(12.))
                 .text_color(rgb(theme::muted()))
-                .child(if theme::is_vi() {
-                    format!(
-                        "{total_count} tiến trình · {completed_count} hoàn tất · {active_count} đang chạy · {failed_count} thất bại"
-                    )
-                } else {
-                    format!(
-                        "{total_count} transfers · {completed_count} completed · {active_count} active · {failed_count} failed"
-                    )
-                }),
+                .child(queue_summary(
+                    [total_count, completed_count, active_count, failed_count],
+                    theme::is_vi(),
+                )),
         )
     }
 
@@ -3489,6 +3574,25 @@ fn transfer_card() -> Div {
         .bg(rgb(theme::surface()))
 }
 
+fn cancellation_notice(id: u64, vi: bool) -> String {
+    if vi {
+        format!("Đã yêu cầu hủy tiến trình {id}.")
+    } else {
+        format!("Cancellation requested for transfer {id}.")
+    }
+}
+
+fn queue_summary([total, completed, active, failed]: [usize; 4], vi: bool) -> String {
+    if vi {
+        format!(
+            "{total} tiến trình · {completed} hoàn tất · {active} đang chạy · {failed} thất bại"
+        )
+    } else {
+        let noun = if total == 1 { "transfer" } else { "transfers" };
+        format!("{total} {noun} · {completed} completed · {active} active · {failed} failed")
+    }
+}
+
 fn file_basename(path: &str) -> &str {
     path.trim_end_matches('/')
         .rsplit('/')
@@ -3629,7 +3733,6 @@ fn transfer_status_label(status: TransferStatus) -> &'static str {
 }
 
 fn remote_parent_path(path: &str) -> Option<String> {
-    let path = path.trim();
     if path.is_empty() || path == "/" {
         return None;
     }
@@ -3979,5 +4082,82 @@ mod tests {
             format_breadcrumb_path("/Users/ops/projects/mrw/deploy/release-2026-12"),
             "/ › … › mrw › deploy › release-2026-12"
         );
+    }
+
+    #[test]
+    fn retry_stays_on_the_original_host_and_rows_are_newest_first() {
+        let client = Arc::new(
+            SftpClient::new(
+                sftp::Endpoint::new("example.test", 22).unwrap(),
+                "agent",
+                "/nonexistent/known_hosts",
+            )
+            .unwrap(),
+        );
+        let original = HostTarget::from_endpoint("10.0.0.1", 22);
+        let context = TransferContext {
+            client,
+            host: original.clone(),
+            kind: sftp::TransferKind::Upload,
+            // A missing local file fails before any process or connection.
+            source: "/nonexistent/source".into(),
+            destination: "/srv/a  b ".into(),
+            size: None,
+        };
+        let mut screen = Screen::default();
+        let first = screen
+            .enqueue_context(&context, sftp::ConflictPolicy::Replace)
+            .unwrap();
+        screen.active_host = Some(HostTarget::from_endpoint("10.0.0.2", 22));
+        assert!(
+            screen
+                .transfer_queue
+                .cancel_all_and_wait(Duration::from_secs(5))
+        );
+        // Only network-like failures offer a retry: this one failed locally.
+        let mut row = screen.queue_rows().remove(0);
+        assert!(screen.requeue_failed(&row).is_none());
+
+        row.status = TransferStatus::Failed(sftp::Error::Timeout);
+        let (second, host) = screen.requeue_failed(&row).unwrap().unwrap();
+        assert_eq!(host, original);
+        assert_eq!(screen.transfer_hosts[&second], original);
+        // The old row gives up its context, so it cannot be retried twice.
+        assert!(screen.requeue_failed(&row).is_none());
+        let rows = screen.queue_rows();
+        assert_eq!((rows[0].id, rows[1].id), (second, first));
+        assert_eq!(rows[0].destination, "/srv/a  b ");
+    }
+
+    #[test]
+    fn download_rows_take_the_listed_size() {
+        let client = SftpClient::new(
+            sftp::Endpoint::new("example.test", 22).unwrap(),
+            "agent",
+            "/nonexistent/known_hosts",
+        )
+        .unwrap();
+        let context = TransferContext {
+            client: Arc::new(client),
+            host: HostTarget::from_endpoint("10.0.0.1", 22),
+            kind: sftp::TransferKind::Download,
+            // The existing destination collides before any process starts.
+            source: "/srv/file".into(),
+            destination: env!("CARGO_MANIFEST_DIR").into(),
+            size: Some(2048),
+        };
+        let mut screen = Screen::default();
+        screen
+            .enqueue_context(&context, sftp::ConflictPolicy::Reject)
+            .unwrap();
+        assert_eq!(screen.queue_rows()[0].total_bytes, Some(2048));
+    }
+
+    #[test]
+    fn queue_wording_and_parent_paths() {
+        let summary = queue_summary([1, 0, 1, 0], false);
+        assert!(summary.starts_with("1 transfer ·"), "{summary}");
+        assert!(cancellation_notice(3, true).contains("hủy"));
+        assert_eq!(remote_parent_path("/a /b ").as_deref(), Some("/a "));
     }
 }
