@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use super::{Environment, Protocol};
 
 const APP_ID: i64 = 0x4d525749;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 pub(super) const MAX_HOSTS: i64 = 20_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,7 +208,7 @@ fn open(path: &Path) -> Result<Connection, Failure> {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|_| OPEN_ERROR)?;
     match (app_id, version) {
-        (APP_ID, 1 | SCHEMA_VERSION) => {}
+        (APP_ID, 1..=SCHEMA_VERSION) => {}
         (0, 0)
             if tx
                 .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
@@ -239,11 +239,20 @@ fn open(path: &Path) -> Result<Connection, Failure> {
         }
         _ => return Err(UNSUPPORTED),
     }
-    if version < SCHEMA_VERSION {
+    if version < 2 {
         tx.execute_batch(
             "ALTER TABLE hosts ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1));",
         )
         .map_err(|_| OPEN_ERROR)?;
+    }
+    if version < 3 {
+        tx.execute_batch(
+            "ALTER TABLE hosts ADD COLUMN identity_path TEXT;
+             ALTER TABLE hosts ADD COLUMN proxy_jump TEXT;",
+        )
+        .map_err(|_| OPEN_ERROR)?;
+    }
+    if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|_| OPEN_ERROR)?;
     }
@@ -303,6 +312,65 @@ fn read(connection: &Connection) -> Result<Vec<Host>, Failure> {
 
 pub(super) fn load(path: &Path) -> Result<Vec<Host>, Failure> {
     read(&open(path)?)
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ConnectionOptions {
+    pub identity_path: Option<PathBuf>,
+    pub proxy_jump: Option<String>,
+}
+
+/// Reads only connection metadata. Private-key bytes and passphrases never enter SQLite.
+#[allow(dead_code)]
+pub(super) fn connection_options(path: &Path, id: &str) -> Result<ConnectionOptions, Failure> {
+    let connection = open(path)?;
+    connection
+        .query_row(
+            "SELECT identity_path, proxy_jump FROM hosts WHERE id=?1",
+            [id],
+            |row| {
+                Ok(ConnectionOptions {
+                    identity_path: row.get::<_, Option<String>>(0)?.map(PathBuf::from),
+                    proxy_jump: row.get(1)?,
+                })
+            },
+        )
+        .map_err(|_| READ_ERROR)
+}
+
+/// Atomically stores a key path and ProxyJump metadata; this never opens the key.
+#[allow(dead_code)]
+pub(super) fn set_connection_options(
+    path: &Path,
+    id: &str,
+    revision: i64,
+    options: &ConnectionOptions,
+) -> Result<Vec<Host>, Failure> {
+    if options
+        .identity_path
+        .as_ref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+        || options
+            .proxy_jump
+            .as_deref()
+            .is_some_and(|value| value.len() > 2048 || value.chars().any(char::is_control))
+    {
+        return Err(WRITE_ERROR);
+    }
+    let mut connection = open(path)?;
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| WRITE_ERROR)?;
+    if tx.execute(
+        "UPDATE hosts SET identity_path=?1, proxy_jump=?2, revision=revision+1 WHERE id=?3 AND revision=?4",
+        params![options.identity_path.as_ref().map(|path| path.to_string_lossy().into_owned()), options.proxy_jump, id, revision],
+    ).map_err(|_| WRITE_ERROR)? != 1 {
+        return Err(STALE);
+    }
+    let records = read(&tx)?;
+    tx.commit().map_err(|_| WRITE_ERROR)?;
+    Ok(records)
 }
 
 pub(super) fn read_snapshot(path: &Path) -> Result<Vec<Host>, Failure> {
@@ -626,6 +694,49 @@ mod tests {
     }
 
     #[test]
+    fn v2_upgrade_adds_key_path_and_proxy_jump_without_secret_columns() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("private").join("inventory.sqlite3");
+        let (hosts, _) = write(&path, Change::Insert(sample())).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch("ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; PRAGMA user_version=2;").unwrap();
+        drop(connection);
+        assert_eq!(load(&path).unwrap(), hosts);
+        assert_eq!(
+            connection_options(&path, &hosts[0].id).unwrap(),
+            ConnectionOptions::default()
+        );
+        let connection = Connection::open(&path).unwrap();
+        let columns: Vec<String> = connection
+            .prepare("PRAGMA table_info(hosts)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(columns.contains(&"identity_path".into()));
+        assert!(columns.contains(&"proxy_jump".into()));
+        assert!(!columns.iter().any(|column| column.contains("secret")));
+    }
+
+    #[test]
+    fn connection_options_store_only_path_and_proxy_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("private").join("inventory.sqlite3");
+        let (_, id) = write(&path, Change::Insert(sample())).unwrap();
+        let host = load(&path).unwrap().pop().unwrap();
+        assert_eq!(id.as_deref(), Some(host.id.as_str()));
+        let options = ConnectionOptions {
+            identity_path: Some(PathBuf::from("/Users/test/.ssh/id_ed25519")),
+            proxy_jump: Some("jump.example.test:22".into()),
+        };
+        set_connection_options(&path, &host.id, host.revision, &options).unwrap();
+        assert_eq!(connection_options(&path, &host.id).unwrap(), options);
+        let encoded = format!("{:?}", connection_options(&path, &host.id).unwrap());
+        assert!(!encoded.contains("private"));
+    }
+
+    #[test]
     fn v1_upgrade_preserves_records_and_favorite_writes_use_revision() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("private").join("inventory.sqlite3");
@@ -635,7 +746,7 @@ mod tests {
 
         let connection = open(&path).unwrap();
         connection
-            .execute_batch("ALTER TABLE hosts DROP COLUMN favorite; PRAGMA user_version=1;")
+            .execute_batch("ALTER TABLE hosts DROP COLUMN favorite; ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; PRAGMA user_version=1;")
             .unwrap();
         drop(connection);
 
