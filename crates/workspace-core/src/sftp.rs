@@ -138,6 +138,15 @@ pub struct TransferSnapshot {
     pub source: String,
     pub destination: String,
     pub status: TransferStatus,
+    /// Observed local staging bytes for downloads; OpenSSH batch does not expose upload bytes.
+    pub bytes_transferred: Option<u64>,
+    /// Expected source size when available. Download size is confirmed upon completion.
+    pub total_bytes: Option<u64>,
+}
+
+struct ProgressTarget {
+    jobs: Arc<Mutex<Vec<TransferSnapshot>>>,
+    id: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,6 +173,7 @@ pub struct SftpClient {
     inherited_cancellation: Option<Arc<AtomicBool>>,
     timeout: Duration,
     download_idle_timeout: Duration,
+    progress: Option<ProgressTarget>,
 }
 
 impl SftpClient {
@@ -190,6 +200,7 @@ impl SftpClient {
             inherited_cancellation: None,
             timeout: DEFAULT_TIMEOUT,
             download_idle_timeout: DOWNLOAD_IDLE_TIMEOUT,
+            progress: None,
         })
     }
 
@@ -252,6 +263,9 @@ impl SftpClient {
             let _ = fs::remove_file(&stage);
             return result.map(|_| ());
         }
+        if let Ok(meta) = fs::metadata(&stage) {
+            self.report_progress(Some(meta.len()), Some(meta.len()));
+        }
         commit_download_stage(&stage, local, policy)
     }
 
@@ -261,6 +275,7 @@ impl SftpClient {
         if !metadata.is_file() {
             return Err(Error::Local);
         }
+        self.report_progress(None, Some(metadata.len()));
         if policy == ConflictPolicy::Reject && remote_exists(self, &remote)? {
             return Err(Error::Collision);
         }
@@ -324,6 +339,16 @@ impl SftpClient {
             inherited_cancellation: Some(self.cancelled.clone()),
             timeout: self.timeout,
             download_idle_timeout: self.download_idle_timeout,
+            progress: None,
+        }
+    }
+
+    fn report_progress(&self, bytes_transferred: Option<u64>, total_bytes: Option<u64>) {
+        if let Some(target) = &self.progress {
+            update_snapshot(&target.jobs, target.id, |job| {
+                job.bytes_transferred = bytes_transferred.or(job.bytes_transferred);
+                job.total_bytes = total_bytes.or(job.total_bytes);
+            });
         }
     }
 
@@ -397,7 +422,12 @@ impl SftpClient {
             if child.try_wait().map_err(|_| Error::Process)?.is_some() {
                 break;
             }
-            if deadline.expired(Instant::now()) {
+            let previous_bytes = deadline.bytes;
+            let expired = deadline.expired(Instant::now());
+            if deadline.bytes != previous_bytes {
+                self.report_progress(Some(deadline.bytes), None);
+            }
+            if expired {
                 let _ = child.kill();
                 interrupted = Some(Error::Timeout);
                 break;
@@ -518,6 +548,8 @@ impl TransferQueue {
             source: source.clone(),
             destination: destination.clone(),
             status: TransferStatus::Queued,
+            bytes_transferred: None,
+            total_bytes: None,
         });
         drop(jobs);
         self.cancellations
@@ -545,7 +577,11 @@ impl TransferQueue {
                 thread::sleep(Duration::from_millis(10));
             }
             update_transfer(&jobs, id, TransferStatus::Running);
-            let operation_client = Arc::new(client.with_cancellation(token.clone()));
+            let mut operation_client = client.with_cancellation(token.clone());
+            operation_client.progress = Some(ProgressTarget {
+                jobs: jobs.clone(),
+                id,
+            });
             let result = match kind {
                 TransferKind::Download => operation_client.download(
                     Path::new(&source).to_str().unwrap_or_default(),
@@ -611,14 +647,22 @@ impl TransferQueue {
     }
 }
 
-fn update_transfer(jobs: &Arc<Mutex<Vec<TransferSnapshot>>>, id: u64, status: TransferStatus) {
+fn update_transfer(jobs: &Mutex<Vec<TransferSnapshot>>, id: u64, status: TransferStatus) {
+    update_snapshot(jobs, id, |job| job.status = status);
+}
+
+fn update_snapshot(
+    jobs: &Mutex<Vec<TransferSnapshot>>,
+    id: u64,
+    update: impl FnOnce(&mut TransferSnapshot),
+) {
     if let Some(job) = jobs
         .lock()
         .expect("transfer queue lock poisoned")
         .iter_mut()
         .find(|job| job.id == id)
     {
-        job.status = status;
+        update(job);
     }
 }
 
@@ -948,6 +992,11 @@ mod tests {
         let snapshots = queue.snapshot();
         assert_eq!(snapshots.len(), 2);
         assert_eq!(snapshots[0].kind, TransferKind::Upload);
+        assert_eq!(snapshots[0].bytes_transferred, None);
+        assert_eq!(snapshots[0].total_bytes, None);
+        update_snapshot(&queue.jobs, second, |job| job.bytes_transferred = Some(17));
+        assert_eq!(queue.snapshot()[0].bytes_transferred, None);
+        assert_eq!(queue.snapshot()[1].bytes_transferred, Some(17));
         assert!(matches!(
             snapshots[0].status,
             TransferStatus::Queued | TransferStatus::Running | TransferStatus::Failed(_)
