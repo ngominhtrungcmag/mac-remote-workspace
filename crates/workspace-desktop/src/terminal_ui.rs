@@ -15,6 +15,7 @@ pub(super) struct Viewport {
     wheel: f32,
     origin: std::cell::Cell<Point<Pixels>>,
     anchor: Option<Position>,
+    reported_buttons: u8,
     selection: Option<(Position, Position)>,
     pub(super) pending: Option<String>,
     find: Option<Find>,
@@ -47,6 +48,18 @@ impl Viewport {
         self.anchor = None;
         self.selection = None;
     }
+    pub(super) fn retain_selection(
+        &mut self,
+        old: Option<&workspace_core::terminal::Snapshot>,
+        next: &workspace_core::terminal::Snapshot,
+    ) {
+        if let Some((a, b)) = self.selection.or_else(|| self.anchor.map(|a| (a, a)))
+            && !old.is_some_and(|old| old.same_selection_rows(next, a, b))
+        {
+            self.clear_selection();
+        }
+    }
+
     fn highlight(&self, row: usize, cols: u16) -> Option<(u16, u16)> {
         let (a, b) = self.selection?;
         let (first, last) = (a.min(b), a.max(b));
@@ -194,6 +207,50 @@ impl Desktop {
         cx.notify();
     }
 
+    fn report_terminal_button(
+        &mut self,
+        button: gpui::MouseButton,
+        pos: Position,
+        released: bool,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use workspace_core::terminal::MouseButton;
+        let (button, mask) = match button {
+            gpui::MouseButton::Left => (MouseButton::Left, 1),
+            gpui::MouseButton::Middle => (MouseButton::Middle, 2),
+            gpui::MouseButton::Right => (MouseButton::Right, 4),
+            gpui::MouseButton::Navigate(_) => return false,
+        };
+        if released {
+            if self.terminal_view.reported_buttons & mask == 0 {
+                return false;
+            }
+            self.terminal_view.reported_buttons &= !mask;
+        } else if modifiers.shift || self.terminal_view.pending.is_some() {
+            return false;
+        }
+        if !self.accepts_terminal_input() {
+            return false;
+        }
+        let Some(bytes) = self.terminal.as_ref().and_then(|term| {
+            term.button_input(
+                button,
+                (pos.0 as u16, pos.1),
+                released,
+                modifiers.alt,
+                modifiers.control,
+            )
+        }) else {
+            return false;
+        };
+        self.send_terminal_input(&bytes, cx);
+        if !released && self.error.is_none() {
+            self.terminal_view.reported_buttons |= mask;
+        }
+        true
+    }
+
     pub(super) fn scroll_terminal(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(term) = &self.terminal {
             term.scroll(delta);
@@ -215,10 +272,14 @@ fn terminal_bg() -> u32 {
     }
 }
 
-fn palette(color: Color, default: u32) -> u32 {
+fn palette(color: Color, default: u32, light_text: bool) -> u32 {
     match color {
         Color::Default => default,
         Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        Color::Idx(i @ 0..=15) if light_text => [
+            0x000000, 0x9b2424, 0x246134, 0x725400, 0x174e9e, 0x842679, 0x006467, 0x515b65,
+            0x454545, 0xb52d32, 0x29763a, 0x826200, 0x2865aa, 0x9d418c, 0x007579, 0x6b7178,
+        ][i as usize],
         Color::Idx(i @ 0..=15) => [
             0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
             0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
@@ -409,16 +470,6 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             output.key_context("TerminalInput")
         })
         .on_key_down(cx.listener(Desktop::terminal_key))
-        .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
-            let height = px(this.settings.terminal_font_size() + 6.);
-            this.terminal_view.wheel += event.delta.pixel_delta(height).y / height;
-            let delta = this.terminal_view.wheel as isize;
-            this.terminal_view.wheel -= delta as f32;
-            if delta != 0 {
-                this.scroll_terminal(delta, cx);
-            }
-            cx.stop_propagation();
-        }))
         .overflow_hidden()
         .flex_1()
         .min_h_0()
@@ -1132,12 +1183,98 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
             )
         };
         div()
-            .when(!desktop.terminal_ai.selecting(), |el| {
+            .on_scroll_wheel(
+                cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    this.terminal_view.wheel +=
+                        event.delta.pixel_delta(line_height).y / line_height;
+                    let delta = this.terminal_view.wheel as isize;
+                    this.terminal_view.wheel -= delta as f32;
+                    if delta != 0 {
+                        let (row, col) = hit(this, event.position);
+                        let bytes = if this.accepts_terminal_input()
+                            && !event.modifiers.shift
+                            && !this.terminal_ai.selecting()
+                            && this.terminal_view.pending.is_none()
+                        {
+                            this.terminal.as_ref().and_then(|term| {
+                                term.wheel_input(
+                                    delta,
+                                    (row as u16, col),
+                                    event.modifiers.alt,
+                                    event.modifiers.control,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(bytes) = bytes {
+                            this.send_terminal_input(&bytes, cx);
+                        } else {
+                            this.scroll_terminal(delta, cx);
+                        }
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .when(!desktop.terminal_ai.selecting(), |mut el| {
+                use gpui::MouseButton::{Left, Middle, Right};
+                for button in [Left, Middle, Right] {
+                    let release =
+                        move |this: &mut Desktop,
+                              event: &gpui::MouseUpEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Desktop>| {
+                            let pos = hit(this, event.position);
+                            if this.report_terminal_button(
+                                event.button,
+                                pos,
+                                true,
+                                event.modifiers,
+                                cx,
+                            ) {
+                                cx.stop_propagation();
+                            }
+                            if event.button == Left {
+                                this.terminal_view.anchor = None;
+                            }
+                        };
+                    el = el
+                        .on_mouse_up(button, cx.listener(release))
+                        .on_mouse_up_out(button, cx.listener(release));
+                }
+                for button in [Middle, Right] {
+                    el = el.on_mouse_down(
+                        button,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            let pos = hit(this, event.position);
+                            if this.report_terminal_button(
+                                event.button,
+                                pos,
+                                false,
+                                event.modifiers,
+                                cx,
+                            ) {
+                                window.focus(&this.terminal_focus);
+                                cx.stop_propagation();
+                            }
+                        }),
+                    );
+                }
                 el.on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         window.focus(&this.terminal_focus);
                         let pos = hit(this, event.position);
+                        if this.report_terminal_button(
+                            event.button,
+                            pos,
+                            false,
+                            event.modifiers,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                            return;
+                        }
                         this.terminal_view.anchor = Some(pos);
                         this.terminal_view.selection = if event.click_count == 2 {
                             this.snapshot
@@ -1203,11 +1340,13 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     .relative()
                     .children(runs.iter().map(|run| {
                         let s = run.style;
-                        let mut fg = palette(s.fg, theme::text());
-                        let mut bg = palette(s.bg, terminal_bg());
-                        if s.inverse {
-                            std::mem::swap(&mut fg, &mut bg);
-                        }
+                        let (fg, bg, default_fg, default_bg) = if s.inverse {
+                            (s.bg, s.fg, terminal_bg(), theme::text())
+                        } else {
+                            (s.fg, s.bg, theme::text(), terminal_bg())
+                        };
+                        let bg = palette(bg, default_bg, false);
+                        let fg = palette(fg, default_fg, !theme::is_dark() && bg == terminal_bg());
                         div()
                             .absolute()
                             .left(cell_width * f32::from(run.col))
@@ -1411,6 +1550,35 @@ impl InputHandler for RegisteredInput {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn light_ansi_text_meets_aa_on_terminal_background() {
+        let luminance = |color: u32| {
+            let c = |shift: u32| {
+                let value = f64::from((color >> shift) & 255) / 255.;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * c(16) + 0.7152 * c(8) + 0.0722 * c(0)
+        };
+        let bg = super::theme::LIGHT_SURFACE;
+        for i in 1..16 {
+            let fg = super::palette(super::Color::Idx(i), 0, true);
+            let contrast = (luminance(bg) + 0.05) / (luminance(fg) + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "ANSI {i} on #{bg:06X} has contrast {contrast:.2}:1"
+            );
+        }
+        assert_eq!(super::palette(super::Color::Idx(15), 0, false), 0xffffff);
+        assert_eq!(
+            super::palette(super::Color::Rgb(255, 255, 255), 0, true),
+            0xffffff
+        );
+    }
+
     use std::{cell::Cell, ops::Range};
 
     #[derive(Default)]

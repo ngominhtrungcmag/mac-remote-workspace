@@ -117,6 +117,7 @@ fn styled_row(screen: &vt100::Screen, row: u16) -> Vec<Run> {
 }
 
 pub struct Snapshot {
+    alternate: bool,
     wrapped: Vec<bool>,
     pub offset: usize,
     pub runs: Vec<Vec<Run>>,
@@ -143,6 +144,19 @@ impl Run {
 }
 
 impl Snapshot {
+    /// The selection is viewport-relative. Never apply it to different text or
+    /// to an alternate screen, even if its coordinates are still in bounds.
+    pub fn same_selection_rows(&self, next: &Self, a: (usize, u16), b: (usize, u16)) -> bool {
+        let rows = a.0.min(b.0)..=a.0.max(b.0);
+        self.alternate == next.alternate
+            && a.1.max(b.1) < next.size.1
+            && self
+                .lines
+                .get(rows.clone())
+                .is_some_and(|old| next.lines.get(rows.clone()) == Some(old))
+            && self.wrapped.get(rows.clone()) == next.wrapped.get(rows)
+    }
+
     pub fn word(&self, row: usize, col: u16) -> Option<(u16, u16)> {
         let mut start = None;
         let mut hit = false;
@@ -304,6 +318,85 @@ pub fn encode_key(
         bytes.insert(0, 27)
     }
     Some(bytes)
+}
+
+#[derive(Clone, Copy)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+fn sgr_enabled(screen: &vt100::Screen) -> bool {
+    screen.scrollback() == 0
+        && screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+        && screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr
+}
+
+fn sgr_mouse(code: u8, row: u16, col: u16, released: bool, alt: bool, ctrl: bool) -> Vec<u8> {
+    let code = code + 8 * u8::from(alt) + 16 * u8::from(ctrl);
+    let suffix = if released { 'm' } else { 'M' };
+    format!(
+        "\x1b[<{code};{};{}{suffix}",
+        u32::from(col) + 1,
+        u32::from(row) + 1
+    )
+    .into_bytes()
+}
+
+fn wheel_input(
+    screen: &vt100::Screen,
+    delta: isize,
+    row: u16,
+    col: u16,
+    alt: bool,
+    ctrl: bool,
+) -> Option<Vec<u8>> {
+    let (rows, cols) = screen.size();
+    if delta == 0 || row >= rows || col >= cols {
+        return None;
+    }
+    let bytes = if sgr_enabled(screen) {
+        sgr_mouse(if delta > 0 { 64 } else { 65 }, row, col, false, alt, ctrl)
+    } else if screen.alternate_screen()
+        && screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None
+    {
+        encode_key(
+            if delta > 0 { "up" } else { "down" },
+            screen.application_cursor(),
+            false,
+            false,
+            false,
+        )?
+    } else {
+        return None;
+    };
+    Some(bytes.repeat(delta.unsigned_abs().min(12)))
+}
+
+fn button_input(
+    screen: &vt100::Screen,
+    button: MouseButton,
+    row: u16,
+    col: u16,
+    released: bool,
+    alt: bool,
+    ctrl: bool,
+) -> Option<Vec<u8>> {
+    let (rows, cols) = screen.size();
+    if !sgr_enabled(screen)
+        || row >= rows
+        || col >= cols
+        || (released && screen.mouse_protocol_mode() == vt100::MouseProtocolMode::Press)
+    {
+        return None;
+    }
+    let code = match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    };
+    Some(sgr_mouse(code, row, col, released, alt, ctrl))
 }
 
 pub struct Terminal {
@@ -517,6 +610,37 @@ impl Terminal {
         Ok(())
     }
 
+    pub fn wheel_input(
+        &self,
+        delta: isize,
+        position: (u16, u16),
+        alt: bool,
+        ctrl: bool,
+    ) -> Option<Vec<u8>> {
+        let d = self.display.lock().unwrap();
+        wheel_input(d.parser.screen(), delta, position.0, position.1, alt, ctrl)
+    }
+
+    pub fn button_input(
+        &self,
+        button: MouseButton,
+        position: (u16, u16),
+        released: bool,
+        alt: bool,
+        ctrl: bool,
+    ) -> Option<Vec<u8>> {
+        let d = self.display.lock().unwrap();
+        button_input(
+            d.parser.screen(),
+            button,
+            position.0,
+            position.1,
+            released,
+            alt,
+            ctrl,
+        )
+    }
+
     pub fn application_cursor(&self) -> bool {
         self.display
             .lock()
@@ -563,6 +687,7 @@ impl Terminal {
                 .collect(),
             size: screen.size(),
             lines: screen.rows(0, screen.size().1).collect(),
+            alternate: screen.alternate_screen(),
             wrapped: (0..screen.size().0)
                 .map(|row| screen.row_wrapped(row))
                 .collect(),
@@ -1437,6 +1562,30 @@ mod tests {
     }
 
     #[test]
+    fn selection_rows_survive_unrelated_output_but_not_edits_or_scroll() {
+        let (input, _rx) = mpsc::sync_channel(1);
+        let term = Terminal {
+            input,
+            display: Arc::new(Mutex::new(Display::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let process = |bytes: &[u8]| {
+            term.display.lock().unwrap().parser.process(bytes);
+            term.snapshot(0).unwrap()
+        };
+        let first = process("dòng một\r\ndòng hai\r\n".as_bytes());
+        let next = process(b"unrelated log line");
+        assert!(first.same_selection_rows(&next, (1, 7), (0, 0)));
+        assert_eq!(next.selected((0, 0), (1, 7)), "dòng một\ndòng hai");
+        let changed = process(b"\x1b[2;1Hchanged");
+        assert!(!first.same_selection_rows(&changed, (0, 0), (1, 7)));
+        let scrolled = process(&b"more output\r\n".repeat(30));
+        assert!(!first.same_selection_rows(&scrolled, (0, 0), (1, 7)));
+        let alt = process(b"\x1b[?1049h");
+        assert!(!scrolled.same_selection_rows(&alt, (0, 0), (1, 7)));
+    }
+
+    #[test]
     fn search_counts_deep_matches_and_maps_utf8_to_cells() {
         let (input, _rx) = mpsc::sync_channel(1);
         let mut d = Display::new();
@@ -1458,6 +1607,71 @@ mod tests {
         assert_eq!(term.search("find".into(), 999)().unwrap().index, 0);
         assert_eq!(term.search("absent".into(), 0)().unwrap().count, 0);
         assert!(term.reveal(&result).is_none());
+    }
+
+    #[test]
+    fn wheel_and_buttons_follow_alternate_screen_and_sgr_mouse_modes() {
+        let mut parser = vt100::Parser::new(24, 80, 100);
+        assert_eq!(wheel_input(parser.screen(), 8, 0, 0, false, false), None);
+        parser.process(b"\x1b[?1049h\x1b[?1h");
+        assert_eq!(
+            wheel_input(parser.screen(), isize::MAX, 0, 0, false, false),
+            Some(b"\x1bOA".repeat(12))
+        );
+        assert_eq!(
+            wheel_input(parser.screen(), -1, 0, 0, false, false).unwrap(),
+            b"\x1bOB"
+        );
+        parser.process(b"\x1b[?1000h");
+        assert_eq!(wheel_input(parser.screen(), 1, 0, 0, false, false), None);
+        parser.process(b"\x1b[?1006h");
+        assert_eq!(
+            wheel_input(parser.screen(), -2, 5, 9, false, true),
+            Some(b"\x1b[<81;10;6M".repeat(2))
+        );
+        assert_eq!(
+            button_input(
+                parser.screen(),
+                MouseButton::Right,
+                5,
+                9,
+                false,
+                true,
+                false
+            )
+            .unwrap(),
+            b"\x1b[<10;10;6M"
+        );
+        assert_eq!(
+            button_input(
+                parser.screen(),
+                MouseButton::Right,
+                5,
+                9,
+                true,
+                false,
+                false
+            )
+            .unwrap(),
+            b"\x1b[<2;10;6m"
+        );
+        assert_eq!(
+            button_input(
+                parser.screen(),
+                MouseButton::Left,
+                24,
+                0,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        parser.process(b"\x1b[?9h");
+        assert_eq!(
+            button_input(parser.screen(), MouseButton::Left, 0, 0, true, false, false),
+            None
+        );
     }
 
     #[test]

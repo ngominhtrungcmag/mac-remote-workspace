@@ -976,7 +976,8 @@ impl Desktop {
                     let revision = this.snapshot.as_ref().map_or(0, |state| state.revision);
                     if let Some(snapshot) = terminal.snapshot(revision) {
                         let active = snapshot.status.active();
-                        this.terminal_view.clear_selection();
+                        this.terminal_view
+                            .retain_selection(this.snapshot.as_ref(), &snapshot);
                         if !active {
                             this.terminal_view.pending = None;
                         }
