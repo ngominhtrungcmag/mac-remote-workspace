@@ -130,6 +130,7 @@ impl SshTunnel {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_with_options(
         store: &Path,
         ssh_host: &str,
