@@ -3427,8 +3427,8 @@ fn import_warning(warning: workspace_core::ssh_config::ImportWarning) -> &'stati
             "Cú pháp ProxyJump không được hỗ trợ.",
         ),
         ProxyAlias => t(
-            "ProxyJump Host aliases are not supported; use the actual address and port.",
-            "Không hỗ trợ bí danh Host trong ProxyJump; hãy dùng địa chỉ và cổng thật.",
+            "This ProxyJump alias depends on rules that cannot be imported safely; add the host with the bastion's actual address.",
+            "Bí danh ProxyJump này phụ thuộc vào quy tắc không thể nhập an toàn; hãy thêm máy chủ với địa chỉ thật của bastion.",
         ),
         ProxyCommand => t(
             "ProxyCommand is not supported.",
