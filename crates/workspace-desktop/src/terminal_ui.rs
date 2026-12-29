@@ -7,7 +7,7 @@ use std::{
     rc::{Rc, Weak},
 };
 use workspace_core::ai::AiTask;
-use workspace_core::terminal::{COLS, ROWS, Status};
+use workspace_core::terminal::Status;
 
 use super::{
     Desktop, MONO, TERMINAL_BG,
@@ -186,7 +186,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             output.key_context("TerminalInput")
         })
         .on_key_down(cx.listener(Desktop::terminal_key))
-        .overflow_scroll()
+        .overflow_hidden()
         .flex_1()
         .min_h_0()
         .min_w_0()
@@ -831,8 +831,24 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
             .font_family(MONO)
             .text_size(px(font_size))
             .line_height(line_height)
-            .w(cell_width * f32::from(COLS) + px(2.))
-            .h(line_height * f32::from(ROWS))
+            .size_full()
+            .overflow_hidden()
+            .child({
+                let view = cx.entity();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), _, cx| {
+                        if let Some(term) = &view.read(cx).terminal {
+                            term.resize(
+                                (bounds.size.height / line_height) as u16,
+                                (bounds.size.width / cell_width) as u16,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .size_full()
+            })
             .children(snapshot.lines.iter().enumerate().map(|(index, line)| {
                 let revision = snapshot.revision;
                 div()

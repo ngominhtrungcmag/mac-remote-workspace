@@ -21,7 +21,6 @@ use std::{
     os::unix::io::{AsRawFd, FromRawFd},
 };
 
-#[cfg(unix)]
 use portable_pty::MasterPty;
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 
@@ -58,6 +57,7 @@ impl Status {
 }
 
 pub struct Snapshot {
+    pub size: (u16, u16),
     pub revision: u64,
     pub status: Status,
     pub lines: Vec<String>,
@@ -67,6 +67,7 @@ pub struct Snapshot {
 struct Display {
     revision: u64,
     status: Status,
+    pending_size: Option<(u16, u16)>,
     parser: vt100::Parser,
 }
 
@@ -75,6 +76,7 @@ impl Display {
         Self {
             revision: 1,
             status: Status::Starting,
+            pending_size: None,
             parser: vt100::Parser::new(ROWS, COLS, 0),
         }
     }
@@ -166,6 +168,13 @@ impl Terminal {
             })
     }
 
+    /// Only the latest pane geometry matters at the next worker tick.
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let mut display = self.display.lock().unwrap();
+        let size = (rows.clamp(2, 200), cols.clamp(12, 400));
+        display.pending_size = (display.parser.screen().size() != size).then_some(size);
+    }
+
     pub fn is_active(&self) -> bool {
         self.display.lock().unwrap().status.active()
     }
@@ -187,7 +196,8 @@ impl Terminal {
         Some(Snapshot {
             revision: display.revision,
             status: display.status,
-            lines: screen.rows(0, COLS).collect(),
+            size: screen.size(),
+            lines: screen.rows(0, screen.size().1).collect(),
             cursor: (display.status == Status::Running && !screen.hide_cursor())
                 .then(|| screen.cursor_position()),
         })
@@ -341,7 +351,7 @@ fn run_command(
             });
 
         let result = if output.is_ok() && input_thread.is_ok() {
-            wait_for_shell(&mut *child, stop, failed)
+            wait_for_shell(&mut *child, stop, failed, display, &*pair.master)
         } else {
             Err("Could not start PTY I/O workers")
         };
@@ -360,12 +370,36 @@ fn run_command(
     })
 }
 
+fn apply_resize(
+    display: &Mutex<Display>,
+    master: Option<&dyn MasterPty>,
+) -> Result<(), &'static str> {
+    let mut d = display.lock().unwrap();
+    if let Some((rows, cols)) = d.pending_size.take() {
+        if let Some(master) = master {
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    ..Default::default()
+                })
+                .map_err(|_| "Could not resize PTY")?;
+        }
+        d.parser.set_size(rows, cols);
+        d.revision += 1;
+    }
+    Ok(())
+}
+
 fn wait_for_shell(
     child: &mut dyn Child,
     stop: &AtomicBool,
     failed: &AtomicBool,
+    display: &Mutex<Display>,
+    master: &dyn MasterPty,
 ) -> Result<bool, &'static str> {
     loop {
+        apply_resize(display, Some(master))?;
         match shell_exited(child) {
             Ok(true) => return Ok(true),
             Err(_) => return Err("Could not read the terminal process exit status"),
@@ -634,6 +668,9 @@ fn run_serial(
                 if stop.load(Ordering::Relaxed) {
                     break Ok(Status::Stopped);
                 }
+                if let Err(error) = apply_resize(display, None) {
+                    break Err(error);
+                }
                 if output_done.load(Ordering::Relaxed) {
                     break Ok(Status::Exited(0));
                 }
@@ -743,6 +780,22 @@ mod tests {
             .map(|(key, _)| key)
             .collect();
         assert_eq!(actual, keys);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resize_matches_kernel_and_clamps() {
+        let term = Terminal::start().unwrap();
+        wait_for(&term, |s| s.status == Status::Running);
+        term.resize(0, u16::MAX);
+        wait_for(&term, |s| s.size == (2, 400));
+        term.resize(27, 101);
+        term.resize(30, 105);
+        wait_for(&term, |s| s.size == (30, 105));
+        term.send(b"stty size\r").unwrap();
+        wait_for(&term, |s| {
+            s.lines.iter().any(|line| line.trim() == "30 105")
+        });
     }
 
     #[test]
