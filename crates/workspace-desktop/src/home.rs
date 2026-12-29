@@ -716,10 +716,13 @@ impl Screen {
                                     find_existing_ssh_host(&self.hosts, entry).is_some();
                                 let blocked = entry.warning.is_some_and(blocks_import);
                                 let warning = entry.warning.map(import_warning);
+                                let summary = ssh_import_entry_summary(entry);
+                                let full_tooltip = ssh_import_entry_tooltip(entry);
                                 div()
                                     .id(("ssh-import-entry", index))
+                                    .tooltip(move |_, cx| text_tooltip(full_tooltip.clone(), cx))
                                     .flex()
-                                    .items_center()
+                                    .items_start()
                                     .gap_2()
                                     .p_2()
                                     .rounded_md()
@@ -737,7 +740,13 @@ impl Screen {
                                     .child(
                                         button(
                                             "ssh-import-toggle",
-                                            if selected { "✓" } else { "○" },
+                                            if blocked {
+                                                "✕"
+                                            } else if selected {
+                                                "✓"
+                                            } else {
+                                                "○"
+                                            },
                                             selected,
                                         )
                                         .id(("ssh-import-toggle", index))
@@ -745,7 +754,16 @@ impl Screen {
                                         .w(px(28.))
                                         .px_0()
                                         .py_0()
-                                        .when(saving || blocked, |btn| btn.opacity(0.45).cursor_default())
+                                        .when(blocked, |btn| {
+                                            btn.text_color(rgb(theme::status_danger()))
+                                                .border_color(rgb(theme::status_danger()))
+                                                .bg(rgb(theme::danger_bg()))
+                                                .opacity(0.8)
+                                                .cursor_default()
+                                        })
+                                        .when(saving && !blocked, |btn| {
+                                            btn.opacity(0.45).cursor_default()
+                                        })
                                         .when(!saving && !blocked, |btn| {
                                             btn.on_click(cx.listener(
                                                 move |desktop, _, _, cx| {
@@ -763,31 +781,63 @@ impl Screen {
                                         }),
                                     )
                                     .child(
-                                        div().flex_1().min_w_0().child(ellipsis_text(
-                                            format!(
-                                                "{} → {}:{} · user={} · jump={}",
-                                                entry.host,
-                                                entry.hostname,
-                                                entry.port,
-                                                entry.user.as_deref().unwrap_or("—"),
-                                                entry.proxy_jump.as_deref().unwrap_or("—")
-                                            ),
-                                            theme::text(),
-                                            12.,
-                                            FontWeight::NORMAL,
-                                            true,
-                                        ))
-                                        .children(warning.map(|warning| note(warning).text_color(rgb(theme::prod())))),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(ellipsis_text(
+                                                summary,
+                                                theme::text(),
+                                                12.,
+                                                FontWeight::NORMAL,
+                                                true,
+                                            ))
+                                            .children(warning.map(|warning| {
+                                                note(warning).text_size(px(12.)).text_color(rgb(
+                                                    if blocked {
+                                                        theme::status_danger()
+                                                    } else {
+                                                        theme::prod()
+                                                    },
+                                                ))
+                                            })),
                                     )
-                                    .when(already_exists, |row| {
-                                        row.child(status_pill(
-                                            None,
-                                            t("Already added", "Đã có sẵn"),
-                                            theme::muted(),
-                                            theme::muted_pill_bg(),
-                                            theme::border(),
-                                        ))
-                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .when(blocked, |badges| {
+                                                badges.child(status_pill(
+                                                    None,
+                                                    t("Blocked", "Bị chặn"),
+                                                    theme::status_danger(),
+                                                    theme::danger_bg(),
+                                                    theme::status_danger(),
+                                                ))
+                                            })
+                                            .when(!blocked && warning.is_some(), |badges| {
+                                                badges.child(status_pill(
+                                                    None,
+                                                    t("Warning", "Cảnh báo"),
+                                                    theme::prod(),
+                                                    theme::warning_bg(),
+                                                    theme::prod(),
+                                                ))
+                                            })
+                                            .when(already_exists, |badges| {
+                                                badges.child(status_pill(
+                                                    None,
+                                                    t("Already added", "Đã có sẵn"),
+                                                    theme::muted(),
+                                                    theme::muted_pill_bg(),
+                                                    theme::border(),
+                                                ))
+                                            }),
+                                    )
                             }),
                         )
                     }),
@@ -3582,6 +3632,40 @@ fn format_ssh_import_summary(result: &store::ImportResult, vi: bool) -> String {
     }
 }
 
+fn ssh_import_entry_summary(entry: &workspace_core::ssh_config::SshConfigEntry) -> String {
+    let mut line = format!(
+        "{} → {}:{} · user={} · jump={}",
+        entry.host,
+        entry.hostname,
+        entry.port,
+        entry.user.as_deref().unwrap_or("—"),
+        entry.proxy_jump.as_deref().unwrap_or("—"),
+    );
+    if let Some(path) = entry.identity_file.as_deref() {
+        let short = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path);
+        line.push_str(&format!(" · key={short}"));
+    }
+    line
+}
+
+fn ssh_import_entry_tooltip(entry: &workspace_core::ssh_config::SshConfigEntry) -> String {
+    let mut line = format!(
+        "{} → {}:{} · user={} · jump={}",
+        entry.host,
+        entry.hostname,
+        entry.port,
+        entry.user.as_deref().unwrap_or("—"),
+        entry.proxy_jump.as_deref().unwrap_or("—"),
+    );
+    if let Some(path) = entry.identity_file.as_deref() {
+        line.push_str(&format!(" · key={path}"));
+    }
+    line
+}
+
 fn format_ssh_import_failure(error: &str, vi: bool) -> String {
     if vi {
         format!("Chưa có máy chủ nào được nhập. {error}")
@@ -4072,5 +4156,37 @@ mod tests {
         assert_eq!(style.overflow.y, None);
         assert_eq!(style.align_items, Some(gpui::AlignItems::Center));
         assert_eq!(style.justify_content, Some(gpui::JustifyContent::Center));
+    }
+
+    #[test]
+    fn ssh_import_entry_summary_shows_key_basename_and_tooltip_keeps_full_path() {
+        let entry = workspace_core::ssh_config::SshConfigEntry {
+            host: "app-prod".into(),
+            hostname: "10.0.0.5".into(),
+            port: 2222,
+            user: Some("ops".into()),
+            proxy_jump: Some("ops@bastion.internal:22".into()),
+            identity_file: Some("/Users/dev/.ssh/id_ed25519_prod".into()),
+            warning: None,
+        };
+        assert_eq!(
+            ssh_import_entry_summary(&entry),
+            "app-prod → 10.0.0.5:2222 · user=ops · jump=ops@bastion.internal:22 · key=id_ed25519_prod"
+        );
+        assert!(ssh_import_entry_tooltip(&entry).contains("key=/Users/dev/.ssh/id_ed25519_prod"));
+
+        let bare = workspace_core::ssh_config::SshConfigEntry {
+            host: "plain".into(),
+            hostname: "127.0.0.1".into(),
+            port: 22,
+            user: None,
+            proxy_jump: None,
+            identity_file: None,
+            warning: None,
+        };
+        assert_eq!(
+            ssh_import_entry_summary(&bare),
+            "plain → 127.0.0.1:22 · user=— · jump=—"
+        );
     }
 }
