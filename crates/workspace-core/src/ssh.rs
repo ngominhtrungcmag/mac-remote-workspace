@@ -34,6 +34,23 @@ const CHANGED: &str = "The server host key changed. Verify the new key before re
 const ACCEPT_FIRST: &str = "Verify and approve the SSH host key before connecting.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProxyJumpEndpoint {
+    pub host: Endpoint,
+    pub user: String,
+}
+
+impl ProxyJumpEndpoint {
+    pub fn new(host: &str, port: u16, user: &str) -> Result<Self, &'static str> {
+        let host = Endpoint::new(host, port)?;
+        validate_user(user)?;
+        Ok(Self {
+            host,
+            user: user.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Endpoint {
     address: String,
     port: u16,
@@ -179,6 +196,23 @@ pub fn accept(store: &Path, candidate: &HostKey) -> Result<(), &'static str> {
     }
 }
 
+/// Validate a user-selected private key without opening or copying its contents.
+pub fn validate_identity_file(path: &Path) -> Result<PathBuf, &'static str> {
+    let path = path
+        .canonicalize()
+        .map_err(|_| "The SSH key file could not be accessed.")?;
+    let metadata =
+        fs::symlink_metadata(&path).map_err(|_| "The SSH key file could not be accessed.")?;
+    if !metadata.file_type().is_file() {
+        return Err("The SSH key path must be a regular file, not a directory or symlink.");
+    }
+    #[cfg(unix)]
+    if metadata.mode() & 0o077 != 0 {
+        return Err("The SSH key file permissions are too broad; use mode 600 or stricter.");
+    }
+    Ok(path)
+}
+
 /// Starts OpenSSH only with a strictly pinned host key and an existing local agent socket.
 pub fn connect(
     store: &Path,
@@ -186,7 +220,7 @@ pub fn connect(
     user: &str,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Terminal, &'static str> {
-    connect_with_secret(store, endpoint, user, None, cancelled)
+    connect_with_secret_and_options(store, endpoint, user, None, None, &[], cancelled)
 }
 
 /// Starts SSH with an optional one-shot password/passphrase delivered through
@@ -199,6 +233,19 @@ pub fn connect_with_secret(
     cancelled: Arc<AtomicBool>,
 ) -> Result<Terminal, &'static str> {
     validate_user(user)?;
+    connect_with_secret_and_options(store, endpoint, user, secret, None, &[], cancelled)
+}
+
+pub fn connect_with_secret_and_options(
+    store: &Path,
+    endpoint: &Endpoint,
+    user: &str,
+    secret: Option<&[u8]>,
+    identity_file: Option<&Path>,
+    jumps: &[ProxyJumpEndpoint],
+    cancelled: Arc<AtomicBool>,
+) -> Result<Terminal, &'static str> {
+    let identity_file = identity_file.map(validate_identity_file).transpose()?;
     if let Some(secret) = secret
         && (secret.is_empty() || secret.len() > 64 * 1024 || secret.contains(&0))
     {
@@ -216,6 +263,15 @@ pub fn connect_with_secret(
         Some(_) => return Err(CHANGED),
         None => return Err(ACCEPT_FIRST),
     }
+    for jump in jumps {
+        match probe(store, &jump.host)? {
+            HostTrust::Trusted => {}
+            HostTrust::Unknown(_) => {
+                return Err("Verify and approve every ProxyJump host key before connecting.");
+            }
+            HostTrust::Changed { .. } => return Err(CHANGED),
+        }
+    }
     let agent = env::var_os("SSH_AUTH_SOCK")
         .filter(|socket| Path::new(socket).is_absolute())
         .filter(|socket| {
@@ -225,17 +281,34 @@ pub fn connect_with_secret(
         return Err("Start an SSH agent and load a key before connecting.");
     }
     let home = tempfile::tempdir().map_err(|_| "Could not create an isolated SSH session.")?;
+    let mut aggregate = String::new();
+    for item in std::iter::once(endpoint).chain(jumps.iter().map(|jump| &jump.host)) {
+        let line = fs::read_to_string(item.known_hosts_file(store)).map_err(|_| STORAGE_ERROR)?;
+        aggregate.push_str(&line);
+        if !line.ends_with('\n') {
+            aggregate.push('\n');
+        }
+    }
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(home.path().join("known_hosts"))
-        .and_then(|mut file| file.write_all(key.entry.as_bytes()))
+        .and_then(|mut file| file.write_all(aggregate.as_bytes()))
         .map_err(|_| "Could not pin the SSH host key for this session.")?;
     let askpass = secret
         .map(|secret| prepare_askpass(home.path(), secret))
         .transpose()?;
-    let mut command = ssh_command(endpoint, user, home.path(), askpass.is_some());
+    let config = write_proxy_config(home.path(), identity_file.as_deref(), jumps)?;
+    let mut command = ssh_command_with_options(
+        endpoint,
+        user,
+        home.path(),
+        askpass.is_some(),
+        identity_file.as_deref(),
+        !jumps.is_empty(),
+        &config,
+    );
     if let Some(agent) = agent {
         command.env("SSH_AUTH_SOCK", agent);
     }
@@ -250,7 +323,28 @@ pub fn connect_with_secret(
     Ok(terminal)
 }
 
+#[cfg(test)]
 fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path, askpass: bool) -> CommandBuilder {
+    ssh_command_with_options(
+        endpoint,
+        user,
+        home,
+        askpass,
+        None,
+        false,
+        Path::new("/dev/null"),
+    )
+}
+
+fn ssh_command_with_options(
+    endpoint: &Endpoint,
+    user: &str,
+    home: &Path,
+    askpass: bool,
+    identity_file: Option<&Path>,
+    has_proxy: bool,
+    config: &Path,
+) -> CommandBuilder {
     let mut command = CommandBuilder::new("/usr/bin/ssh");
     command.env_clear();
     command.cwd(home);
@@ -266,7 +360,13 @@ fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path, askpass: bool) -> C
         command.env("SSH_ASKPASS", home.join("askpass.sh"));
         command.env("DISPLAY", "workspace");
     }
-    command.args(["-F", "/dev/null", "-tt", "-e", "none"]);
+    command.args([
+        "-F",
+        config.to_str().unwrap_or("/dev/null"),
+        "-tt",
+        "-e",
+        "none",
+    ]);
     for option in [
         if askpass {
             "BatchMode=no"
@@ -288,6 +388,7 @@ fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path, askpass: bool) -> C
         "HostbasedAuthentication=no",
         "IdentityAgent=SSH_AUTH_SOCK",
         "IdentityFile=none",
+        "IdentitiesOnly=no",
         "KbdInteractiveAuthentication=no",
         if askpass {
             "PasswordAuthentication=yes"
@@ -309,6 +410,17 @@ fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path, askpass: bool) -> C
     ] {
         command.args(["-o", option]);
     }
+    if let Some(identity_file) = identity_file {
+        command.args([
+            "-i",
+            identity_file.to_str().unwrap_or_default(),
+            "-o",
+            "IdentitiesOnly=yes",
+        ]);
+    }
+    if has_proxy {
+        command.args(["-o", "ProxyJump=mrw-jump-0"]);
+    }
     command.args([
         "-p",
         &endpoint.port.to_string(),
@@ -318,6 +430,33 @@ fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path, askpass: bool) -> C
         &endpoint.address,
     ]);
     command
+}
+
+fn write_proxy_config(
+    home: &Path,
+    identity: Option<&Path>,
+    jumps: &[ProxyJumpEndpoint],
+) -> Result<PathBuf, &'static str> {
+    let path = home.join("ssh_config");
+    let mut config = String::from(
+        "Host *\n  UserKnownHostsFile ./known_hosts\n  GlobalKnownHostsFile none\n  StrictHostKeyChecking yes\n",
+    );
+    if let Some(identity) = identity {
+        config.push_str(&format!(
+            "  IdentityFile {}\n  IdentitiesOnly yes\n",
+            identity.display()
+        ));
+    }
+    for (index, jump) in jumps.iter().enumerate() {
+        config.push_str(&format!(
+            "Host mrw-jump-{index}\n  HostName {}\n  Port {}\n  User {}\n",
+            jump.host.address(),
+            jump.host.port(),
+            jump.user
+        ));
+    }
+    fs::write(&path, config).map_err(|_| "Could not create the private SSH configuration.")?;
+    Ok(path)
 }
 
 struct AskpassSecret(Vec<u8>);
@@ -694,6 +833,39 @@ mod tests {
         ] {
             assert!(parse_scan(bad, &endpoint).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn identity_file_requires_private_regular_file_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("id_ed25519");
+        fs::write(&key, b"not-read-by-validator").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            validate_identity_file(&key).unwrap(),
+            key.canonicalize().unwrap()
+        );
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_identity_file(&key).is_err());
+        assert!(validate_identity_file(directory.path()).is_err());
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        assert!(validate_identity_file(&link).is_err());
+    }
+
+    #[test]
+    fn proxy_config_scopes_known_hosts_and_identity_to_every_hop() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = directory.path().join("id");
+        fs::write(&identity, b"placeholder").unwrap();
+        fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
+        let hop = ProxyJumpEndpoint::new("127.0.0.1", 2201, "jump").unwrap();
+        let config = write_proxy_config(directory.path(), Some(&identity), &[hop]).unwrap();
+        let text = fs::read_to_string(config).unwrap();
+        assert!(text.contains("UserKnownHostsFile ./known_hosts"));
+        assert!(text.contains("Host mrw-jump-0"));
+        assert!(text.contains("HostName 127.0.0.1"));
+        assert!(text.contains("IdentitiesOnly yes"));
     }
 
     #[test]
