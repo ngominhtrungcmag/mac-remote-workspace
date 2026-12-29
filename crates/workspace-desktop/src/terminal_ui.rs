@@ -2088,6 +2088,7 @@ mod tests {
     fn retry_uses_the_host_of_that_session() {
         let (mut tabs, ids) = shells(2);
         let host = super::super::home::Host {
+            options: Default::default(),
             id: "a".into(),
             revision: 1,
             favorite: false,

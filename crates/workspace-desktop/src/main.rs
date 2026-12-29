@@ -816,6 +816,7 @@ impl Desktop {
         let address = target.host.clone();
         let port = target.port;
         let host = home::Host {
+            options: Default::default(),
             id: format!("quick-{address}-{port}"),
             revision: 0,
             favorite: false,
@@ -913,6 +914,7 @@ impl Desktop {
         };
         let metadata = item.metadata.clone();
         let host = home::Host {
+            options: Default::default(),
             id: format!("restored-{}-{}", metadata.address, metadata.port),
             revision: 0,
             favorite: false,
@@ -3761,6 +3763,7 @@ mod tests {
     fn sample_hosts() -> Vec<home::Host> {
         vec![
             home::Host {
+                options: Default::default(),
                 id: "h-prod".into(),
                 revision: 1,
                 favorite: true,
@@ -3774,6 +3777,7 @@ mod tests {
                 },
             },
             home::Host {
+                options: Default::default(),
                 id: "h-staging".into(),
                 revision: 1,
                 favorite: false,

@@ -1090,6 +1090,7 @@ mod tests {
         use super::home::{Profile, Protocol};
 
         let pc = |id: &str, environment, favorite| Host {
+            options: Default::default(),
             id: id.to_owned(),
             revision: 1,
             favorite,
