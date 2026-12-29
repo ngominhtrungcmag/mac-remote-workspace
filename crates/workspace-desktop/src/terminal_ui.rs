@@ -672,6 +672,10 @@ fn tab_strip_scroll_handle(
     })
 }
 
+fn tab_name_width(name: &str, min_px: f32, max_px: f32) -> f32 {
+    (name.chars().count() as f32 * 7.6 + 8.).clamp(min_px, max_px)
+}
+
 pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl IntoElement {
     let setup = desktop.ssh_visible();
     let selected = desktop.sessions.selected();
@@ -685,6 +689,8 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
             let is_selected = !setup && selected == Some(id);
             let is_prod = session.production();
             let full_label = session.label();
+            let name = session.name();
+            let name_width = tab_name_width(&name, 42., 144.);
             let state_text = session.state_label();
             let (slot_bg, slot_border, name_fg, state_fg, close_fg, close_hover) = if is_selected {
                 (
@@ -727,7 +733,6 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
                 .flex_shrink_0()
                 .items_center()
                 .min_h(px(32.))
-                .max_w(px(248.))
                 .rounded(px(theme::RADIUS_MD))
                 .border_1()
                 .border_color(rgb(slot_border))
@@ -775,8 +780,8 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
                                     .child("PROD"),
                             )
                         })
-                        .child(div().flex_1().min_w_0().child(ellipsis_text(
-                            session.name(),
+                        .child(div().w(px(name_width)).flex_shrink_0().child(ellipsis_text(
+                            name,
                             name_fg,
                             12.5,
                             if is_selected {
@@ -835,6 +840,7 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
         .children(tabs)
         .children(pending_label.map(|label| {
             let full_pending = label.clone();
+            let pending_width = tab_name_width(&label, 84., 184.);
             let ring_pending = ring.clone();
             div()
                 .id("pending-ssh-tab")
@@ -863,17 +869,22 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
                 .focus(move |style| style.shadow(ring_pending.clone()))
                 .tooltip(move |_, cx| text_tooltip(full_pending.clone(), cx))
                 .child(ShellIcon::Lock.sized(12., theme::accent()))
-                .child(div().flex_1().min_w_0().child(ellipsis_text(
-                    label,
-                    theme::text(),
-                    12.5,
-                    if setup {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    },
-                    false,
-                )))
+                .child(
+                    div()
+                        .w(px(pending_width))
+                        .flex_shrink_0()
+                        .child(ellipsis_text(
+                            label,
+                            theme::text(),
+                            12.5,
+                            if setup {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            },
+                            false,
+                        )),
+                )
                 .on_click(cx.listener(|this, _, window, cx| this.show_ssh_setup(window, cx)))
         }));
 
@@ -1730,7 +1741,7 @@ fn host_inspector(
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .w(px(if narrow { 220. } else { 264. }))
+        .w(px(if narrow { 232. } else { 264. }))
         .min_h_0()
         .rounded_md()
         .border_1()
@@ -2793,5 +2804,13 @@ mod tests {
             super::lifecycle_label_for(super::LifecycleState::Closed, true),
             "Phiên đã đóng"
         );
+    }
+
+    #[test]
+    fn tab_name_width_fits_short_names_and_caps_long_hostnames() {
+        let local_w = super::tab_name_width("Local", 42., 144.);
+        let long_w = super::tab_name_width("prod-eu-west-1-long-service-gateway-08", 42., 144.);
+        assert!((42.0..=64.0).contains(&local_w));
+        assert_eq!(long_w, 144.0);
     }
 }
