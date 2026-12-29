@@ -15,6 +15,7 @@ pub(super) struct Viewport {
     wheel: f32,
     origin: std::cell::Cell<Point<Pixels>>,
     anchor: Option<Position>,
+    reported_buttons: u8,
     selection: Option<(Position, Position)>,
     pub(super) pending: Option<String>,
     find: Option<Find>,
@@ -192,6 +193,50 @@ impl Desktop {
             }
         }
         cx.notify();
+    }
+
+    fn report_terminal_button(
+        &mut self,
+        button: gpui::MouseButton,
+        pos: Position,
+        released: bool,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use workspace_core::terminal::MouseButton;
+        let (button, mask) = match button {
+            gpui::MouseButton::Left => (MouseButton::Left, 1),
+            gpui::MouseButton::Middle => (MouseButton::Middle, 2),
+            gpui::MouseButton::Right => (MouseButton::Right, 4),
+            gpui::MouseButton::Navigate(_) => return false,
+        };
+        if released {
+            if self.terminal_view.reported_buttons & mask == 0 {
+                return false;
+            }
+            self.terminal_view.reported_buttons &= !mask;
+        } else if modifiers.shift || self.terminal_view.pending.is_some() {
+            return false;
+        }
+        if !self.accepts_terminal_input() {
+            return false;
+        }
+        let Some(bytes) = self.terminal.as_ref().and_then(|term| {
+            term.button_input(
+                button,
+                (pos.0 as u16, pos.1),
+                released,
+                modifiers.alt,
+                modifiers.control,
+            )
+        }) else {
+            return false;
+        };
+        self.send_terminal_input(&bytes, cx);
+        if !released && self.error.is_none() {
+            self.terminal_view.reported_buttons |= mask;
+        }
+        true
     }
 
     pub(super) fn scroll_terminal(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -413,16 +458,6 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             output.key_context("TerminalInput")
         })
         .on_key_down(cx.listener(Desktop::terminal_key))
-        .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
-            let height = px(this.settings.terminal_font_size() + 6.);
-            this.terminal_view.wheel += event.delta.pixel_delta(height).y / height;
-            let delta = this.terminal_view.wheel as isize;
-            this.terminal_view.wheel -= delta as f32;
-            if delta != 0 {
-                this.scroll_terminal(delta, cx);
-            }
-            cx.stop_propagation();
-        }))
         .overflow_hidden()
         .flex_1()
         .min_h_0()
@@ -1136,12 +1171,98 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
             )
         };
         div()
-            .when(!desktop.terminal_ai.selecting(), |el| {
+            .on_scroll_wheel(
+                cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    this.terminal_view.wheel +=
+                        event.delta.pixel_delta(line_height).y / line_height;
+                    let delta = this.terminal_view.wheel as isize;
+                    this.terminal_view.wheel -= delta as f32;
+                    if delta != 0 {
+                        let (row, col) = hit(this, event.position);
+                        let bytes = if this.accepts_terminal_input()
+                            && !event.modifiers.shift
+                            && !this.terminal_ai.selecting()
+                            && this.terminal_view.pending.is_none()
+                        {
+                            this.terminal.as_ref().and_then(|term| {
+                                term.wheel_input(
+                                    delta,
+                                    (row as u16, col),
+                                    event.modifiers.alt,
+                                    event.modifiers.control,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(bytes) = bytes {
+                            this.send_terminal_input(&bytes, cx);
+                        } else {
+                            this.scroll_terminal(delta, cx);
+                        }
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .when(!desktop.terminal_ai.selecting(), |mut el| {
+                use gpui::MouseButton::{Left, Middle, Right};
+                for button in [Left, Middle, Right] {
+                    let release =
+                        move |this: &mut Desktop,
+                              event: &gpui::MouseUpEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Desktop>| {
+                            let pos = hit(this, event.position);
+                            if this.report_terminal_button(
+                                event.button,
+                                pos,
+                                true,
+                                event.modifiers,
+                                cx,
+                            ) {
+                                cx.stop_propagation();
+                            }
+                            if event.button == Left {
+                                this.terminal_view.anchor = None;
+                            }
+                        };
+                    el = el
+                        .on_mouse_up(button, cx.listener(release))
+                        .on_mouse_up_out(button, cx.listener(release));
+                }
+                for button in [Middle, Right] {
+                    el = el.on_mouse_down(
+                        button,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            let pos = hit(this, event.position);
+                            if this.report_terminal_button(
+                                event.button,
+                                pos,
+                                false,
+                                event.modifiers,
+                                cx,
+                            ) {
+                                window.focus(&this.terminal_focus);
+                                cx.stop_propagation();
+                            }
+                        }),
+                    );
+                }
                 el.on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         window.focus(&this.terminal_focus);
                         let pos = hit(this, event.position);
+                        if this.report_terminal_button(
+                            event.button,
+                            pos,
+                            false,
+                            event.modifiers,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                            return;
+                        }
                         this.terminal_view.anchor = Some(pos);
                         this.terminal_view.selection = if event.click_count == 2 {
                             this.snapshot
