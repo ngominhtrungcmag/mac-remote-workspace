@@ -214,6 +214,98 @@ impl Display {
     }
 }
 
+/// Xterm key sequences. Unmodified printable input belongs to the platform IME.
+pub fn encode_key(
+    key: &str,
+    application: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> Option<Vec<u8>> {
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let final_byte = match key {
+        "up" => 'A',
+        "down" => 'B',
+        "right" => 'C',
+        "left" => 'D',
+        "home" => 'H',
+        "end" => 'F',
+        "f1" => 'P',
+        "f2" => 'Q',
+        "f3" => 'R',
+        "f4" => 'S',
+        _ => '\0',
+    };
+    if final_byte != '\0' {
+        let prefix = if application || key.starts_with('f') {
+            'O'
+        } else {
+            '['
+        };
+        return Some(
+            if modifier == 1 {
+                format!("\x1b{prefix}{final_byte}")
+            } else {
+                format!("\x1b[1;{modifier}{final_byte}")
+            }
+            .into_bytes(),
+        );
+    }
+    let number = match key {
+        "insert" => 2,
+        "delete" => 3,
+        "pageup" => 5,
+        "pagedown" => 6,
+        "f5" => 15,
+        "f6" => 17,
+        "f7" => 18,
+        "f8" => 19,
+        "f9" => 20,
+        "f10" => 21,
+        "f11" => 23,
+        "f12" => 24,
+        _ => 0,
+    };
+    if number != 0 {
+        return Some(
+            if modifier == 1 {
+                format!("\x1b[{number}~")
+            } else {
+                format!("\x1b[{number};{modifier}~")
+            }
+            .into_bytes(),
+        );
+    }
+    let mut bytes = match key {
+        "tab" if shift => b"\x1b[Z".to_vec(),
+        "tab" => vec![9],
+        "enter" => vec![13],
+        "backspace" => vec![127],
+        "escape" => vec![27],
+        "space" if ctrl => vec![0],
+        "space" if alt => vec![32],
+        _ if ctrl => vec![match key.as_bytes() {
+            [b'?' | b'8'] => 127,
+            [b'2' | b' '] => 0,
+            [n @ b'3'..=b'7'] => 27 + n - b'3',
+            [c @ (b'@'..=b'_' | b'a'..=b'z')] => c & 31,
+            _ => return None,
+        }],
+        _ if alt && key.chars().count() == 1 => {
+            if shift {
+                key.to_ascii_uppercase().into_bytes()
+            } else {
+                key.as_bytes().to_vec()
+            }
+        }
+        _ => return None,
+    };
+    if alt {
+        bytes.insert(0, 27)
+    }
+    Some(bytes)
+}
+
 pub struct Terminal {
     input: SyncSender<Vec<u8>>,
     stop: Arc<AtomicBool>,
@@ -333,6 +425,15 @@ impl Terminal {
         })?;
         self.scroll(isize::MIN);
         Ok(())
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.display
+            .lock()
+            .unwrap()
+            .parser
+            .screen()
+            .application_cursor()
     }
 
     pub fn scroll(&self, delta: isize) {
@@ -1247,6 +1348,30 @@ mod tests {
         let mut value = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(fd, &mut value) }, 0);
         value
+    }
+
+    #[test]
+    fn keys_follow_dec_cursor_mode_and_leave_printable_input_to_ime() {
+        let key = |k, app| encode_key(k, app, false, false, false).unwrap();
+        assert_eq!(key("up", false), b"\x1b[A");
+        assert_eq!(key("up", true), b"\x1bOA");
+        assert_eq!(key("home", true), b"\x1bOH");
+        assert_eq!(key("end", false), b"\x1b[F");
+        assert_eq!(key("pageup", true), b"\x1b[5~");
+        assert_eq!(key("delete", false), b"\x1b[3~");
+        assert_eq!(key("f1", false), b"\x1bOP");
+        assert_eq!(key("f12", true), b"\x1b[24~");
+        assert_eq!(encode_key("c", false, true, false, false).unwrap(), [3]);
+        assert_eq!(
+            encode_key("b", false, false, true, false).unwrap(),
+            b"\x1bb"
+        );
+        assert_eq!(
+            encode_key("left", true, true, false, false).unwrap(),
+            b"\x1b[1;5D"
+        );
+        assert_eq!(encode_key("ế", false, false, false, false), None);
+        assert_eq!(encode_key("f13", false, false, false, false), None);
     }
 
     #[test]

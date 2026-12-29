@@ -1079,7 +1079,7 @@ impl Desktop {
                 return;
             }
         }
-        if key.modifiers.alt || key.modifiers.platform {
+        if key.modifiers.platform {
             return;
         }
         if key.modifiers.shift && matches!(key.key.as_str(), "pageup" | "pagedown") {
@@ -1088,31 +1088,18 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        let ctrl_byte;
-        let bytes: &[u8] = if key.modifiers.control {
-            let [letter @ b'a'..=b'z'] = key.key.as_bytes() else {
-                return;
-            };
-            ctrl_byte = [letter - b'a' + 1];
-            &ctrl_byte[..]
-        } else {
-            match key.key.as_str() {
-                "tab" if key.modifiers.shift => b"\x1b[Z",
-                "tab" => b"\t",
-                "enter" => b"\r",
-                "backspace" => b"\x7f",
-                "escape" => b"\x1b",
-                "left" => b"\x1b[D",
-                "right" => b"\x1b[C",
-                "up" => b"\x1b[A",
-                "down" => b"\x1b[B",
-                "home" => b"\x1b[H",
-                "end" => b"\x1b[F",
-                "delete" => b"\x1b[3~",
-                _ => return, // Printable text arrives through the platform input handler.
-            }
+        let Some(bytes) = workspace_core::terminal::encode_key(
+            &key.key,
+            self.terminal
+                .as_ref()
+                .is_some_and(Terminal::application_cursor),
+            key.modifiers.control,
+            key.modifiers.alt,
+            key.modifiers.shift,
+        ) else {
+            return;
         };
-        self.send_terminal_input(bytes, cx);
+        self.send_terminal_input(&bytes, cx);
         cx.stop_propagation();
     }
 
