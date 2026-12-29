@@ -19,7 +19,7 @@ use super::{
     Desktop, MONO,
     components::{
         ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, heading,
-        key_value_row, modal_overlay, page_header, section_tab, status_pill,
+        key_value_row, modal_overlay, page_header, section_tab, status_pill, text_tooltip,
     },
     home::{Environment, Host, Input},
     theme::{self, t},
@@ -1542,39 +1542,62 @@ impl Screen {
                     .when(self.sftp.is_none(), |bar| {
                         bar.child(
                             div()
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::muted()))
-                                .child(t("Host", "Máy chủ")),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_grow()
+                                .flex_basis(px(260.))
+                                .min_w(px(240.))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(t("Host", "Máy chủ")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(210.))
+                                        .children(self.sftp_host.clone()),
+                                ),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(160.))
-                                .children(self.sftp_host.clone()),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(t("User", "Tài khoản")),
+                                )
+                                .child(div().w(px(116.)).children(self.sftp_user.clone())),
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::muted()))
-                                .child(t("User", "Tài khoản")),
-                        )
-                        .child(
-                            div()
-                                .w(px(130.))
-                                .min_w(px(100.))
-                                .children(self.sftp_user.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::muted()))
-                                .child(t("Path", "Đường dẫn")),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(110.))
-                                .children(self.sftp_path.clone()),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_grow()
+                                .flex_basis(px(160.))
+                                .min_w(px(140.))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(t("Path", "Đường dẫn")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(100.))
+                                        .children(self.sftp_path.clone()),
+                                ),
                         )
                         .child(
                             button(
@@ -1734,31 +1757,50 @@ impl Screen {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
+                    .gap(px(6.))
                     .px_3()
                     .py_2()
                     .min_w_0()
                     .bg(rgb(theme::surface_elevated()))
                     .border_b_1()
                     .border_color(rgb(theme::border()))
-                    .child(ShellIcon::Server.sized(15., theme::text()))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(match &self.active_host {
-                                Some(host) => format!("{} · {}", t("Remote", "Từ xa"), host.name),
-                                None => t("Remote", "Từ xa").to_owned(),
-                            }),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(ShellIcon::Server.sized(15., theme::text()))
+                                    .child(div().flex_1().min_w_0().child(ellipsis_text(
+                                        match &self.active_host {
+                                            Some(host) => {
+                                                format!("{} · {}", t("Remote", "Từ xa"), host.name)
+                                            }
+                                            None => t("Remote", "Từ xa").to_owned(),
+                                        },
+                                        theme::text(),
+                                        13.,
+                                        FontWeight::SEMIBOLD,
+                                        false,
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .w(px(140.))
+                                    .flex_shrink_0()
+                                    .children(self.remote_filter.clone()),
+                            ),
                     )
-                    .child(breadcrumb_bar(&self.remote_path))
-                    .child(
-                        div()
-                            .w(px(136.))
-                            .flex_shrink_0()
-                            .children(self.remote_filter.clone()),
-                    ),
+                    .child(breadcrumb_bar("files-remote-breadcrumb", &self.remote_path)),
             )
             .child(
                 columns(
@@ -1970,28 +2012,47 @@ impl Screen {
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap_2()
+                            .flex_col()
+                            .gap(px(6.))
                             .px_3()
                             .py_2()
                             .min_w_0()
                             .bg(rgb(theme::local_pane_header_bg()))
                             .border_b_1()
                             .border_color(rgb(theme::border()))
-                            .child(ShellIcon::Pc.sized(15., theme::text()))
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(t("Local", "Cục bộ")),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(ShellIcon::Pc.sized(15., theme::text()))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(t("Local", "Cục bộ")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(140.))
+                                            .flex_shrink_0()
+                                            .children(self.local_filter.clone()),
+                                    ),
                             )
-                            .child(breadcrumb_bar(&listing.breadcrumb()))
-                            .child(
-                                div()
-                                    .w(px(136.))
-                                    .flex_shrink_0()
-                                    .children(self.local_filter.clone()),
-                            ),
+                            .child(breadcrumb_bar(
+                                "files-local-breadcrumb",
+                                &listing.breadcrumb(),
+                            )),
                     )
                     .child(
                         columns(
@@ -3101,44 +3162,47 @@ fn control(
         .child(label)
 }
 
-fn breadcrumb_bar(path: &str) -> Div {
+fn format_breadcrumb_path(path: &str) -> String {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let mut bar = div()
-        .flex()
-        .flex_1()
-        .items_center()
-        .gap_1()
-        .min_w_0()
-        .overflow_hidden()
-        .text_size(px(12.))
-        .text_color(rgb(theme::muted()))
-        .child(
-            div()
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(4.))
-                .bg(rgb(theme::bg()))
-                .child("/"),
-        );
-    for seg in segments
-        .into_iter()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        bar = bar.child("›").child(
-            div()
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(4.))
-                .bg(rgb(theme::bg()))
-                .text_color(rgb(theme::text()))
-                .child(seg.to_owned()),
-        );
+    if segments.is_empty() {
+        return "/".to_owned();
     }
-    bar
+    const MAX_TAIL_SEGMENTS: usize = 3;
+    let mut parts = vec!["/"];
+    if segments.len() > MAX_TAIL_SEGMENTS {
+        parts.push("…");
+        parts.extend(&segments[segments.len() - MAX_TAIL_SEGMENTS..]);
+    } else {
+        parts.extend(segments);
+    }
+    parts.join(" › ")
+}
+
+fn breadcrumb_bar(id: &'static str, path: &str) -> Stateful<Div> {
+    let full_path = if path.trim().is_empty() {
+        "/".to_owned()
+    } else {
+        path.to_owned()
+    };
+    let display = format_breadcrumb_path(&full_path);
+    div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .py(px(3.))
+        .rounded(px(4.))
+        .bg(rgb(theme::bg()))
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .tooltip(move |_, cx| text_tooltip(full_path.clone(), cx))
+        .child(ellipsis_text(
+            display,
+            theme::muted(),
+            12.,
+            FontWeight::NORMAL,
+            true,
+        ))
 }
 
 fn columns_with_icon(
@@ -3229,7 +3293,7 @@ fn columns(
         )
         .child(
             div()
-                .w(px(64.))
+                .w(px(68.))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -3238,7 +3302,7 @@ fn columns(
         )
         .child(
             div()
-                .w(px(72.))
+                .w(px(84.))
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -3682,5 +3746,23 @@ mod tests {
         };
         assert_eq!(format_transfer_progress(&failed, false), None);
         assert_eq!(format_transfer_progress(&cancelled, false), None);
+    }
+
+    #[test]
+    fn breadcrumb_path_preserves_shallow_segments_and_elides_deep_middle() {
+        assert_eq!(format_breadcrumb_path("/"), "/");
+        assert_eq!(format_breadcrumb_path(""), "/");
+        assert_eq!(
+            format_breadcrumb_path("/deploy/release-2026-12"),
+            "/ › deploy › release-2026-12"
+        );
+        assert_eq!(
+            format_breadcrumb_path("/srv/releases/current"),
+            "/ › srv › releases › current"
+        );
+        assert_eq!(
+            format_breadcrumb_path("/Users/ops/projects/mrw/deploy/release-2026-12"),
+            "/ › … › mrw › deploy › release-2026-12"
+        );
     }
 }
