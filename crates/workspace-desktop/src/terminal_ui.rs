@@ -7,7 +7,230 @@ use std::{
     rc::{Rc, Weak},
 };
 use workspace_core::ai::AiTask;
-use workspace_core::terminal::{COLS, ROWS, Status};
+use workspace_core::terminal::{Color, Status};
+
+type Position = (usize, u16);
+#[derive(Default)]
+pub(super) struct Viewport {
+    wheel: f32,
+    origin: std::cell::Cell<Point<Pixels>>,
+    anchor: Option<Position>,
+    selection: Option<(Position, Position)>,
+    pub(super) pending: Option<String>,
+    find: Option<Find>,
+}
+
+struct Find {
+    input: gpui::Entity<super::home::Input>,
+    _subscription: gpui::Subscription,
+    task: Option<gpui::Task<()>>,
+    query: String,
+    index: usize,
+    count: usize,
+    message: String,
+}
+
+pub(super) fn find_shortcut(key: &gpui::Keystroke) -> bool {
+    let mods = key.modifiers;
+    key.key == "f"
+        && !mods.alt
+        && !mods.shift
+        && if cfg!(target_os = "macos") {
+            mods.platform && !mods.control
+        } else {
+            mods.control && !mods.platform
+        }
+}
+
+impl Viewport {
+    pub(super) fn clear_selection(&mut self) {
+        self.anchor = None;
+        self.selection = None;
+    }
+    fn highlight(&self, row: usize, cols: u16) -> Option<(u16, u16)> {
+        let (a, b) = self.selection?;
+        let (first, last) = (a.min(b), a.max(b));
+        if !(first.0..=last.0).contains(&row) {
+            return None;
+        }
+        let start = if row == first.0 { first.1 } else { 0 };
+        let end = if row == last.0 { last.1 + 1 } else { cols };
+        Some((start, end.saturating_sub(start)))
+    }
+}
+
+impl Desktop {
+    pub(super) fn open_terminal_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_view.find.is_none() {
+            self.terminal_view.pending = None;
+            self.terminal_view.clear_selection();
+            let input =
+                cx.new(|cx| super::home::Input::new("Find in terminal", String::new(), 256, cx));
+            let subscription = cx.observe(&input, |this, _, cx| {
+                this.search_terminal(None, cx);
+            });
+            self.terminal_view.find = Some(Find {
+                input,
+                _subscription: subscription,
+                task: None,
+                query: String::new(),
+                index: 0,
+                count: 0,
+                message: "Find in scrollback".into(),
+            });
+        }
+        if let Some(find) = &self.terminal_view.find {
+            window.focus(&find.input.read(cx).focus);
+        }
+        cx.notify();
+    }
+
+    fn close_terminal_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_view.find = None;
+        self.terminal_view.clear_selection();
+        window.focus(&self.terminal_focus);
+        cx.notify();
+    }
+
+    fn search_terminal(&mut self, next: Option<bool>, cx: &mut Context<Self>) {
+        let (Some(term), Some(find)) = (&self.terminal, &mut self.terminal_view.find) else {
+            return;
+        };
+        let query = find.input.read(cx).value.clone();
+        if next.is_none() && query == find.query {
+            return;
+        }
+        if query != find.query {
+            find.count = 0;
+        }
+        find.query.clone_from(&query);
+        find.index = match next {
+            Some(true) if find.count > 0 => (find.index + 1) % find.count,
+            Some(false) if find.count > 0 => (find.index + find.count - 1) % find.count,
+            _ => 0,
+        };
+        find.task = None;
+        self.terminal_view.selection = None;
+        if query.is_empty() {
+            find.count = 0;
+            find.message = "Find in scrollback".into();
+            cx.notify();
+            return;
+        }
+        let index = find.index;
+        let jobs = [term.search(query.clone(), index), term.search(query, index)];
+        let executor = cx.background_executor().clone();
+        let background = executor.clone();
+        find.message = "Searching…".into();
+        find.task = Some(cx.spawn(async move |view, cx| {
+            if next.is_none() {
+                executor.timer(std::time::Duration::from_millis(90)).await;
+            }
+            for job in jobs {
+                let result = background.spawn(async move { job() }).await;
+                let done = view.update(cx, |this, cx| {
+                    let (Some(term), Some(find)) = (&this.terminal, &mut this.terminal_view.find)
+                    else {
+                        return true;
+                    };
+                    let Some(result) = result else { return false };
+                    if result.count == 0 {
+                        find.count = 0;
+                        find.message = "No matches".into();
+                    } else if let Some((row, first, last)) = term.reveal(&result) {
+                        find.count = result.count;
+                        find.index = result.index;
+                        find.message = format!("{} / {}", result.index + 1, result.count);
+                        this.snapshot = term.snapshot(0);
+                        this.terminal_view.selection = Some(((row, first), (row, last)));
+                    } else {
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(done, Ok(false)) {
+                    return;
+                }
+            }
+            let _ = view.update(cx, |this, cx| {
+                if let Some(find) = &mut this.terminal_view.find {
+                    find.message = "Output changed. Press Enter to retry.".into();
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn copy_selection(&self, cx: &mut Context<Self>) {
+        if let (Some(frame), Some((a, b))) = (&self.snapshot, self.terminal_view.selection) {
+            let text = frame.selected(a, b);
+            if !text.is_empty() {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            }
+        }
+    }
+
+    pub(super) fn paste_clipboard(
+        &mut self,
+        text: String,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_terminal_input() {
+            return;
+        }
+        self.terminal_ai.invalidate_preview();
+        self.terminal_view.pending = None;
+        self.error = None;
+        if let Some(term) = &self.terminal {
+            match term.paste(&text, confirmed) {
+                Ok(false) => self.terminal_view.pending = Some(text),
+                Ok(true) => self.terminal_view.clear_selection(),
+                Err(e) => self.error = Some(e),
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn scroll_terminal(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(term) = &self.terminal {
+            term.scroll(delta);
+            self.terminal_view.clear_selection();
+            // Only closed sessions have no frame watcher left.
+            if self.snapshot.as_ref().is_some_and(|s| s.status.closed()) {
+                self.snapshot = term.snapshot(0);
+            }
+            cx.notify();
+        }
+    }
+}
+
+fn terminal_bg() -> u32 {
+    if theme::is_dark() {
+        TERMINAL_BG
+    } else {
+        theme::surface()
+    }
+}
+
+fn palette(color: Color, default: u32) -> u32 {
+    match color {
+        Color::Default => default,
+        Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        Color::Idx(i @ 0..=15) => [
+            0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
+            0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
+        ][i as usize],
+        Color::Idx(i @ 16..=231) => {
+            let n = i - 16;
+            let v = |c: u8| if c == 0 { 0 } else { 55 + 40 * c };
+            u32::from_be_bytes([0, v(n / 36), v(n / 6 % 6), v(n % 6)])
+        }
+        Color::Idx(i) => u32::from(8 + (i - 232) * 10) * 0x010101,
+    }
+}
 
 use super::{
     Desktop, MONO, TERMINAL_BG,
@@ -186,12 +409,22 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             output.key_context("TerminalInput")
         })
         .on_key_down(cx.listener(Desktop::terminal_key))
-        .overflow_scroll()
+        .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+            let height = px(this.settings.terminal_font_size() + 6.);
+            this.terminal_view.wheel += event.delta.pixel_delta(height).y / height;
+            let delta = this.terminal_view.wheel as isize;
+            this.terminal_view.wheel -= delta as f32;
+            if delta != 0 {
+                this.scroll_terminal(delta, cx);
+            }
+            cx.stop_propagation();
+        }))
+        .overflow_hidden()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .bg(rgb(TERMINAL_BG))
-        .text_color(rgb(theme::TEXT))
+        .bg(rgb(terminal_bg()))
+        .text_color(rgb(theme::text()))
         .p_3()
         .when(dimmed, |el| el.opacity(0.65))
         .focus({
@@ -641,6 +874,35 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             .child(div().text_color(rgb(color)).child(status.clone())),
                         )
                         .children(center_overlay)
+                        .when(desktop.terminal_view.pending.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .bg(rgb(theme::surface()))
+                                    .text_color(rgb(theme::text()))
+                                    .child("Multiple lines may execute commands. Paste?")
+                                    .child(button("paste-confirm", "Paste lines", true).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            if let Some(text) = this.terminal_view.pending.take() {
+                                                this.paste_clipboard(text, true, cx);
+                                            }
+                                            window.focus(&this.terminal_focus);
+                                        }),
+                                    ))
+                                    .child(button("paste-cancel", "Cancel", false).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.terminal_view.pending = None;
+                                            window.focus(&this.terminal_focus);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        })
+                        .when_some(desktop.terminal_view.find.as_ref(), |el, find| {
+                            el.child(find_bar(find, cx))
+                        })
                         .child(output)
                         .when(state == LifecycleState::Interrupted, |pane| {
                             pane.child(
@@ -815,6 +1077,41 @@ fn inspector_row(label: &'static str, value: &'static str) -> Div {
         )
 }
 
+fn find_bar(find: &Find, cx: &mut Context<Desktop>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .p_2()
+        .bg(rgb(theme::surface()))
+        .text_color(rgb(theme::text()))
+        .text_sm()
+        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            match event.keystroke.key.as_str() {
+                "escape" => this.close_terminal_find(window, cx),
+                "enter" => this.search_terminal(Some(!event.keystroke.modifiers.shift), cx),
+                _ => return,
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        }))
+        .child(div().w(px(170.)).child(find.input.clone()))
+        .child(div().child(find.message.clone()))
+        .child(
+            button("find-terminal-previous", "Previous", false)
+                .on_click(cx.listener(|this, _, _, cx| this.search_terminal(Some(false), cx))),
+        )
+        .child(
+            button("find-terminal-next", "Next", false)
+                .on_click(cx.listener(|this, _, _, cx| this.search_terminal(Some(true), cx))),
+        )
+        .child(
+            button("find-terminal-close", "Close", false)
+                .on_click(cx.listener(|this, _, window, cx| this.close_terminal_find(window, cx))),
+        )
+}
+
 fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) -> AnyElement {
     if let Some(snapshot) = &desktop.snapshot {
         let font_size = desktop.settings.terminal_font_size();
@@ -826,14 +1123,71 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
         let (row, col) = snapshot.cursor.unwrap_or_default();
         let top = line_height * f32::from(row);
         let left = cell_width * f32::from(col);
+        let (rows, cols) = snapshot.size;
+        let hit = move |this: &Desktop, p: Point<Pixels>| {
+            let origin = this.terminal_view.origin.get();
+            (
+                (((p.y - origin.y) / line_height) as usize).min(rows as usize - 1),
+                (((p.x - origin.x) / cell_width) as u16).min(cols - 1),
+            )
+        };
         div()
+            .when(!desktop.terminal_ai.selecting(), |el| {
+                el.on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        window.focus(&this.terminal_focus);
+                        let pos = hit(this, event.position);
+                        this.terminal_view.anchor = Some(pos);
+                        this.terminal_view.selection = if event.click_count == 2 {
+                            this.snapshot
+                                .as_ref()
+                                .and_then(|s| s.word(pos.0, pos.1))
+                                .map(|(a, b)| ((pos.0, a), (pos.0, b)))
+                        } else {
+                            None
+                        };
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(
+                    move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                        if event.dragging()
+                            && let Some(a) = this.terminal_view.anchor
+                        {
+                            let b = hit(this, event.position);
+                            if a != b {
+                                this.terminal_view.selection = Some((a, b));
+                                cx.notify();
+                            }
+                        }
+                    },
+                ))
+            })
             .relative()
             .font_family(MONO)
             .text_size(px(font_size))
             .line_height(line_height)
-            .w(cell_width * f32::from(COLS) + px(2.))
-            .h(line_height * f32::from(ROWS))
-            .children(snapshot.lines.iter().enumerate().map(|(index, line)| {
+            .size_full()
+            .overflow_hidden()
+            .child({
+                let view = cx.entity();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), _, cx| {
+                        view.read(cx).terminal_view.origin.set(bounds.origin);
+                        if let Some(term) = &view.read(cx).terminal {
+                            term.resize(
+                                (bounds.size.height / line_height) as u16,
+                                (bounds.size.width / cell_width) as u16,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .size_full()
+            })
+            .children(snapshot.runs.iter().enumerate().map(|(index, runs)| {
                 let revision = snapshot.revision;
                 div()
                     .id(("terminal-line", index))
@@ -846,7 +1200,39 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     })
                     .h(line_height)
                     .whitespace_nowrap()
-                    .child(SharedString::from(line.clone()))
+                    .relative()
+                    .children(runs.iter().map(|run| {
+                        let s = run.style;
+                        let mut fg = palette(s.fg, theme::text());
+                        let mut bg = palette(s.bg, terminal_bg());
+                        if s.inverse {
+                            std::mem::swap(&mut fg, &mut bg);
+                        }
+                        div()
+                            .absolute()
+                            .left(cell_width * f32::from(run.col))
+                            .w(cell_width * f32::from(run.width))
+                            .h(line_height)
+                            .text_color(rgb(fg))
+                            .when(bg != terminal_bg(), |el| el.bg(rgb(bg)))
+                            .when(s.bold, |el| el.font_weight(gpui::FontWeight::BOLD))
+                            .when(s.italic, |el| el.italic())
+                            .when(s.underline, |el| el.underline())
+                            .child(run.text.clone())
+                    }))
+                    .when_some(
+                        desktop.terminal_view.highlight(index, cols),
+                        |el, (col, width)| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(cell_width * f32::from(col))
+                                    .w(cell_width * f32::from(width))
+                                    .h(line_height)
+                                    .bg(gpui::rgba(0x528fff66)),
+                            )
+                        },
+                    )
             }))
             .when(
                 snapshot.cursor.is_some() && desktop.preedit.is_none(),
@@ -871,7 +1257,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .left(left)
                             .h(line_height)
                             .whitespace_nowrap()
-                            .bg(rgb(TERMINAL_BG))
+                            .bg(rgb(terminal_bg()))
                             .text_color(rgb(theme::ACCENT))
                             .underline()
                             .child(String::from_utf16_lossy(text)),

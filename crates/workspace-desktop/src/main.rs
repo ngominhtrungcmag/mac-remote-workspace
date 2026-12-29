@@ -424,6 +424,7 @@ struct Desktop {
     restored_sessions: Vec<RestoredSession>,
     focus: FocusHandle,
     route_focus: [FocusHandle; Tab::COUNT],
+    terminal_view: terminal_ui::Viewport,
     terminal_focus: FocusHandle,
     terminal: Option<Terminal>,
     terminal_watch: Option<Task<()>>,
@@ -610,6 +611,7 @@ impl Desktop {
                 .collect(),
             focus,
             route_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            terminal_view: Default::default(),
             terminal_focus,
             input_generation,
             terminal: None,
@@ -927,6 +929,7 @@ impl Desktop {
     ) {
         self.error = None;
         self.invalidate_terminal_input();
+        self.terminal_view = Default::default();
         self.terminal = Some(terminal);
         self.terminal_ai = Default::default();
         self.ssh_environment = None;
@@ -948,6 +951,10 @@ impl Desktop {
                     let revision = this.snapshot.as_ref().map_or(0, |state| state.revision);
                     if let Some(snapshot) = terminal.snapshot(revision) {
                         let active = snapshot.status.active();
+                        this.terminal_view.clear_selection();
+                        if !active {
+                            this.terminal_view.pending = None;
+                        }
                         this.snapshot = Some(snapshot);
                         if !active {
                             this.terminal_ai = Default::default();
@@ -990,6 +997,7 @@ impl Desktop {
         self.terminal_ai = Default::default();
         self.ssh_environment = None;
         self.invalidate_terminal_input();
+        self.terminal_view = Default::default();
         self.terminal_watch = None;
         self.terminal = None;
         self.terminal_host = None;
@@ -1077,38 +1085,64 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if self.preedit.is_some() || !self.accepts_terminal_input() {
+        if self.preedit.is_some() {
             return;
         }
         let key = &event.keystroke;
-        if key.modifiers.alt || key.modifiers.platform {
+        if terminal_ui::find_shortcut(key) && self.snapshot.is_some() {
+            self.open_terminal_find(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
-        let ctrl_byte;
-        let bytes: &[u8] = if key.modifiers.control {
-            let [letter @ b'a'..=b'z'] = key.key.as_bytes() else {
+        let shortcut = key.modifiers.platform
+            || (cfg!(target_os = "linux") && key.modifiers.control && key.modifiers.shift);
+        if shortcut && matches!(key.key.as_str(), "c" | "v") {
+            if key.key == "c" {
+                self.copy_selection(cx);
+            } else if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.paste_clipboard(text, false, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.terminal_view.pending.is_some() {
+            if key.key == "escape" {
+                self.terminal_view.pending = None;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key.modifiers.platform {
+            return;
+        }
+        if key.modifiers.shift && matches!(key.key.as_str(), "pageup" | "pagedown") {
+            let Some(snapshot) = &self.snapshot else {
                 return;
             };
-            ctrl_byte = [letter - b'a' + 1];
-            &ctrl_byte[..]
-        } else {
-            match key.key.as_str() {
-                "tab" if key.modifiers.shift => b"\x1b[Z",
-                "tab" => b"\t",
-                "enter" => b"\r",
-                "backspace" => b"\x7f",
-                "escape" => b"\x1b",
-                "left" => b"\x1b[D",
-                "right" => b"\x1b[C",
-                "up" => b"\x1b[A",
-                "down" => b"\x1b[B",
-                "home" => b"\x1b[H",
-                "end" => b"\x1b[F",
-                "delete" => b"\x1b[3~",
-                _ => return, // Printable text arrives through the platform input handler.
-            }
+            let page = isize::from(snapshot.size.0 as i16);
+            self.scroll_terminal(if key.key == "pageup" { page } else { -page }, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !self.accepts_terminal_input() {
+            return;
+        }
+        let Some(bytes) = workspace_core::terminal::encode_key(
+            &key.key,
+            self.terminal
+                .as_ref()
+                .is_some_and(Terminal::application_cursor),
+            key.modifiers.control,
+            key.modifiers.alt,
+            key.modifiers.shift,
+        ) else {
+            return;
         };
-        self.send_terminal_input(bytes, cx);
+        self.send_terminal_input(&bytes, cx);
+        window.prevent_default();
         cx.stop_propagation();
     }
 
@@ -1122,6 +1156,8 @@ impl Desktop {
     }
 
     fn send_terminal_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.terminal_view.clear_selection();
+        self.terminal_view.pending = None;
         self.terminal_ai.invalidate_preview();
         if let Some(terminal) = &self.terminal {
             self.error = terminal.send(bytes).err();
@@ -1537,6 +1573,7 @@ impl EntityInputHandler for Desktop {
     ) {
         if !self.terminal_focus.is_focused(window)
             || !self.accepts_terminal_input()
+            || self.terminal_view.pending.is_some()
             || text.is_empty()
             || text.chars().any(char::is_control)
         {

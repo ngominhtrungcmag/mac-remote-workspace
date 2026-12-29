@@ -21,7 +21,6 @@ use std::{
     os::unix::io::{AsRawFd, FromRawFd},
 };
 
-#[cfg(unix)]
 use portable_pty::MasterPty;
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 
@@ -57,27 +56,254 @@ impl Status {
     }
 }
 
+pub use vt100::Color;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Style {
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+pub struct Run {
+    pub col: u16,
+    pub width: u16,
+    pub style: Style,
+    pub text: String,
+}
+
+fn styled_row(screen: &vt100::Screen, row: u16) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut join = false;
+    for col in 0..screen.size().1 {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let style = Style {
+            fg: cell.fgcolor(),
+            bg: cell.bgcolor(),
+            bold: cell.bold(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+        };
+        let text = cell.contents();
+        // Isolate fallback fonts so their glyph advances cannot shift following columns.
+        let simple = !cell.is_wide() && text.is_ascii();
+        if !(simple && join && runs.last().is_some_and(|r| r.style == style)) {
+            runs.push(Run {
+                col,
+                width: 0,
+                style,
+                text: String::new(),
+            });
+        }
+        let run = runs.last_mut().unwrap();
+        run.width += if cell.is_wide() { 2 } else { 1 };
+        if text.is_empty() {
+            run.text.push(' ')
+        } else {
+            run.text.push_str(text)
+        }
+        join = simple;
+    }
+    runs
+}
+
 pub struct Snapshot {
+    wrapped: Vec<bool>,
+    pub offset: usize,
+    pub runs: Vec<Vec<Run>>,
+    pub size: (u16, u16),
     pub revision: u64,
     pub status: Status,
     pub lines: Vec<String>,
     pub cursor: Option<(u16, u16)>,
 }
 
+impl Run {
+    /// Inclusive column range and grapheme for each occupied terminal cell.
+    pub fn cells(&self) -> impl Iterator<Item = (u16, u16, &str)> {
+        let ascii = self.text.is_ascii();
+        (0..if ascii { self.width } else { 1 }).map(move |i| {
+            let col = self.col + i;
+            if ascii {
+                (col, col, &self.text[i as usize..i as usize + 1])
+            } else {
+                (col, col + self.width - 1, self.text.as_str())
+            }
+        })
+    }
+}
+
+impl Snapshot {
+    pub fn word(&self, row: usize, col: u16) -> Option<(u16, u16)> {
+        let mut start = None;
+        let mut hit = false;
+        let mut end = 0;
+        for (a, b, text) in self.runs.get(row)?.iter().flat_map(Run::cells) {
+            if text.trim().is_empty() {
+                if hit {
+                    break;
+                }
+                start = None;
+                continue;
+            }
+            start.get_or_insert(a);
+            hit |= (a..=b).contains(&col);
+            end = b;
+        }
+        start.filter(|_| hit).map(|s| (s, end))
+    }
+
+    pub fn selected(&self, from: (usize, u16), to: (usize, u16)) -> String {
+        let (first, last) = (from.min(to), from.max(to));
+        let mut text = String::new();
+        for (row, runs) in self
+            .runs
+            .iter()
+            .enumerate()
+            .take(last.0.saturating_add(1))
+            .skip(first.0)
+        {
+            if row > first.0 && !self.wrapped[row - 1] {
+                text.push('\n');
+            }
+            let mut line = String::new();
+            for (a, b, glyph) in runs.iter().flat_map(Run::cells) {
+                if (row, b) >= first && (row, a) <= last {
+                    line.push_str(glyph);
+                }
+            }
+            text.push_str(line.trim_end_matches(' '));
+        }
+        text
+    }
+}
+
 struct Display {
     revision: u64,
     status: Status,
+    pending_size: Option<(u16, u16)>,
     parser: vt100::Parser,
 }
 
 impl Display {
+    fn scroll(&mut self, delta: isize) {
+        let screen = self.parser.screen_mut();
+        let old = screen.scrollback();
+        screen.set_scrollback(old.saturating_add_signed(delta));
+        if old != screen.scrollback() {
+            self.revision += 1;
+        }
+    }
+
     fn new() -> Self {
         Self {
             revision: 1,
             status: Status::Starting,
-            parser: vt100::Parser::new(ROWS, COLS, 0),
+            pending_size: None,
+            parser: vt100::Parser::new(ROWS, COLS, 10_000),
         }
     }
+}
+
+/// Xterm key sequences. Unmodified printable input belongs to the platform IME.
+pub fn encode_key(
+    key: &str,
+    application: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> Option<Vec<u8>> {
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let final_byte = match key {
+        "up" => 'A',
+        "down" => 'B',
+        "right" => 'C',
+        "left" => 'D',
+        "home" => 'H',
+        "end" => 'F',
+        "f1" => 'P',
+        "f2" => 'Q',
+        "f3" => 'R',
+        "f4" => 'S',
+        _ => '\0',
+    };
+    if final_byte != '\0' {
+        let prefix = if application || key.starts_with('f') {
+            'O'
+        } else {
+            '['
+        };
+        return Some(
+            if modifier == 1 {
+                format!("\x1b{prefix}{final_byte}")
+            } else {
+                format!("\x1b[1;{modifier}{final_byte}")
+            }
+            .into_bytes(),
+        );
+    }
+    let number = match key {
+        "insert" => 2,
+        "delete" => 3,
+        "pageup" => 5,
+        "pagedown" => 6,
+        "f5" => 15,
+        "f6" => 17,
+        "f7" => 18,
+        "f8" => 19,
+        "f9" => 20,
+        "f10" => 21,
+        "f11" => 23,
+        "f12" => 24,
+        _ => 0,
+    };
+    if number != 0 {
+        return Some(
+            if modifier == 1 {
+                format!("\x1b[{number}~")
+            } else {
+                format!("\x1b[{number};{modifier}~")
+            }
+            .into_bytes(),
+        );
+    }
+    let mut bytes = match key {
+        "tab" if shift => b"\x1b[Z".to_vec(),
+        "tab" => vec![9],
+        "enter" => vec![13],
+        "backspace" => vec![127],
+        "escape" => vec![27],
+        "space" if ctrl => vec![0],
+        "space" if alt => vec![32],
+        _ if ctrl => vec![match key.as_bytes() {
+            [b'?' | b'8'] => 127,
+            [b'2' | b' '] => 0,
+            [n @ b'3'..=b'7'] => 27 + n - b'3',
+            [c @ (b'@'..=b'_' | b'a'..=b'z')] => c & 31,
+            _ => return None,
+        }],
+        _ if alt && key.chars().count() == 1 => {
+            if shift {
+                key.to_ascii_uppercase().into_bytes()
+            } else {
+                key.as_bytes().to_vec()
+            }
+        }
+        _ => return None,
+    };
+    if alt {
+        bytes.insert(0, 27)
+    }
+    Some(bytes)
 }
 
 pub struct Terminal {
@@ -86,7 +312,97 @@ pub struct Terminal {
     display: Arc<Mutex<Display>>,
 }
 
+pub struct SearchResult {
+    pub count: usize,
+    pub index: usize,
+    revision: u64,
+    hit: Option<(usize, u16, std::ops::Range<usize>)>,
+}
+
 impl Terminal {
+    /// Run on the background executor. Restore the visible page before unlocking
+    /// and discard stale results rather than blocking output for the entire scan.
+    pub fn search(
+        &self,
+        query: String,
+        index: usize,
+    ) -> impl FnOnce() -> Option<SearchResult> + Send + 'static {
+        let display = self.display.clone();
+        move || {
+            if query.is_empty() || query.len() > 256 {
+                return None;
+            }
+            let (revision, depth, rows, cols) = {
+                let mut d = display.lock().unwrap();
+                let screen = d.parser.screen_mut();
+                let saved = screen.scrollback();
+                screen.set_scrollback(usize::MAX);
+                let depth = screen.scrollback();
+                screen.set_scrollback(saved);
+                let (rows, cols) = screen.size();
+                (d.revision, depth, usize::from(rows), cols)
+            };
+            let mut result = SearchResult {
+                revision,
+                count: 0,
+                index: 0,
+                hit: None,
+            };
+            for start in (0..depth + rows).step_by(rows) {
+                let offset = depth.saturating_sub(start);
+                let skip = start.saturating_sub(depth);
+                let lines = {
+                    let mut d = display.lock().unwrap();
+                    if d.revision != revision {
+                        return None;
+                    }
+                    let screen = d.parser.screen_mut();
+                    let saved = screen.scrollback();
+                    screen.set_scrollback(offset);
+                    let lines = screen.rows(0, cols).skip(skip).collect::<Vec<_>>();
+                    screen.set_scrollback(saved);
+                    lines
+                };
+                for (row, line) in lines.iter().enumerate() {
+                    for (byte, _) in line.match_indices(&query) {
+                        if result.count == 0 || result.count == index {
+                            result.index = result.count;
+                            result.hit =
+                                Some((offset, (skip + row) as u16, byte..byte + query.len()));
+                        }
+                        result.count += 1;
+                    }
+                }
+            }
+            Some(result)
+        }
+    }
+
+    pub fn reveal(&self, result: &SearchResult) -> Option<(usize, u16, u16)> {
+        let (offset, row, range) = result.hit.as_ref()?;
+        let mut d = self.display.lock().unwrap();
+        if d.revision != result.revision {
+            return None;
+        }
+        d.parser.screen_mut().set_scrollback(*offset);
+        d.revision += 1;
+        let mut byte = 0;
+        let mut first = None;
+        for (a, b, text) in styled_row(d.parser.screen(), *row)
+            .iter()
+            .flat_map(Run::cells)
+        {
+            byte += text.len();
+            if byte > range.start {
+                first.get_or_insert(a);
+            }
+            if byte >= range.end {
+                return Some((usize::from(*row), first?, b));
+            }
+        }
+        None
+    }
+
     pub fn start() -> io::Result<Self> {
         Self::start_worker(Arc::new(AtomicBool::new(false)), run_local)
     }
@@ -158,12 +474,67 @@ impl Terminal {
         if bytes.is_empty() || bytes.len() > MAX_INPUT {
             return Err("Terminal input is too large");
         }
-        self.input
-            .try_send(bytes.to_vec())
-            .map_err(|error| match error {
-                TrySendError::Full(_) => "Terminal input is busy. Try again.",
-                TrySendError::Disconnected(_) => "The terminal has ended.",
-            })
+        self.enqueue(bytes.to_vec())
+    }
+
+    /// False means the caller must confirm this exact multiline clipboard value.
+    pub fn paste(&self, text: &str, confirmed: bool) -> Result<bool, &'static str> {
+        if text.len() > 65536 {
+            return Err("Paste exceeds the 64 KiB limit.");
+        }
+        let bracketed = {
+            let d = self.display.lock().unwrap();
+            if !d.status.accepts_input() || self.stop.load(Ordering::Relaxed) {
+                return Err("The terminal has ended.");
+            }
+            d.parser.screen().bracketed_paste()
+        };
+        let mut body = text
+            .replace("\x1b[201~", "")
+            .replace("\u{9b}201~", "")
+            .replace("\r\n", "\r")
+            .replace('\n', "\r");
+        body.retain(|c| !c.is_control() || matches!(c, '\r' | '\t'));
+        if body.is_empty() {
+            return Err("No pasteable text.");
+        }
+        if bracketed {
+            body = format!("\x1b[200~{body}\x1b[201~");
+        } else if !confirmed && body.contains('\r') {
+            return Ok(false);
+        }
+        // One queue slot reserves the complete frame, including the closing marker.
+        self.enqueue(body.into_bytes())?;
+        Ok(true)
+    }
+
+    fn enqueue(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
+        self.input.try_send(bytes).map_err(|error| match error {
+            TrySendError::Full(_) => "Terminal input is busy. Try again.",
+            TrySendError::Disconnected(_) => "The terminal has ended.",
+        })?;
+        self.scroll(isize::MIN);
+        Ok(())
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.display
+            .lock()
+            .unwrap()
+            .parser
+            .screen()
+            .application_cursor()
+    }
+
+    pub fn scroll(&self, delta: isize) {
+        self.display.lock().unwrap().scroll(delta);
+    }
+
+    /// Only the latest pane geometry matters at the next worker tick.
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let mut display = self.display.lock().unwrap();
+        let size = (rows.clamp(2, 200), cols.clamp(12, 400));
+        display.pending_size = (display.parser.screen().size() != size).then_some(size);
     }
 
     pub fn is_active(&self) -> bool {
@@ -187,9 +558,19 @@ impl Terminal {
         Some(Snapshot {
             revision: display.revision,
             status: display.status,
-            lines: screen.rows(0, COLS).collect(),
-            cursor: (display.status == Status::Running && !screen.hide_cursor())
-                .then(|| screen.cursor_position()),
+            runs: (0..screen.size().0)
+                .map(|row| styled_row(screen, row))
+                .collect(),
+            size: screen.size(),
+            lines: screen.rows(0, screen.size().1).collect(),
+            wrapped: (0..screen.size().0)
+                .map(|row| screen.row_wrapped(row))
+                .collect(),
+            offset: screen.scrollback(),
+            cursor: (display.status == Status::Running
+                && screen.scrollback() == 0
+                && !screen.hide_cursor())
+            .then(|| screen.cursor_position()),
         })
     }
 }
@@ -341,7 +722,7 @@ fn run_command(
             });
 
         let result = if output.is_ok() && input_thread.is_ok() {
-            wait_for_shell(&mut *child, stop, failed)
+            wait_for_shell(&mut *child, stop, failed, display, &*pair.master)
         } else {
             Err("Could not start PTY I/O workers")
         };
@@ -360,12 +741,36 @@ fn run_command(
     })
 }
 
+fn apply_resize(
+    display: &Mutex<Display>,
+    master: Option<&dyn MasterPty>,
+) -> Result<(), &'static str> {
+    let mut d = display.lock().unwrap();
+    if let Some((rows, cols)) = d.pending_size.take() {
+        if let Some(master) = master {
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    ..Default::default()
+                })
+                .map_err(|_| "Could not resize PTY")?;
+        }
+        d.parser.screen_mut().set_size(rows, cols);
+        d.revision += 1;
+    }
+    Ok(())
+}
+
 fn wait_for_shell(
     child: &mut dyn Child,
     stop: &AtomicBool,
     failed: &AtomicBool,
+    display: &Mutex<Display>,
+    master: &dyn MasterPty,
 ) -> Result<bool, &'static str> {
     loop {
+        apply_resize(display, Some(master))?;
         match shell_exited(child) {
             Ok(true) => return Ok(true),
             Err(_) => return Err("Could not read the terminal process exit status"),
@@ -469,7 +874,7 @@ fn write_input(
         };
         let mut remaining = bytes.as_slice();
         while !remaining.is_empty() && !done.load(Ordering::Relaxed) {
-            match writer.write(remaining) {
+            match writer.write(&remaining[..remaining.len().min(MAX_INPUT)]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(count) => remaining = &remaining[count..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -634,6 +1039,9 @@ fn run_serial(
                 if stop.load(Ordering::Relaxed) {
                     break Ok(Status::Stopped);
                 }
+                if let Err(error) = apply_resize(display, None) {
+                    break Err(error);
+                }
                 if output_done.load(Ordering::Relaxed) {
                     break Ok(Status::Exited(0));
                 }
@@ -739,6 +1147,22 @@ mod tests {
             .map(|(key, _)| key)
             .collect();
         assert_eq!(actual, keys);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resize_matches_kernel_and_clamps() {
+        let term = Terminal::start().unwrap();
+        wait_for(&term, |s| s.status == Status::Running);
+        term.resize(0, u16::MAX);
+        wait_for(&term, |s| s.size == (2, 400));
+        term.resize(27, 101);
+        term.resize(30, 105);
+        wait_for(&term, |s| s.size == (30, 105));
+        term.send(b"stty size\r").unwrap();
+        wait_for(&term, |s| {
+            s.lines.iter().any(|line| line.trim() == "30 105")
+        });
     }
 
     #[test]
@@ -1010,6 +1434,117 @@ mod tests {
         let mut value = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(fd, &mut value) }, 0);
         value
+    }
+
+    #[test]
+    fn search_counts_deep_matches_and_maps_utf8_to_cells() {
+        let (input, _rx) = mpsc::sync_channel(1);
+        let mut d = Display::new();
+        d.parser.process("界find find\r\n".as_bytes());
+        d.parser.process(&b"miss\r\n".repeat(100));
+        d.parser.process(b"find");
+        let term = Terminal {
+            input,
+            display: Arc::new(Mutex::new(d)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let result = term.search("find".into(), 1)().unwrap();
+        assert_eq!(result.count, 3);
+        assert_eq!(term.snapshot(0).unwrap().offset, 0);
+        assert_eq!(term.reveal(&result), Some((0, 7, 10)));
+        assert_eq!(term.snapshot(0).unwrap().lines[0], "界find find");
+        let last = term.search("find".into(), 2)().unwrap();
+        assert_eq!(term.reveal(&last), Some((23, 0, 3)));
+        assert_eq!(term.search("find".into(), 999)().unwrap().index, 0);
+        assert_eq!(term.search("absent".into(), 0)().unwrap().count, 0);
+        assert!(term.reveal(&result).is_none());
+    }
+
+    #[test]
+    fn keys_follow_dec_cursor_mode_and_leave_printable_input_to_ime() {
+        let key = |k, app| encode_key(k, app, false, false, false).unwrap();
+        assert_eq!(key("up", false), b"\x1b[A");
+        assert_eq!(key("up", true), b"\x1bOA");
+        assert_eq!(key("home", true), b"\x1bOH");
+        assert_eq!(key("end", false), b"\x1b[F");
+        assert_eq!(key("pageup", true), b"\x1b[5~");
+        assert_eq!(key("delete", false), b"\x1b[3~");
+        assert_eq!(key("f1", false), b"\x1bOP");
+        assert_eq!(key("f12", true), b"\x1b[24~");
+        assert_eq!(encode_key("c", false, true, false, false).unwrap(), [3]);
+        assert_eq!(
+            encode_key("b", false, false, true, false).unwrap(),
+            b"\x1bb"
+        );
+        assert_eq!(
+            encode_key("left", true, true, false, false).unwrap(),
+            b"\x1b[1;5D"
+        );
+        assert_eq!(encode_key("ế", false, false, false, false), None);
+        assert_eq!(encode_key("f13", false, false, false, false), None);
+    }
+
+    #[test]
+    fn paste_is_atomic_bounded_and_needs_consent() {
+        let (input, rx) = mpsc::sync_channel(1);
+        let term = Terminal {
+            input,
+            display: Arc::new(Mutex::new(Display::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        set_status(&term.display, Status::Running);
+        assert!(term.paste(&"x".repeat(65537), true).is_err());
+        assert_eq!(term.paste("a\r\nb", false), Ok(false));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(term.paste("a\r\nb", true), Ok(true));
+        assert_eq!(rx.recv().unwrap(), b"a\rb");
+        term.display.lock().unwrap().parser.process(b"\x1b[?2004h");
+        term.display
+            .lock()
+            .unwrap()
+            .parser
+            .process("ab 界c\r\nxyz".as_bytes());
+        let frame = term.snapshot(0).unwrap();
+        assert_eq!(frame.word(0, 4), Some((3, 5)));
+        assert_eq!(frame.selected((1, 1), (0, 4)), "界c\nxy");
+        let text = "界".repeat(500);
+        assert_eq!(term.paste(&format!("{text}\x1b[201~\n"), false), Ok(true));
+        assert!(term.paste("full", false).is_err());
+        drop(term);
+        let mut result = Vec::new();
+        write_input(&mut result, rx, &AtomicBool::new(false)).unwrap();
+        assert_eq!(result, format!("\x1b[200~{text}\r\x1b[201~").as_bytes());
+    }
+
+    #[test]
+    fn deep_scrollback_is_bounded_and_separate_from_alt_screen() {
+        let mut d = Display::new();
+        d.parser.process(&b"past\r\n".repeat(10_050));
+        d.scroll(isize::MAX);
+        assert_eq!(d.parser.screen().scrollback(), 10_000);
+        assert_eq!(d.parser.screen().rows(0, COLS).count(), ROWS as usize);
+        d.parser.process(b"\x1b[?1049halt");
+        d.scroll(50);
+        assert_eq!(d.parser.screen().scrollback(), 0);
+        assert_eq!(d.parser.screen().contents(), "alt");
+        d.parser.process(b"\x1b[?1049l");
+        d.scroll(isize::MIN);
+        assert_eq!(d.parser.screen().scrollback(), 0);
+        assert!(!d.parser.screen().contents().contains("alt"));
+    }
+
+    #[test]
+    fn styled_runs_preserve_wide_columns() {
+        let mut d = Display::new();
+        d.parser
+            .process("\x1b[1;3;4;7;31;48;5;170mab界\x1b[38;2;10;20;30mc".as_bytes());
+        let runs = styled_row(d.parser.screen(), 0);
+        assert_eq!(runs[0].text, "ab");
+        let style = runs[0].style;
+        assert_eq!((style.fg, style.bg), (Color::Idx(1), Color::Idx(170)));
+        assert!(style.bold && style.italic && style.underline && style.inverse);
+        assert_eq!((runs[1].width, runs[2].col), (2, 4));
+        assert_eq!(runs[2].style.fg, Color::Rgb(10, 20, 30));
     }
 
     #[test]
