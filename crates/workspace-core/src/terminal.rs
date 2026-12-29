@@ -399,6 +399,7 @@ fn button_input(
     Some(sgr_mouse(code, row, col, released, alt, ctrl))
 }
 
+#[derive(Clone)]
 pub struct Terminal {
     input: SyncSender<Vec<u8>>,
     stop: Arc<AtomicBool>,
@@ -1321,6 +1322,40 @@ mod tests {
         wait_for(&term, |s| {
             s.lines.iter().any(|line| line.trim() == "30 105")
         });
+    }
+
+    #[test]
+    fn cloned_session_handles_keep_input_isolated() {
+        let first = Terminal::start().unwrap();
+        let second = Terminal::start().unwrap();
+        wait_for(&first, |s| s.status == Status::Running);
+        wait_for(&second, |s| s.status == Status::Running);
+        first.send(b"echo first-session\r").unwrap();
+        second.send(b"echo second-session\r").unwrap();
+        wait_for(&first, |s| {
+            s.lines.iter().any(|line| line.trim() == "first-session")
+        });
+        wait_for(&second, |s| {
+            s.lines.iter().any(|line| line.trim() == "second-session")
+        });
+        assert!(
+            !first
+                .snapshot(0)
+                .unwrap()
+                .lines
+                .iter()
+                .any(|line| line.trim() == "second-session")
+        );
+        assert!(
+            !second
+                .snapshot(0)
+                .unwrap()
+                .lines
+                .iter()
+                .any(|line| line.trim() == "first-session")
+        );
+        first.stop();
+        second.stop();
     }
 
     #[test]
