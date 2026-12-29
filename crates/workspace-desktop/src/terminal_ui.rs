@@ -387,8 +387,10 @@ impl Desktop {
         if session.view.find.is_none() {
             session.view.pending = None;
             session.view.clear_selection();
-            let input =
-                cx.new(|cx| super::home::Input::new("Find in terminal", String::new(), 256, cx));
+            let input = cx.new(|cx| {
+                super::home::Input::new("Find in terminal", String::new(), 256, cx)
+                    .with_placeholder_vi("Tìm trong terminal")
+            });
             let subscription = cx.observe(&input, move |this, _, cx| {
                 this.search_terminal(id, None, cx);
             });
@@ -399,7 +401,7 @@ impl Desktop {
                 query: String::new(),
                 index: 0,
                 count: 0,
-                message: "Find in scrollback".into(),
+                message: theme::t("Find in scrollback", "Tìm trong lịch sử cuộn").into(),
             });
         }
         if let Some(find) = &session.view.find {
@@ -448,7 +450,7 @@ impl Desktop {
         session.view.selection = None;
         if query.is_empty() {
             find.count = 0;
-            find.message = "Find in scrollback".into();
+            find.message = theme::t("Find in scrollback", "Tìm trong lịch sử cuộn").into();
             cx.notify();
             return;
         }
@@ -456,7 +458,7 @@ impl Desktop {
         let jobs = [term.search(query.clone(), index), term.search(query, index)];
         let executor = cx.background_executor().clone();
         let background = executor.clone();
-        find.message = "Searching…".into();
+        find.message = theme::t("Searching…", "Đang tìm…").into();
         find.task = Some(cx.spawn(async move |view, cx| {
             if next.is_none() {
                 executor.timer(std::time::Duration::from_millis(90)).await;
@@ -473,7 +475,7 @@ impl Desktop {
                     let Some(result) = result else { return false };
                     if result.count == 0 {
                         find.count = 0;
-                        find.message = "No matches".into();
+                        find.message = theme::t("No matches", "Không có kết quả").into();
                     } else if let Some((row, first, last)) = session.terminal.reveal(&result) {
                         find.count = result.count;
                         find.index = result.index;
@@ -496,7 +498,11 @@ impl Desktop {
                     .get_mut(id)
                     .and_then(|session| session.view.find.as_mut())
                 {
-                    find.message = "Output changed. Press Enter to retry.".into();
+                    find.message = theme::t(
+                        "Output changed. Press Enter to retry.",
+                        "Đầu ra đã thay đổi. Nhấn Enter để tìm lại.",
+                    )
+                    .into();
                     cx.notify();
                 }
             });
@@ -992,60 +998,79 @@ fn lifecycle_state(
     }
 }
 
+fn lifecycle_label_for(state: LifecycleState, vi: bool) -> &'static str {
+    let pick = |en, vn| if vi { vn } else { en };
+    match state {
+        LifecycleState::Connected => pick("Connected", "Đã kết nối"),
+        LifecycleState::Interrupted => pick("Interrupted", "Bị gián đoạn"),
+        LifecycleState::Reconnecting => pick("Reconnecting", "Đang kết nối lại"),
+        LifecycleState::Connecting => pick("Connecting", "Đang mở"),
+        LifecycleState::Closing => pick("Closing", "Đang đóng"),
+        LifecycleState::Closed => pick("Session closed", "Phiên đã đóng"),
+        LifecycleState::Failed => pick("Failed", "Thất bại"),
+        LifecycleState::Idle => pick("Idle", "Chờ"),
+    }
+}
+
+fn lifecycle_label(state: LifecycleState) -> &'static str {
+    lifecycle_label_for(state, theme::is_vi())
+}
+
 fn lifecycle_pill(state: LifecycleState) -> Div {
+    let label = lifecycle_label(state);
     match state {
         LifecycleState::Connected => status_pill(
             Some(ShellIcon::CheckCircle),
-            "Connected",
+            label,
             theme::status_success(),
             theme::success_bg(),
             theme::status_success(),
         ),
         LifecycleState::Interrupted => status_pill(
             Some(ShellIcon::AlertTriangle),
-            "Interrupted",
+            label,
             theme::prod(),
             theme::warning_bg(),
             theme::prod(),
         ),
         LifecycleState::Reconnecting => status_pill(
             Some(ShellIcon::Refresh),
-            "Reconnecting",
+            label,
             theme::cyan_accent(),
             theme::info_bg(),
             theme::cyan_accent(),
         ),
         LifecycleState::Connecting => status_pill(
             Some(ShellIcon::Refresh),
-            "Connecting",
+            label,
             theme::muted(),
             theme::muted_pill_bg(),
             theme::border(),
         ),
         LifecycleState::Closing => status_pill(
             Some(ShellIcon::Close),
-            "Closing",
+            label,
             theme::muted(),
             theme::muted_pill_bg(),
             theme::border(),
         ),
         LifecycleState::Closed => status_pill(
             Some(ShellIcon::CheckCircle),
-            "Session closed",
+            label,
             theme::muted(),
             theme::muted_pill_bg(),
             theme::border(),
         ),
         LifecycleState::Failed => status_pill(
             Some(ShellIcon::ShieldAlert),
-            "Failed",
+            label,
             theme::status_danger(),
             theme::danger_bg(),
             theme::status_danger(),
         ),
         LifecycleState::Idle => status_pill(
             None,
-            "Idle",
+            label,
             theme::muted(),
             theme::muted_pill_bg(),
             theme::border(),
@@ -1088,24 +1113,28 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         button(
             "shell-control",
             if stopping {
-                "Stopping…"
+                theme::t("Stopping…", "Đang dừng…")
             } else if remote.is_some() {
-                "Disconnect SSH"
+                theme::t("Disconnect SSH", "Ngắt SSH")
             } else {
-                "Stop shell"
+                theme::t("Stop shell", "Dừng shell")
             },
             false,
         )
         .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
     } else if remote.is_some() {
-        button("close-ssh-terminal", "Close", false).on_click(cx.listener(
+        button("close-ssh-terminal", theme::t("Close", "Đóng"), false).on_click(cx.listener(
             move |this, _, window, cx| {
                 this.request_close(id, window, cx);
             },
         ))
     } else {
-        button("shell-control", "Start local shell", true)
-            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
+        button(
+            "shell-control",
+            theme::t("Start local shell", "Mở shell cục bộ"),
+            true,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
     };
     let dimmed = matches!(
         state,
@@ -1167,16 +1196,23 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                         .text_size(px(15.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme::text()))
-                                        .child("Reconnecting"),
+                                        .child(theme::t("Reconnecting", "Đang kết nối lại")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(rgb(theme::muted()))
-                                        .child(format!(
-                                            "Creating a new SSH session to {}…",
-                                            remote.unwrap_or("host")
-                                        )),
+                                        .child(if theme::is_vi() {
+                                            format!(
+                                                "Đang tạo phiên SSH mới tới {}…",
+                                                remote.unwrap_or("máy chủ")
+                                            )
+                                        } else {
+                                            format!(
+                                                "Creating a new SSH session to {}…",
+                                                remote.unwrap_or("host")
+                                            )
+                                        }),
                                 ),
                         ),
                 )
@@ -1194,7 +1230,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                 .gap_2()
                                 .text_color(rgb(theme::status_success()))
                                 .child(ShellIcon::CheckCircle.sized(13., theme::status_success()))
-                                .child("Resolving host"),
+                                .child(theme::t("Resolving host", "Đang phân giải máy chủ")),
                         )
                         .child(
                             div()
@@ -1203,7 +1239,10 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                 .gap_2()
                                 .text_color(rgb(theme::status_success()))
                                 .child(ShellIcon::CheckCircle.sized(13., theme::status_success()))
-                                .child("Establishing network connection"),
+                                .child(theme::t(
+                                    "Establishing network connection",
+                                    "Đang thiết lập kết nối mạng",
+                                )),
                         )
                         .child(
                             div()
@@ -1212,7 +1251,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                 .gap_2()
                                 .text_color(rgb(theme::cyan_accent()))
                                 .child(ShellIcon::Refresh.sized(13., theme::cyan_accent()))
-                                .child("Starting new session…"),
+                                .child(theme::t("Starting new session…", "Đang khởi tạo phiên mới…")),
                         ),
                 )
                 .child(
@@ -1226,9 +1265,10 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         .text_size(px(11.))
                         .text_color(rgb(theme::muted()))
                         .child(ShellIcon::Info.sized(13., theme::muted()))
-                        .child(
+                        .child(theme::t(
                             "A new session is being created. No previous input will be replayed.",
-                        ),
+                            "Đang tạo phiên mới. Không có thao tác nhập trước đó nào được phát lại.",
+                        )),
                 ),
         ),
         LifecycleState::Closed => Some(
@@ -1257,16 +1297,22 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                         .text_size(px(15.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme::text()))
-                                        .child("Session closed"),
+                                        .child(theme::t("Session closed", "Phiên đã đóng")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(rgb(theme::muted()))
                                         .child(if remote.is_some() {
-                                            "The SSH session has been closed."
+                                            theme::t(
+                                                "The SSH session has been closed.",
+                                                "Phiên SSH đã được đóng.",
+                                            )
                                         } else {
-                                            "The local shell session has ended."
+                                            theme::t(
+                                                "The local shell session has ended.",
+                                                "Phiên shell cục bộ đã kết thúc.",
+                                            )
                                         }),
                                 ),
                         ),
@@ -1282,22 +1328,27 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         .flex_col()
                         .gap_1()
                         .child(key_value_row(
-                            "Session",
-                            remote.unwrap_or("Local shell").to_owned(),
+                            theme::t("Session", "Phiên"),
+                            remote
+                                .unwrap_or(theme::t("Local shell", "Shell cục bộ"))
+                                .to_owned(),
                             false,
                         ))
                         .child(key_value_row(
-                            "Transport",
+                            theme::t("Transport", "Giao vận"),
                             if remote.is_some() {
                                 "SSH / PTY"
                             } else {
-                                "Local PTY"
+                                theme::t("Local PTY", "PTY cục bộ")
                             },
                             false,
                         ))
                         .child(key_value_row(
-                            "Reason",
-                            "Session ended by user or remote host",
+                            theme::t("Reason", "Lý do"),
+                            theme::t(
+                                "Session ended by user or remote host",
+                                "Phiên kết thúc do người dùng hoặc máy chủ từ xa",
+                            ),
                             false,
                         )),
                 )
@@ -1360,7 +1411,10 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                     .bg(rgb(theme::warning_bg()))
                     .text_color(rgb(theme::prod()))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("PROD · Verify every command before running"),
+                    .child(theme::t(
+                        "PROD · Verify every command before running",
+                        "PROD · Kiểm tra kỹ từng lệnh trước khi chạy",
+                    )),
             )
         })
         .child(
@@ -1385,7 +1439,11 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             div()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::text()))
-                                .child(if remote.is_some() { "SSH" } else { "Local" }),
+                                .child(if remote.is_some() {
+                                    "SSH"
+                                } else {
+                                    theme::t("Local", "Cục bộ")
+                                }),
                         ),
                 )
                 .child(lifecycle_pill(state))
@@ -1417,22 +1475,34 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 .when(
                     desktop.ai_eligible() && !desktop.terminal_ai.open(),
                     |bar| {
-                        bar.child(button("explain-ai-line", "Explain line", false).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.ask_ai(
-                                    AiTask::ExplainTerminalSelection,
-                                    String::new(),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
+                        bar.child(
+                            button(
+                                "explain-ai-line",
+                                theme::t("Explain line", "Giải thích dòng"),
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.ask_ai(
+                                        AiTask::ExplainTerminalSelection,
+                                        String::new(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
                         .child(
-                            button("draft-ai-command", "Draft command", false).on_click(
-                                cx.listener(|this, _, window, cx| {
+                            button(
+                                "draft-ai-command",
+                                theme::t("Draft command", "Soạn lệnh"),
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.ask_ai(AiTask::DraftCommand, String::new(), window, cx);
-                                }),
-                            ),
+                                },
+                            )),
                         )
                     },
                 )
@@ -1469,17 +1539,16 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                         div()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::text()))
-                                            .child("Interrupted"),
+                                            .child(theme::t("Interrupted", "Bị gián đoạn")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(rgb(theme::muted()))
-                                            .child(
-                                                error.unwrap_or(
-                                                    "The SSH connection was interrupted.",
-                                                ),
-                                            ),
+                                            .child(error.unwrap_or(theme::t(
+                                                "The SSH connection was interrupted.",
+                                                "Kết nối SSH đã bị gián đoạn.",
+                                            ))),
                                     ),
                             ),
                     )
@@ -1489,7 +1558,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             .items_center()
                             .gap_2()
                             .child(
-                                button("retry-ssh-session", "Retry", false)
+                                button("retry-ssh-session", theme::t("Retry", "Thử lại"), false)
                                     .border_color(rgb(theme::cyan_accent()))
                                     .text_color(rgb(theme::cyan_accent()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1497,11 +1566,16 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                     })),
                             )
                             .child(
-                                button("close-interrupted-session", "Close", false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
+                                button(
+                                    "close-interrupted-session",
+                                    theme::t("Close", "Đóng"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         this.request_close(id, window, cx);
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -1513,7 +1587,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                     theme::status_danger(),
                     theme::danger_bg(),
                     theme::status_danger(),
-                    "Session failed",
+                    theme::t("Session failed", "Phiên thất bại"),
                     err,
                 )
             }))
@@ -1524,8 +1598,11 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 theme::muted(),
                 theme::surface(),
                 theme::border(),
-                "Closing session",
-                "Stopping the session. Terminal input is disabled.",
+                theme::t("Closing session", "Đang đóng phiên"),
+                theme::t(
+                    "Stopping the session. Terminal input is disabled.",
+                    "Đang dừng phiên. Đã tắt nhập liệu terminal.",
+                ),
             ))
         })
         .child(
@@ -1547,9 +1624,9 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         .bg(rgb(terminal_bg()))
                         .child(
                             pane_header(if remote.is_some() {
-                                "Remote SSH · PTY"
+                                theme::t("Remote SSH · PTY", "SSH từ xa · PTY")
                             } else {
-                                "Local machine · PTY"
+                                theme::t("Local machine · PTY", "Máy cục bộ · PTY")
                             })
                             .child(div().text_color(rgb(color)).child(status.clone())),
                         )
@@ -1560,28 +1637,41 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .px_3()
+                                    .py_2()
                                     .bg(rgb(theme::surface()))
                                     .text_color(rgb(theme::text()))
-                                    .child("Multiple lines may execute commands. Paste?")
-                                    .child(button("paste-confirm", "Paste lines", true).on_click(
-                                        cx.listener(move |this, _, window, cx| {
-                                            if let Some(text) =
-                                                take_pending_paste(&mut this.sessions, id)
-                                            {
-                                                this.paste_clipboard(text, true, cx);
-                                            }
-                                            window.focus(&this.terminal_focus);
-                                        }),
+                                    .child(theme::t(
+                                        "Multiple lines may execute commands. Paste?",
+                                        "Nhiều dòng có thể tự chạy lệnh. Bạn có muốn dán không?",
                                     ))
-                                    .child(button("paste-cancel", "Cancel", false).on_click(
-                                        cx.listener(move |this, _, window, cx| {
-                                            if let Some(session) = this.sessions.get_mut(id) {
-                                                session.view.pending = None;
-                                            }
-                                            window.focus(&this.terminal_focus);
-                                            cx.notify();
-                                        }),
-                                    )),
+                                    .child(
+                                        button(
+                                            "paste-confirm",
+                                            theme::t("Paste lines", "Dán nhiều dòng"),
+                                            true,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                if let Some(text) =
+                                                    take_pending_paste(&mut this.sessions, id)
+                                                {
+                                                    this.paste_clipboard(text, true, cx);
+                                                }
+                                                window.focus(&this.terminal_focus);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button("paste-cancel", theme::t("Cancel", "Hủy"), false)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(session) = this.sessions.get_mut(id) {
+                                                    session.view.pending = None;
+                                                }
+                                                window.focus(&this.terminal_focus);
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                         })
                         .when_some(session.and_then(|s| s.view.find.as_ref()), |el, find| {
@@ -1603,7 +1693,10 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::muted()))
                                     .child(ShellIcon::Lock.sized(13., theme::muted()))
-                                    .child("Terminal input disabled (connection interrupted)"),
+                                    .child(theme::t(
+                                        "Terminal input disabled (connection interrupted)",
+                                        "Đã tắt nhập liệu terminal (kết nối bị gián đoạn)",
+                                    )),
                             )
                         }),
                 )
@@ -1617,7 +1710,10 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 div()
                     .text_sm()
                     .text_color(rgb(theme::muted()))
-                    .child("Shift+Esc moves focus to the Terminal tab."),
+                    .child(theme::t(
+                        "Shift+Esc moves focus to the Terminal tab.",
+                        "Shift+Esc chuyển tiêu điểm về thẻ Terminal.",
+                    )),
             )
         })
 }
@@ -1684,13 +1780,17 @@ fn host_inspector(
                             false,
                         ))),
                 )
-                .child(inspector_row("Protocol", "SSH"))
+                .child(inspector_row(theme::t("Protocol", "Giao thức"), "SSH"))
                 .child(
                     div()
                         .flex()
                         .justify_between()
                         .gap_2()
-                        .child(div().text_color(rgb(theme::muted())).child("Status"))
+                        .child(
+                            div()
+                                .text_color(rgb(theme::muted()))
+                                .child(theme::t("Status", "Trạng thái")),
+                        )
                         .child(div().text_color(rgb(status_color)).child(status)),
                 )
                 .child(
@@ -1699,17 +1799,27 @@ fn host_inspector(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(div().text_color(rgb(theme::muted())).child("Trust"))
+                        .child(
+                            div()
+                                .text_color(rgb(theme::muted()))
+                                .child(theme::t("Trust", "Tin cậy")),
+                        )
                         .child(status_pill(
                             Some(ShellIcon::CheckCircle),
-                            "Trusted",
+                            theme::t("Trusted", "Đã tin cậy"),
                             theme::status_success(),
                             theme::success_bg(),
                             theme::border(),
                         )),
                 )
-                .child(inspector_row("Transport", "SSH / PTY"))
-                .child(inspector_row("Secrets", "Keychain / agent"))
+                .child(inspector_row(
+                    theme::t("Transport", "Giao vận"),
+                    "SSH / PTY",
+                ))
+                .child(inspector_row(
+                    theme::t("Secrets", "Thông tin mật"),
+                    theme::t("Keychain / agent", "Keychain / tác nhân"),
+                ))
                 .child(
                     div()
                         .mt_2()
@@ -1717,7 +1827,10 @@ fn host_inspector(
                         .border_t_1()
                         .border_color(rgb(theme::border()))
                         .text_color(rgb(theme::muted()))
-                        .child("Trust changes always block authentication."),
+                        .child(theme::t(
+                            "Trust changes always block authentication.",
+                            "Mọi thay đổi khóa tin cậy đều chặn xác thực.",
+                        )),
                 ),
         )
 }
@@ -1758,15 +1871,19 @@ fn find_bar(find: &Find, cx: &mut Context<Desktop>) -> Div {
         .child(div().w(px(170.)).child(find.input.clone()))
         .child(div().child(find.message.clone()))
         .child(
-            button("find-terminal-previous", "Previous", false)
-                .on_click(cx.listener(|this, _, _, cx| this.search_current(false, cx))),
+            button(
+                "find-terminal-previous",
+                theme::t("Previous", "Trước"),
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.search_current(false, cx))),
         )
         .child(
-            button("find-terminal-next", "Next", false)
+            button("find-terminal-next", theme::t("Next", "Tiếp"), false)
                 .on_click(cx.listener(|this, _, _, cx| this.search_current(true, cx))),
         )
         .child(
-            button("find-terminal-close", "Close", false)
+            button("find-terminal-close", theme::t("Close", "Đóng"), false)
                 .on_click(cx.listener(|this, _, window, cx| this.close_terminal_find(window, cx))),
         )
 }
@@ -2062,13 +2179,16 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
             .into_any_element()
     } else {
         let label = if desktop.sessions.current().is_some() {
-            "Opening PTY…"
+            theme::t("Opening PTY…", "Đang mở PTY…")
         } else {
-            "Start a local shell to open a terminal."
+            theme::t(
+                "Start a local shell to open a terminal.",
+                "Mở một shell cục bộ để bắt đầu terminal.",
+            )
         };
         div()
             .text_sm()
-            .text_color(rgb(theme::MUTED))
+            .text_color(rgb(theme::muted()))
             .child(label)
             .into_any_element()
     }
@@ -2649,5 +2769,29 @@ mod tests {
             super::lifecycle_state(Some(super::Status::Exited(1)), false, false, true),
             super::LifecycleState::Closed
         ));
+    }
+
+    #[test]
+    fn lifecycle_labels_localize_in_english_and_vietnamese() {
+        assert_eq!(
+            super::lifecycle_label_for(super::LifecycleState::Connected, false),
+            "Connected"
+        );
+        assert_eq!(
+            super::lifecycle_label_for(super::LifecycleState::Interrupted, false),
+            "Interrupted"
+        );
+        assert_eq!(
+            super::lifecycle_label_for(super::LifecycleState::Connected, true),
+            "Đã kết nối"
+        );
+        assert_eq!(
+            super::lifecycle_label_for(super::LifecycleState::Interrupted, true),
+            "Bị gián đoạn"
+        );
+        assert_eq!(
+            super::lifecycle_label_for(super::LifecycleState::Closed, true),
+            "Phiên đã đóng"
+        );
     }
 }
