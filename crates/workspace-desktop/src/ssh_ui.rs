@@ -722,10 +722,12 @@ impl Connection {
             Phase::Checking | Phase::Saving => controls,
         };
         let target_label = format!("{} · {}", self.label, self.address);
+        let route_lines = route_display_lines(&route_line);
+        let route_tooltip = route_line.clone();
         let card = div()
             .w_full()
-            .max_w(px(620.))
             .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap_3()
@@ -747,6 +749,7 @@ impl Connection {
             )
             .child(
                 div()
+                    .id("ssh-setup-route")
                     .w_full()
                     .min_w_0()
                     .p_2()
@@ -754,9 +757,10 @@ impl Connection {
                     .border_1()
                     .border_color(rgb(theme::border()))
                     .bg(rgb(theme::bg()))
+                    .tooltip(move |_, cx| text_tooltip(route_tooltip.clone(), cx))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(2.))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -764,15 +768,9 @@ impl Connection {
                             .text_color(rgb(theme::muted()))
                             .child(theme::t("Route", "Tuyến")),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .font_family(super::MONO)
-                            .text_color(rgb(theme::text()))
-                            .child(format_route_display(&route_line)),
-                    ),
+                    .children(route_lines.into_iter().map(|line| {
+                        ellipsis_text(line, theme::text(), 12., FontWeight::NORMAL, true)
+                    })),
             )
             .children(notes.into_iter().map(|note| {
                 div()
@@ -806,10 +804,11 @@ fn setup_scroll_shell(card: Div) -> gpui::Stateful<Div> {
         .id("ssh-setup")
         .flex_1()
         .min_h_0()
+        .w_full()
         .min_w_0()
         .overflow_y_scroll()
         .p_3()
-        .child(card)
+        .child(div().w(px(620.)).max_w_full().min_w_0().child(card))
 }
 
 fn target_badge(label: String) -> gpui::Stateful<Div> {
@@ -830,20 +829,30 @@ fn target_badge(label: String) -> gpui::Stateful<Div> {
         .border_color(rgb(theme::border()))
         .tooltip(move |_, cx| text_tooltip(tooltip_label.clone(), cx))
         .child(ShellIcon::Terminal.sized(13., theme::muted()))
-        .child(ellipsis_text(
+        .child(div().flex_1().min_w_0().child(ellipsis_text(
             label,
             theme::muted(),
             12.,
             FontWeight::MEDIUM,
             false,
-        ))
+        )))
 }
 
-fn format_route_display(route_line: &str) -> String {
+fn route_display_lines(route_line: &str) -> Vec<String> {
     if route_line.chars().count() <= 60 {
-        route_line.to_owned()
+        vec![route_line.to_owned()]
     } else {
-        route_line.replace(" -> ", "\n-> ")
+        route_line
+            .split(" -> ")
+            .enumerate()
+            .map(|(index, segment)| {
+                if index == 0 {
+                    segment.to_owned()
+                } else {
+                    format!("-> {segment}")
+                }
+            })
+            .collect()
     }
 }
 
@@ -863,12 +872,11 @@ mod tests {
     #[test]
     fn route_display_splits_long_multihop_routes_onto_separate_lines() {
         let short = "This machine -> user@127.0.0.1:22";
-        assert_eq!(format_route_display(short), short);
+        assert_eq!(route_display_lines(short), vec![short]);
 
         let long = "This machine -> ops-bastion@bastion-eu-west-1.internal.mrw.test:57184 -> ops-dest@dest-cluster.internal.mrw.test:57185";
-        let formatted = format_route_display(long);
         assert_eq!(
-            formatted.lines().collect::<Vec<_>>(),
+            route_display_lines(long),
             vec![
                 "This machine",
                 "-> ops-bastion@bastion-eu-west-1.internal.mrw.test:57184",
