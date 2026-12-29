@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod context;
 pub mod diagnostics;
 pub mod fixtures;

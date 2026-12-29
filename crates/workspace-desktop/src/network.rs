@@ -2,6 +2,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use gpui::{Context, Div, Entity, FontWeight, Task, div, prelude::*, px, rgb};
 use workspace_core::{
+    ai::{AiContext, AiRequest, AiResponse, AiTask, ContextLimits, DiagnosticsAiState},
     diagnostics::{self, FailureCode, Report, Stage, StageStatus},
     tunnel::{
         ForwardTarget, LocalForward, ProxyJumpChain, ProxyJumpHop, SshTunnel, SshTunnelStatus,
@@ -10,6 +11,7 @@ use workspace_core::{
 
 use super::{
     Desktop, MONO,
+    ai_ui::{Job, availability_message},
     components::{ShellIcon, button, callout_box, heading, page_header, section_tab, status_pill},
     home::Input,
     rdp_launch, theme,
@@ -96,6 +98,8 @@ pub(super) struct Screen {
     diag_report: Option<Report>,
     diag_error: Option<String>,
     diag_loading: bool,
+    diag_ai_state: DiagnosticsAiState,
+    diag_job: Option<Job>,
     // Serial ports
     serial_ports: Vec<String>,
     selected_serial_port: Option<String>,
@@ -170,6 +174,8 @@ impl Screen {
             diag_report: None,
             diag_error: None,
             diag_loading: false,
+            diag_ai_state: DiagnosticsAiState::unavailable(),
+            diag_job: None,
         }
     }
 
@@ -429,6 +435,7 @@ impl Screen {
         if self.diag_loading {
             return;
         }
+        self.reset_ai();
         if let Err(error) = Report::new(&host, port) {
             self.diag_error = Some(error.to_string());
             self.diag_report = None;
@@ -450,6 +457,7 @@ impl Screen {
                     Ok(report) => {
                         network.diag_report = Some(report);
                         network.diag_error = None;
+                        network.diag_ai_state = DiagnosticsAiState::unavailable();
                     }
                     Err(error) => network.diag_error = Some(error.to_string()),
                 }
@@ -457,6 +465,43 @@ impl Screen {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    pub(super) fn reset_ai(&mut self) {
+        self.diag_job = None;
+        self.diag_ai_state = DiagnosticsAiState::default();
+    }
+
+    fn explain_diagnostics(&mut self, cx: &mut Context<Desktop>) {
+        if self.diag_job.take().is_some() {
+            self.diag_ai_state.cancel();
+            cx.notify();
+            return;
+        }
+        let Some(report) = self.diag_report.clone() else {
+            return;
+        };
+        let Ok(request) = AiRequest::new(
+            AiTask::ExplainDiagnostics,
+            AiContext::Diagnostics(report),
+            ContextLimits::default(),
+        ) else {
+            self.diag_ai_state =
+                DiagnosticsAiState::Error("Report cannot be shared safely.".into());
+            cx.notify();
+            return;
+        };
+        self.diag_ai_state = DiagnosticsAiState::Loading;
+        self.diag_job = Some(Job::start(request, cx, |this, result, _| {
+            let network = &mut this.network;
+            network.diag_job = None;
+            network.diag_ai_state = match result {
+                Ok(response @ AiResponse::Explanation(_)) => DiagnosticsAiState::Ready(response),
+                Ok(_) => DiagnosticsAiState::Error("Unexpected AI reply.".into()),
+                Err(reason) => DiagnosticsAiState::Error(availability_message(reason).into()),
+            };
+        }));
         cx.notify();
     }
 
@@ -495,6 +540,9 @@ impl Screen {
                     .children(TABS.map(|(section, id, label, icon)| {
                         section_tab(id, icon, label, self.section == section).on_click(cx.listener(
                             move |this, _, _, cx| {
+                                if section != Section::Diagnostics {
+                                    this.network.reset_ai();
+                                }
                                 this.network.section = section;
                                 cx.notify();
                             },
@@ -536,11 +584,6 @@ impl Screen {
                 .bg(rgb(theme::surface()))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(160.))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
                         .flex_1()
                         .min_w(px(220.))
                         .flex()
@@ -775,7 +818,7 @@ impl Screen {
                 .child(div().flex_1().child("Local listen (loopback)"))
                 .child(div().flex_1().child("Remote target"))
                 .child(div().w(px(140.)).child("Status"))
-                .child(div().w(px(72.))),
+                .child(div().w(px(204.)).text_right().child("Actions")),
         );
         if self.tunnels.is_empty() {
             table = table.child(
@@ -857,7 +900,10 @@ impl Screen {
                         }))
                         .child(
                             div()
+                                .w(px(204.))
+                                .flex_shrink_0()
                                 .flex()
+                                .justify_end()
                                 .gap_1()
                                 .child(
                                     button(
@@ -1156,11 +1202,54 @@ impl Screen {
                         |this, _, _, cx| {
                             this.network.diag_report = None;
                             this.network.diag_error = None;
+                            this.network.reset_ai();
                             cx.notify();
                         },
                     )))
                 }),
         );
+        if self.diag_report.is_some() {
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .py_2()
+                    .child(
+                        button(
+                            "diag-explain-ai",
+                            if self.diag_job.is_some() { "Cancel AI" } else { "Explain with AI" },
+                            false,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.network.explain_diagnostics(cx)),
+                        ),
+                    )
+                    .child(div().flex_1().min_w_0().child(match &self.diag_ai_state {
+                        DiagnosticsAiState::Unavailable => div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child("On-device only. Share this redacted report with Apple Intelligence."),
+                        DiagnosticsAiState::Loading => div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child("Preparing explanation…"),
+                        DiagnosticsAiState::Cancelled => div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child("AI explanation cancelled."),
+                        DiagnosticsAiState::Error(error) => div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::prod()))
+                            .child(error.clone()),
+                        DiagnosticsAiState::Ready(AiResponse::Explanation(text)) => div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::text()))
+                            .child(format!("AI explanation · {text}")),
+                        DiagnosticsAiState::Ready(_) => div().child("Unexpected AI reply."),
+                    })),
+            );
+        }
         if let Some(err) = &self.diag_error {
             root = root.child(
                 div()
@@ -1416,6 +1505,7 @@ impl Screen {
             root.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_3()

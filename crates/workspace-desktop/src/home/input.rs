@@ -78,6 +78,14 @@ impl Input {
         self.marked = None;
     }
 
+    fn display_offset(&self, value_byte_offset: usize) -> usize {
+        display_offset(&self.value, self.secret, value_byte_offset)
+    }
+
+    fn value_offset_from_display(&self, display_byte_offset: usize) -> usize {
+        value_offset_from_display(&self.value, self.secret, display_byte_offset)
+    }
+
     fn index(&self, point: Point<Pixels>) -> usize {
         if self.value.is_empty() {
             return 0;
@@ -85,7 +93,7 @@ impl Input {
         self.layout
             .as_ref()
             .map_or(self.value.len(), |(line, origin)| {
-                line.closest_index_for_x(point.x - origin.x)
+                self.value_offset_from_display(line.closest_index_for_x(point.x - origin.x))
             })
     }
 
@@ -174,6 +182,29 @@ impl Input {
         window.prevent_default();
         cx.notify();
     }
+}
+
+fn display_offset(value: &str, secret: bool, value_byte_offset: usize) -> usize {
+    let clamped = value_byte_offset.min(value.len());
+    if !secret {
+        return clamped;
+    }
+    value[..clamped].chars().count() * '•'.len_utf8()
+}
+
+fn value_offset_from_display(value: &str, secret: bool, display_byte_offset: usize) -> usize {
+    if !secret {
+        let mut clamped = display_byte_offset.min(value.len());
+        while clamped > 0 && !value.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        return clamped;
+    }
+    let char_index = display_byte_offset / '•'.len_utf8();
+    value
+        .char_indices()
+        .nth(char_index)
+        .map_or(value.len(), |(idx, _)| idx)
 }
 
 fn byte_offset(value: &str, target: usize) -> Option<usize> {
@@ -278,9 +309,9 @@ impl EntityInputHandler for Input {
     ) -> Option<Bounds<Pixels>> {
         let range = self.byte_range(range)?;
         let (line, origin) = self.layout.as_ref()?;
-        let x = line.x_for_index(range.start);
+        let x = line.x_for_index(self.display_offset(range.start));
         bounds.origin.x = origin.x + x;
-        bounds.size.width = line.x_for_index(range.end) - x;
+        bounds.size.width = line.x_for_index(self.display_offset(range.end)) - x;
         Some(bounds)
     }
 
@@ -375,10 +406,12 @@ fn paint(
         strikethrough: None,
     };
     let runs: Vec<_> = if let Some(marked) = field.marked.as_ref() {
+        let marked_start = field.display_offset(marked.start);
+        let marked_end = field.display_offset(marked.end);
         [
-            (marked.start, false),
-            (marked.len(), true),
-            (value.len() - marked.end, false),
+            (marked_start, false),
+            (marked_end - marked_start, true),
+            (value.len() - marked_end, false),
         ]
         .into_iter()
         .filter(|(len, _)| *len > 0)
@@ -388,12 +421,12 @@ fn paint(
         vec![run(value.len(), false)]
     };
     let line = window.text_system().shape_line(value, px(14.), &runs, None);
-    let cursor = line.x_for_index(field.caret);
+    let cursor = line.x_for_index(field.display_offset(field.caret));
     let origin = bounds.origin - point((cursor - bounds.size.width + px(2.)).max(px(0.)), px(0.));
     if focus.is_focused(window) {
         let selection = field.selection();
-        let left = line.x_for_index(selection.start);
-        let right = line.x_for_index(selection.end);
+        let left = line.x_for_index(field.display_offset(selection.start));
+        let right = line.x_for_index(field.display_offset(selection.end));
         if !selection.is_empty() {
             window.paint_quad(fill(
                 Bounds::new(
@@ -424,5 +457,26 @@ mod tests {
         assert_eq!(byte_offset("Đ🛠a", 3), Some(6));
         assert_eq!(byte_offset("Đ🛠a", 4), Some(7));
         assert_eq!(byte_offset("Đ🛠a", 5), None);
+    }
+
+    #[test]
+    fn secret_offsets_map_between_value_bytes_and_bullet_bytes() {
+        let value = "aĐ🛠b";
+        let bullet = '•'.len_utf8();
+        assert_eq!(super::display_offset(value, true, 0), 0);
+        assert_eq!(super::display_offset(value, true, 1), bullet);
+        assert_eq!(super::display_offset(value, true, 3), 2 * bullet);
+        assert_eq!(super::display_offset(value, true, 7), 3 * bullet);
+        assert_eq!(super::display_offset(value, true, 8), 4 * bullet);
+
+        assert_eq!(super::value_offset_from_display(value, true, 0), 0);
+        assert_eq!(super::value_offset_from_display(value, true, bullet), 1);
+        assert_eq!(super::value_offset_from_display(value, true, 2 * bullet), 3);
+        assert_eq!(super::value_offset_from_display(value, true, 3 * bullet), 7);
+        assert_eq!(super::value_offset_from_display(value, true, 4 * bullet), 8);
+        assert_eq!(super::value_offset_from_display(value, true, 99), 8);
+
+        assert_eq!(super::value_offset_from_display(value, false, 2), 1);
+        assert_eq!(super::value_offset_from_display(value, false, 99), 8);
     }
 }

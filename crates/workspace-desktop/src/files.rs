@@ -134,12 +134,16 @@ impl Screen {
             safety_dialog: None,
             transfer_queue: Arc::new(TransferQueue::new()),
             queue_refreshing: false,
-            local_filter: Some(
-                cx.new(|cx| Input::new("Filter local files", String::new(), 120, cx)),
-            ),
-            remote_filter: Some(
-                cx.new(|cx| Input::new("Filter remote files", String::new(), 120, cx)),
-            ),
+            local_filter: {
+                let input = cx.new(|cx| Input::new("Filter local files", String::new(), 120, cx));
+                cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                Some(input)
+            },
+            remote_filter: {
+                let input = cx.new(|cx| Input::new("Filter remote files", String::new(), 120, cx));
+                cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                Some(input)
+            },
         }
     }
 
@@ -1061,7 +1065,12 @@ impl Screen {
                     .child(ShellIcon::Server.sized(15., theme::text()))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Remote"))
                     .child(breadcrumb_bar(&self.remote_path))
-                    .child(div().w(px(150.)).children(self.remote_filter.clone())),
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .flex_shrink_0()
+                            .children(self.remote_filter.clone()),
+                    ),
             )
             .child(columns("Name ↑", "Size", "Type").text_color(rgb(theme::muted())))
             .when(entries.is_empty(), |pane| {
@@ -1225,7 +1234,12 @@ impl Screen {
                         .child(ShellIcon::Pc.sized(15., theme::text()))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Local"))
                         .child(breadcrumb_bar(&listing.breadcrumb()))
-                        .child(div().w(px(150.)).children(self.local_filter.clone())),
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .flex_shrink_0()
+                                .children(self.local_filter.clone()),
+                        ),
                 )
                 .child(columns("Name ↑", "Size", "Modified").text_color(rgb(theme::muted())))
                 .when(listing.entries.is_empty(), |pane| {
@@ -1835,7 +1849,15 @@ impl Screen {
                         ),
                 ),
         };
-        Some(modal_overlay("files-safety-modal", 520., card))
+        Some(
+            modal_overlay("files-safety-modal", 520., card).on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.files.safety_dialog = None;
+                    cx.notify();
+                }),
+            ),
+        )
     }
 }
 
@@ -1927,6 +1949,7 @@ fn breadcrumb_bar(path: &str) -> Div {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut bar = div()
         .flex()
+        .flex_1()
         .items_center()
         .gap_1()
         .min_w_0()

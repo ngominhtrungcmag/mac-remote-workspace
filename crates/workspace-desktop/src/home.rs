@@ -346,6 +346,7 @@ impl Screen {
         let Some(entries) = self.ssh_import.take() else {
             return;
         };
+        let mut profiles = Vec::new();
         for (index, entry) in entries.into_iter().enumerate() {
             if !self
                 .ssh_import_selected
@@ -367,11 +368,44 @@ impl Screen {
                     .unwrap_or_default(),
             };
             if profile.validate().is_ok() {
-                self.persist(Change::Insert(profile), window, cx);
+                profiles.push(profile);
             }
         }
         self.ssh_import_selected.clear();
         self.ssh_import_error = None;
+        if profiles.is_empty() || self.inventory_busy() {
+            cx.notify();
+            return;
+        }
+        self.saving = true;
+        self.error = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let path =
+                store::path().ok_or("The OS did not provide a local inventory directory.")?;
+            let mut latest = None;
+            for profile in profiles {
+                latest = Some(store::write(&path, Change::Insert(profile))?);
+            }
+            latest.ok_or("No valid SSH config entries were selected.")
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |desktop, _window, cx| {
+                let home = &mut desktop.home;
+                home.saving = false;
+                match result {
+                    Ok((hosts, target)) => {
+                        home.hosts = hosts;
+                        home.selected = target;
+                        home.keep_visible_selection();
+                    }
+                    Err(error) => home.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn ssh_import_modal(&self, cx: &mut Context<Desktop>) -> Stateful<Div> {
@@ -386,7 +420,14 @@ impl Screen {
                 div().id(("ssh-import-entry", index)).flex().items_center().gap_2().p_2().rounded_md().border_1().border_color(rgb(if selected { theme::accent() } else { theme::border() })).child(button("ssh-import-toggle", if selected { "✓" } else { "○" }, selected).id(("ssh-import-toggle", index)).on_click(cx.listener(move |desktop, _, _, cx| { if let Some(value) = desktop.home.ssh_import_selected.get_mut(index) { *value = !*value; } cx.notify(); }))).child(div().flex_1().child(format!("{} → {}:{} · user={} · jump={}", entry.host, entry.hostname, entry.port, entry.user.as_deref().unwrap_or("—"), entry.proxy_jump.as_deref().unwrap_or("—"))))
             }))
             .child(div().flex().justify_end().gap_2().child(button("ssh-import-cancel", "Cancel", false).on_click(cx.listener(|desktop, _, _, cx| { desktop.home.ssh_import = None; desktop.home.ssh_import_selected.clear(); cx.notify(); }))).child(button("ssh-import-confirm", "Import selected", true).on_click(cx.listener(|desktop, _, window, cx| desktop.home.import_selected_ssh_config(window, cx)))));
-        modal_overlay("ssh-config-import-modal", 720., body)
+        modal_overlay("ssh-config-import-modal", 720., body).on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|desktop, _, _, cx| {
+                desktop.home.ssh_import = None;
+                desktop.home.ssh_import_selected.clear();
+                cx.notify();
+            }),
+        )
     }
 
     pub(super) fn focus_search(&self, window: &mut Window) {
@@ -702,6 +743,34 @@ impl Screen {
                     cx.notify();
                 })),
             )
+            .children(Environment::ALL.into_iter().map(|environment| {
+                let (id, dot_color) = match environment {
+                    Environment::Production => ("filter-production", theme::prod()),
+                    Environment::Staging => ("filter-staging", theme::accent()),
+                    Environment::Development => ("filter-development", theme::muted()),
+                };
+                let active = self.filter.environment == Some(environment);
+                sidebar_item(
+                    id,
+                    sidebar_group(
+                        div().size(px(8.)).rounded(px(999.)).bg(rgb(dot_color)),
+                        environment.label(),
+                        env_count(environment).to_string(),
+                        active,
+                    ),
+                    active,
+                )
+                .on_click(cx.listener(move |desktop, _, _, cx| {
+                    desktop.home.filter.environment =
+                        if desktop.home.filter.environment == Some(environment) {
+                            None
+                        } else {
+                            Some(environment)
+                        };
+                    desktop.home.keep_visible_selection();
+                    cx.notify();
+                }))
+            }))
             .child(sidebar_section_label("Tags"))
             .children({
                 let mut tags = std::collections::BTreeSet::new();
@@ -746,34 +815,6 @@ impl Screen {
                     })
                     .collect::<Vec<_>>()
             })
-            .children(Environment::ALL.into_iter().map(|environment| {
-                let (id, dot_color) = match environment {
-                    Environment::Production => ("filter-production", theme::status_success()),
-                    Environment::Staging => ("filter-staging", theme::accent()),
-                    Environment::Development => ("filter-development", theme::muted()),
-                };
-                let active = self.filter.environment == Some(environment);
-                sidebar_item(
-                    id,
-                    sidebar_group(
-                        div().size(px(8.)).rounded(px(999.)).bg(rgb(dot_color)),
-                        environment.label(),
-                        env_count(environment).to_string(),
-                        active,
-                    ),
-                    active,
-                )
-                .on_click(cx.listener(move |desktop, _, _, cx| {
-                    desktop.home.filter.environment =
-                        if desktop.home.filter.environment == Some(environment) {
-                            None
-                        } else {
-                            Some(environment)
-                        };
-                    desktop.home.keep_visible_selection();
-                    cx.notify();
-                }))
-            }))
     }
 
     pub(super) fn view(&self, compact: bool, cx: &mut Context<Desktop>) -> Div {
@@ -962,7 +1003,40 @@ impl Screen {
                 }))
             })
             .when(compact && !self.hosts.is_empty(), |inventory| {
-                inventory.child(self.sidebar(cx).flex_row().flex_wrap())
+                inventory.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(note("Environment"))
+                        .children(std::iter::once(None).chain(Environment::ALL.map(Some)).map(
+                            |environment| {
+                                let label =
+                                    environment.map_or("All environments", Environment::label);
+                                action(
+                                    label,
+                                    label,
+                                    self.filter.environment == environment,
+                                    cx,
+                                    move |home, _, _| {
+                                        home.filter.environment = environment;
+                                        home.keep_visible_selection();
+                                    },
+                                )
+                            },
+                        ))
+                        .child(action(
+                            "home-compact-favorites",
+                            "Favorites",
+                            self.filter.favorites_only,
+                            cx,
+                            |home, _, _| {
+                                home.filter.favorites_only = !home.filter.favorites_only;
+                                home.keep_visible_selection();
+                            },
+                        )),
+                )
             })
             .when(!self.hosts.is_empty(), |inventory| {
                 inventory.child(
@@ -1011,7 +1085,7 @@ impl Screen {
                                 .child(div().w(px(136.)).child("Trust"))
                                 .child(div().w(px(72.)).child("Last seen"))
                                 .child(div().w(px(96.)).child("Details"))
-                                .child(div().w(px(24.))),
+                                .child(div().w(px(164.)).text_right().child("Actions")),
                         )
                         .children(self.visible_hosts().take(100).map(|host| {
                             host_row(host, self.selected.as_ref() == Some(&host.id), editing, cx)
@@ -1466,7 +1540,7 @@ impl Screen {
                         .child(note("Environment"))
             .children(Environment::ALL.into_iter().map(|environment| {
                             let dot = match environment {
-                                Environment::Production => theme::status_success(),
+                                Environment::Production => theme::prod(),
                                 Environment::Staging => theme::accent(),
                                 Environment::Development => theme::muted(),
                             };
@@ -1708,56 +1782,165 @@ fn host_quick_actions(host: &Host, cx: &mut Context<Desktop>) -> Div {
     let host_for_ssh = host.clone();
     let host_for_files = host.clone();
     let host_for_tunnel = host.clone();
-    let ssh = button("host-ssh", "SSH", false)
-        .id(("host-ssh", key))
-        .on_click(cx.listener(move |desktop, _, window, cx| {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            desktop.open_ssh(&host_for_ssh, window, cx);
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            {
-                let _ = (&host_for_ssh, window);
-                desktop.select(Tab::Terminal, window, cx);
-            }
-        }));
-    let sftp = button("host-sftp", "SFTP", false)
-        .id(("host-sftp", key))
-        .on_click(cx.listener(move |desktop, _, window, cx| {
-            desktop.open_files_for_host(&host_for_files, window, cx)
-        }));
-    let rdp = button("host-rdp", "RDP", false)
-        .id(("host-rdp", key))
-        .on_click(cx.listener({
-            let host = host.clone();
-            move |desktop, _, _, cx| desktop.launch_pc(&host.id, cx)
-        }));
-    let edit = button("host-edit", "Edit", false)
-        .id(("host-edit", key))
-        .on_click(cx.listener({
-            let id = id.clone();
-            move |desktop, _, window, cx| desktop.home.edit_host(&id, window, cx)
-        }));
-    let star = button(
-        "host-star",
-        if host.favorite { "Unstar" } else { "Star" },
-        false,
-    )
-    .id(("host-star", key))
-    .on_click(
-        cx.listener(move |desktop, _, window, cx| desktop.home.toggle_favorite(&id, window, cx)),
+    let mut buttons = Vec::new();
+    match host.profile.protocol {
+        Protocol::Ssh => {
+            buttons.push(
+                button("host-ssh", "SSH", false)
+                    .id(("host-ssh", key))
+                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                        cx.stop_propagation();
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        desktop.open_ssh(&host_for_ssh, window, cx);
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        {
+                            let _ = (&host_for_ssh, window);
+                            desktop.select(Tab::Terminal, window, cx);
+                        }
+                    }))
+                    .into_any_element(),
+            );
+            buttons.push(
+                button("host-sftp", "SFTP", false)
+                    .id(("host-sftp", key))
+                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                        cx.stop_propagation();
+                        desktop.open_files_for_host(&host_for_files, window, cx)
+                    }))
+                    .into_any_element(),
+            );
+            buttons.push(
+                button("host-tunnel", "Tunnel", false)
+                    .id(("host-tunnel", key))
+                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                        cx.stop_propagation();
+                        desktop.open_tunnel_for_host(&host_for_tunnel, window, cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
+        Protocol::Rdp => {
+            let rdp_id = id.clone();
+            buttons.push(
+                button("host-rdp", "RDP", false)
+                    .id(("host-rdp", key))
+                    .on_click(cx.listener(move |desktop, _, _, cx| {
+                        cx.stop_propagation();
+                        desktop.launch_pc(&rdp_id, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+    }
+    buttons.push(
+        button("host-edit", "Edit", false)
+            .id(("host-edit", key))
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |desktop, _, window, cx| {
+                    cx.stop_propagation();
+                    desktop.home.edit_host(&id, window, cx);
+                }
+            }))
+            .into_any_element(),
     );
-    let tunnel = button("host-tunnel", "Tunnel", false)
-        .id(("host-tunnel", key))
+    buttons.push(
+        button(
+            "host-star",
+            if host.favorite { "Unstar" } else { "Star" },
+            false,
+        )
+        .id(("host-star", key))
         .on_click(cx.listener(move |desktop, _, window, cx| {
-            desktop.open_tunnel_for_host(&host_for_tunnel, window, cx)
-        }));
-    div().flex().flex_wrap().items_center().gap_1().children([
-        ssh.into_any_element(),
-        sftp.into_any_element(),
-        rdp.into_any_element(),
-        edit.into_any_element(),
-        star.into_any_element(),
-        tunnel.into_any_element(),
-    ])
+            cx.stop_propagation();
+            desktop.home.toggle_favorite(&id, window, cx);
+        }))
+        .into_any_element(),
+    );
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .children(buttons)
+}
+
+fn host_row_actions(host: &Host, cx: &mut Context<Desktop>) -> Div {
+    let id = host.id.clone();
+    let key = host_action_key(&id);
+    let primary = match host.profile.protocol {
+        Protocol::Ssh => {
+            let host_for_ssh = host.clone();
+            button("row-ssh", "SSH", false)
+                .id(("row-ssh", key))
+                .min_h(px(26.))
+                .h(px(26.))
+                .px_2()
+                .py_0()
+                .on_click(cx.listener(move |desktop, _, window, cx| {
+                    cx.stop_propagation();
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    desktop.open_ssh(&host_for_ssh, window, cx);
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    {
+                        let _ = (&host_for_ssh, window);
+                        desktop.select(Tab::Terminal, window, cx);
+                    }
+                }))
+        }
+        Protocol::Rdp => {
+            let rdp_id = id.clone();
+            button("row-rdp", "RDP", false)
+                .id(("row-rdp", key))
+                .min_h(px(26.))
+                .h(px(26.))
+                .px_2()
+                .py_0()
+                .on_click(cx.listener(move |desktop, _, _, cx| {
+                    cx.stop_propagation();
+                    desktop.launch_pc(&rdp_id, cx);
+                }))
+        }
+    };
+    let edit_id = id.clone();
+    let more_id = id.clone();
+    div()
+        .w(px(164.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_1()
+        .child(primary)
+        .child(
+            button("row-edit", "Edit", false)
+                .id(("row-edit", key))
+                .min_h(px(26.))
+                .h(px(26.))
+                .px_2()
+                .py_0()
+                .on_click(cx.listener(move |desktop, _, window, cx| {
+                    cx.stop_propagation();
+                    desktop.home.edit_host(&edit_id, window, cx);
+                })),
+        )
+        .child(
+            button("row-more", "", false)
+                .id(("row-more", key))
+                .min_h(px(26.))
+                .h(px(26.))
+                .w(px(26.))
+                .px_0()
+                .py_0()
+                .child(ShellIcon::More.sized(14., theme::muted()))
+                .on_click(cx.listener(move |desktop, _, _, cx| {
+                    cx.stop_propagation();
+                    if desktop.home.visible_hosts().any(|host| host.id == more_id) {
+                        desktop.home.selected = Some(more_id.clone());
+                        cx.notify();
+                    }
+                })),
+        )
 }
 
 fn host_row(
@@ -1859,14 +2042,7 @@ fn host_row(
                 .text_color(rgb(theme::muted()))
                 .child(details),
         )
-        .child(
-            div()
-                .w(px(24.))
-                .flex()
-                .justify_end()
-                .child(ShellIcon::More.sized(14., theme::muted())),
-        )
-        .child(host_quick_actions(host, cx))
+        .child(host_row_actions(host, cx))
         .when(!editing, |row| {
             row.tab_index(0)
                 .cursor_pointer()
@@ -1971,7 +2147,7 @@ fn environment_badge(environment: Environment) -> Div {
     let (background, foreground) = match environment {
         Environment::Development => (theme::muted_pill_bg(), theme::muted()),
         Environment::Staging => (theme::info_bg(), theme::accent()),
-        Environment::Production => (theme::success_bg(), theme::status_success()),
+        Environment::Production => (theme::warning_bg(), theme::prod()),
     };
     status_pill(
         None,

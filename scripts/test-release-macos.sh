@@ -15,9 +15,12 @@ app="$tmp/Mac Remote Workspace.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 touch "$app/Contents/MacOS/workspace-desktop" "$app/Contents/MacOS/rdp-helper"
 
+DRY_RUN=1 "$script" "$app" >/dev/null
+touch "$app/Contents/MacOS/ai-helper"
 output="$(DRY_RUN=1 "$script" "$app")"
 for expected in \
     "DRY-RUN" \
+    "Verify pinned ai-helper" \
     "Signing nested code" \
     "Signing bundle" \
     "Verifying signature" \

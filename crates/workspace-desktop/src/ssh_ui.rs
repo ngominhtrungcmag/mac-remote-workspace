@@ -38,6 +38,7 @@ enum Checked {
 
 pub(super) struct Connection {
     label: String,
+    environment: Option<super::home::Environment>,
     address: String,
     endpoint: Endpoint,
     pub(super) username: Entity<Input>,
@@ -84,6 +85,9 @@ impl Desktop {
         self.clear_terminal();
         self.ssh = Some(Connection {
             label: profile.name.clone(),
+            // Quick Connect has no verified inventory environment. Keep AI
+            // draft insertion off instead of assuming a development target.
+            environment: (host.revision != 0).then_some(profile.environment),
             address,
             endpoint,
             username,
@@ -177,12 +181,14 @@ impl Desktop {
                 match result {
                     Ok(Checked::Started(terminal)) => {
                         let label = setup.label.clone();
+                        let environment = setup.environment;
                         let address = setup.endpoint.address().to_owned();
                         let port = setup.endpoint.port();
                         let username = setup.username.read(cx).value.trim().to_owned();
                         this.remember_ssh_session(label.clone(), address, port, username, cx);
                         this.ssh = None;
                         this.attach_terminal(terminal, Some(label), window, cx);
+                        this.ssh_environment = environment;
                     }
                     Ok(Checked::Review(key)) => {
                         setup.phase = Phase::Review(key);

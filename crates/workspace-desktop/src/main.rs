@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod accessibility;
+mod ai_ui;
 mod components;
 mod files;
 mod home;
@@ -403,6 +404,8 @@ struct Desktop {
     terminal: Option<Terminal>,
     terminal_watch: Option<Task<()>>,
     terminal_host: Option<String>,
+    ssh_environment: Option<home::Environment>,
+    terminal_ai: ai_ui::TerminalPanel,
     quick_host: Option<home::Host>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ssh: Option<ssh_ui::Connection>,
@@ -489,6 +492,8 @@ impl Desktop {
         .detach();
 
         cx.on_app_quit(|this, cx| {
+            this.terminal_ai = Default::default();
+            this.network.reset_ai();
             this.home.cancel_rdp_launch();
             this.network.stop_tunnels();
             this.save_restored_sessions();
@@ -514,6 +519,7 @@ impl Desktop {
                 .update(cx, |this, cx| {
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     this.ssh.take();
+                    this.network.reset_ai();
                     this.network.stop_tunnels();
                     this.save_restored_sessions();
                     this.invalidate_terminal_input();
@@ -545,6 +551,7 @@ impl Desktop {
                 cx,
             )
         });
+        cx.observe(&palette_query, |_, _, cx| cx.notify()).detach();
 
         let mut desktop = Self {
             tab: Tab::initial(smoke_replay),
@@ -582,6 +589,8 @@ impl Desktop {
             terminal: None,
             terminal_watch: None,
             terminal_host: None,
+            ssh_environment: None,
+            terminal_ai: Default::default(),
             quick_host: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             ssh: None,
@@ -609,6 +618,10 @@ impl Desktop {
             self.playback = None;
         }
         self.invalidate_terminal_input();
+        if self.tab != tab {
+            self.terminal_ai = Default::default();
+            self.network.reset_ai();
+        }
         self.tab = tab;
         if self.accepts_terminal_input() {
             window.focus(&self.terminal_focus);
@@ -887,6 +900,8 @@ impl Desktop {
         self.error = None;
         self.invalidate_terminal_input();
         self.terminal = Some(terminal);
+        self.terminal_ai = Default::default();
+        self.ssh_environment = None;
         self.terminal_host = host;
         self.snapshot = None;
         self.preedit = None;
@@ -907,6 +922,7 @@ impl Desktop {
                         let active = snapshot.status.active();
                         this.snapshot = Some(snapshot);
                         if !active {
+                            this.terminal_ai = Default::default();
                             this.invalidate_terminal_input();
                             this.preedit = None;
                         }
@@ -927,6 +943,7 @@ impl Desktop {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.terminal_ai = Default::default();
         self.invalidate_terminal_input();
         if let Some(terminal) = &self.terminal {
             terminal.stop();
@@ -942,6 +959,8 @@ impl Desktop {
     }
 
     fn clear_terminal(&mut self) {
+        self.terminal_ai = Default::default();
+        self.ssh_environment = None;
         self.invalidate_terminal_input();
         self.terminal_watch = None;
         self.terminal = None;
@@ -1075,6 +1094,7 @@ impl Desktop {
     }
 
     fn send_terminal_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.terminal_ai.invalidate_preview();
         if let Some(terminal) = &self.terminal {
             self.error = terminal.send(bytes).err();
             cx.notify();
@@ -2078,6 +2098,9 @@ impl Desktop {
             )
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme::muted()))
@@ -2329,7 +2352,13 @@ impl Desktop {
             );
         }
 
-        components::modal_overlay("command-palette-modal", 620., card)
+        components::modal_overlay("command-palette-modal", 620., card).on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.palette_open = false;
+                cx.notify();
+            }),
+        )
     }
 
     fn restored_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2437,7 +2466,13 @@ impl Desktop {
             }
         }
 
-        components::modal_overlay("restored-sessions-modal", 560., card)
+        components::modal_overlay("restored-sessions-modal", 560., card).on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.restored_open = false;
+                cx.notify();
+            }),
+        )
     }
 }
 

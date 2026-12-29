@@ -1,6 +1,6 @@
 #!/bin/sh
 # Developer ID sign (Hardened Runtime) + notarize + staple the Rust/GPUI app bundle (US-016, NFR-011, TC-020).
-# Usage: ./scripts/release-macos.sh [path/to/App.app]   (build first: ./bundle-app.sh)
+# Usage: ./scripts/release-macos.sh [path/to/App.app]   (build first: ./bundle-app.sh --release-helper)
 # Env:   DEVELOPER_ID    e.g. "Developer ID Application: Name (TEAMID)"  (unset => dry-run)
 #        NOTARY_PROFILE  notarytool keychain profile (xcrun notarytool store-credentials); unset => skip notarization
 #        DRY_RUN=1       force dry-run (print commands only)
@@ -27,6 +27,12 @@ sign() { run codesign --force --timestamp --options runtime --entitlements "$ent
 
 # Inside-out order; never --deep for the release signature.
 echo "==> Signing nested code"
+ai="$app/Contents/MacOS/ai-helper"
+if [ -e "$ai" ]; then
+  # Re-signing changes the CDHash pinned in the Rust executable.
+  echo "==> Verify pinned ai-helper (build with ./bundle-app.sh --release-helper)"
+  run codesign --verify --strict -R '=anchor apple generic and identifier "org.macremoteworkspace.ai-helper" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$ai"
+fi
 find "$app/Contents/Frameworks" "$app/Contents/Resources" -type f \( -name '*.dylib' -o -name '*.so' \) 2>/dev/null |
   while IFS= read -r f; do sign "$f"; done
 find "$app/Contents/Frameworks" -maxdepth 1 -name '*.framework' 2>/dev/null |
@@ -37,6 +43,14 @@ else
   echo "note: rdp-helper not present in bundle; skipped"
 fi
 sign "$app/Contents/MacOS/workspace-desktop"
+if [ -e "$ai" ] && [ "$dry" = 0 ]; then
+  team() { codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p'; }
+  helper_team=$(team "$ai")
+  [ -n "$helper_team" ] && [ "$helper_team" = "$(team "$app/Contents/MacOS/workspace-desktop")" ] || {
+    echo 'error: AI helper and desktop signing teams differ.' >&2
+    exit 1
+  }
+fi
 echo "==> Signing bundle"
 sign "$app"
 

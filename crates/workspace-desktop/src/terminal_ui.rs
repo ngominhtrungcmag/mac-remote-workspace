@@ -6,6 +6,7 @@ use std::{
     ops::Range,
     rc::{Rc, Weak},
 };
+use workspace_core::ai::AiTask;
 use workspace_core::terminal::{COLS, ROWS, Status};
 
 use super::{
@@ -106,7 +107,7 @@ fn lifecycle_pill(state: LifecycleState) -> Div {
             Some(ShellIcon::ShieldAlert),
             "Failed",
             theme::status_danger(),
-            theme::info_bg(),
+            theme::danger_bg(),
             theme::status_danger(),
         ),
         LifecycleState::Idle => status_pill(
@@ -139,11 +140,7 @@ fn pane_header(title: impl Into<SharedString>) -> Div {
 pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desktop>) -> Div {
     let (status, color) = desktop.status();
     let remote = desktop.terminal_host.as_deref();
-    let production = desktop
-        .home
-        .selected_host()
-        .is_some_and(|host| host.profile.environment.label() == "Production")
-        && remote.is_some();
+    let production = desktop.ssh_environment == Some(super::home::Environment::Production);
     let state = lifecycle_state(
         desktop.snapshot.as_ref().map(|snapshot| snapshot.status),
         desktop.stopping,
@@ -194,10 +191,11 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .min_h_0()
         .min_w_0()
         .bg(rgb(TERMINAL_BG))
+        .text_color(rgb(theme::TEXT))
         .p_3()
         .when(dimmed, |el| el.opacity(0.65))
         .focus({
-            let focus_accent = theme::accent();
+            let focus_accent = theme::ACCENT;
             move |style| style.border_t_1().border_color(rgb(focus_accent))
         })
         .child(terminal_contents(desktop, window, cx));
@@ -497,8 +495,33 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         })),
                     )
                 })
+                .when(
+                    desktop.ai_eligible() && !desktop.terminal_ai.open(),
+                    |bar| {
+                        bar.child(button("explain-ai-line", "Explain line", false).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.ask_ai(
+                                    AiTask::ExplainTerminalSelection,
+                                    String::new(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(
+                            button("draft-ai-command", "Draft command", false).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.ask_ai(AiTask::DraftCommand, String::new(), window, cx);
+                                }),
+                            ),
+                        )
+                    },
+                )
                 .child(control),
         )
+        .when(desktop.terminal_ai.open(), |panel| {
+            panel.child(desktop.ai_panel(cx))
+        })
         .when(state == LifecycleState::Interrupted, |panel| {
             panel.child(
                 div()
@@ -575,7 +598,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 callout_box(
                     ShellIcon::ShieldAlert,
                     theme::status_danger(),
-                    theme::info_bg(),
+                    theme::danger_bg(),
                     theme::status_danger(),
                     "Session failed",
                     err,
@@ -810,8 +833,17 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
             .line_height(line_height)
             .w(cell_width * f32::from(COLS) + px(2.))
             .h(line_height * f32::from(ROWS))
-            .children(snapshot.lines.iter().map(|line| {
+            .children(snapshot.lines.iter().enumerate().map(|(index, line)| {
+                let revision = snapshot.revision;
                 div()
+                    .id(("terminal-line", index))
+                    .when(desktop.terminal_ai.selecting(), |line| {
+                        line.cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x213c4e)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_ai_line(revision, index, window, cx)
+                            }))
+                    })
                     .h(line_height)
                     .whitespace_nowrap()
                     .child(SharedString::from(line.clone()))
@@ -826,7 +858,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .left(left)
                             .w(px(2.))
                             .h(line_height - px(5.))
-                            .bg(rgb(theme::accent())),
+                            .bg(rgb(theme::ACCENT)),
                     )
                 },
             )
@@ -840,7 +872,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .h(line_height)
                             .whitespace_nowrap()
                             .bg(rgb(TERMINAL_BG))
-                            .text_color(rgb(theme::accent()))
+                            .text_color(rgb(theme::ACCENT))
                             .underline()
                             .child(String::from_utf16_lossy(text)),
                     )

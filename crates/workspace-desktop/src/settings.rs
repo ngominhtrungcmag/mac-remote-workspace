@@ -214,6 +214,7 @@ impl Screen {
                 }
                 if let Some(prefs) = prefs {
                     settings.theme_mode = prefs.theme_mode;
+                    settings.language = prefs.language;
                     settings.accent_index = prefs.accent_index.min(ACCENT_SWATCHES.len() - 1);
                     settings.a11y_enhancements = prefs.a11y_enhancements;
                     settings.a11y_voiceover_labels = prefs.a11y_voiceover_labels;
@@ -245,8 +246,11 @@ impl Screen {
             font_size_busy: true,
             ..Self::default()
         };
-        screen.known_hosts_search =
-            Some(cx.new(|cx| home::Input::new("Search host keys", String::new(), 180, cx)));
+        screen.known_hosts_search = Some({
+            let input = cx.new(|cx| home::Input::new("Search host keys", String::new(), 180, cx));
+            cx.observe(&input, |_, _, cx| cx.notify()).detach();
+            input
+        });
         screen.credential_label =
             Some(cx.new(|cx| home::Input::new("Credential label", String::new(), 120, cx)));
         screen.credential_secret =
@@ -639,7 +643,7 @@ impl Screen {
                     ),
                     button(
                         "language-vi",
-                        "Tiếng Việt",
+                        "Tiếng Việt (beta)",
                         self.language == Language::Vietnamese,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1077,7 +1081,7 @@ impl Screen {
                             .child(div().flex_1().min_w(px(140.)).child("Host"))
                             .child(div().w(px(120.)).child("Algorithm"))
                             .child(div().flex_1().min_w(px(160.)).child("Key"))
-                            .child(div().w(px(80.)).child("Action")),
+                            .child(div().w(px(136.)).text_right().child("Action")),
                     )
                     .children(self.known_hosts.iter().enumerate().filter(|(_, row)| {
                         let query = self.known_hosts_search.as_ref().map_or(String::new(), |input| input.read(cx).value.trim().to_lowercase());
@@ -1117,7 +1121,7 @@ impl Screen {
                                     .child(row.key_preview.clone()),
                             )
                             .child(
-                                div().w(px(80.)).child(
+                                div().w(px(136.)).flex().justify_end().child(
                                     button("remove-known-host", if self.revoke_pending.as_deref() == Some(raw_line.as_str()) { "Confirm revoke" } else { "Revoke" }, false)
                                         .id(("remove-known-host", idx))
                                         .min_h(px(26.))
@@ -1180,8 +1184,12 @@ impl Screen {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .when_some(label_input, |row, input| row.child(input))
-                    .when_some(secret_input, |row, input| row.child(input))
+                    .when_some(label_input, |row, input| {
+                        row.child(div().flex_1().min_w(px(180.)).child(input))
+                    })
+                    .when_some(secret_input, |row, input| {
+                        row.child(div().flex_1().min_w(px(180.)).child(input))
+                    })
                     .child(
                         button(
                             "save-credential-reference",

@@ -8,9 +8,10 @@ use std::borrow::Cow;
 use super::theme::{self, RADIUS_LG, RADIUS_MD, ROW_HEIGHT};
 
 pub(super) fn button(id: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
+    let selected_fg = theme::button_selected_fg();
     let (foreground, background, hover, active) = if selected {
         (
-            theme::button_selected_fg(),
+            selected_fg,
             theme::accent(),
             theme::button_selected_hover(),
             theme::muted(),
@@ -51,7 +52,7 @@ pub(super) fn button(id: &'static str, label: &'static str, selected: bool) -> S
         .hover(move |style| {
             let style = style.bg(rgb(hover));
             if selected {
-                style.text_color(rgb(focus_border))
+                style.text_color(rgb(selected_fg))
             } else {
                 style
             }
@@ -251,7 +252,7 @@ impl ShellIcon {
                 r#"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>"#
             }
             Self::BrandLogo => {
-                r#"<rect x="2" y="4" width="16" height="13" rx="2.5"/><path d="M2 8h16M5.5 11l2.5 2-2.5 2m4 0h3"/><circle cx="17.5" cy="16.5" r="4.5" fill="currentColor" stroke="white" stroke-width="1.4"/>"#
+                r#"<rect x="2" y="4" width="16" height="13" rx="2.5"/><path d="M2 8h16M5.5 11l2.5 2-2.5 2m4 0h3"/><circle cx="17.5" cy="16.5" r="4.5" fill="none" stroke="white" stroke-width="1.4"/>"#
             }
         };
         format!(
@@ -605,6 +606,7 @@ pub(super) fn callout_box(
         .child(div().pt(px(1.)).child(icon.sized(16., fg)))
         .child(
             div()
+                .flex()
                 .flex_1()
                 .min_w_0()
                 .flex_col()
@@ -685,6 +687,7 @@ pub(super) fn modal_overlay(
                 .max_w(px(max_width))
                 .max_h_full()
                 .overflow_y_scroll()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .rounded(px(RADIUS_LG))
                 .bg(rgb(theme::surface_elevated()))
                 .border_1()

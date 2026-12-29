@@ -93,10 +93,9 @@ impl Screen {
                 let active = self.environment == environment;
                 let icon = match environment {
                     None => div().child(ShellIcon::Folder.sized(14., theme::text())),
-                    Some(Environment::Production) => div()
-                        .size(px(8.))
-                        .rounded(px(999.))
-                        .bg(rgb(theme::status_success())),
+                    Some(Environment::Production) => {
+                        div().size(px(8.)).rounded(px(999.)).bg(rgb(theme::prod()))
+                    }
                     Some(Environment::Staging) => div()
                         .size(px(8.))
                         .rounded(px(999.))

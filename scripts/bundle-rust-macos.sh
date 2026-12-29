@@ -22,6 +22,27 @@ version=${MRW_VERSION:-$(git -C "$root" describe --tags --abbrev=0 2>/dev/null |
 version=${version#v}
 build_number=$(git -C "$root" rev-list --count HEAD)
 
+# Pin the signed helper's code identity in this specific desktop build. Older
+# SDKs and Intel builds still package the complete non-AI application.
+unset MRW_AI_CDHASH
+sdk=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo 0)
+if [ "$(uname -m)" = arm64 ] && [ "${sdk%%.*}" -ge 26 ]; then
+  ai_tmp=$(mktemp -d "${TMPDIR:-/tmp}/mrw-ai.XXXXXXXX")
+  trap 'rm -f "$ai_tmp/ai-helper"; rmdir "$ai_tmp"' EXIT
+  xcrun --sdk macosx swiftc -parse-as-library -O -target arm64-apple-macos26.0 \
+    "$root/crates/workspace-core/src/ai/FoundationModelsHelper.swift" -o "$ai_tmp/ai-helper"
+  if [ "${1:-}" = "--release-helper" ]; then
+    : "${DEVELOPER_ID:?Set DEVELOPER_ID to sign the release helper}"
+    codesign --force --timestamp --options runtime --identifier org.macremoteworkspace.ai-helper \
+      --entitlements "$root/scripts/MacRemoteWorkspace.entitlements" --sign "$DEVELOPER_ID" "$ai_tmp/ai-helper"
+  else
+    codesign --force --options runtime --identifier org.macremoteworkspace.ai-helper --sign - "$ai_tmp/ai-helper"
+  fi
+  MRW_AI_CDHASH=$(codesign -dvvv "$ai_tmp/ai-helper" 2>&1 | sed -n 's/^CDHash=//p')
+  [ "${#MRW_AI_CDHASH}" = 40 ] || exit 1
+  export MRW_AI_CDHASH
+fi
+
 echo "==> Building Rust workspace (release)..."
 cargo build --locked --release --workspace --target-dir "$target_dir"
 
@@ -37,6 +58,9 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/workspace-desktop"
 cp "$helper" "$app/Contents/MacOS/rdp-helper"
+if [ -n "${MRW_AI_CDHASH:-}" ]; then
+  cp "$ai_tmp/ai-helper" "$app/Contents/MacOS/ai-helper"
+fi
 cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/"
 if [ -f "$root/Resources/AppIcon.icns" ]; then
   cp "$root/Resources/AppIcon.icns" "$app/Contents/Resources/icon.icns"
