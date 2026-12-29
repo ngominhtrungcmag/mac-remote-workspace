@@ -7,7 +7,32 @@ use std::{
     rc::{Rc, Weak},
 };
 use workspace_core::ai::AiTask;
-use workspace_core::terminal::Status;
+use workspace_core::terminal::{Color, Status};
+
+fn terminal_bg() -> u32 {
+    if theme::is_dark() {
+        TERMINAL_BG
+    } else {
+        theme::surface()
+    }
+}
+
+fn palette(color: Color, default: u32) -> u32 {
+    match color {
+        Color::Default => default,
+        Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        Color::Idx(i @ 0..=15) => [
+            0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
+            0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
+        ][i as usize],
+        Color::Idx(i @ 16..=231) => {
+            let n = i - 16;
+            let v = |c: u8| if c == 0 { 0 } else { 55 + 40 * c };
+            u32::from_be_bytes([0, v(n / 36), v(n / 6 % 6), v(n % 6)])
+        }
+        Color::Idx(i) => u32::from(8 + (i - 232) * 10) * 0x010101,
+    }
+}
 
 use super::{
     Desktop, MONO, TERMINAL_BG,
@@ -190,8 +215,8 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .bg(rgb(TERMINAL_BG))
-        .text_color(rgb(theme::TEXT))
+        .bg(rgb(terminal_bg()))
+        .text_color(rgb(theme::text()))
         .p_3()
         .when(dimmed, |el| el.opacity(0.65))
         .focus({
@@ -849,7 +874,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 .absolute()
                 .size_full()
             })
-            .children(snapshot.lines.iter().enumerate().map(|(index, line)| {
+            .children(snapshot.runs.iter().enumerate().map(|(index, runs)| {
                 let revision = snapshot.revision;
                 div()
                     .id(("terminal-line", index))
@@ -862,7 +887,26 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     })
                     .h(line_height)
                     .whitespace_nowrap()
-                    .child(SharedString::from(line.clone()))
+                    .relative()
+                    .children(runs.iter().map(|run| {
+                        let s = run.style;
+                        let mut fg = palette(s.fg, theme::text());
+                        let mut bg = palette(s.bg, terminal_bg());
+                        if s.inverse {
+                            std::mem::swap(&mut fg, &mut bg);
+                        }
+                        div()
+                            .absolute()
+                            .left(cell_width * f32::from(run.col))
+                            .w(cell_width * f32::from(run.width))
+                            .h(line_height)
+                            .text_color(rgb(fg))
+                            .when(bg != terminal_bg(), |el| el.bg(rgb(bg)))
+                            .when(s.bold, |el| el.font_weight(gpui::FontWeight::BOLD))
+                            .when(s.italic, |el| el.italic())
+                            .when(s.underline, |el| el.underline())
+                            .child(run.text.clone())
+                    }))
             }))
             .when(
                 snapshot.cursor.is_some() && desktop.preedit.is_none(),
@@ -887,7 +931,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .left(left)
                             .h(line_height)
                             .whitespace_nowrap()
-                            .bg(rgb(TERMINAL_BG))
+                            .bg(rgb(terminal_bg()))
                             .text_color(rgb(theme::ACCENT))
                             .underline()
                             .child(String::from_utf16_lossy(text)),

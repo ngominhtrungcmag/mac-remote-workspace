@@ -56,7 +56,68 @@ impl Status {
     }
 }
 
+pub use vt100::Color;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Style {
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+pub struct Run {
+    pub col: u16,
+    pub width: u16,
+    pub style: Style,
+    pub text: String,
+}
+
+fn styled_row(screen: &vt100::Screen, row: u16) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut join = false;
+    for col in 0..screen.size().1 {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let style = Style {
+            fg: cell.fgcolor(),
+            bg: cell.bgcolor(),
+            bold: cell.bold(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+        };
+        let text = cell.contents();
+        // Isolate fallback fonts so their glyph advances cannot shift following columns.
+        let simple = !cell.is_wide() && text.is_ascii();
+        if !(simple && join && runs.last().is_some_and(|r| r.style == style)) {
+            runs.push(Run {
+                col,
+                width: 0,
+                style,
+                text: String::new(),
+            });
+        }
+        let run = runs.last_mut().unwrap();
+        run.width += if cell.is_wide() { 2 } else { 1 };
+        if text.is_empty() {
+            run.text.push(' ')
+        } else {
+            run.text.push_str(&text)
+        }
+        join = simple;
+    }
+    runs
+}
+
 pub struct Snapshot {
+    pub runs: Vec<Vec<Run>>,
     pub size: (u16, u16),
     pub revision: u64,
     pub status: Status,
@@ -196,6 +257,9 @@ impl Terminal {
         Some(Snapshot {
             revision: display.revision,
             status: display.status,
+            runs: (0..screen.size().0)
+                .map(|row| styled_row(screen, row))
+                .collect(),
             size: screen.size(),
             lines: screen.rows(0, screen.size().1).collect(),
             cursor: (display.status == Status::Running && !screen.hide_cursor())
@@ -1067,6 +1131,20 @@ mod tests {
         let mut value = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(fd, &mut value) }, 0);
         value
+    }
+
+    #[test]
+    fn styled_runs_preserve_wide_columns() {
+        let mut d = Display::new();
+        d.parser
+            .process("\x1b[1;3;4;7;31;48;5;170mab界\x1b[38;2;10;20;30mc".as_bytes());
+        let runs = styled_row(d.parser.screen(), 0);
+        assert_eq!(runs[0].text, "ab");
+        let style = runs[0].style;
+        assert_eq!((style.fg, style.bg), (Color::Idx(1), Color::Idx(170)));
+        assert!(style.bold && style.italic && style.underline && style.inverse);
+        assert_eq!((runs[1].width, runs[2].col), (2, 4));
+        assert_eq!(runs[2].style.fg, Color::Rgb(10, 20, 30));
     }
 
     #[test]
