@@ -1727,6 +1727,8 @@ impl Screen {
                                         |this, _, window, cx| {
                                             #[cfg(target_os = "macos")]
                                             this.open_serial_terminal(window, cx);
+                                            #[cfg(not(target_os = "macos"))]
+                                            let _ = (this, window, cx);
                                         },
                                     )),
                                 )

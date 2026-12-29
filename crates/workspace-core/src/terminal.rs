@@ -201,11 +201,45 @@ impl Snapshot {
     }
 }
 
+/// Answers to terminal status queries, waiting to be written to the PTY.
+/// ConPTY sends `CSI 6n` first and shows no output until it is answered.
+#[derive(Default)]
+struct Replies(Vec<u8>);
+
+impl vt100::Callbacks for Replies {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if (i1, i2, c) != (None, None, 'n') {
+            return;
+        }
+        let reply = match params {
+            [[5]] => "\x1b[0n".to_owned(),
+            [[6]] => {
+                let (row, col) = screen.cursor_position();
+                // A pending wrap leaves the column one past the edge.
+                let col = (col + 1).min(screen.size().1);
+                format!("\x1b[{};{col}R", row + 1)
+            }
+            _ => return,
+        };
+        // Untrusted output can repeat queries faster than input drains.
+        if self.0.len() + reply.len() <= MAX_INPUT {
+            self.0.extend_from_slice(reply.as_bytes());
+        }
+    }
+}
+
 struct Display {
     revision: u64,
     status: Status,
     pending_size: Option<(u16, u16)>,
-    parser: vt100::Parser,
+    parser: vt100::Parser<Replies>,
 }
 
 impl Display {
@@ -223,7 +257,7 @@ impl Display {
             revision: 1,
             status: Status::Starting,
             pending_size: None,
-            parser: vt100::Parser::new(ROWS, COLS, 10_000),
+            parser: vt100::Parser::new_with_callbacks(ROWS, COLS, 10_000, Replies::default()),
         }
     }
 }
@@ -886,7 +920,7 @@ fn run_command(
         let input_thread = thread::Builder::new()
             .name("pty-input".into())
             .spawn_scoped(scope, move || {
-                if write_input(writer, input, done).is_err() {
+                if write_input(writer, input, display, done).is_err() {
                     failed.store(true, Ordering::Relaxed);
                 }
             });
@@ -1034,13 +1068,19 @@ fn read_output(mut reader: impl Read, display: &Mutex<Display>, done: &AtomicBoo
 fn write_input(
     mut writer: impl Write,
     input: Receiver<Vec<u8>>,
+    display: &Mutex<Display>,
     done: &AtomicBool,
 ) -> io::Result<()> {
     while !done.load(Ordering::Relaxed) {
-        let bytes = match input.recv_timeout(POLL) {
-            Ok(bytes) => bytes,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let replies = std::mem::take(&mut display.lock().unwrap().parser.callbacks_mut().0);
+        let bytes = if replies.is_empty() {
+            match input.recv_timeout(POLL) {
+                Ok(bytes) => bytes,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            replies
         };
         let mut remaining = bytes.as_slice();
         while !remaining.is_empty() && !done.load(Ordering::Relaxed) {
@@ -1144,8 +1184,9 @@ fn configure_serial_device(device: &File) -> io::Result<SerialTermios> {
             return Err(io::Error::last_os_error());
         }
         raw.c_cflag |= libc::CLOCAL | libc::CREAD;
-        raw.c_cc[libc::VMIN] = 0;
-        raw.c_cc[libc::VTIME] = 1;
+        // With O_NONBLOCK an idle line reads as WouldBlock, so zero bytes means hangup.
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
         if libc::tcsetattr(device.as_raw_fd(), libc::TCSANOW, &raw) != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1194,7 +1235,7 @@ fn run_serial(
         let input_thread = thread::Builder::new()
             .name("serial-input".into())
             .spawn_scoped(scope, move || {
-                if write_input(writer, input, &done_for_input).is_err() {
+                if write_input(writer, input, display, &done_for_input).is_err() {
                     failed_for_input.store(true, Ordering::Relaxed);
                 }
             });
@@ -1404,6 +1445,21 @@ mod tests {
     }
 
     #[test]
+    fn status_queries_are_answered_and_bounded() {
+        let display = Mutex::new(Display::new());
+        let done = AtomicBool::new(false);
+        read_output(&b"ab\x1b[6n\x1b[5n\x1b[?6n\x1b[7n"[..], &display, &done);
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(tx);
+        let mut written = Vec::new();
+        write_input(&mut written, rx, &display, &done).unwrap();
+        assert_eq!(written, b"\x1b[1;3R\x1b[0n");
+
+        read_output(&b"\x1b[6n".repeat(1000)[..], &display, &done);
+        assert!(display.lock().unwrap().parser.callbacks().0.len() <= MAX_INPUT);
+    }
+
+    #[test]
     fn shell_stays_starting_until_the_prompt_is_ready() {
         let display = Mutex::new(Display::new());
         let done = AtomicBool::new(false);
@@ -1593,6 +1649,8 @@ mod tests {
                 .any(|line| line.contains("serial-output"))
         });
 
+        // An idle line is not a hangup.
+        thread::sleep(Duration::from_millis(400));
         terminal.send(b"serial-input").unwrap();
         let mut received = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1640,12 +1698,15 @@ mod tests {
             )
         };
         assert_eq!(result, 0, "openpty failed: {}", io::Error::last_os_error());
-        let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
-        assert!(flags >= 0);
-        assert_eq!(
-            unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) },
-            0
-        );
+        // The slave stands in for the device, which is opened nonblocking.
+        for fd in [master, slave] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+        }
         (master, slave)
     }
 
@@ -1852,7 +1913,13 @@ mod tests {
         assert!(term.paste("full", false).is_err());
         drop(term);
         let mut result = Vec::new();
-        write_input(&mut result, rx, &AtomicBool::new(false)).unwrap();
+        write_input(
+            &mut result,
+            rx,
+            &Mutex::new(Display::new()),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(result, format!("\x1b[200~{text}\r\x1b[201~").as_bytes());
     }
 

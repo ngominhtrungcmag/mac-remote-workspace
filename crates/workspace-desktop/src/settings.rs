@@ -2117,7 +2117,9 @@ fn read_trust_store_bounded(
     store: &Path,
     max_files: usize,
 ) -> Result<TrustStoreSnapshot, &'static str> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::fs::OpenOptionsExt;
 
     let store_meta = match fs::symlink_metadata(store) {
         Ok(meta) => meta,

@@ -341,12 +341,14 @@ mod tests {
     fn policy_defaults_deny_and_folder_path_is_constrained() {
         let policy = RedirectionPolicy::default();
         assert!(!policy.clipboard && !policy.audio && !policy.microphone && !policy.folders);
-        assert!(!policy.folder_allowed(Path::new("/tmp")));
-        assert!(policy.with_folders(true).folder_allowed(Path::new("/tmp")));
+        // "/tmp" has no drive on Windows, so it is not absolute there.
+        let folder = std::env::temp_dir();
+        assert!(!policy.folder_allowed(&folder));
+        assert!(policy.with_folders(true).folder_allowed(&folder));
         assert!(
             !policy
                 .with_folders(true)
-                .folder_allowed(Path::new("/tmp/../etc"))
+                .folder_allowed(&folder.join("..").join("etc"))
         );
     }
 
