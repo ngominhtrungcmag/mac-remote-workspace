@@ -519,6 +519,7 @@ impl Desktop {
             this.terminal_ai = Default::default();
             this.network.reset_ai();
             this.home.cancel_rdp_launch();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             this.network.stop_tunnels();
             this.save_restored_sessions();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -544,6 +545,7 @@ impl Desktop {
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     this.ssh.take();
                     this.network.reset_ai();
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     this.network.stop_tunnels();
                     this.save_restored_sessions();
                     this.invalidate_terminal_input();
@@ -728,7 +730,6 @@ impl Desktop {
     ) {
         let address = target.host.clone();
         let port = target.port;
-        let user = target.user.unwrap_or_default();
         let host = home::Host {
             id: format!("quick-{address}-{port}"),
             revision: 0,
@@ -747,7 +748,7 @@ impl Desktop {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(connection) = self.ssh.as_ref() {
             connection.username.update(cx, |input, cx| {
-                input.value = user;
+                input.value = target.user.unwrap_or_default();
                 cx.notify();
             });
         }
@@ -775,6 +776,7 @@ impl Desktop {
         self.select(Tab::Network, window, cx);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn remember_ssh_session(
         &mut self,
         label: String,

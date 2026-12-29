@@ -187,6 +187,7 @@ pub(super) fn info_bg() -> u32 {
     if is_dark() { INFO_BG } else { 0xE0F2FE }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn local_pane_header_bg() -> u32 {
     if is_dark() {
         LOCAL_PANE_HEADER_BG
@@ -213,6 +214,7 @@ pub(super) const SUCCESS_BG: u32 = 0x152B22;
 pub(super) const WARNING_BG: u32 = 0x2E2215;
 pub(super) const DANGER_BG: u32 = 0x2E1A1F;
 pub(super) const INFO_BG: u32 = 0x152638;
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub(super) const LOCAL_PANE_HEADER_BG: u32 = 0x172A45;
 pub(super) const MUTED_PILL_BG: u32 = 0x222731;
 

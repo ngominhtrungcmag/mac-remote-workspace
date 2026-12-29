@@ -58,10 +58,6 @@ pub mod ssh {
             Ok(())
         }
     }
-
-    pub fn openssh_sha256_fingerprint(_key: &str) -> Option<String> {
-        None
-    }
 }
 pub mod ssh_config;
 pub mod terminal;

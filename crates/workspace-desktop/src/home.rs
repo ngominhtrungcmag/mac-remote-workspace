@@ -21,6 +21,7 @@ use super::{
 };
 pub(super) use store::{Host, Profile};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Host {
     pub(super) fn context_with_username(
         &self,
@@ -567,6 +568,7 @@ impl Screen {
             .find(|host| Some(&host.id) == self.selected.as_ref())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn selected_workspace(
         &self,
         username: &str,
@@ -1790,13 +1792,7 @@ fn host_quick_actions(host: &Host, cx: &mut Context<Desktop>) -> Div {
                     .id(("host-ssh", key))
                     .on_click(cx.listener(move |desktop, _, window, cx| {
                         cx.stop_propagation();
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
                         desktop.open_ssh(&host_for_ssh, window, cx);
-                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                        {
-                            let _ = (&host_for_ssh, window);
-                            desktop.select(Tab::Terminal, window, cx);
-                        }
                     }))
                     .into_any_element(),
             );
@@ -1879,13 +1875,7 @@ fn host_row_actions(host: &Host, cx: &mut Context<Desktop>) -> Div {
                 .py_0()
                 .on_click(cx.listener(move |desktop, _, window, cx| {
                     cx.stop_propagation();
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     desktop.open_ssh(&host_for_ssh, window, cx);
-                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                    {
-                        let _ = (&host_for_ssh, window);
-                        desktop.select(Tab::Terminal, window, cx);
-                    }
                 }))
         }
         Protocol::Rdp => {

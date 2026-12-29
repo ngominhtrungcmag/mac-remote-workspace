@@ -14,9 +14,6 @@ impl Screen {
         _cx: &mut Context<Desktop>,
     ) {
     }
-    pub(super) fn selected_serial_path(&self) -> Option<String> {
-        None
-    }
     pub(super) fn reset_ai(&mut self) {}
     pub(super) fn view(&self, _cx: &mut Context<Desktop>) -> Div {
         div().child("SSH tunnels and serial connections are unavailable on Windows.")
