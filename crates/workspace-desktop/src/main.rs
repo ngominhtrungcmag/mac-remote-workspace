@@ -34,6 +34,12 @@ mod ssh_ui {
         ) {
             self.show_toast("SSH sessions are unavailable on Windows.", cx);
         }
+
+        pub(super) fn show_ssh_setup(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+        pub(super) fn pending_ssh_label(&self) -> Option<String> {
+            None
+        }
     }
 }
 mod terminal_ui;
@@ -241,16 +247,16 @@ use components::{
 };
 use gpui::{
     App, Application, Bounds, Context, Div, EntityInputHandler, FocusHandle, FontWeight,
-    KeyBinding, KeyDownEvent, Menu, MenuItem, ObjectFit, Pixels, Point, RenderImage, SharedString,
-    Stateful, Task, UTF16Selection, Window, WindowBounds, WindowOptions, actions, canvas, div,
-    prelude::*, px, rgb, size,
+    KeyBinding, KeyDownEvent, Menu, MenuItem, ObjectFit, Pixels, Point, PromptButton, PromptLevel,
+    RenderImage, SharedString, Stateful, Task, UTF16Selection, Window, WindowBounds, WindowOptions,
+    actions, canvas, div, prelude::*, px, rgb, size,
 };
 use replay::{FRAME_COUNT, HEIGHT, WIDTH};
 use smol::channel::{Receiver, Sender};
 use theme::{COLLAPSE_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, t};
 use workspace_core::{
     quick_connect,
-    terminal::{Snapshot, Status, Terminal},
+    terminal::{Status, Terminal},
 };
 
 actions!(
@@ -268,6 +274,11 @@ actions!(
 );
 
 const TERMINAL_BG: u32 = 0x0b1013;
+const DIGIT_ROUTE_CONTEXT: Option<&str> = if cfg!(target_os = "macos") {
+    Some("!SessionTabs")
+} else {
+    None
+};
 const FOCUS_TRAVERSAL_CONTEXT: &str = "!TerminalInput";
 
 #[cfg(target_os = "macos")]
@@ -359,6 +370,8 @@ struct UserSnippet {
     command: String,
 }
 
+const MAX_SNIPPETS: usize = 100;
+
 fn snippets_path() -> Option<std::path::PathBuf> {
     dirs::data_dir().map(|dir| dir.join("Remote Workspace Rust").join("snippets.json"))
 }
@@ -371,35 +384,65 @@ fn default_snippets() -> Vec<UserSnippet> {
         })
         .collect()
 }
-fn load_snippets() -> Vec<UserSnippet> {
-    snippets_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .filter(|snippets: &Vec<UserSnippet>| {
-            snippets.len() <= 100
-                && snippets.iter().all(|snippet| {
-                    snippet.label.len() <= 120
-                        && snippet.command.len() <= 8192
-                        && !snippet.label.chars().any(char::is_control)
-                        && !snippet.command.chars().any(char::is_control)
-                })
-        })
-        .unwrap_or_else(default_snippets)
-}
-fn save_snippets(snippets: &[UserSnippet]) {
-    if let Some(path) = snippets_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(data) = serde_json::to_vec(snippets) {
-            let _ = std::fs::write(&path, data);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
+fn validate_snippets(snippets: &[UserSnippet]) -> Result<(), &'static str> {
+    if snippets.len() > MAX_SNIPPETS {
+        return Err("Snippet limit reached (100). Delete a snippet before adding another.");
     }
+    validate_snippet_text(snippets)
+}
+
+fn validate_snippet_text(snippets: &[UserSnippet]) -> Result<(), &'static str> {
+    if snippets.iter().any(|snippet| {
+        snippet.label.len() > 120
+            || snippet.command.len() > 8192
+            || snippet.label.chars().any(char::is_control)
+            || snippet.command.chars().any(char::is_control)
+    }) {
+        return Err("The snippets file contains invalid snippet text.");
+    }
+    Ok(())
+}
+
+fn load_snippets_from(path: &std::path::Path) -> Result<Vec<UserSnippet>, &'static str> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(default_snippets()),
+        Err(_) => return Err("Could not read snippets. The existing file was kept."),
+    };
+    let snippets: Vec<UserSnippet> = serde_json::from_str(&text)
+        .map_err(|_| "The snippets file is invalid JSON. The existing file was kept.")?;
+    validate_snippet_text(&snippets)?;
+    Ok(snippets)
+}
+
+fn load_snippets() -> Result<Vec<UserSnippet>, &'static str> {
+    snippets_path().map_or_else(|| Ok(default_snippets()), |path| load_snippets_from(&path))
+}
+
+fn save_snippets_to(path: &std::path::Path, snippets: &[UserSnippet]) -> Result<(), &'static str> {
+    validate_snippets(snippets)?;
+    let parent = path
+        .parent()
+        .ok_or("Could not determine the snippets directory.")?;
+    std::fs::create_dir_all(parent).map_err(|_| "Could not create the snippets directory.")?;
+    // Refuse to replace unreadable, corrupt, or legacy over-limit data, even
+    // if it changed since the app opened. The existing file remains recoverable.
+    validate_snippets(&load_snippets_from(path)?)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|_| "Could not create the snippets temporary file.")?;
+    serde_json::to_writer(&mut file, snippets).map_err(|_| "Could not write snippets.")?;
+    file.as_file()
+        .sync_all()
+        .map_err(|_| "Could not flush snippets.")?;
+    file.persist(path)
+        .map_err(|_| "Could not replace snippets atomically.")?;
+    Ok(())
+}
+
+fn save_snippets(snippets: &[UserSnippet]) -> Result<(), &'static str> {
+    snippets_path().map_or(Err("Could not determine the snippets location."), |path| {
+        save_snippets_to(&path, snippets)
+    })
 }
 
 struct Desktop {
@@ -410,7 +453,6 @@ struct Desktop {
     settings: settings::Screen,
     library: library::Screen,
     sidebar_preference: Option<bool>,
-    split_preview: bool,
     palette_open: bool,
     palette_selected: usize,
     palette_query: gpui::Entity<home::Input>,
@@ -421,26 +463,29 @@ struct Desktop {
     palette_run_after_confirm: bool,
     palette_notice: Option<&'static str>,
     snippets: Vec<UserSnippet>,
+    snippets_persistence_blocked: Option<&'static str>,
     toast: Option<String>,
     toast_generation: u64,
     restored_open: bool,
     restored_sessions: Vec<RestoredSession>,
     focus: FocusHandle,
     route_focus: [FocusHandle; Tab::COUNT],
-    terminal_view: terminal_ui::Viewport,
     terminal_focus: FocusHandle,
-    terminal: Option<Terminal>,
+    sessions: terminal_ui::Tabs<terminal_ui::Session>,
+    /// Workers of closed tabs, awaited on quit.
+    retiring: Vec<terminal_ui::Probe>,
     terminal_watch: Option<Task<()>>,
-    terminal_host: Option<String>,
-    ssh_environment: Option<home::Environment>,
+    /// The tab a running-session close prompt is open for.
+    confirming_close: Option<u64>,
+    /// The session the command palette was opened over.
+    palette_session: Option<u64>,
+    /// The pending SSH setup is on screen instead of the selected tab.
+    ssh_shown: bool,
     terminal_ai: ai_ui::TerminalPanel,
     quick_host: Option<home::Host>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ssh: Option<ssh_ui::Connection>,
-    snapshot: Option<Snapshot>,
     preedit: Option<(Vec<u16>, Range<usize>)>,
-    input_generation: Rc<Cell<u64>>,
-    stopping: bool,
     closing: bool,
     error: Option<&'static str>,
     frames: Option<Result<Vec<Arc<RenderImage>>, &'static str>>,
@@ -468,7 +513,6 @@ impl Desktop {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let terminal_focus = cx.focus_handle();
-        let input_generation = Rc::new(Cell::new(0));
         cx.on_blur(&terminal_focus, window, |this, _, cx| {
             this.invalidate_terminal_input();
             if this.preedit.take().is_some() {
@@ -528,16 +572,8 @@ impl Desktop {
             this.save_restored_sessions();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             this.ssh.take();
-            let terminal = this.terminal.take();
-            let executor = cx.background_executor().clone();
-            async move {
-                if let Some(terminal) = terminal {
-                    terminal.stop();
-                    while terminal.is_active() {
-                        executor.timer(Duration::from_millis(10)).await;
-                    }
-                }
-            }
+            let running = this.stop_all_terminals();
+            terminal_ui::wait_stopped(running, cx.background_executor().clone())
         })
         .detach();
 
@@ -545,27 +581,7 @@ impl Desktop {
         window.on_window_should_close(cx, move |window, cx| {
             shutdown.cancel.close();
             let terminal_stopping = view
-                .update(cx, |this, cx| {
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    this.ssh.take();
-                    this.network.reset_ai();
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    this.network.stop_tunnels();
-                    this.save_restored_sessions();
-                    this.invalidate_terminal_input();
-                    if this
-                        .terminal
-                        .as_ref()
-                        .is_some_and(|terminal| terminal.is_active())
-                    {
-                        this.closing = true;
-                        this.stop(cx);
-                        window.refresh();
-                        true
-                    } else {
-                        false
-                    }
-                })
+                .update(cx, |this, cx| this.begin_quit(&shutdown, window, cx))
                 .unwrap_or(false);
             if !terminal_stopping {
                 shutdown.request_quit(cx);
@@ -587,6 +603,16 @@ impl Desktop {
             cx.notify();
         })
         .detach();
+        let (snippets, snippets_error) = match load_snippets() {
+            Ok(snippets) if snippets.len() > MAX_SNIPPETS => (
+                snippets,
+                Some(
+                    "The legacy snippet file has more than 100 entries. It is read-only; back it up and reduce it to 100 entries before restarting.",
+                ),
+            ),
+            Ok(snippets) => (snippets, None),
+            Err(error) => (default_snippets(), Some(error)),
+        };
 
         let mut desktop = Self {
             tab: Tab::initial(smoke_replay),
@@ -600,7 +626,6 @@ impl Desktop {
             },
             library: library::Screen::new(cx),
             sidebar_preference: None,
-            split_preview: false,
             palette_open: false,
             palette_selected: 0,
             palette_query,
@@ -610,7 +635,8 @@ impl Desktop {
             palette_snippet_params: Vec::new(),
             palette_run_after_confirm: false,
             palette_notice: None,
-            snippets: load_snippets(),
+            snippets,
+            snippets_persistence_blocked: snippets_error,
             toast: None,
             toast_generation: 0,
             restored_open: false,
@@ -620,22 +646,20 @@ impl Desktop {
                 .collect(),
             focus,
             route_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            terminal_view: Default::default(),
             terminal_focus,
-            input_generation,
-            terminal: None,
+            sessions: Default::default(),
+            retiring: Vec::new(),
             terminal_watch: None,
-            terminal_host: None,
-            ssh_environment: None,
+            confirming_close: None,
+            palette_session: None,
+            ssh_shown: false,
             terminal_ai: Default::default(),
             quick_host: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             ssh: None,
-            snapshot: None,
             preedit: None,
-            stopping: false,
             closing: false,
-            error: None,
+            error: snippets_error,
             frames: None,
             smoke_paint: smoke_replay.then_some(painted_frame),
             frame_index: 0,
@@ -645,6 +669,39 @@ impl Desktop {
             desktop.home.start_load(window, cx);
         }
         desktop
+    }
+
+    /// Stop every session before quitting. True when the quit is deferred until
+    /// they have exited; GPUI's own quit observers only get 100 ms.
+    fn begin_quit(
+        &mut self,
+        shutdown: &Rc<ReplayShutdown>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.closing {
+            return true;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.ssh.take();
+        self.network.reset_ai();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.network.stop_tunnels();
+        self.save_restored_sessions();
+        let running = self.stop_all_terminals();
+        if running.is_empty() {
+            return false;
+        }
+        self.closing = true;
+        let shutdown = shutdown.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |_, cx| {
+            terminal_ui::wait_stopped(running, executor).await;
+            let _ = cx.update(|cx| shutdown.request_quit(cx));
+        })
+        .detach();
+        window.refresh();
+        true
     }
 
     fn select(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -674,6 +731,7 @@ impl Desktop {
         }
         self.restored_open = false;
         self.palette_open = !self.palette_open;
+        self.palette_session = self.sessions.selected();
         self.palette_selected = 0;
         self.clear_snippet_selection();
         self.palette_notice = None;
@@ -771,9 +829,12 @@ impl Desktop {
             },
         };
         self.quick_host = Some(host.clone());
+        #[cfg(target_os = "windows")]
         self.open_ssh(&host, window, cx);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(connection) = self.ssh.as_ref() {
+        if self.open_ssh(&host, window, cx)
+            && let Some(connection) = self.ssh.as_ref()
+        {
             connection.username.update(cx, |input, cx| {
                 input.value = target.user.unwrap_or_default();
                 cx.notify();
@@ -864,9 +925,12 @@ impl Desktop {
                 tags: String::new(),
             },
         };
+        #[cfg(target_os = "windows")]
         self.open_ssh(&host, window, cx);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(connection) = self.ssh.as_ref() {
+        if self.open_ssh(&host, window, cx)
+            && let Some(connection) = self.ssh.as_ref()
+        {
             connection.username.update(cx, |input, cx| {
                 input.value = metadata.user;
                 cx.notify();
@@ -904,19 +968,181 @@ impl Desktop {
         self.home.reload(window, cx);
     }
 
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.is_active())
-        {
+    fn watch_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        self.terminal_watch = Some(cx.spawn_in(window, async move |view, cx| {
+            loop {
+                executor.timer(Duration::from_millis(33)).await;
+                let any_active = view.update(cx, |this, cx| this.refresh_terminals(cx));
+                if !matches!(any_active, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn refresh_terminals(&mut self, cx: &mut Context<Self>) -> bool {
+        let tick = terminal_ui::poll(&mut self.sessions);
+        if tick.selected_ended {
+            self.terminal_ai = Default::default();
+            self.invalidate_terminal_input();
+            self.preedit = None;
+        }
+        if tick.changed {
+            cx.notify();
+        }
+        tick.active
+    }
+
+    /// Reset everything that was tied to the previously selected session.
+    fn show_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.terminal_ai = Default::default();
+        self.preedit = None;
+        self.invalidate_terminal_input();
+        self.refresh_terminals(cx);
+        if self.tab == Tab::Terminal && !self.ssh_visible() {
+            window.focus(&self.terminal_focus);
+        }
+        cx.notify();
+    }
+
+    fn switch_terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sessions.get(id).is_none() {
             return;
         }
+        if self.sessions.selected() != Some(id)
+            && let Some(previous) = self.sessions.current_mut()
+        {
+            previous.leave();
+        }
+        self.sessions.select(id);
+        self.ssh_shown = false;
+        self.show_selected(window, cx);
+    }
+
+    /// Close acts on the given tab only, and asks first while it is still running.
+    fn request_close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        if !session.terminal.is_active() {
+            self.close_terminal(id, window, cx);
+            return;
+        }
+        if self.confirming_close.is_some() {
+            return;
+        }
+        self.confirming_close = Some(id);
+        let name = session.name();
+        let (level, message) = if session.production() {
+            (
+                PromptLevel::Critical,
+                if self.settings.is_vietnamese() {
+                    format!("PRODUCTION: đóng phiên đang chạy trên {name}?")
+                } else {
+                    format!("PRODUCTION: close the running session on {name}?")
+                },
+            )
+        } else {
+            (
+                PromptLevel::Warning,
+                if self.settings.is_vietnamese() {
+                    format!("Đóng phiên đang chạy: {name}?")
+                } else {
+                    format!("Close the running session: {name}?")
+                },
+            )
+        };
+        let answer = window.prompt(
+            level,
+            &message,
+            Some(self.localized("The session will be stopped.", "Phiên sẽ bị dừng.")),
+            &[
+                PromptButton::cancel(self.localized("Cancel", "Hủy")),
+                PromptButton::ok(self.localized("Close session", "Đóng phiên")),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let answer = answer.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.confirming_close = None;
+                if answer == Ok(1) {
+                    this.close_terminal(id, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A pending SSH connection is never touched here: it has no tab yet.
+    fn close_terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let was_selected = self.sessions.selected() == Some(id);
+        let Some(session) = self.sessions.close(id) else {
+            return;
+        };
+        session.terminal.stop();
+        self.retiring.retain(|active| active());
+        self.retiring.push(Box::new(session.terminal.activity()));
+        if was_selected {
+            self.show_selected(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match terminal_ui::close_target(self.ssh_visible(), self.sessions.selected()) {
+            terminal_ui::CloseTarget::PendingSsh => {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    self.ssh = None;
+                }
+                self.ssh_shown = false;
+                self.show_selected(window, cx);
+            }
+            terminal_ui::CloseTarget::Session(id) => self.request_close(id, window, cx),
+            terminal_ui::CloseTarget::Nothing => {}
+        }
+    }
+
+    fn run_tab_command(
+        &mut self,
+        command: terminal_ui::TabCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use terminal_ui::TabCommand;
+        let target = match command {
+            TabCommand::New => return self.start(window, cx),
+            TabCommand::Close => return self.close_shown(window, cx),
+            TabCommand::Nth(number) => self.sessions.nth(number),
+            TabCommand::Cycle { back } => self.sessions.cycle(back),
+        };
+        if let Some(id) = target {
+            self.switch_terminal(id, window, cx);
+        }
+    }
+
+    fn retry_session(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sessions.get(id).is_none() {
+            return;
+        }
+        // The session's own host, never whatever is selected on the Home screen.
+        if let Some(host) = terminal_ui::retry_target(&self.sessions, id) {
+            self.open_ssh(&host, window, cx);
+        } else {
+            self.close_terminal(id, window, cx);
+            self.select(Tab::Home, window, cx);
+        }
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match Terminal::start() {
             Ok(terminal) => {
                 self.settings
                     .record_activity("Local terminal", "Shell started", "Running");
-                self.attach_terminal(terminal, None, window, cx)
+                self.attach_terminal(terminal_ui::Session::new(terminal, None), true, window, cx)
             }
             Err(_) => {
                 self.settings
@@ -933,104 +1159,74 @@ impl Desktop {
             self.show_toast("Select a serial device first", cx);
             return;
         };
-        if self.terminal.as_ref().is_some_and(Terminal::is_active) || self.ssh.is_some() {
-            self.show_toast("Stop the current terminal before opening serial", cx);
+        if self.ssh.is_some() {
+            self.show_toast("Finish the SSH connection before opening serial", cx);
             return;
         }
         match Terminal::start_serial(&path) {
             Ok(terminal) => {
-                self.attach_terminal(terminal, Some(format!("Serial · {path}")), window, cx)
+                let host = Some(format!("Serial · {path}"));
+                self.attach_terminal(terminal_ui::Session::new(terminal, host), true, window, cx)
             }
             Err(error) => self.show_toast(format!("Could not open serial port: {error}"), cx),
         }
     }
 
+    /// Adds a tab. A late arrival passes `show = false` so it cannot take over typing.
     fn attach_terminal(
         &mut self,
-        terminal: Terminal,
-        host: Option<String>,
+        session: terminal_ui::Session,
+        show: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.error = None;
-        self.invalidate_terminal_input();
-        self.terminal_view = Default::default();
-        self.terminal = Some(terminal);
-        self.terminal_ai = Default::default();
-        self.ssh_environment = None;
-        self.terminal_host = host;
-        self.snapshot = None;
-        self.preedit = None;
-        self.stopping = false;
-        if self.tab == Tab::Terminal {
-            window.focus(&self.terminal_focus);
+        // Dropping the session stops it: nothing new may start while quitting.
+        if self.closing {
+            return;
         }
-        let executor = cx.background_executor().clone();
-        self.terminal_watch = Some(cx.spawn_in(window, async move |view, cx| {
-            loop {
-                executor.timer(Duration::from_millis(33)).await;
-                let any_active = view.update_in(cx, |this, window, cx| {
-                    let Some(terminal) = &this.terminal else {
-                        return false;
-                    };
-                    let revision = this.snapshot.as_ref().map_or(0, |state| state.revision);
-                    if let Some(snapshot) = terminal.snapshot(revision) {
-                        let active = snapshot.status.active();
-                        this.terminal_view
-                            .retain_selection(this.snapshot.as_ref(), &snapshot);
-                        if !active {
-                            this.terminal_view.pending = None;
-                        }
-                        this.snapshot = Some(snapshot);
-                        if !active {
-                            this.terminal_ai = Default::default();
-                            this.invalidate_terminal_input();
-                            this.preedit = None;
-                        }
-                        if !active && this.closing {
-                            window.dispatch_action(Box::new(Quit), cx);
-                        }
-                        cx.notify();
-                        return active;
-                    }
-                    true
-                });
-                if !matches!(any_active, Ok(true)) {
-                    break;
-                }
-            }
-        }));
+        let show = show || self.sessions.selected().is_none();
+        if show && let Some(previous) = self.sessions.current_mut() {
+            previous.leave();
+        }
+        self.sessions.push(session, show);
+        self.watch_terminals(window, cx);
+        if show {
+            self.ssh_shown = false;
+            self.show_selected(window, cx);
+        }
         cx.notify();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        self.terminal_ai = Default::default();
-        self.invalidate_terminal_input();
-        if let Some(terminal) = &self.terminal {
-            terminal.stop();
-            self.stopping = true;
+    fn stop(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        session.terminal.stop();
+        session.stopping = true;
+        session.view.pending = None;
+        let name = session.host.clone();
+        if self.sessions.selected() == Some(id) {
+            self.terminal_ai = Default::default();
+            self.invalidate_terminal_input();
             self.preedit = None;
-            self.settings.record_activity(
-                self.terminal_host.as_deref().unwrap_or("Local terminal"),
-                "Session stopped",
-                "Stopping",
-            );
-            cx.notify();
         }
+        self.settings.record_activity(
+            name.as_deref().unwrap_or("Local terminal"),
+            "Session stopped",
+            "Stopping",
+        );
+        cx.notify();
     }
 
-    fn clear_terminal(&mut self) {
+    fn stop_all_terminals(&mut self) -> Vec<terminal_ui::Probe> {
         self.terminal_ai = Default::default();
-        self.ssh_environment = None;
         self.invalidate_terminal_input();
-        self.terminal_view = Default::default();
-        self.terminal_watch = None;
-        self.terminal = None;
-        self.terminal_host = None;
-        self.snapshot = None;
         self.preedit = None;
-        self.error = None;
-        self.stopping = false;
+        terminal_ui::stop_all(&mut self.sessions, &mut self.retiring)
+    }
+
+    fn ssh_visible(&self) -> bool {
+        self.ssh_shown && self.has_ssh_session()
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1057,27 +1253,30 @@ impl Desktop {
                 return;
             }
         };
-        if self.terminal_host.is_some() || self.has_ssh_session() {
+        if self.sessions.selected() != self.palette_session {
+            self.show_toast(
+                self.localized(
+                    "The active terminal changed. Run the snippet again.",
+                    "Terminal đang chọn đã đổi. Hãy chạy lại đoạn lệnh.",
+                ),
+                cx,
+            );
+            return;
+        }
+        if self.sessions.current().is_some_and(|s| s.host.is_some()) || self.has_ssh_session() {
             self.show_toast(
                 "Close the SSH session before opening a local terminal for this snippet",
                 cx,
             );
             return;
         }
-        if self.terminal.as_ref().is_some_and(Terminal::is_active) {
-            if let Some(terminal) = &self.terminal {
-                match terminal.send(&input) {
-                    Ok(()) => {
-                        self.select(Tab::Terminal, window, cx);
-                        return;
-                    }
-                    Err(message) => {
-                        self.show_toast(format!("Could not send snippet: {message}"), cx);
-                        return;
-                    }
-                }
+        if let Some(session) = self.sessions.current()
+            && session.terminal.is_active()
+        {
+            match session.terminal.send(&input) {
+                Ok(()) => self.select(Tab::Terminal, window, cx),
+                Err(message) => self.show_toast(format!("Could not send snippet: {message}"), cx),
             }
-            self.show_toast("Could not find the active terminal", cx);
             return;
         }
         match Terminal::start() {
@@ -1087,19 +1286,18 @@ impl Desktop {
                     self.show_toast(format!("Could not send snippet: {message}"), cx);
                     return;
                 }
-                self.attach_terminal(terminal, None, window, cx);
+                self.attach_terminal(terminal_ui::Session::new(terminal, None), true, window, cx);
             }
             Err(error) => self.show_toast(format!("Could not start terminal: {error}"), cx),
         }
     }
 
     fn invalidate_terminal_input(&self) {
-        self.input_generation
-            .set(self.input_generation.get().wrapping_add(1));
+        self.sessions.invalidate_input();
     }
 
     fn terminal_input_token(&self) -> u64 {
-        self.input_generation.get()
+        self.sessions.input.get()
     }
 
     fn terminal_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1115,7 +1313,7 @@ impl Desktop {
             return;
         }
         let key = &event.keystroke;
-        if terminal_ui::find_shortcut(key) && self.snapshot.is_some() {
+        if terminal_ui::find_shortcut(key) && self.sessions.current().is_some() {
             self.open_terminal_find(window, cx);
             window.prevent_default();
             cx.stop_propagation();
@@ -1133,9 +1331,11 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if self.terminal_view.pending.is_some() {
+        if let Some(session) = self.sessions.current_mut()
+            && session.view.pending.is_some()
+        {
             if key.key == "escape" {
-                self.terminal_view.pending = None;
+                session.view.pending = None;
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -1145,7 +1345,7 @@ impl Desktop {
             return;
         }
         if key.modifiers.shift && matches!(key.key.as_str(), "pageup" | "pagedown") {
-            let Some(snapshot) = &self.snapshot else {
+            let Some(snapshot) = self.sessions.current().and_then(|s| s.snapshot.as_ref()) else {
                 return;
             };
             let page = isize::from(snapshot.size.0 as i16);
@@ -1158,9 +1358,9 @@ impl Desktop {
         }
         let Some(bytes) = workspace_core::terminal::encode_key(
             &key.key,
-            self.terminal
-                .as_ref()
-                .is_some_and(Terminal::application_cursor),
+            self.sessions
+                .current()
+                .is_some_and(|s| s.terminal.application_cursor()),
             key.modifiers.control,
             key.modifiers.alt,
             key.modifiers.shift,
@@ -1174,19 +1374,22 @@ impl Desktop {
 
     fn accepts_terminal_input(&self) -> bool {
         self.tab == Tab::Terminal
-            && !self.stopping
-            && self
-                .snapshot
-                .as_ref()
-                .is_some_and(|state| state.status == Status::Running)
+            && !self.ssh_visible()
+            && self.sessions.current().is_some_and(|session| {
+                !session.stopping
+                    && session
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|state| state.status == Status::Running)
+            })
     }
 
     fn send_terminal_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.terminal_view.clear_selection();
-        self.terminal_view.pending = None;
         self.terminal_ai.invalidate_preview();
-        if let Some(terminal) = &self.terminal {
-            self.error = terminal.send(bytes).err();
+        if let Some(session) = self.sessions.current_mut() {
+            session.view.clear_selection();
+            session.view.pending = None;
+            session.error = session.terminal.send(bytes).err();
             cx.notify();
         }
     }
@@ -1216,10 +1419,12 @@ impl Desktop {
     }
 
     fn status(&self) -> (SharedString, u32) {
-        let status = self.snapshot.as_ref().map(|state| state.status);
-        if self.terminal_host.is_some() {
+        let session = self.sessions.current();
+        let status = session.and_then(|s| s.snapshot.as_ref().map(|state| state.status));
+        let stopping = session.is_some_and(|s| s.stopping);
+        if session.is_some_and(|s| s.host.is_some()) {
             return match status {
-                Some(Status::Starting | Status::Running) if self.stopping => (
+                Some(Status::Starting | Status::Running) if stopping => (
                     t("Disconnecting…", "Đang ngắt kết nối…").into(),
                     theme::muted(),
                 ),
@@ -1248,7 +1453,7 @@ impl Desktop {
             };
         }
         match status {
-            Some(Status::Starting | Status::Running) if self.stopping => {
+            Some(Status::Starting | Status::Running) if stopping => {
                 (t("Stopping…", "Đang dừng…").into(), theme::muted())
             }
             Some(Status::Running) => (
@@ -1272,7 +1477,7 @@ impl Desktop {
             Some(Status::Failed(_)) => {
                 (t("Shell error", "Lỗi shell").into(), theme::status_danger())
             }
-            None if self.terminal.is_some() => (
+            None if session.is_some() => (
                 t("Starting shell…", "Đang mở shell…").into(),
                 theme::muted(),
             ),
@@ -1335,11 +1540,7 @@ impl Desktop {
             .justify_center()
         } else {
             let ready = self.home.load_state() == home::Load::Ready;
-            let terminal_active = self.terminal.is_some()
-                && self
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|state| state.status.active());
+            let terminal_active = self.sessions.iter().any(|(_, s)| s.status.active());
             let row = div()
                 .flex()
                 .flex_1()
@@ -1390,11 +1591,7 @@ impl Desktop {
     }
 
     fn terminal_title(&self) -> &'static str {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if self.ssh.is_some() {
-            return t("SSH terminal", "Terminal SSH");
-        }
-        if self.terminal_host.is_some() {
+        if self.ssh_visible() || self.sessions.current().is_some_and(|s| s.host.is_some()) {
             t("SSH terminal", "Terminal SSH")
         } else {
             t("Local terminal", "Terminal cục bộ")
@@ -1639,7 +1836,10 @@ impl EntityInputHandler for Desktop {
     ) {
         if !self.terminal_focus.is_focused(window)
             || !self.accepts_terminal_input()
-            || self.terminal_view.pending.is_some()
+            || self
+                .sessions
+                .current()
+                .is_some_and(|s| s.view.pending.is_some())
             || text.is_empty()
             || text.chars().any(char::is_control)
         {
@@ -1715,9 +1915,27 @@ impl Render for Desktop {
         let mut root = div()
             .relative()
             .track_focus(&self.focus)
-            .key_context("Workspace")
+            .key_context(if self.tab == Tab::Terminal {
+                "Workspace SessionTabs"
+            } else {
+                "Workspace"
+            })
             .tab_group()
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.tab == Tab::Terminal
+                    && !this.palette_open
+                    && !this.restored_open
+                    && let Some(command) =
+                        terminal_ui::tab_command(&event.keystroke, cfg!(target_os = "macos"))
+                {
+                    // Auto-repeat must not close or open a row of tabs.
+                    if !event.is_held {
+                        this.run_tab_command(command, window, cx);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.tab == Tab::Terminal
                     && this.accepts_terminal_input()
                     && !this.palette_open
@@ -1992,7 +2210,7 @@ impl Render for Desktop {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .when(self.terminal.is_some(), |right| {
+                            .when(self.sessions.current().is_some(), |right| {
                                 let (status, color) = self.status();
                                 right.child(
                                     button("titlebar-terminal-status", "", false)
@@ -2045,8 +2263,16 @@ impl Render for Desktop {
                                 Tab::Home => self.home.view(collapsed, cx),
                                 Tab::Terminal => {
                                     #[cfg(any(target_os = "macos", target_os = "linux"))]
-                                    if let Some(ssh) = &self.ssh {
-                                        ssh.view(cx)
+                                    if let Some(ssh) = self.ssh.as_ref().filter(|_| self.ssh_shown)
+                                    {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .p_2()
+                                            .child(terminal_ui::terminal_tabs(self, cx))
+                                            .child(ssh.view(cx))
                                     } else {
                                         terminal_ui::view(self, window, cx)
                                     }
@@ -2177,6 +2403,10 @@ impl Desktop {
     }
 
     fn save_selected_snippet(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(error) = self.snippets_persistence_blocked {
+            self.show_toast(error, cx);
+            return;
+        }
         let (Some(label_input), Some(cmd_input)) =
             (&self.palette_snippet_label, &self.palette_snippet_command)
         else {
@@ -2188,33 +2418,68 @@ impl Desktop {
             self.show_toast("Enter a snippet label and valid {{param}} template.", cx);
             return;
         }
-        if let Some(snippet) = self.snippets.get_mut(index) {
-            snippet.label = label;
-            snippet.command = command.clone();
-            save_snippets(&self.snippets);
-            self.sync_snippet_params(&command, cx);
-            self.show_toast("Snippet saved", cx);
+        if self.snippets.get(index).is_none() {
+            return;
+        }
+        let mut updated = self.snippets.clone();
+        updated[index] = UserSnippet {
+            label,
+            command: command.clone(),
+        };
+        match save_snippets(&updated) {
+            Ok(()) => {
+                self.snippets = updated;
+                self.sync_snippet_params(&command, cx);
+                self.show_toast("Snippet saved", cx);
+            }
+            Err(error) => self.show_toast(error, cx),
         }
     }
 
     fn add_snippet(&mut self, cx: &mut Context<Self>) {
-        self.snippets.push(UserSnippet {
+        if let Some(error) = self.snippets_persistence_blocked {
+            self.show_toast(error, cx);
+            return;
+        }
+        if self.snippets.len() >= MAX_SNIPPETS {
+            self.show_toast(
+                "Snippet limit reached (100). Delete a snippet before adding another.",
+                cx,
+            );
+            return;
+        }
+        let mut updated = self.snippets.clone();
+        updated.push(UserSnippet {
             label: "New snippet".into(),
             command: "echo {{value}}".into(),
         });
-        save_snippets(&self.snippets);
-        let idx = self.snippets.len() - 1;
-        self.select_snippet(idx, cx);
+        match save_snippets(&updated) {
+            Ok(()) => {
+                self.snippets = updated;
+                self.select_snippet(self.snippets.len() - 1, cx);
+            }
+            Err(error) => self.show_toast(error, cx),
+        }
     }
 
     fn delete_snippet(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(error) = self.snippets_persistence_blocked {
+            self.show_toast(error, cx);
+            return;
+        }
         if self.snippets.len() <= 1 || index >= self.snippets.len() {
             return;
         }
-        self.snippets.remove(index);
-        save_snippets(&self.snippets);
-        self.clear_snippet_selection();
-        cx.notify();
+        let mut updated = self.snippets.clone();
+        updated.remove(index);
+        match save_snippets(&updated) {
+            Ok(()) => {
+                self.snippets = updated;
+                self.clear_snippet_selection();
+                cx.notify();
+            }
+            Err(error) => self.show_toast(error, cx),
+        }
     }
 
     fn palette_commands() -> [(
@@ -3002,7 +3267,7 @@ impl Desktop {
                 );
             card = card.child(draft);
         }
-        if let Some(notice) = self.palette_notice {
+        if let Some(notice) = self.snippets_persistence_blocked.or(self.palette_notice) {
             card = card.child(
                 div()
                     .text_size(px(12.))
@@ -3349,8 +3614,9 @@ fn main() {
             });
             let app_shutdown = shutdown.clone();
             cx.bind_keys([
-                KeyBinding::new("secondary-1", ShowTerminal, None),
-                KeyBinding::new("secondary-2", ShowReplay, None),
+                // On the Terminal screen Cmd+digit selects a session tab instead.
+                KeyBinding::new("secondary-1", ShowTerminal, DIGIT_ROUTE_CONTEXT),
+                KeyBinding::new("secondary-2", ShowReplay, DIGIT_ROUTE_CONTEXT),
                 KeyBinding::new(
                     if cfg!(target_os = "macos") {
                         "secondary-k"
@@ -3366,7 +3632,26 @@ fn main() {
                 KeyBinding::new("shift-escape", LeaveTerminal, Some("TerminalInput")),
                 KeyBinding::new("secondary-q", Quit, None),
             ]);
-            cx.on_action(move |_: &Quit, cx| app_shutdown.request_quit(cx));
+            cx.on_action(move |_: &Quit, cx| {
+                let shutdown = app_shutdown.clone();
+                // Deferred: the window that dispatched the action is still borrowed.
+                cx.defer(move |cx| {
+                    let waiting = cx
+                        .windows()
+                        .into_iter()
+                        .find_map(|window| window.downcast::<Desktop>())
+                        .and_then(|window| {
+                            window
+                                .update(cx, |this, window, cx| {
+                                    this.begin_quit(&shutdown, window, cx)
+                                })
+                                .ok()
+                        });
+                    if waiting != Some(true) {
+                        shutdown.request_quit(cx);
+                    }
+                });
+            });
             cx.set_menus(vec![Menu {
                 name: "Workspace".into(),
                 items: vec![
@@ -3417,8 +3702,61 @@ mod tests {
 
     use super::{
         FOCUS_TRAVERSAL_CONTEXT, ListKeyAction, PaletteItem, Tab, UserSnippet, build_palette_items,
-        home, is_explicit_quick_connect, list_key_action, palette_step, px, sidebar_collapsed,
+        home, is_explicit_quick_connect, list_key_action, load_snippets_from, palette_step, px,
+        save_snippets_to, sidebar_collapsed,
     };
+
+    #[test]
+    fn snippets_reject_item_101_without_replacing_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippets.json");
+        let original = br#"[{"label":"keep","command":"echo keep"}]"#;
+        std::fs::write(&path, original).unwrap();
+        let too_many = (0..101)
+            .map(|i| UserSnippet {
+                label: format!("s{i}"),
+                command: "echo x".into(),
+            })
+            .collect::<Vec<_>>();
+        assert!(save_snippets_to(&path, &too_many).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(load_snippets_from(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snippets_invalid_json_is_reported_and_preserves_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippets.json");
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load_snippets_from(&path).is_err());
+        let mut fallback = super::default_snippets();
+        fallback.push(UserSnippet {
+            label: "draft".into(),
+            command: "echo draft".into(),
+        });
+        assert!(save_snippets_to(&path, &fallback).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        let legacy = vec![fallback[0].clone(); 101];
+        let data = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(load_snippets_from(&path).unwrap().len(), 101);
+        assert!(save_snippets_to(&path, &fallback).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    #[test]
+    fn snippets_write_failure_is_returned_without_mutating_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_file = dir.path().join("not-a-directory");
+        std::fs::write(&parent_file, b"sentinel").unwrap();
+        let path = parent_file.join("snippets.json");
+        let snippets = vec![UserSnippet {
+            label: "draft".into(),
+            command: "echo draft".into(),
+        }];
+        assert!(save_snippets_to(&path, &snippets).is_err());
+        assert_eq!(std::fs::read(&parent_file).unwrap(), b"sentinel");
+    }
 
     fn sample_hosts() -> Vec<home::Host> {
         vec![
@@ -3558,6 +3896,20 @@ mod tests {
         assert_eq!(predicate.depth_of(&[]), None);
         assert_eq!(predicate.depth_of(&contexts[..1]), Some(1));
         assert_eq!(predicate.depth_of(&contexts), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn route_digit_keys_yield_to_session_tabs() {
+        let predicate =
+            KeyBindingContextPredicate::parse(super::DIGIT_ROUTE_CONTEXT.unwrap()).unwrap();
+        let workspace = [KeyContext::parse("Workspace").unwrap()];
+        let terminal = [
+            KeyContext::parse("Workspace SessionTabs").unwrap(),
+            KeyContext::parse("TerminalInput").unwrap(),
+        ];
+        assert!(predicate.depth_of(&workspace).is_some());
+        assert_eq!(predicate.depth_of(&terminal), None);
     }
 
     #[test]

@@ -405,6 +405,39 @@ pub struct Terminal {
     display: Arc<Mutex<Display>>,
 }
 
+/// Match Unicode lowercase text but report byte ranges in the original row.
+/// Only match at source character boundaries, including when lowercase expands
+/// one character into multiple code points (for example İ -> i + dot).
+fn search_row(line: &str, needle: &str, mut hit: impl FnMut(std::ops::Range<usize>)) {
+    if line.is_ascii() {
+        for (start, _) in line.to_ascii_lowercase().match_indices(needle) {
+            hit(start..start + needle.len());
+        }
+        return;
+    }
+    let mut offsets = Vec::new();
+    let mut folded = String::with_capacity(line.len());
+    for (source, ch) in line.char_indices() {
+        offsets.push((folded.len(), source));
+        folded.extend(ch.to_lowercase());
+    }
+    offsets.push((folded.len(), line.len()));
+    let mut from = 0;
+    while let Some(found) = folded[from..].find(needle) {
+        let start = from + found;
+        let end = start + needle.len();
+        if let (Ok(a), Ok(b)) = (
+            offsets.binary_search_by_key(&start, |&(folded, _)| folded),
+            offsets.binary_search_by_key(&end, |&(folded, _)| folded),
+        ) {
+            hit(offsets[a].1..offsets[b].1);
+            from = end;
+        } else {
+            from = start + folded[start..].chars().next().unwrap().len_utf8();
+        }
+    }
+}
+
 pub struct SearchResult {
     pub count: usize,
     pub index: usize,
@@ -425,6 +458,7 @@ impl Terminal {
             if query.is_empty() || query.len() > 256 {
                 return None;
             }
+            let query: String = query.chars().flat_map(char::to_lowercase).collect();
             let (revision, depth, rows, cols) = {
                 let mut d = display.lock().unwrap();
                 let screen = d.parser.screen_mut();
@@ -457,14 +491,13 @@ impl Terminal {
                     lines
                 };
                 for (row, line) in lines.iter().enumerate() {
-                    for (byte, _) in line.match_indices(&query) {
+                    search_row(line, &query, |range| {
                         if result.count == 0 || result.count == index {
                             result.index = result.count;
-                            result.hit =
-                                Some((offset, (skip + row) as u16, byte..byte + query.len()));
+                            result.hit = Some((offset, (skip + row) as u16, range));
                         }
                         result.count += 1;
-                    }
+                    });
                 }
             }
             Some(result)
@@ -663,6 +696,18 @@ impl Terminal {
 
     pub fn is_active(&self) -> bool {
         self.display.lock().unwrap().status.active()
+    }
+
+    /// Revision and status without building a snapshot, for panes that are not drawn.
+    pub fn state(&self) -> (u64, Status) {
+        let display = self.display.lock().unwrap();
+        (display.revision, display.status)
+    }
+
+    /// Reports whether the worker is still running, even after the handle is dropped.
+    pub fn activity(&self) -> impl Fn() -> bool + 'static {
+        let display = self.display.clone();
+        move || display.lock().unwrap().status.active()
     }
 
     pub fn accepts_input(&self) -> bool {
@@ -1291,6 +1336,56 @@ mod tests {
     }
 
     #[test]
+    fn delayed_result_from_changed_or_closed_session_is_discarded() {
+        let first = Terminal::start().unwrap();
+        wait_for(&first, |s| s.status == Status::Running);
+        first.send(b"echo stale-result\r").unwrap();
+        let result = first.search("stale-result".into(), 0)().unwrap();
+        first.send(b"echo changed\r").unwrap();
+        wait_for(&first, |s| {
+            s.lines.iter().any(|line| line.trim() == "changed")
+        });
+        assert!(first.reveal(&result).is_none());
+        first.stop();
+        wait_for(&first, |s| !s.status.active());
+        assert!(first.reveal(&result).is_none());
+    }
+
+    #[test]
+    fn cloned_session_handles_keep_input_isolated() {
+        let first = Terminal::start().unwrap();
+        let second = Terminal::start().unwrap();
+        wait_for(&first, |s| s.status == Status::Running);
+        wait_for(&second, |s| s.status == Status::Running);
+        first.send(b"echo first-session\r").unwrap();
+        second.send(b"echo second-session\r").unwrap();
+        wait_for(&first, |s| {
+            s.lines.iter().any(|line| line.trim() == "first-session")
+        });
+        wait_for(&second, |s| {
+            s.lines.iter().any(|line| line.trim() == "second-session")
+        });
+        assert!(
+            !first
+                .snapshot(0)
+                .unwrap()
+                .lines
+                .iter()
+                .any(|line| line.trim() == "second-session")
+        );
+        assert!(
+            !second
+                .snapshot(0)
+                .unwrap()
+                .lines
+                .iter()
+                .any(|line| line.trim() == "first-session")
+        );
+        first.stop();
+        second.stop();
+    }
+
+    #[test]
     fn local_shell_echoes_and_exits() {
         let terminal = Terminal::start().unwrap();
         wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
@@ -1583,6 +1678,37 @@ mod tests {
         assert!(!first.same_selection_rows(&scrolled, (0, 0), (1, 7)));
         let alt = process(b"\x1b[?1049h");
         assert!(!scrolled.same_selection_rows(&alt, (0, 0), (1, 7)));
+    }
+
+    #[test]
+    fn search_ignores_vietnamese_case_without_losing_accents_or_offsets() {
+        let (input, _rx) = mpsc::sync_channel(1);
+        let mut d = Display::new();
+        d.parser
+            .process("İ界 ĐẶNG đặng dang ĐA\u{323}NG".as_bytes());
+        let term = Terminal {
+            input,
+            display: Arc::new(Mutex::new(d)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let first = term.search("đặng".into(), 0)().unwrap();
+        assert_eq!(first.count, 2);
+        let (row, a, b) = term.reveal(&first).unwrap();
+        assert_eq!((a, b), (4, 7));
+        assert_eq!(
+            term.snapshot(0).unwrap().selected((row, a), (row, b)),
+            "ĐẶNG"
+        );
+        let second = term.search("ĐẶNG".into(), 1)().unwrap();
+        let (row, a, b) = term.reveal(&second).unwrap();
+        assert_eq!(
+            term.snapshot(0).unwrap().selected((row, a), (row, b)),
+            "đặng"
+        );
+        assert_eq!(term.search("DANG".into(), 0)().unwrap().count, 1);
+        assert_eq!(term.search("đa\u{323}ng".into(), 0)().unwrap().count, 1);
+        assert_eq!(term.search("i".into(), 0)().unwrap().count, 0);
+        assert_eq!(term.search("İ".into(), 0)().unwrap().count, 1);
     }
 
     #[test]
