@@ -377,6 +377,10 @@ fn validate_snippets(snippets: &[UserSnippet]) -> Result<(), &'static str> {
     if snippets.len() > MAX_SNIPPETS {
         return Err("Snippet limit reached (100). Delete a snippet before adding another.");
     }
+    validate_snippet_text(snippets)
+}
+
+fn validate_snippet_text(snippets: &[UserSnippet]) -> Result<(), &'static str> {
     if snippets.iter().any(|snippet| {
         snippet.label.len() > 120
             || snippet.command.len() > 8192
@@ -396,7 +400,7 @@ fn load_snippets_from(path: &std::path::Path) -> Result<Vec<UserSnippet>, &'stat
     };
     let snippets: Vec<UserSnippet> = serde_json::from_str(&text)
         .map_err(|_| "The snippets file is invalid JSON. The existing file was kept.")?;
-    validate_snippets(&snippets)?;
+    validate_snippet_text(&snippets)?;
     Ok(snippets)
 }
 
@@ -410,38 +414,18 @@ fn save_snippets_to(path: &std::path::Path, snippets: &[UserSnippet]) -> Result<
         .parent()
         .ok_or("Could not determine the snippets directory.")?;
     std::fs::create_dir_all(parent).map_err(|_| "Could not create the snippets directory.")?;
-    let suffix = format!(
-        ".snippets.{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-    let temporary = parent.join(suffix);
-    let data = serde_json::to_vec(snippets).map_err(|_| "Could not encode snippets.")?;
-    let result = (|| {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|_| "Could not create the snippets temporary file.")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|_| "Could not secure the snippets temporary file.")?;
-        }
-        file.write_all(&data)
-            .map_err(|_| "Could not write snippets.")?;
-        file.sync_all().map_err(|_| "Could not flush snippets.")?;
-        std::fs::rename(&temporary, path).map_err(|_| "Could not replace snippets atomically.")
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    // Refuse to replace unreadable, corrupt, or legacy over-limit data, even
+    // if it changed since the app opened. The existing file remains recoverable.
+    validate_snippets(&load_snippets_from(path)?)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|_| "Could not create the snippets temporary file.")?;
+    serde_json::to_writer(&mut file, snippets).map_err(|_| "Could not write snippets.")?;
+    file.as_file()
+        .sync_all()
+        .map_err(|_| "Could not flush snippets.")?;
+    file.persist(path)
+        .map_err(|_| "Could not replace snippets atomically.")?;
+    Ok(())
 }
 
 fn save_snippets(snippets: &[UserSnippet]) -> Result<(), &'static str> {
@@ -476,6 +460,7 @@ struct Desktop {
     palette_run_after_confirm: bool,
     palette_notice: Option<&'static str>,
     snippets: Vec<UserSnippet>,
+    snippets_persistence_blocked: Option<&'static str>,
     toast: Option<String>,
     toast_generation: u64,
     restored_open: bool,
@@ -646,6 +631,12 @@ impl Desktop {
         })
         .detach();
         let (snippets, snippets_error) = match load_snippets() {
+            Ok(snippets) if snippets.len() > MAX_SNIPPETS => (
+                snippets,
+                Some(
+                    "The legacy snippet file has more than 100 entries. It is read-only; back it up and reduce it to 100 entries before restarting.",
+                ),
+            ),
             Ok(snippets) => (snippets, None),
             Err(error) => (default_snippets(), Some(error)),
         };
@@ -672,6 +663,7 @@ impl Desktop {
             palette_run_after_confirm: false,
             palette_notice: None,
             snippets,
+            snippets_persistence_blocked: snippets_error,
             toast: None,
             toast_generation: 0,
             restored_open: false,
@@ -2383,6 +2375,10 @@ impl Desktop {
     }
 
     fn save_selected_snippet(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(error) = self.snippets_persistence_blocked {
+            self.show_toast(error, cx);
+            return;
+        }
         let (Some(label_input), Some(cmd_input)) =
             (&self.palette_snippet_label, &self.palette_snippet_command)
         else {
@@ -2413,6 +2409,10 @@ impl Desktop {
     }
 
     fn add_snippet(&mut self, cx: &mut Context<Self>) {
+        if let Some(error) = self.snippets_persistence_blocked {
+            self.show_toast(error, cx);
+            return;
+        }
         if self.snippets.len() >= MAX_SNIPPETS {
             self.show_toast(
                 "Snippet limit reached (100). Delete a snippet before adding another.",
@@ -2435,6 +2435,10 @@ impl Desktop {
     }
 
     fn delete_snippet(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(error) = self.snippets_persistence_blocked {
+            self.show_toast(error, cx);
+            return;
+        }
         if self.snippets.len() <= 1 || index >= self.snippets.len() {
             return;
         }
@@ -3235,7 +3239,7 @@ impl Desktop {
                 );
             card = card.child(draft);
         }
-        if let Some(notice) = self.palette_notice {
+        if let Some(notice) = self.snippets_persistence_blocked.or(self.palette_notice) {
             card = card.child(
                 div()
                     .text_size(px(12.))
@@ -3677,7 +3681,19 @@ mod tests {
         let path = dir.path().join("snippets.json");
         std::fs::write(&path, b"not json").unwrap();
         assert!(load_snippets_from(&path).is_err());
+        let mut fallback = super::default_snippets();
+        fallback.push(UserSnippet {
+            label: "draft".into(),
+            command: "echo draft".into(),
+        });
+        assert!(save_snippets_to(&path, &fallback).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        let legacy = vec![fallback[0].clone(); 101];
+        let data = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(load_snippets_from(&path).unwrap().len(), 101);
+        assert!(save_snippets_to(&path, &fallback).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
     }
 
     #[test]
