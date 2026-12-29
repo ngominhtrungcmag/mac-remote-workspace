@@ -12,7 +12,9 @@ use workspace_core::{
 
 use super::{
     Desktop, Tab,
-    components::{ShellIcon, button, callout_box, heading, key_value_row, status_pill},
+    components::{
+        ShellIcon, button, callout_box, ellipsis_text, heading, key_value_row, text_tooltip,
+    },
     home::{ConnectionOptions, Host, Input, saved_hosts, ssh_trust_directory},
     route,
     terminal_ui::Session,
@@ -719,50 +721,129 @@ impl Connection {
             ),
             Phase::Checking | Phase::Saving => controls,
         };
-        div().flex_1().min_h_0().p_3().child(
-            div()
-                .id("ssh-setup")
-                .overflow_y_scroll()
-                .max_h_full()
-                .max_w(px(620.))
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .bg(rgb(theme::surface()))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(heading(theme::t("Trust review", "Kiểm tra tin cậy")))
-                        .child(status_pill(
-                            Some(ShellIcon::Terminal),
-                            format!("{} · {}", self.label, self.address),
-                            theme::muted(),
-                            theme::bg(),
-                            theme::border(),
-                        )),
-                )
-                .child(key_value_row(theme::t("Route", "Tuyến"), route_line, true))
-                .children(
-                    notes
-                        .into_iter()
-                        .map(|note| div().text_color(rgb(theme::muted())).child(note)),
-                )
-                .child(content)
-                .children(self.message.clone().map(|(message, error)| {
-                    div()
-                        .text_color(rgb(if error { theme::prod() } else { theme::muted() }))
-                        .child(message)
-                }))
-                .child(controls),
-        )
+        let target_label = format!("{} · {}", self.label, self.address);
+        let card = div()
+            .w_full()
+            .max_w(px(620.))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::surface()))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(heading(theme::t("Trust review", "Kiểm tra tin cậy")).flex_shrink_0())
+                    .child(target_badge(target_label)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::bg()))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::muted()))
+                            .child(theme::t("Route", "Tuyến")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .font_family(super::MONO)
+                            .text_color(rgb(theme::text()))
+                            .child(format_route_display(&route_line)),
+                    ),
+            )
+            .children(notes.into_iter().map(|note| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::muted()))
+                    .child(note)
+            }))
+            .child(content)
+            .children(self.message.clone().map(|(message, error)| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_color(rgb(if error { theme::prod() } else { theme::muted() }))
+                    .child(message)
+            }))
+            .child(controls);
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(setup_scroll_shell(card))
+    }
+}
+
+fn setup_scroll_shell(card: Div) -> gpui::Stateful<Div> {
+    div()
+        .id("ssh-setup")
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .overflow_y_scroll()
+        .p_3()
+        .child(card)
+}
+
+fn target_badge(label: String) -> gpui::Stateful<Div> {
+    let tooltip_label = label.clone();
+    div()
+        .id("ssh-setup-target")
+        .flex_1()
+        .min_w_0()
+        .max_w(px(360.))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(theme::bg()))
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .tooltip(move |_, cx| text_tooltip(tooltip_label.clone(), cx))
+        .child(ShellIcon::Terminal.sized(13., theme::muted()))
+        .child(ellipsis_text(
+            label,
+            theme::muted(),
+            12.,
+            FontWeight::MEDIUM,
+            false,
+        ))
+}
+
+fn format_route_display(route_line: &str) -> String {
+    if route_line.chars().count() <= 60 {
+        route_line.to_owned()
+    } else {
+        route_line.replace(" -> ", "\n-> ")
     }
 }
 
@@ -772,5 +853,39 @@ fn role_label(hop: Option<usize>) -> &'static str {
         Some(0) => theme::t("Jump hop 1", "Chặng 1"),
         Some(1) => theme::t("Jump hop 2", "Chặng 2"),
         Some(_) => theme::t("Jump hop", "Chặng trung gian"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_display_splits_long_multihop_routes_onto_separate_lines() {
+        let short = "This machine -> user@127.0.0.1:22";
+        assert_eq!(format_route_display(short), short);
+
+        let long = "This machine -> ops-bastion@bastion-eu-west-1.internal.mrw.test:57184 -> ops-dest@dest-cluster.internal.mrw.test:57185";
+        let formatted = format_route_display(long);
+        assert_eq!(
+            formatted.lines().collect::<Vec<_>>(),
+            vec![
+                "This machine",
+                "-> ops-bastion@bastion-eu-west-1.internal.mrw.test:57184",
+                "-> ops-dest@dest-cluster.internal.mrw.test:57185",
+            ]
+        );
+    }
+
+    #[test]
+    fn setup_shell_scrolls_outer_viewport_and_target_badge_caps_width() {
+        let mut shell = setup_scroll_shell(div());
+        assert_eq!(shell.style().min_size.height, Some(px(0.).into()));
+
+        let mut badge =
+            target_badge("very-long-host-label · very-long-address.internal:57185".into());
+        let style = badge.style();
+        assert_eq!(style.min_size.width, Some(px(0.).into()));
+        assert_eq!(style.max_size.width, Some(px(360.).into()));
     }
 }
