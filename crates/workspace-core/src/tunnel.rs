@@ -4,6 +4,7 @@
 //! verification for every endpoint before spawning OpenSSH. No shell command
 //! string is ever produced.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::{
     net::IpAddr,
     path::Path,

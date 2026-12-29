@@ -198,10 +198,10 @@ pub fn connect_with_secret(
     cancelled: Arc<AtomicBool>,
 ) -> Result<Terminal, &'static str> {
     validate_user(user)?;
-    if let Some(secret) = secret {
-        if secret.is_empty() || secret.len() > 64 * 1024 || secret.contains(&0) {
-            return Err("The SSH credential is invalid.");
-        }
+    if let Some(secret) = secret
+        && (secret.is_empty() || secret.len() > 64 * 1024 || secret.contains(&0))
+    {
+        return Err("The SSH credential is invalid.");
     }
     if cancelled.load(Ordering::Relaxed) {
         return Err("SSH connection cancelled.");
@@ -480,8 +480,9 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         0
     };
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3 - padding);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
-        let is_last = idx + 1 == bytes.len() / 4;
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
         let mut vals = [0u8; 4];
         let mut pad_count = 0usize;
         for (pos, &b) in chunk.iter().enumerate() {

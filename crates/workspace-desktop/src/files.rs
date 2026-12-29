@@ -99,13 +99,13 @@ impl Screen {
                 cx.notify();
             });
         }
-        if let Some(username) = username {
-            if let Some(input) = &self.sftp_user {
-                input.update(cx, |input, cx| {
-                    input.value = username.to_owned();
-                    cx.notify();
-                });
-            }
+        if let Some(username) = username
+            && let Some(input) = &self.sftp_user
+        {
+            input.update(cx, |input, cx| {
+                input.value = username.to_owned();
+                cx.notify();
+            });
         }
         self.remote_error = None;
         self.remote_notice = None;
@@ -1086,7 +1086,7 @@ impl Screen {
                 entries
                     .iter()
                     .filter(|entry| {
-                        self.remote_filter.as_ref().map_or(true, |filter| {
+                        self.remote_filter.as_ref().is_none_or(|filter| {
                             let query = filter.read(cx).value.trim().to_lowercase();
                             query.is_empty() || entry.name.to_lowercase().contains(&query)
                         })
@@ -1256,7 +1256,7 @@ impl Screen {
                         .entries
                         .iter()
                         .filter(|entry| {
-                            self.local_filter.as_ref().map_or(true, |filter| {
+                            self.local_filter.as_ref().is_none_or(|filter| {
                                 let query = filter.read(cx).value.trim().to_lowercase();
                                 query.is_empty() || entry.name.to_lowercase().contains(&query)
                             })
@@ -1537,7 +1537,7 @@ impl Screen {
                 TransferStatus::Failed(_) => "Failed",
                 TransferStatus::Cancelled => "Cancelled",
             };
-            let mut card = transfer_card(format!("{title}"))
+            let mut card = transfer_card(title.to_string())
                 .child(
                     div()
                         .flex()
