@@ -3,10 +3,11 @@ mod metadata;
 mod metadata_ui;
 mod store;
 
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
 
 use gpui::{
-    Context, Div, Entity, FocusHandle, FontWeight, Stateful, Task, Window, div, prelude::*, px, rgb,
+    Context, Div, Entity, FocusHandle, FontWeight, ScrollStrategy, Stateful, Task,
+    UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
 pub(super) use self::input::Input;
@@ -359,6 +360,9 @@ pub(super) struct Screen {
     search: Entity<Input>,
     search_focus: FocusHandle,
     list_focus: FocusHandle,
+    list_scroll: UniformListScrollHandle,
+    grid_scroll: UniformListScrollHandle,
+    grid_cols: Cell<usize>,
     pending_query: Task<()>,
     editor: Option<Editor>,
     deleting: Option<Host>,
@@ -404,6 +408,9 @@ impl Screen {
             query: String::new(),
             search_focus: search.read(cx).focus.clone(),
             list_focus: cx.focus_handle().tab_stop(true),
+            list_scroll: UniformListScrollHandle::new(),
+            grid_scroll: UniformListScrollHandle::new(),
+            grid_cols: Cell::new(3),
             search,
             pending_query: Task::ready(()),
             editor: None,
@@ -847,14 +854,18 @@ impl Screen {
     }
 
     pub(super) fn move_selection(&mut self, delta: isize) -> Option<String> {
-        let ids: Vec<String> = self
-            .visible_hosts()
-            .take(100)
-            .map(|host| host.id.clone())
-            .collect();
-        let next = select_adjacent_id(&ids, self.selected.as_deref(), delta);
-        self.selected = next.clone();
-        next
+        let ids: Vec<String> = self.visible_hosts().map(|host| host.id.clone()).collect();
+        let (next_idx, next_id) = select_adjacent_index(&ids, self.selected.as_deref(), delta)?;
+        self.selected = Some(next_id.clone());
+        let strategy = if delta >= 0 {
+            ScrollStrategy::Bottom
+        } else {
+            ScrollStrategy::Top
+        };
+        self.list_scroll.scroll_to_item(next_idx, strategy);
+        let cols = self.grid_cols.get().max(1);
+        self.grid_scroll.scroll_to_item(next_idx / cols, strategy);
+        Some(next_id)
     }
 
     pub(super) fn focus_search(&self, window: &mut Window) {
@@ -981,6 +992,23 @@ impl Screen {
             });
         })
         .detach();
+    }
+
+    fn visible_host_indices(&self) -> Vec<usize> {
+        self.hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, host)| {
+                self.filter.shows(host, &self.query)
+                    && self.selected_tag.as_deref().is_none_or(|tag| {
+                        host.profile
+                            .tags
+                            .split(',')
+                            .any(|value| value.trim().eq_ignore_ascii_case(tag))
+                    })
+            })
+            .map(|(idx, _)| idx)
+            .collect()
     }
 
     fn visible_hosts(&self) -> impl Iterator<Item = &Host> {
@@ -1532,8 +1560,8 @@ impl Screen {
             .flex()
             .flex_col()
             .gap_3()
-            .flex_grow()
-            .flex_basis(px(520.))
+            .flex_1()
+            .min_h_0()
             .min_w_0()
             .child(header)
             .when(!editing, |inventory| inventory.child(utility_bar))
@@ -1708,17 +1736,24 @@ impl Screen {
             })
             .when(count > 0 && self.view_mode == ViewMode::List, |inventory| {
                 let ring = focus_ring();
+                let visible_indices = self.visible_host_indices();
+                let list_len = visible_indices.len();
                 inventory.child(
                     div()
                         .id("home-host-list")
                         .track_focus(&self.list_focus)
                         .focus(move |style| style.shadow(ring.clone()))
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(220.))
                         .rounded_md()
                         .border_1()
                         .border_color(rgb(theme::border()))
                         .overflow_hidden()
                         .child(
                             columns()
+                                .flex_shrink_0()
                                 .bg(rgb(theme::surface_elevated()))
                                 .border_b_1()
                                 .border_color(rgb(theme::border()))
@@ -1732,11 +1767,34 @@ impl Screen {
                                 .child(div().w(px(64.)).flex_shrink_0().child(t("Protocol", "Giao thức")))
                                 .child(div().w(px(164.)).flex_shrink_0().text_right().child(t("Actions", "Hành động"))),
                         )
-                        .children(self.visible_hosts().take(100).map(|host| {
-                            host_row(host, self.selected.as_ref() == Some(&host.id), editing, cx)
-                        }))
+                        .child(
+                            uniform_list(
+                                "home-host-uniform-list",
+                                list_len,
+                                cx.processor(
+                                    move |desktop, range: std::ops::Range<usize>, _window, cx| {
+                                        let is_editing = desktop.home.editor.is_some()
+                                            || desktop.home.deleting.is_some();
+                                        range
+                                            .filter_map(|row_idx| {
+                                                let host_idx = *visible_indices.get(row_idx)?;
+                                                let host = desktop.home.hosts.get(host_idx)?.clone();
+                                                let selected = desktop.home.selected.as_deref()
+                                                    == Some(host.id.as_str());
+                                                Some(host_row(&host, selected, is_editing, cx))
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .track_scroll(self.list_scroll.clone()),
+                        )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px_3()
                                 .py(px(6.))
                                 .border_t_1()
@@ -1751,13 +1809,7 @@ impl Screen {
                                     "↑↓ Select · Enter or double-click to connect",
                                     "↑↓ Chọn · Nhấn Enter hoặc nhấp đúp để kết nối",
                                 ))
-                                .child(if count > 100 {
-                                    if theme::is_vi() {
-                                        format!("Hiển thị 100 / {count} máy chủ")
-                                    } else {
-                                        format!("Showing 100 of {count} hosts")
-                                    }
-                                } else if theme::is_vi() {
+                                .child(if theme::is_vi() {
                                     format!("{count} máy chủ hiển thị")
                                 } else {
                                     format!("{count} visible")
@@ -1767,18 +1819,78 @@ impl Screen {
             })
             .when(count > 0 && self.view_mode == ViewMode::Grid, |inventory| {
                 let ring = focus_ring();
+                let max_cols = if compact || show_inspector { 2 } else { 3 };
+                let cols = self.grid_cols.get().clamp(1, max_cols);
+                self.grid_cols.set(cols);
+                let visible_indices = self.visible_host_indices();
+                let row_count = visible_indices.len().div_ceil(cols);
                 inventory.child(
                     div()
                         .id("home-host-grid")
                         .track_focus(&self.list_focus)
                         .focus(move |style| style.shadow(ring.clone()))
-                        .rounded_md()
                         .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .children(self.visible_hosts().take(100).map(|host| {
-                            host_card(host, self.selected.as_ref() == Some(&host.id), editing, cx)
-                        })),
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(220.))
+                        .rounded_md()
+                        .child(
+                            uniform_list(
+                                "home-host-uniform-grid",
+                                row_count,
+                                cx.processor(
+                                    move |desktop, range: std::ops::Range<usize>, window, cx| {
+                                        let desired_cols = grid_columns_for_viewport(
+                                            f32::from(window.viewport_size().width),
+                                            compact,
+                                            show_inspector,
+                                        );
+                                        if desired_cols != desktop.home.grid_cols.get() {
+                                            desktop.home.grid_cols.set(desired_cols);
+                                            cx.notify();
+                                        }
+                                        let is_editing = desktop.home.editor.is_some()
+                                            || desktop.home.deleting.is_some();
+                                        range
+                                            .map(|row_idx| {
+                                                let start = row_idx * cols;
+                                                let mut row = div()
+                                                    .h(px(164.))
+                                                    .pb_3()
+                                                    .flex()
+                                                    .gap_3()
+                                                    .w_full();
+                                                for offset in 0..cols {
+                                                    if let Some(&host_idx) =
+                                                        visible_indices.get(start + offset)
+                                                        && let Some(host) =
+                                                            desktop.home.hosts.get(host_idx).cloned()
+                                                    {
+                                                        let selected =
+                                                            desktop.home.selected.as_deref()
+                                                                == Some(host.id.as_str());
+                                                        row = row.child(
+                                                            host_card(
+                                                                &host, selected, is_editing, cx,
+                                                            )
+                                                            .flex_1()
+                                                            .min_w_0(),
+                                                        );
+                                                    } else {
+                                                        row = row.child(div().flex_1().min_w_0());
+                                                    }
+                                                }
+                                                row
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .track_scroll(self.grid_scroll.clone()),
+                        ),
                 )
             });
 
@@ -1792,22 +1904,24 @@ impl Screen {
             .text_sm()
             .child(
                 div()
-                    .id("home-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
                     .p_5()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_start()
-                            .gap_4()
-                            .when(editing, |body| body.child(self.inspector(cx)))
-                            .child(inventory)
-                            .when(!editing && show_inspector, |body| {
-                                body.child(self.inspector(cx))
-                            }),
-                    ),
+                    .gap_4()
+                    .child(inventory)
+                    .when(!editing && show_inspector, |body| {
+                        body.child(
+                            div()
+                                .id("home-inspector-scroll")
+                                .w(px(if compact { 260. } else { 300. }))
+                                .flex_shrink_0()
+                                .max_h_full()
+                                .overflow_y_scroll()
+                                .child(self.inspector(cx)),
+                        )
+                    }),
             );
         if self.ssh_import.is_some() {
             root = root.child(self.ssh_import_modal(cx));
@@ -2637,9 +2751,10 @@ fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) ->
     };
     let mut primary = button("host-connect", primary_label, selected)
         .id(("host-connect", key))
-        .min_h(px(28.))
+        .min_h(px(26.))
         .py_1()
-        .px_3()
+        .px_2()
+        .text_size(px(12.))
         .on_click(cx.listener(move |desktop, _, window, cx| {
             cx.stop_propagation();
             desktop.connect_host(&host_for_connect, window, cx);
@@ -2662,9 +2777,10 @@ fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) ->
             .child(
                 button("host-sftp", "SFTP", false)
                     .id(("host-sftp", key))
-                    .min_h(px(28.))
+                    .min_h(px(26.))
                     .py_1()
                     .px_2()
+                    .text_size(px(12.))
                     .on_click(cx.listener(move |desktop, _, window, cx| {
                         cx.stop_propagation();
                         desktop.files.set_pending_host_identity(
@@ -2679,9 +2795,10 @@ fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) ->
             .child(
                 button("host-tunnel", t("Tunnel", "Đường hầm"), false)
                     .id(("host-tunnel", key))
-                    .min_h(px(28.))
+                    .min_h(px(26.))
                     .py_1()
                     .px_2()
+                    .text_size(px(12.))
                     .on_click(cx.listener(move |desktop, _, window, cx| {
                         cx.stop_propagation();
                         desktop.open_tunnel_for_host(&host_for_tunnel, window, cx)
@@ -2691,9 +2808,10 @@ fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) ->
     row.child(
         button("host-edit", t("Edit", "Sửa"), false)
             .id(("host-edit", key))
-            .min_h(px(28.))
+            .min_h(px(26.))
             .py_1()
             .px_2()
+            .text_size(px(12.))
             .on_click(cx.listener({
                 let id = id.clone();
                 move |desktop, _, window, cx| {
@@ -2812,6 +2930,8 @@ fn host_row(
     columns()
         .id(gpui::SharedString::from(id.clone()))
         .relative()
+        .h(px(44.))
+        .w_full()
         .min_w_0()
         .border_t_1()
         .border_color(rgb(if selected {
@@ -2951,8 +3071,9 @@ fn host_card(
     let tooltip_addr = full_addr.clone();
     div()
         .id(gpui::SharedString::from(format!("card-{id}")))
-        .w(px(268.))
-        .max_w_full()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap_2()
@@ -3278,7 +3399,22 @@ fn apply_ssh_import_outcome(
     }
 }
 
-fn select_adjacent_id(ids: &[String], current: Option<&str>, delta: isize) -> Option<String> {
+fn grid_columns_for_viewport(viewport_width: f32, compact: bool, show_inspector: bool) -> usize {
+    let sidebar_w = if compact { 60. } else { 220. };
+    let inspector_w = if show_inspector {
+        if compact { 276. } else { 316. }
+    } else {
+        0.
+    };
+    let available = (viewport_width - sidebar_w - inspector_w - 40.).max(0.);
+    ((available + 12.) / 312.).floor().clamp(1., 3.) as usize
+}
+
+fn select_adjacent_index(
+    ids: &[String],
+    current: Option<&str>,
+    delta: isize,
+) -> Option<(usize, String)> {
     if ids.is_empty() {
         return None;
     }
@@ -3290,7 +3426,12 @@ fn select_adjacent_id(ids: &[String], current: Option<&str>, delta: isize) -> Op
         None if delta >= 0 => 0,
         None => ids.len() - 1,
     };
-    Some(ids[next_idx].clone())
+    Some((next_idx, ids[next_idx].clone()))
+}
+
+#[cfg(test)]
+fn select_adjacent_id(ids: &[String], current: Option<&str>, delta: isize) -> Option<String> {
+    select_adjacent_index(ids, current, delta).map(|(_, id)| id)
 }
 
 pub(super) fn rank_matching_hosts(hosts: &[Host], query: &str, limit: usize) -> Vec<Host> {
@@ -3606,5 +3747,65 @@ mod tests {
                 .unwrap_or_default()
                 .contains("bỏ qua 3")
         );
+    }
+
+    #[test]
+    fn host_list_supports_1000_hosts_and_scrolls_to_selected_index() {
+        let hosts: Vec<Host> = (0..1000)
+            .map(|i| Host {
+                id: format!("host-{i:04}"),
+                revision: 1,
+                favorite: i % 50 == 0,
+                profile: Profile {
+                    name: format!("server-{i:04}"),
+                    address: format!("srv-{i:04}.example.test"),
+                    port: 22,
+                    protocol: Protocol::Ssh,
+                    environment: match i % 3 {
+                        0 => Environment::Development,
+                        1 => Environment::Staging,
+                        _ => Environment::Production,
+                    },
+                    tags: "scale".into(),
+                },
+            })
+            .collect();
+        let ids: Vec<String> = hosts.iter().map(|h| h.id.clone()).collect();
+        assert_eq!(ids.len(), 1000);
+
+        let list_scroll = UniformListScrollHandle::new();
+        let grid_scroll = UniformListScrollHandle::new();
+        // Start from None, step backward -> wraps to 1000th host (index 999, well beyond old 100 cap).
+        let (last_idx, last_id) = select_adjacent_index(&ids, None, -1).unwrap();
+        assert_eq!(last_idx, 999);
+        assert_eq!(last_id, "host-0999");
+        list_scroll.scroll_to_item(last_idx, ScrollStrategy::Top);
+        grid_scroll.scroll_to_item(last_idx / 3, ScrollStrategy::Top);
+
+        // Step forward from 100th host (index 99) -> reaches 101st host (index 100).
+        let (idx_101, id_101) = select_adjacent_index(&ids, Some("host-0099"), 1).unwrap();
+        assert_eq!(idx_101, 100);
+        assert_eq!(id_101, "host-0100");
+        list_scroll.scroll_to_item(idx_101, ScrollStrategy::Bottom);
+        grid_scroll.scroll_to_item(idx_101 / 3, ScrollStrategy::Bottom);
+
+        // Step forward from 999 -> wraps back to 0.
+        let (wrap_idx, wrap_id) = select_adjacent_index(&ids, Some("host-0999"), 1).unwrap();
+        assert_eq!(wrap_idx, 0);
+        assert_eq!(wrap_id, "host-0000");
+
+        // Filter still matches entries past index 100.
+        let matching_999: Vec<&Host> = hosts
+            .iter()
+            .filter(|h| Filter::default().shows(h, "server-0999"))
+            .collect();
+        assert_eq!(matching_999.len(), 1);
+        assert_eq!(matching_999[0].id, "host-0999");
+
+        // Responsive grid columns keep action buttons on one line at 960x640 and 1440x900.
+        assert_eq!(grid_columns_for_viewport(1440., false, false), 3);
+        assert_eq!(grid_columns_for_viewport(1440., false, true), 2);
+        assert_eq!(grid_columns_for_viewport(960., false, false), 2);
+        assert_eq!(grid_columns_for_viewport(960., false, true), 1);
     }
 }
