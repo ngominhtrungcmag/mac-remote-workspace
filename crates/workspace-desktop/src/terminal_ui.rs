@@ -721,7 +721,7 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
             };
             let state_color = match session.status {
                 Status::Failed(_) => theme::status_danger(),
-                Status::Exited(code) if code != 0 && session.host.is_some() => theme::prod(),
+                Status::Exited(255) if session.host.is_some() => theme::prod(),
                 _ => state_fg,
             };
             let ring_tab = ring.clone();
@@ -997,7 +997,8 @@ fn lifecycle_state(
             }
         }
         Some(Status::Running) => LifecycleState::Connected,
-        Some(Status::Exited(code)) if is_remote && code != 0 => LifecycleState::Interrupted,
+        // OpenSSH reserves 255 for its own errors; other codes come from the remote shell.
+        Some(Status::Exited(255)) if is_remote => LifecycleState::Interrupted,
         Some(Status::Stopped) | Some(Status::Exited(_)) => LifecycleState::Closed,
         Some(Status::Failed(_)) => {
             if is_remote {
@@ -2767,13 +2768,18 @@ mod tests {
     }
 
     #[test]
-    fn remote_nonzero_exit_maps_to_interrupted_with_retry_path() {
+    fn only_ssh_connection_errors_map_to_interrupted() {
         assert!(matches!(
             super::lifecycle_state(Some(super::Status::Exited(255)), false, true, true),
             super::LifecycleState::Interrupted
         ));
         assert!(matches!(
             super::lifecycle_state(Some(super::Status::Exited(0)), false, true, true),
+            super::LifecycleState::Closed
+        ));
+        // `exit` after a failed remote command is still a normal logout.
+        assert!(matches!(
+            super::lifecycle_state(Some(super::Status::Exited(1)), false, true, true),
             super::LifecycleState::Closed
         ));
         assert!(matches!(

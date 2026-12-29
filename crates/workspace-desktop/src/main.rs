@@ -1087,6 +1087,13 @@ impl Desktop {
         self.retiring.push(Box::new(session.terminal.activity()));
         if was_selected {
             self.show_selected(window, cx);
+        } else if self.tab == Tab::Terminal {
+            // The clicked close button is gone; without a focus, tab keys and typing are lost.
+            window.focus(if self.ssh_visible() {
+                &self.focus
+            } else {
+                &self.terminal_focus
+            });
         }
         cx.notify();
     }
