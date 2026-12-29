@@ -215,10 +215,14 @@ fn terminal_bg() -> u32 {
     }
 }
 
-fn palette(color: Color, default: u32) -> u32 {
+fn palette(color: Color, default: u32, light_text: bool) -> u32 {
     match color {
         Color::Default => default,
         Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        Color::Idx(i @ 0..=15) if light_text => [
+            0x000000, 0x9b2424, 0x246134, 0x725400, 0x174e9e, 0x842679, 0x006467, 0x515b65,
+            0x454545, 0xb52d32, 0x29763a, 0x826200, 0x2865aa, 0x9d418c, 0x007579, 0x6b7178,
+        ][i as usize],
         Color::Idx(i @ 0..=15) => [
             0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
             0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
@@ -1203,11 +1207,13 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     .relative()
                     .children(runs.iter().map(|run| {
                         let s = run.style;
-                        let mut fg = palette(s.fg, theme::text());
-                        let mut bg = palette(s.bg, terminal_bg());
-                        if s.inverse {
-                            std::mem::swap(&mut fg, &mut bg);
-                        }
+                        let (fg, bg, default_fg, default_bg) = if s.inverse {
+                            (s.bg, s.fg, terminal_bg(), theme::text())
+                        } else {
+                            (s.fg, s.bg, theme::text(), terminal_bg())
+                        };
+                        let bg = palette(bg, default_bg, false);
+                        let fg = palette(fg, default_fg, !theme::is_dark() && bg == terminal_bg());
                         div()
                             .absolute()
                             .left(cell_width * f32::from(run.col))
@@ -1411,6 +1417,35 @@ impl InputHandler for RegisteredInput {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn light_ansi_text_meets_aa_on_terminal_background() {
+        let luminance = |color: u32| {
+            let c = |shift: u32| {
+                let value = f64::from((color >> shift) & 255) / 255.;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * c(16) + 0.7152 * c(8) + 0.0722 * c(0)
+        };
+        let bg = super::theme::LIGHT_SURFACE;
+        for i in 1..16 {
+            let fg = super::palette(super::Color::Idx(i), 0, true);
+            let contrast = (luminance(bg) + 0.05) / (luminance(fg) + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "ANSI {i} on #{bg:06X} has contrast {contrast:.2}:1"
+            );
+        }
+        assert_eq!(super::palette(super::Color::Idx(15), 0, false), 0xffffff);
+        assert_eq!(
+            super::palette(super::Color::Rgb(255, 255, 255), 0, true),
+            0xffffff
+        );
+    }
+
     use std::{cell::Cell, ops::Range};
 
     #[derive(Default)]
