@@ -265,18 +265,37 @@ impl Desktop {
 }
 
 fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl IntoElement {
+    let active_host = desktop
+        .terminal_host
+        .clone()
+        .unwrap_or_else(|| "Local".into());
+    let active_state = desktop
+        .snapshot
+        .as_ref()
+        .map_or("Starting", |s| match s.status {
+            Status::Running => "Running",
+            Status::Starting => "Starting",
+            _ => "Stopped",
+        });
     let mut ids = vec![(
         desktop.active_terminal_id,
-        desktop
-            .terminal_host
-            .clone()
-            .unwrap_or_else(|| "Local".into()),
+        format!("{active_host} · {active_state}"),
         true,
     )];
     ids.extend(desktop.terminal_tabs.iter().map(|tab| {
+        let state = tab.snapshot.as_ref().map_or("Running", |s| {
+            if s.status.active() {
+                "Running"
+            } else {
+                "Stopped"
+            }
+        });
         (
             tab.id,
-            tab.host.clone().unwrap_or_else(|| "Local".into()),
+            format!(
+                "{} · {state}",
+                tab.host.clone().unwrap_or_else(|| "Local".into())
+            ),
             false,
         )
     }));

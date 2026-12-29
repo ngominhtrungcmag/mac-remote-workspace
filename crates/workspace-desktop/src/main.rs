@@ -1001,6 +1001,10 @@ impl Desktop {
     }
 
     fn close_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.ssh = None;
+        }
         let id = self.active_terminal_id;
         if let Some(terminal) = self.terminal.take() {
             terminal.stop();
@@ -1213,6 +1217,7 @@ impl Desktop {
         }
         if key.modifiers.platform && key.key == "w" {
             if self.terminal.as_ref().is_some_and(Terminal::is_active) {
+                self.show_toast("Stopping terminal before closing tab", cx);
                 self.stop(cx);
             } else {
                 self.close_active_terminal(window, cx);
