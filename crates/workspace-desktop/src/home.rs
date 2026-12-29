@@ -1417,25 +1417,7 @@ impl Screen {
                 .min_w_0()
                 .bg(rgb(theme::bg()))
                 .text_color(rgb(theme::text()))
-                .child(
-                    div()
-                        .id("home-editor-scroll")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .p_5()
-                        .child(
-                            div().flex().justify_center().w_full().child(
-                                self.inspector(cx)
-                                    .flex_none()
-                                    .flex_basis(px(720.))
-                                    .w(px(720.))
-                                    .max_w_full(),
-                            ),
-                        ),
-                );
+                .child(editor_surface(self.inspector(cx)));
         }
 
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
@@ -2643,162 +2625,194 @@ impl Screen {
         panel
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(heading(title))
-                    .child(
-                        button("editor-esc", "Esc", false)
-                            .min_h(px(24.))
-                            .py_0()
-                            .on_click(cx.listener(|desktop, _, window, cx| {
-                                if desktop.home.dismiss_overlay(window, cx)
-                                    == DismissOutcome::ReturnToLibrary
-                                {
-                                    desktop.select(super::Tab::Library, window, cx);
-                                }
-                            })),
-                    ),
-            )
-            .child(note(subtitle))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_3()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
-                            .w(px(148.))
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .pr_2()
-                            .border_r_1()
-                            .border_color(rgb(theme::border()))
-                            .child(section_button(
-                                EditorSection::Host,
-                                "editor-section-host",
-                                ShellIcon::Server,
-                                t("Host", "Máy chủ"),
-                                cx,
-                            ))
-                            .child(section_button(
-                                EditorSection::Authentication,
-                                "editor-section-auth",
-                                ShellIcon::Key,
-                                t("Authentication", "Xác thực"),
-                                cx,
-                            ))
-                            .child(section_button(
-                                EditorSection::Advanced,
-                                "editor-section-advanced",
-                                ShellIcon::Settings,
-                                t("Advanced", "Nâng cao"),
-                                cx,
-                            )),
-                    )
-                    .child(div().flex_1().min_w(px(220.)).child(section_body)),
-            )
-            .when(editor.discard_confirm, |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(theme::prod()))
-                        .bg(rgb(theme::warning_bg()))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::prod()))
-                                .child(ShellIcon::AlertTriangle.sized(15., theme::prod()))
-                                .child(t("Discard unsaved changes?", "Bỏ các thay đổi chưa lưu?")),
-                        )
-                        .child(
-                            note(t(
-                                "You edited this host form. Stay to keep editing, or discard your unsaved changes.",
-                                "Bạn đã chỉnh sửa biểu mẫu này. Ở lại để tiếp tục sửa hoặc bỏ các thay đổi chưa lưu.",
-                            ))
-                            .text_color(rgb(theme::text())),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    button(
-                                        "editor-keep-editing",
-                                        t("Keep editing", "Tiếp tục sửa"),
-                                        false,
-                                    )
+                            .items_center()
+                            .justify_between()
+                            .child(heading(title))
+                            .child(
+                                button("editor-esc", "Esc", false)
+                                    .min_h(px(24.))
+                                    .py_0()
                                     .on_click(cx.listener(|desktop, _, window, cx| {
-                                        if let Some(editor) = &mut desktop.home.editor {
-                                            editor.discard_confirm = false;
-                                            let focus = editor.fields[0].read(cx).focus.clone();
-                                            window.focus(&focus);
-                                            cx.notify();
-                                        }
-                                    })),
-                                )
-                                .child(
-                                    button(
-                                        "editor-discard-confirm",
-                                        t("Discard changes", "Bỏ thay đổi"),
-                                        false,
-                                    )
-                                    .border_color(rgb(theme::prod()))
-                                    .text_color(rgb(theme::prod()))
-                                    .on_click(cx.listener(|desktop, _, window, cx| {
-                                        if desktop.home.discard_editor_changes(window, cx)
+                                        if desktop.home.dismiss_overlay(window, cx)
                                             == DismissOutcome::ReturnToLibrary
                                         {
                                             desktop.select(super::Tab::Library, window, cx);
                                         }
                                     })),
-                                ),
-                        ),
-                )
-            })
-            .children(self.error.map(|error| {
-                note(error)
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::prod()))
-                    .bg(rgb(theme::warning_bg()))
-                    .text_color(rgb(theme::prod()))
-            }))
+                            ),
+                    )
+                    .child(note(subtitle)),
+            )
             .child(
                 div()
-                    .flex()
-                    .justify_end()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(rgb(theme::border()))
+                    .id("home-editor-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pr_1()
                     .child(
-                        self.commit_buttons(commit_label, true, cx, |home, window, cx| {
-                            if let Some(editor) = &home.editor {
-                                match editor.change(cx) {
-                                    Ok(change) => match editor.options(cx) {
-                                        Ok(options) => home.persist_with_options(change, Some(options), window, cx),
-                                        Err(error) => if let Some(editor) = home.editor.as_mut() {
-                                            editor.section = EditorSection::Host;
-                                            editor.option_error = Some(error);
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(148.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .pr_2()
+                                    .border_r_1()
+                                    .border_color(rgb(theme::border()))
+                                    .child(section_button(
+                                        EditorSection::Host,
+                                        "editor-section-host",
+                                        ShellIcon::Server,
+                                        t("Host", "Máy chủ"),
+                                        cx,
+                                    ))
+                                    .child(section_button(
+                                        EditorSection::Authentication,
+                                        "editor-section-auth",
+                                        ShellIcon::Key,
+                                        t("Authentication", "Xác thực"),
+                                        cx,
+                                    ))
+                                    .child(section_button(
+                                        EditorSection::Advanced,
+                                        "editor-section-advanced",
+                                        ShellIcon::Settings,
+                                        t("Advanced", "Nâng cao"),
+                                        cx,
+                                    )),
+                            )
+                            .child(div().flex_1().min_w(px(220.)).child(section_body)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(editor.discard_confirm, |footer| {
+                        footer.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_3()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(theme::prod()))
+                                .bg(rgb(theme::warning_bg()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::prod()))
+                                        .child(ShellIcon::AlertTriangle.sized(15., theme::prod()))
+                                        .child(t(
+                                            "Discard unsaved changes?",
+                                            "Bỏ các thay đổi chưa lưu?",
+                                        )),
+                                )
+                                .child(
+                                    note(t(
+                                        "You edited this host form. Stay to keep editing, or discard your unsaved changes.",
+                                        "Bạn đã chỉnh sửa biểu mẫu này. Ở lại để tiếp tục sửa hoặc bỏ các thay đổi chưa lưu.",
+                                    ))
+                                    .text_color(rgb(theme::text())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            button(
+                                                "editor-keep-editing",
+                                                t("Keep editing", "Tiếp tục sửa"),
+                                                false,
+                                            )
+                                            .on_click(cx.listener(|desktop, _, window, cx| {
+                                                if let Some(editor) = &mut desktop.home.editor {
+                                                    editor.discard_confirm = false;
+                                                    let focus =
+                                                        editor.fields[0].read(cx).focus.clone();
+                                                    window.focus(&focus);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        )
+                                        .child(
+                                            button(
+                                                "editor-discard-confirm",
+                                                t("Discard changes", "Bỏ thay đổi"),
+                                                false,
+                                            )
+                                            .border_color(rgb(theme::prod()))
+                                            .text_color(rgb(theme::prod()))
+                                            .on_click(cx.listener(|desktop, _, window, cx| {
+                                                if desktop.home.discard_editor_changes(window, cx)
+                                                    == DismissOutcome::ReturnToLibrary
+                                                {
+                                                    desktop.select(super::Tab::Library, window, cx);
+                                                }
+                                            })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .children(self.error.map(|error| {
+                        note(error)
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme::prod()))
+                            .bg(rgb(theme::warning_bg()))
+                            .text_color(rgb(theme::prod()))
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(rgb(theme::border()))
+                            .child(self.commit_buttons(commit_label, true, cx, |home, window, cx| {
+                                if let Some(editor) = &home.editor {
+                                    match editor.change(cx) {
+                                        Ok(change) => match editor.options(cx) {
+                                            Ok(options) => home.persist_with_options(
+                                                change,
+                                                Some(options),
+                                                window,
+                                                cx,
+                                            ),
+                                            Err(error) => {
+                                                if let Some(editor) = home.editor.as_mut() {
+                                                    editor.section = EditorSection::Host;
+                                                    editor.option_error = Some(error);
+                                                }
+                                            }
                                         },
-                                    },
-                                    Err(error) => home.error = Some(error),
+                                        Err(error) => home.error = Some(error),
+                                    }
                                 }
-                            }
-                        }),
+                            })),
                     ),
             )
     }
@@ -2845,6 +2859,26 @@ fn action(
         handler(&mut desktop.home, window, cx);
         cx.notify();
     }))
+}
+
+fn editor_surface(card: Div) -> Stateful<Div> {
+    div()
+        .id("home-editor-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .child(
+            card.flex_initial()
+                .flex_basis(gpui::Length::Auto)
+                .w_full()
+                .max_w(px(720.))
+                .max_h_full()
+                .overflow_hidden(),
+        )
 }
 
 fn panel() -> Div {
@@ -4028,5 +4062,15 @@ mod tests {
         assert_eq!(grid_columns_for_viewport(1440., false, true), 2);
         assert_eq!(grid_columns_for_viewport(960., false, false), 2);
         assert_eq!(grid_columns_for_viewport(960., false, true), 1);
+    }
+
+    #[test]
+    fn editor_surface_clamps_card_height_without_clipping_centered_scroll() {
+        let mut surface = editor_surface(panel());
+        let style = surface.style();
+        assert_eq!(style.min_size.height, Some(px(0.).into()));
+        assert_eq!(style.overflow.y, None);
+        assert_eq!(style.align_items, Some(gpui::AlignItems::Center));
+        assert_eq!(style.justify_content, Some(gpui::JustifyContent::Center));
     }
 }
