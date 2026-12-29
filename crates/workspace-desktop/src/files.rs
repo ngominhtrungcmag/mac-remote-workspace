@@ -2465,7 +2465,10 @@ fn format_sftp_error(error: sftp::Error) -> &'static str {
             "Máy chủ hoặc cổng SFTP không hợp lệ.",
         ),
         sftp::Error::InvalidUser => t("Invalid SSH username.", "Tên đăng nhập SSH không hợp lệ."),
-        sftp::Error::InvalidPath => t("Invalid file path.", "Đường dẫn tệp không hợp lệ."),
+        sftp::Error::InvalidPath => t(
+            "Invalid path. Names containing * ? [ ] \\ are not supported.",
+            "Đường dẫn không hợp lệ. Không hỗ trợ tên chứa * ? [ ] \\.",
+        ),
         sftp::Error::InvalidListing => t(
             "Could not parse remote folder listing.",
             "Không thể đọc danh sách thư mục từ xa.",
@@ -2491,6 +2494,14 @@ fn format_sftp_error(error: sftp::Error) -> &'static str {
         sftp::Error::Local => t(
             "Could not access the local file or folder.",
             "Không thể truy cập tệp hoặc thư mục cục bộ.",
+        ),
+        sftp::Error::Cleanup => t(
+            "Could not remove the temporary upload. Refresh and check for a .mrw-upload file.",
+            "Không thể xóa tệp tải lên tạm. Hãy làm mới và kiểm tra tệp .mrw-upload.",
+        ),
+        sftp::Error::UnsupportedRename => t(
+            "Only regular files can be renamed safely on this server.",
+            "Chỉ có thể đổi tên an toàn cho tệp thường trên máy chủ này.",
         ),
     }
 }
