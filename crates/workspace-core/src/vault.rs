@@ -38,8 +38,14 @@ impl fmt::Display for Error {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Secret(Vec<u8>);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Secret(REDACTED)")
+    }
+}
 
 impl Secret {
     pub fn as_bytes(&self) -> &[u8] {
@@ -346,5 +352,7 @@ mod tests {
     fn secret_clears_on_drop_and_exposes_only_bytes() {
         let secret = Secret(vec![1, 2, 3]);
         assert_eq!(secret.as_bytes(), &[1, 2, 3]);
+        assert_eq!(format!("{secret:?}"), "Secret(REDACTED)");
+        assert!(!format!("{secret:?}").contains('1'));
     }
 }
