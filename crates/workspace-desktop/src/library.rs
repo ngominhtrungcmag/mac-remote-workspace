@@ -63,6 +63,10 @@ impl Screen {
             .filter(|pc| self.shows(pc))
             .map(|pc| pc.id.clone())
             .collect();
+        self.move_selection_in_ids(&ids, delta)
+    }
+
+    fn move_selection_in_ids(&mut self, ids: &[String], delta: isize) -> Option<String> {
         if ids.is_empty() {
             self.selected = None;
             return None;
@@ -78,6 +82,11 @@ impl Screen {
         };
         let next = ids[next_idx].clone();
         self.selected = Some(next.clone());
+        let target_page = next_idx / PAGE_SIZE;
+        if self.page != target_page {
+            self.page = target_page;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
         Some(next)
     }
 
@@ -1146,5 +1155,25 @@ mod tests {
         screen.filter(None, false);
         assert_eq!(screen.environment, None);
         assert!(!screen.favorites_only);
+    }
+
+    #[test]
+    fn library_keyboard_navigation_reaches_items_beyond_100_and_syncs_page() {
+        let ids: Vec<String> = (0..120).map(|i| format!("pc-{i:03}")).collect();
+        let mut screen = Screen::default();
+        // Wrap backward to 120th PC (index 119 -> page 2).
+        assert_eq!(
+            screen.move_selection_in_ids(&ids, -1).as_deref(),
+            Some("pc-119")
+        );
+        assert_eq!(screen.page, 119 / PAGE_SIZE);
+        // Step from index 47 (end of page 0) -> index 48 (start of page 1).
+        screen.selected = Some("pc-047".into());
+        screen.page = 0;
+        assert_eq!(
+            screen.move_selection_in_ids(&ids, 1).as_deref(),
+            Some("pc-048")
+        );
+        assert_eq!(screen.page, 1);
     }
 }
