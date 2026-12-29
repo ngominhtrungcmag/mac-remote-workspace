@@ -2842,7 +2842,7 @@ impl Screen {
                             .tab_index(0)
                             .cursor_pointer()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .gap_2()
                             .p_2()
                             .rounded_md()
@@ -2869,6 +2869,8 @@ impl Screen {
                             }))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .mt(px(1.))
                                     .size(px(16.))
                                     .rounded(px(4.))
                                     .border_1()
@@ -2897,23 +2899,25 @@ impl Screen {
                                     .text_color(rgb(theme::button_selected_fg()))
                                     .child(if ack { "✓" } else { "" }),
                             )
-                            .child(if is_prod {
-                                if theme::is_vi() {
-                                    format!(
-                                        "Tôi hiểu thao tác này sẽ ghi đè vĩnh viễn \"{name}\" trên Production ({host_label})."
-                                    )
+                            .child(
+                                div().flex_1().min_w_0().text_size(px(12.)).child(if is_prod {
+                                    if theme::is_vi() {
+                                        format!(
+                                            "Tôi hiểu thao tác này sẽ ghi đè vĩnh viễn \"{name}\" trên Production ({host_label})."
+                                        )
+                                    } else {
+                                        format!(
+                                            "I understand this will permanently overwrite \"{name}\" on Production ({host_label})."
+                                        )
+                                    }
                                 } else {
-                                    format!(
-                                        "I understand this will permanently overwrite \"{name}\" on Production ({host_label})."
+                                    t(
+                                        "I understand this will permanently replace the existing file.",
+                                        "Tôi hiểu thao tác này sẽ thay thế vĩnh viễn tệp hiện có.",
                                     )
-                                }
-                            } else {
-                                t(
-                                    "I understand this will permanently replace the existing file.",
-                                    "Tôi hiểu thao tác này sẽ thay thế vĩnh viễn tệp hiện có.",
-                                )
-                                .to_owned()
-                            }),
+                                    .to_owned()
+                                }),
+                            ),
                     )
                     .child(
                         div()
