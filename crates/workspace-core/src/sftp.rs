@@ -1,5 +1,7 @@
 //! Bounded OpenSSH SFTP operations with explicit host-key configuration.
 
+use crate::ssh::{self, ProxyJumpEndpoint};
+
 use std::{
     ffi::OsString,
     fs,
@@ -180,6 +182,8 @@ pub struct SftpClient {
     timeout: Duration,
     download_idle_timeout: Duration,
     progress: Option<ProgressTarget>,
+    identity_file: Option<PathBuf>,
+    proxy_jumps: Vec<ProxyJumpEndpoint>,
     #[cfg(test)]
     bandwidth_limit_kbit: Option<u32>,
 }
@@ -209,9 +213,27 @@ impl SftpClient {
             timeout: DEFAULT_TIMEOUT,
             download_idle_timeout: DOWNLOAD_IDLE_TIMEOUT,
             progress: None,
+            identity_file: None,
+            proxy_jumps: Vec::new(),
             #[cfg(test)]
             bandwidth_limit_kbit: None,
         })
+    }
+
+    /// Use a validated key path; key bytes stay owned by OpenSSH.
+    pub fn with_identity_file(mut self, path: &Path) -> Result<Self, Error> {
+        self.identity_file = Some(ssh::validate_identity_file(path).map_err(|_| Error::Local)?);
+        Ok(self)
+    }
+
+    /// Configure already-trusted jump endpoints; the managed known-hosts file
+    /// remains the authority for every hop and the destination.
+    pub fn with_proxy_jumps(mut self, jumps: &[ProxyJumpEndpoint]) -> Result<Self, Error> {
+        if jumps.is_empty() || jumps.len() > 8 {
+            return Err(Error::InvalidEndpoint);
+        }
+        self.proxy_jumps = jumps.to_vec();
+        Ok(self)
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -391,6 +413,8 @@ impl SftpClient {
             timeout: self.timeout,
             download_idle_timeout: self.download_idle_timeout,
             progress: None,
+            identity_file: self.identity_file.clone(),
+            proxy_jumps: self.proxy_jumps.clone(),
             #[cfg(test)]
             bandwidth_limit_kbit: self.bandwidth_limit_kbit,
         }
@@ -420,6 +444,31 @@ impl SftpClient {
         }
     }
 
+    fn write_proxy_config(&self) -> Result<tempfile::NamedTempFile, Error> {
+        let mut file = tempfile::NamedTempFile::new().map_err(|_| Error::Local)?;
+        let mut config = format!(
+            "Host *\\n  UserKnownHostsFile {}\\n  GlobalKnownHostsFile none\\n  StrictHostKeyChecking yes\\n",
+            self.known_hosts.display()
+        );
+        if let Some(identity) = &self.identity_file {
+            config.push_str(&format!(
+                "  IdentityFile {}\\n  IdentitiesOnly yes\\n",
+                identity.display()
+            ));
+        }
+        for (index, jump) in self.proxy_jumps.iter().enumerate() {
+            config.push_str(&format!(
+                "Host mrw-jump-{index}\\n  HostName {}\\n  Port {}\\n  User {}\\n",
+                jump.host.address(),
+                jump.host.port(),
+                jump.user
+            ));
+        }
+        file.write_all(config.as_bytes())
+            .map_err(|_| Error::Local)?;
+        Ok(file)
+    }
+
     fn report_progress(&self, bytes_transferred: Option<u64>, total_bytes: Option<u64>) {
         if let Some(target) = &self.progress {
             update_snapshot(&target.jobs, target.id, |job| {
@@ -438,10 +487,11 @@ impl SftpClient {
             return Err(Error::Cancelled);
         }
         let destination = format!("{}@{}", self.user, self.endpoint.address);
+        let config = self.write_proxy_config()?;
         let mut command = Command::new("/usr/bin/sftp");
         command.args([
             "-F",
-            "/dev/null",
+            config.path().to_str().ok_or(Error::Local)?,
             "-b",
             "-",
             "-P",
@@ -465,12 +515,18 @@ impl SftpClient {
         ] {
             command.args(["-o", option]);
         }
-        command.args([
-            "-o",
-            &format!("UserKnownHostsFile={}", self.known_hosts.display()),
-            "--",
-            &destination,
-        ]);
+        if let Some(identity) = &self.identity_file {
+            command.args([
+                "-i",
+                identity.to_str().ok_or(Error::Local)?,
+                "-o",
+                "IdentitiesOnly=yes",
+            ]);
+        }
+        if !self.proxy_jumps.is_empty() {
+            command.args(["-o", "ProxyJump=mrw-jump-0"]);
+        }
+        command.args(["--", &destination]);
         let agent_socket = self.agent_socket.as_ref().ok_or(Error::Process)?;
         command
             .env_clear()

@@ -112,6 +112,8 @@ pub struct SshTunnel {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<SshTunnelStatus>>,
     worker: Option<thread::JoinHandle<()>>,
+    #[allow(dead_code)]
+    route_dir: Option<tempfile::TempDir>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -124,12 +126,30 @@ impl SshTunnel {
         forward: &LocalForward,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Self, &'static str> {
+        Self::start_with_options(
+            store, ssh_host, ssh_port, user, forward, None, None, cancelled,
+        )
+    }
+
+    pub fn start_with_options(
+        store: &Path,
+        ssh_host: &str,
+        ssh_port: u16,
+        user: &str,
+        forward: &LocalForward,
+        identity_file: Option<&Path>,
+        jumps: Option<&ProxyJumpChain>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Self, &'static str> {
         if cancelled.load(Ordering::Acquire) {
             return Err("SSH tunnel connection cancelled.");
         }
         let host = canonical_host(ssh_host)?;
         let endpoint = crate::ssh::Endpoint::new(&host, ssh_port)?;
         crate::ssh::validate_user(user)?;
+        let identity_file = identity_file
+            .map(crate::ssh::validate_identity_file)
+            .transpose()?;
         if std::env::var_os("SSH_AUTH_SOCK")
             .filter(|socket| Path::new(socket).is_absolute())
             .is_none_or(|socket| {
@@ -155,8 +175,33 @@ impl SshTunnel {
             return Err("SSH tunnel connection cancelled.");
         }
 
+        let route_dir = if jumps.is_some() {
+            Some(
+                crate::ssh::transport_directory()
+                    .map_err(|_| "Could not create ProxyJump configuration.")?,
+            )
+        } else {
+            None
+        };
+        let route = match (&route_dir, jumps) {
+            (Some(dir), Some(chain)) => Some(crate::ssh::prepare_jump_route(
+                dir.path(),
+                store,
+                &endpoint,
+                chain,
+            )?),
+            _ => None,
+        };
         let mut command = std::process::Command::new("/usr/bin/ssh");
-        command.args(tunnel_arguments(&host, ssh_port, user, store, forward));
+        command.args(tunnel_arguments(
+            &host,
+            ssh_port,
+            user,
+            store,
+            forward,
+            identity_file.as_deref(),
+            route.as_ref(),
+        ));
         command.env_clear();
         command.env("PATH", "/usr/bin:/bin");
         command.env("LANG", "C");
@@ -181,6 +226,7 @@ impl SshTunnel {
             stop,
             status,
             worker: Some(worker),
+            route_dir,
         })
     }
 
@@ -256,9 +302,19 @@ fn tunnel_arguments(
     user: &str,
     store: &Path,
     forward: &LocalForward,
+    identity_file: Option<&Path>,
+    route: Option<&crate::ssh::JumpRoute>,
 ) -> Vec<String> {
     let known_hosts = store.join(ssh_port.to_string()).join(host);
-    let mut args = vec!["-F".into(), "/dev/null".into(), "-N".into()];
+    let mut args = vec![
+        "-F".into(),
+        route
+            .map_or("/dev/null", |route| {
+                route.config.to_str().unwrap_or("/dev/null")
+            })
+            .into(),
+        "-N".into(),
+    ];
     args.extend(["-L".into(), forward.argument()]);
     for option in [
         "BatchMode=yes",
@@ -289,6 +345,17 @@ fn tunnel_arguments(
         "ExitOnForwardFailure=yes",
     ] {
         args.extend(["-o".into(), option.into()]);
+    }
+    if let Some(identity_file) = identity_file {
+        args.extend([
+            "-i".into(),
+            identity_file.to_string_lossy().into_owned(),
+            "-o".into(),
+            "IdentitiesOnly=yes".into(),
+        ]);
+    }
+    if let Some(route) = route {
+        args.extend(["-J".into(), route.argument.clone()]);
     }
     args.extend([
         "-o".into(),
@@ -537,6 +604,8 @@ mod tests {
             "operator",
             std::path::Path::new("/private/ssh-host-trust"),
             &forward,
+            None,
+            None,
         );
         assert!(
             args.windows(2)
