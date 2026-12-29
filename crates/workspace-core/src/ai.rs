@@ -662,19 +662,14 @@ fn validate_review_field(value: &str) -> Result<(), AiError> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum DiagnosticsAiState {
+    #[default]
     Unavailable,
     Loading,
     Error(String),
     Cancelled,
     Ready(AiResponse),
-}
-
-impl Default for DiagnosticsAiState {
-    fn default() -> Self {
-        Self::Unavailable
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

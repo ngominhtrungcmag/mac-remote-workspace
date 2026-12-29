@@ -20,6 +20,7 @@ pub(super) const LIGHT_MUTED: u32 = 0x475569;
 pub(super) const LIGHT_SELECTED: u32 = 0xDBEAFE;
 pub(super) const LIGHT_TAB_SURFACE: u32 = 0xE2E8F0;
 pub(super) const LIGHT_MUTED_PILL_BG: u32 = 0xE2E8F0;
+pub(super) const LIGHT_PROD_ROW_BG: u32 = 0xFFFBEB;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ThemeMode {
@@ -50,10 +51,32 @@ impl ThemeMode {
 
 static DARK_MODE: AtomicBool = AtomicBool::new(true);
 static ACTIVE_ACCENT: AtomicU32 = AtomicU32::new(ACCENT);
+static VIETNAMESE: AtomicBool = AtomicBool::new(false);
+static FOCUS_RING_ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub(super) fn set_runtime_theme(dark: bool, accent: u32) {
     DARK_MODE.store(dark, Ordering::Relaxed);
     ACTIVE_ACCENT.store(accent, Ordering::Relaxed);
+}
+
+pub(super) fn set_runtime_locale(vietnamese: bool) {
+    VIETNAMESE.store(vietnamese, Ordering::Relaxed);
+}
+
+pub(super) fn is_vi() -> bool {
+    VIETNAMESE.load(Ordering::Relaxed)
+}
+
+pub(super) fn t(english: &'static str, vietnamese: &'static str) -> &'static str {
+    if is_vi() { vietnamese } else { english }
+}
+
+pub(super) fn set_runtime_focus_ring(enabled: bool) {
+    FOCUS_RING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub(super) fn focus_ring_enabled() -> bool {
+    FOCUS_RING_ENABLED.load(Ordering::Relaxed)
 }
 
 pub(super) fn is_dark() -> bool {
@@ -187,6 +210,7 @@ pub(super) fn info_bg() -> u32 {
     if is_dark() { INFO_BG } else { 0xE0F2FE }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn local_pane_header_bg() -> u32 {
     if is_dark() {
         LOCAL_PANE_HEADER_BG
@@ -197,6 +221,14 @@ pub(super) fn local_pane_header_bg() -> u32 {
 
 pub(super) fn selection_bg() -> u32 {
     if is_dark() { 0x345077 } else { 0xBFDBFE }
+}
+
+pub(super) fn prod_row_bg() -> u32 {
+    if is_dark() {
+        PROD_ROW_BG
+    } else {
+        LIGHT_PROD_ROW_BG
+    }
 }
 
 // Semantic status colors keep state legible with an icon or label as well as color.
@@ -213,8 +245,10 @@ pub(super) const SUCCESS_BG: u32 = 0x152B22;
 pub(super) const WARNING_BG: u32 = 0x2E2215;
 pub(super) const DANGER_BG: u32 = 0x2E1A1F;
 pub(super) const INFO_BG: u32 = 0x152638;
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub(super) const LOCAL_PANE_HEADER_BG: u32 = 0x172A45;
 pub(super) const MUTED_PILL_BG: u32 = 0x222731;
+pub(super) const PROD_ROW_BG: u32 = 0x1D1914;
 
 // The shell accent is for fills and outlines. Text on selected rows needs the lighter ACCENT.
 #[allow(dead_code)]
@@ -240,9 +274,10 @@ pub(super) const TAB_HEIGHT: f32 = 38.;
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCENT, BG, CYAN_ACCENT, DANGER_BG, INFO_BG, LOCAL_PANE_HEADER_BG, MUTED, MUTED_PILL_BG,
-        PROD, SELECTED, STATUS_DANGER, STATUS_SUCCESS, SUCCESS_BG, SURFACE, SURFACE_ELEVATED,
-        TAB_SURFACE, TEXT, WARNING_BG,
+        ACCENT, BG, CYAN_ACCENT, DANGER_BG, INFO_BG, LIGHT_PROD_ROW_BG, LOCAL_PANE_HEADER_BG,
+        MUTED, MUTED_PILL_BG, PROD, PROD_ROW_BG, SELECTED, STATUS_DANGER, STATUS_SUCCESS,
+        SUCCESS_BG, SURFACE, SURFACE_ELEVATED, TAB_SURFACE, TEXT, WARNING_BG, set_runtime_locale,
+        t,
     };
 
     fn relative_luminance(color: u32) -> f64 {
@@ -267,6 +302,7 @@ mod tests {
             TAB_SURFACE,
             LOCAL_PANE_HEADER_BG,
             MUTED_PILL_BG,
+            PROD_ROW_BG,
         ] {
             for foreground in [
                 TEXT,
@@ -323,6 +359,7 @@ mod tests {
             LIGHT_TAB_SURFACE,
             LIGHT_MUTED_PILL_BG,
             LIGHT_BORDER,
+            LIGHT_PROD_ROW_BG,
         ] {
             for foreground in [LIGHT_TEXT, LIGHT_MUTED, 0x92400E, 0x166534, 0x991B1B] {
                 let foreground_luminance = relative_luminance(foreground);
@@ -354,5 +391,48 @@ mod tests {
                 "#FFFFFF on #{accent:06X} has contrast {contrast:.2}:1"
             );
         }
+        for (foreground, background) in [
+            (0x166534, 0xDCFCE7),
+            (0x92400E, 0xFEF3C7),
+            (0x991B1B, 0xFEE2E2),
+            (0x0369A1, 0xE0F2FE),
+            (0x1D4ED8, LIGHT_SELECTED),
+            (LIGHT_TEXT, 0xDCFCE7),
+            (LIGHT_TEXT, 0xFEF3C7),
+            (LIGHT_TEXT, 0xFEE2E2),
+            (LIGHT_TEXT, 0xE0F2FE),
+            (LIGHT_TEXT, LIGHT_PROD_ROW_BG),
+            (0x92400E, LIGHT_PROD_ROW_BG),
+        ] {
+            let fg_lum = relative_luminance(foreground);
+            let bg_lum = relative_luminance(background);
+            let contrast = (fg_lum.max(bg_lum) + 0.05) / (fg_lum.min(bg_lum) + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "#{foreground:06X} on #{background:06X} has contrast {contrast:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn dark_accent_swatches_meet_contrast_with_selected_button_foreground() {
+        for accent in [ACCENT, CYAN_ACCENT, 0x9B8AFB, 0x7F8FA6, 0x2DD4BF] {
+            let fg_lum = relative_luminance(BG);
+            let bg_lum = relative_luminance(accent);
+            let contrast = (fg_lum.max(bg_lum) + 0.05) / (fg_lum.min(bg_lum) + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "#{BG:06X} on #{accent:06X} has contrast {contrast:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_locale_switches_between_english_and_vietnamese() {
+        set_runtime_locale(false);
+        assert_eq!(t("Settings", "Cài đặt"), "Settings");
+        set_runtime_locale(true);
+        assert_eq!(t("Settings", "Cài đặt"), "Cài đặt");
+        set_runtime_locale(false);
     }
 }

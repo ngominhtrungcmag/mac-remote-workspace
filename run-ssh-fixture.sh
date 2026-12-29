@@ -316,9 +316,9 @@ PY
 
 run_sftp_cli_fixture
 
-echo "Running Rust SSH trust, PTY, diagnostics and tunnel tests on loopback..."
+echo "Running Rust SSH trust, PTY, diagnostics, tunnel and SFTP tests on loopback..."
 MRW_RUST_TEST_ECHO_PORT="$target_port" \
 MRW_RUST_TEST_SSH_PORT="$fixture_port" \
 MRW_RUST_TEST_SSH_USER="$fixture_user" \
 SSH_AUTH_SOCK="$agent_sock" \
-cargo test --locked --package workspace-core ssh::tests::loopback_agent_pty -- --ignored --nocapture
+cargo test --locked --package workspace-core --lib tests::loopback_ -- --ignored --nocapture

@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::terminal::Terminal;
 
+const ASKPASS_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY_TYPE: &str = "ssh-ed25519";
 const KEY_LIMIT: usize = 1024;
 const STORAGE_ERROR: &str = "Could not access the Rust SSH host-key store.";
@@ -198,10 +199,10 @@ pub fn connect_with_secret(
     cancelled: Arc<AtomicBool>,
 ) -> Result<Terminal, &'static str> {
     validate_user(user)?;
-    if let Some(secret) = secret {
-        if secret.is_empty() || secret.len() > 64 * 1024 || secret.contains(&0) {
-            return Err("The SSH credential is invalid.");
-        }
+    if let Some(secret) = secret
+        && (secret.is_empty() || secret.len() > 64 * 1024 || secret.contains(&0))
+    {
+        return Err("The SSH credential is invalid.");
     }
     if cancelled.load(Ordering::Relaxed) {
         return Err("SSH connection cancelled.");
@@ -238,14 +239,13 @@ pub fn connect_with_secret(
     if let Some(agent) = agent {
         command.env("SSH_AUTH_SOCK", agent);
     }
-    let terminal = Terminal::start_ssh(command, home, cancelled)
+    let terminal = Terminal::start_ssh(command, home, cancelled.clone())
         .map_err(|_| "Could not start the SSH terminal.")?;
     if let Some((fifo, secret)) = askpass {
-        thread::spawn(move || {
-            if let Ok(mut file) = fs::OpenOptions::new().write(true).open(fifo) {
-                let _ = file.write_all(&secret);
-            }
-        });
+        thread::Builder::new()
+            .name("workspace-ssh-askpass".into())
+            .spawn(move || write_askpass(&fifo, secret, &cancelled, ASKPASS_TIMEOUT))
+            .map_err(|_| "Could not start the SSH credential worker.")?;
     }
     Ok(terminal)
 }
@@ -320,7 +320,18 @@ fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path, askpass: bool) -> C
     command
 }
 
-fn prepare_askpass(home: &Path, secret: &[u8]) -> Result<(PathBuf, Vec<u8>), &'static str> {
+struct AskpassSecret(Vec<u8>);
+
+impl Drop for AskpassSecret {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            // SAFETY: each byte is uniquely borrowed and remains allocated until drop completes.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
+}
+
+fn prepare_askpass(home: &Path, secret: &[u8]) -> Result<(PathBuf, AskpassSecret), &'static str> {
     let fifo = home.join("askpass.fifo");
     let path = CString::new(fifo.as_os_str().as_encoded_bytes())
         .map_err(|_| "Invalid SSH credential path.")?;
@@ -334,7 +345,44 @@ fn prepare_askpass(home: &Path, secret: &[u8]) -> Result<(PathBuf, Vec<u8>), &'s
         .map_err(|_| "Could not create the SSH credential helper.")?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
         .map_err(|_| "Could not protect the SSH credential helper.")?;
-    Ok((fifo, secret.to_vec()))
+    Ok((fifo, AskpassSecret(secret.to_vec())))
+}
+
+fn write_askpass(fifo: &Path, secret: AskpassSecret, cancelled: &AtomicBool, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let active = || !cancelled.load(Ordering::Acquire) && Instant::now() < deadline;
+    let pause = || thread::sleep(Duration::from_millis(10));
+    let mut writer = loop {
+        if !active() {
+            return;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(fifo)
+        {
+            Ok(file) if file.metadata().is_ok_and(|meta| meta.file_type().is_fifo()) => break file,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => pause(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // Terminal drops its private home on a natural exit (ENOENT).
+            _ => return,
+        }
+    };
+    let mut remaining = secret.0.as_slice();
+    while !remaining.is_empty()
+        && active()
+        && fifo
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_fifo())
+    {
+        match writer.write(remaining) {
+            Ok(0) => return,
+            Ok(written) => remaining = &remaining[written..],
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => pause(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 fn inspect(store: &Path, endpoint: &Endpoint) -> Result<(HostKey, Option<String>), &'static str> {
@@ -480,8 +528,9 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         0
     };
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3 - padding);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
-        let is_last = idx + 1 == bytes.len() / 4;
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
         let mut vals = [0u8; 4];
         let mut pad_count = 0usize;
         for (pos, &b) in chunk.iter().enumerate() {
@@ -676,11 +725,46 @@ mod tests {
     }
 
     #[test]
+    fn askpass_fifo_exits_without_reader_on_timeout_cancel_or_cleanup() {
+        for scenario in 0..3 {
+            let home = tempfile::tempdir().unwrap();
+            let (fifo, secret) = prepare_askpass(home.path(), b"fixture-only").unwrap();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let token = cancelled.clone();
+            let worker_fifo = fifo.clone();
+            let (done, completed) = std::sync::mpsc::sync_channel(1);
+            let started = Instant::now();
+            let worker = thread::spawn(move || {
+                write_askpass(
+                    &worker_fifo,
+                    secret,
+                    &token,
+                    Duration::from_millis(if scenario == 0 { 80 } else { 5000 }),
+                );
+                done.send(()).unwrap();
+            });
+            if scenario != 0 {
+                assert!(completed.recv_timeout(Duration::from_millis(30)).is_err());
+                if scenario == 1 {
+                    cancelled.store(true, Ordering::Release);
+                } else {
+                    home.close().unwrap();
+                }
+            }
+            completed.recv_timeout(Duration::from_secs(2)).unwrap();
+            worker.join().unwrap();
+            if scenario == 0 {
+                assert!(started.elapsed() >= Duration::from_millis(80));
+            }
+        }
+    }
+
+    #[test]
     fn askpass_uses_fifo_and_never_puts_secret_in_command() {
         let home = tempfile::tempdir().unwrap();
         let (fifo, secret) = prepare_askpass(home.path(), b"canary-password").unwrap();
         assert!(fifo.exists());
-        assert_eq!(secret, b"canary-password");
+        assert_eq!(secret.0, b"canary-password");
         let script = fs::read_to_string(home.path().join("askpass.sh")).unwrap();
         assert!(!script.contains("canary-password"));
         let endpoint = Endpoint::new("localhost", 2200).unwrap();

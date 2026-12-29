@@ -69,10 +69,10 @@ impl WorkspaceSelection {
     }
 
     pub fn set_remote_path(&mut self, path: Option<String>) -> Result<(), &'static str> {
-        if let Some(path) = &path {
-            if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
-                return Err("Remote path must be a non-empty value of at most 4096 bytes.");
-            }
+        if let Some(path) = &path
+            && (path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control))
+        {
+            return Err("Remote path must be a non-empty value of at most 4096 bytes.");
         }
         self.active_remote_path = path;
         Ok(())

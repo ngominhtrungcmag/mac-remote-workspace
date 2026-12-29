@@ -14,9 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Desktop, MONO,
-    components::{ShellIcon, button, empty_state, heading, page_header, section_tab},
+    components::{
+        ShellIcon, button, empty_state, focus_ring, page_header, section_card, section_tab,
+    },
     home::{self, Environment, Protocol},
-    theme::{self, ACCENT, CYAN_ACCENT, ThemeMode},
+    theme::{self, ACCENT, CYAN_ACCENT, ThemeMode, t},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,6 +83,17 @@ impl Section {
             Self::Security => "Security",
             Self::Activity => "Activity",
             Self::Accessibility => "Accessibility",
+        }
+    }
+
+    fn display_title(self) -> &'static str {
+        match self {
+            Self::Appearance => t("Appearance", "Giao diện"),
+            Self::Terminal => t("Terminal", "Terminal"),
+            Self::KeyboardShortcuts => t("Shortcuts", "Phím tắt"),
+            Self::Security => t("Security", "Bảo mật"),
+            Self::Activity => t("Activity", "Hoạt động"),
+            Self::Accessibility => t("Accessibility", "Trợ năng"),
         }
     }
 }
@@ -239,6 +252,7 @@ impl Screen {
                 }
                 settings.record_activity("Workspace", "Session started", "Ready");
                 cx.notify();
+                cx.refresh_windows();
             });
         })
         .detach();
@@ -247,16 +261,21 @@ impl Screen {
             ..Self::default()
         };
         screen.known_hosts_search = Some({
-            let input = cx.new(|cx| home::Input::new("Search host keys", String::new(), 180, cx));
+            let input = cx.new(|cx| {
+                home::Input::new("Search host keys", String::new(), 180, cx)
+                    .with_placeholder_vi("Tìm khóa máy chủ…")
+            });
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             input
         });
-        screen.credential_label =
-            Some(cx.new(|cx| home::Input::new("Credential label", String::new(), 120, cx)));
-        screen.credential_secret =
-            Some(cx.new(|cx| {
-                home::Input::new_secret("Secret (one-shot)", String::new(), 64 * 1024, cx)
-            }));
+        screen.credential_label = Some(cx.new(|cx| {
+            home::Input::new("Credential label", String::new(), 120, cx)
+                .with_placeholder_vi("Nhãn thông tin đăng nhập")
+        }));
+        screen.credential_secret = Some(cx.new(|cx| {
+            home::Input::new_secret("Secret (one-shot)", String::new(), 64 * 1024, cx)
+                .with_placeholder_vi("Bí mật (lưu vào Keychain)")
+        }));
         screen
     }
 
@@ -266,6 +285,26 @@ impl Screen {
 
     pub(super) fn is_vietnamese(&self) -> bool {
         self.language == Language::Vietnamese
+    }
+
+    pub(super) fn focus_ring_enabled(&self) -> bool {
+        self.a11y_focus_ring
+    }
+
+    pub(super) fn toggle_theme_mode(&mut self, cx: &mut Context<Desktop>) {
+        let next = match self.theme_mode {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light | ThemeMode::System => ThemeMode::Dark,
+        };
+        self.set_theme_mode(next, cx);
+    }
+
+    pub(super) fn toggle_language(&mut self, cx: &mut Context<Desktop>) {
+        let next = match self.language {
+            Language::English => Language::Vietnamese,
+            Language::Vietnamese => Language::English,
+        };
+        self.set_language(next, cx);
     }
 
     pub(super) fn accent_color(&self) -> u32 {
@@ -574,151 +613,119 @@ impl Screen {
     }
 
     fn appearance(&self, cx: &mut Context<Desktop>) -> Div {
-        let quick_row = |id: &'static str,
-                         icon: ShellIcon,
-                         title: &'static str,
-                         subtitle: &'static str,
-                         action_label: &'static str,
-                         target: &'static str| {
+        let theme_status = match self.theme_mode {
+            ThemeMode::Dark => t("Dark theme is active", "Đang dùng giao diện tối"),
+            ThemeMode::Light => t("Light theme is active", "Đang dùng giao diện sáng"),
+            ThemeMode::System => t(
+                "Following macOS system appearance",
+                "Tự động theo giao diện hệ thống macOS",
+            ),
+        };
+        let accent_name = match self.accent_index {
+            0 => t("Cyan", "Xanh lơ"),
+            1 => t("Blue", "Xanh dương"),
+            2 => t("Violet", "Tím"),
+            3 => t("Slate", "Xám đá"),
+            4 => t("Teal", "Xanh ngọc"),
+            _ => t("Blue", "Xanh dương"),
+        };
+
+        let language_card = section_card(
+            t("Language", "Ngôn ngữ"),
+            Some(t(
+                "Switch display language across workspace screens immediately.",
+                "Chuyển đổi ngôn ngữ hiển thị ngay lập tức trên toàn bộ màn hình.",
+            )),
+            div().flex().flex_wrap().items_center().gap_2().children([
+                button("language-en", "English", self.language == Language::English).on_click(
+                    cx.listener(|this, _, _, cx| this.settings.set_language(Language::English, cx)),
+                ),
+                button(
+                    "language-vi",
+                    "Tiếng Việt",
+                    self.language == Language::Vietnamese,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.set_language(Language::Vietnamese, cx)
+                })),
+            ]),
+        );
+
+        let theme_card = section_card(
+            t("Theme & Accent", "Chủ đề & Màu nhấn"),
+            Some(t(
+                "Flat high-contrast palettes tuned for all-day administration.",
+                "Bảng màu phẳng độ tương phản cao, phù hợp làm việc cả ngày.",
+            )),
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .bg(rgb(theme::surface()))
+                .flex_col()
+                .gap_4()
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(icon.sized(18., theme::muted()))
+                        .flex_col()
+                        .gap_2()
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
+                                .flex_wrap()
+                                .gap_3()
                                 .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(theme::text()))
-                                        .child(title),
+                                    theme_sample(
+                                        "theme-card-dark",
+                                        t("Dark", "Tối"),
+                                        theme::SURFACE,
+                                        theme::BG,
+                                        self.theme_mode == ThemeMode::Dark,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.settings.set_theme_mode(ThemeMode::Dark, cx);
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(theme::muted()))
-                                        .child(subtitle),
+                                    theme_sample(
+                                        "theme-card-light",
+                                        t("Light", "Sáng"),
+                                        theme::LIGHT_SURFACE,
+                                        theme::LIGHT_BG,
+                                        self.theme_mode == ThemeMode::Light,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.settings.set_theme_mode(ThemeMode::Light, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    theme_sample(
+                                        "theme-card-system",
+                                        t("System", "Hệ thống"),
+                                        theme::SURFACE,
+                                        theme::LIGHT_BG,
+                                        self.theme_mode == ThemeMode::System,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.settings.set_theme_mode(ThemeMode::System, cx);
+                                        },
+                                    )),
                                 ),
-                        ),
+                        )
+                        .child(note(theme_status)),
                 )
-                .child(button(id, action_label, false).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.settings.activate(target);
-                        cx.notify();
-                    },
-                )))
-        };
-
-        let theme_status = match self.theme_mode {
-            ThemeMode::Dark => "Dark theme is active",
-            ThemeMode::Light => "Light theme is active",
-            ThemeMode::System => "Following macOS system appearance",
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(preference(
-                "Language",
-                div().flex().items_center().gap_2().children([
-                    button("language-en", "English", self.language == Language::English).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.settings.set_language(Language::English, cx)
-                        }),
-                    ),
-                    button(
-                        "language-vi",
-                        "Tiếng Việt (beta)",
-                        self.language == Language::Vietnamese,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.set_language(Language::Vietnamese, cx)
-                    })),
-                ]),
-            ))
-            .child(preference(
-                "Theme",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(
-                                theme_sample(
-                                    "theme-card-dark",
-                                    "Dark",
-                                    theme::SURFACE,
-                                    theme::BG,
-                                    self.theme_mode == ThemeMode::Dark,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.settings.set_theme_mode(ThemeMode::Dark, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                theme_sample(
-                                    "theme-card-light",
-                                    "Light",
-                                    theme::LIGHT_SURFACE,
-                                    theme::LIGHT_BG,
-                                    self.theme_mode == ThemeMode::Light,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.settings.set_theme_mode(ThemeMode::Light, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                theme_sample(
-                                    "theme-card-system",
-                                    "System",
-                                    theme::SURFACE,
-                                    theme::LIGHT_BG,
-                                    self.theme_mode == ThemeMode::System,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.settings.set_theme_mode(ThemeMode::System, cx);
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(note(theme_status)),
-            ))
-            .child(preference(
-                "Accent color",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .children(
-                        ACCENT_SWATCHES
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (_, color))| {
+                .child(preference(
+                    t("Accent color", "Màu nhấn"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .children(ACCENT_SWATCHES.into_iter().enumerate().map(
+                            |(index, (_, color))| {
                                 let selected = self.accent_index == index;
+                                let ring = focus_ring();
                                 div()
                                     .id(("accent-swatch", index))
                                     .tab_index(0)
@@ -732,126 +739,171 @@ impl Screen {
                                     } else {
                                         theme::border()
                                     }))
+                                    .focus(move |style| style.shadow(ring.clone()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.settings.set_accent_index(index, cx);
                                     }))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .pl_2()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child(ACCENT_SWATCHES[self.accent_index].0),
-                    ),
-            ))
-            .child(preference(
-                "Terminal font size",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().flex().flex_wrap().items_center().gap_2().children(
-                        FONT_SIZES.map(|(label, size)| {
+                            },
+                        ))
+                        .child(
+                            div()
+                                .pl_2()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::muted()))
+                                .child(accent_name),
+                        ),
+                )),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(language_card)
+            .child(theme_card)
+    }
+
+    fn terminal_tab(&self, cx: &mut Context<Desktop>) -> Div {
+        section_card(
+            t("Terminal typography", "Kiểu chữ Terminal"),
+            Some(t(
+                "Font size is persisted locally and applied to SSH and local PTY sessions.",
+                "Cỡ chữ được lưu cục bộ và áp dụng cho cả phiên SSH lẫn terminal cục bộ.",
+            )),
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(preference(
+                    t("Font family", "Phông chữ"),
+                    div().font_family(MONO).child(MONO),
+                ))
+                .child(preference(
+                    t("Font size", "Cỡ chữ"),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .children(FONT_SIZES.map(|(label, size)| {
                             button(label, label, self.terminal_font_size == size).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.settings.set_terminal_font_size(size, cx)
                                 }),
                             )
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(theme::border()))
-                            .bg(rgb(theme::bg()))
-                            .font_family(MONO)
-                            .text_size(px(self.terminal_font_size()))
-                            .line_height(px(self.terminal_font_size() + 6.))
-                            .child("Aa 0123 $ _"),
-                    )
-                    .when(self.font_size_busy, |panel| {
-                        panel.child(note("Updating font size…"))
-                    })
-                    .when_some(self.font_size_error, |panel, message| {
-                        panel.child(note(message))
-                    }),
-            ))
-            .child(quick_row(
-                "jump-shortcuts",
-                ShellIcon::Command,
-                "Keyboard shortcuts",
-                "View and customize app shortcuts",
-                "Manage…",
-                "shortcuts",
-            ))
-            .child(quick_row(
-                "jump-security",
-                ShellIcon::Lock,
-                "Security",
-                "Access, confirmation, and session controls",
-                "Configure…",
-                "security",
-            ))
-            .child(quick_row(
-                "jump-activity",
-                ShellIcon::Activity,
-                "Activity",
-                "Session history and recent activity",
-                "View…",
-                "activity",
-            ))
-    }
-
-    fn terminal_tab(&self, cx: &mut Context<Desktop>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(preference(
-                "Font family",
-                div().font_family(MONO).child(MONO),
-            ))
-            .child(preference(
-                "Font size",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .children(FONT_SIZES.map(|(label, size)| {
-                        button(label, label, self.terminal_font_size == size).on_click(cx.listener(
-                            move |this, _, _, cx| this.settings.set_terminal_font_size(size, cx),
-                        ))
-                    })),
-            ))
-            .child(preference(
-                "Preview",
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .bg(rgb(theme::bg()))
-                    .font_family(MONO)
-                    .text_size(px(self.terminal_font_size()))
-                    .child("atlas@web-01:~$ systemctl status nginx"),
-            ))
+                        })),
+                ))
+                .child(preference(
+                    t("Preview", "Xem trước"),
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg()))
+                        .font_family(MONO)
+                        .text_size(px(self.terminal_font_size()))
+                        .line_height(px(self.terminal_font_size() + 6.))
+                        .child("ops@prod-api-01:~$ systemctl status nginx"),
+                ))
+                .when(self.font_size_busy, |panel| {
+                    panel.child(note(t("Updating font size…", "Đang lưu cỡ chữ…")))
+                })
+                .when_some(self.font_size_error, |panel, message| {
+                    panel.child(div().text_color(rgb(theme::prod())).child(message))
+                }),
+        )
     }
 
     fn shortcuts_tab(&self) -> Div {
-        table(
-            ["Action", "Shortcut", "Scope"],
-            &[
-                ["Command palette", "⌘K / Ctrl+Shift+K", "Global"],
-                ["Switch to Terminal", "⌘1", "Workspace"],
-                ["Switch to Offline replay", "⌘2", "Workspace"],
-                ["Open Settings", "⌘,", "Workspace"],
-                ["Leave Terminal focus", "Shift+Esc", "Terminal"],
-                ["Quit application", "⌘Q", "Global"],
-            ],
+        section_card(
+            t(
+                "Workspace & navigation shortcuts",
+                "Phím tắt không gian làm việc",
+            ),
+            Some(t(
+                "Keyboard-first navigation across hosts, palette, terminals, and modals.",
+                "Điều khiển trọn bằng bàn phím trên danh sách máy chủ, bảng lệnh, terminal và hộp thoại.",
+            )),
+            table(
+                [
+                    t("Action", "Hành động"),
+                    t("Shortcut", "Phím tắt"),
+                    t("Scope", "Phạm vi"),
+                ],
+                &[
+                    [
+                        t(
+                            "Open Command Palette (hosts & actions)",
+                            "Mở Bảng lệnh (tìm máy chủ & lệnh)",
+                        ),
+                        if cfg!(target_os = "macos") {
+                            "⌘K"
+                        } else {
+                            "Ctrl+Shift+K"
+                        },
+                        t("Global", "Toàn cục"),
+                    ],
+                    [
+                        t(
+                            "Select next / previous host or item",
+                            "Chọn máy chủ hoặc mục tiếp theo / trước",
+                        ),
+                        "↑ / ↓",
+                        t(
+                            "Hosts · Library · Palette",
+                            "Máy chủ · Thư viện · Bảng lệnh",
+                        ),
+                    ],
+                    [
+                        t(
+                            "Connect selected host or run highlighted item",
+                            "Kết nối máy chủ đang chọn hoặc chạy mục nổi bật",
+                        ),
+                        "Enter",
+                        t(
+                            "Hosts · Library · Palette",
+                            "Máy chủ · Thư viện · Bảng lệnh",
+                        ),
+                    ],
+                    [
+                        t(
+                            "Close active modal or dialog",
+                            "Đóng hộp thoại hoặc bảng đang mở",
+                        ),
+                        "Esc",
+                        t("Global", "Toàn cục"),
+                    ],
+                    [
+                        t("Switch to Terminal", "Chuyển sang Terminal"),
+                        "⌘1",
+                        t("Workspace", "Không gian làm việc"),
+                    ],
+                    [
+                        t(
+                            "Switch to Offline replay",
+                            "Chuyển sang Phát lại ngoại tuyến",
+                        ),
+                        "⌘2",
+                        t("Workspace", "Không gian làm việc"),
+                    ],
+                    [
+                        t("Open Settings", "Mở Cài đặt"),
+                        "⌘,",
+                        t("Workspace", "Không gian làm việc"),
+                    ],
+                    [
+                        t("Leave Terminal focus", "Thoát tiêu điểm Terminal"),
+                        "Shift+Esc",
+                        t("Terminal", "Terminal"),
+                    ],
+                    [
+                        t("Quit application", "Thoát ứng dụng"),
+                        "⌘Q",
+                        t("Global", "Toàn cục"),
+                    ],
+                ],
+            ),
         )
     }
 
@@ -861,6 +913,7 @@ impl Screen {
                         subtitle: &'static str,
                         checked: bool,
                         toggle: fn(&mut Screen)| {
+            let ring = focus_ring();
             div()
                 .id(id)
                 .tab_index(0)
@@ -877,6 +930,7 @@ impl Screen {
                     theme::border()
                 }))
                 .bg(rgb(theme::surface_elevated()))
+                .focus(move |style| style.shadow(ring.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     toggle(&mut this.settings);
                     this.settings
@@ -888,6 +942,7 @@ impl Screen {
                     div()
                         .mt(px(2.))
                         .size(px(16.))
+                        .flex_shrink_0()
                         .rounded(px(4.))
                         .border_1()
                         .border_color(rgb(if checked {
@@ -927,38 +982,63 @@ impl Screen {
                 )
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(checkbox(
-                "a11y-enhancements",
-                "Enable accessibility enhancements",
-                "Improves VoiceOver, focus, and keyboard use",
-                self.a11y_enhancements,
-                |s| s.a11y_enhancements = !s.a11y_enhancements,
-            ))
-            .child(checkbox(
-                "a11y-voiceover",
-                "VoiceOver-friendly labels",
-                "Provides descriptive labels for controls and tabs",
-                self.a11y_voiceover_labels,
-                |s| s.a11y_voiceover_labels = !s.a11y_voiceover_labels,
-            ))
-            .child(checkbox(
-                "a11y-focus-ring",
-                "Show focus ring",
-                "Uses a high-contrast ring for keyboard focus",
-                self.a11y_focus_ring,
-                |s| s.a11y_focus_ring = !s.a11y_focus_ring,
-            ))
-            .child(checkbox(
-                "a11y-reduce-motion",
-                "Reduce motion",
-                "Minimizes non-essential animations",
-                self.a11y_reduce_motion,
-                |s| s.a11y_reduce_motion = !s.a11y_reduce_motion,
-            ))
+        section_card(
+            t(
+                "Assistive & keyboard preferences",
+                "Tùy chọn trợ năng & bàn phím",
+            ),
+            Some(t(
+                "Controls focus visibility, VoiceOver descriptions, and motion behavior.",
+                "Điều chỉnh vòng tiêu điểm, mô tả VoiceOver và giảm chuyển động.",
+            )),
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(checkbox(
+                    "a11y-enhancements",
+                    t(
+                        "Enable accessibility enhancements",
+                        "Bật hỗ trợ trợ năng nâng cao",
+                    ),
+                    t(
+                        "Improves VoiceOver, focus, and keyboard use",
+                        "Cải thiện VoiceOver, điều hướng tiêu điểm và bàn phím",
+                    ),
+                    self.a11y_enhancements,
+                    |s| s.a11y_enhancements = !s.a11y_enhancements,
+                ))
+                .child(checkbox(
+                    "a11y-voiceover",
+                    t("VoiceOver-friendly labels", "Nhãn thân thiện với VoiceOver"),
+                    t(
+                        "Provides descriptive labels for controls and tabs",
+                        "Cung cấp nhãn mô tả rõ ràng cho nút bấm và thẻ điều hướng",
+                    ),
+                    self.a11y_voiceover_labels,
+                    |s| s.a11y_voiceover_labels = !s.a11y_voiceover_labels,
+                ))
+                .child(checkbox(
+                    "a11y-focus-ring",
+                    t("Show focus ring", "Hiển thị vòng tiêu điểm"),
+                    t(
+                        "Uses a high-contrast ring for keyboard focus",
+                        "Hiển thị viền tương phản cao khi di chuyển bằng bàn phím",
+                    ),
+                    self.a11y_focus_ring,
+                    |s| s.a11y_focus_ring = !s.a11y_focus_ring,
+                ))
+                .child(checkbox(
+                    "a11y-reduce-motion",
+                    t("Reduce motion", "Giảm chuyển động"),
+                    t(
+                        "Minimizes non-essential animations",
+                        "Giảm tối đa hiệu ứng chuyển động không cần thiết",
+                    ),
+                    self.a11y_reduce_motion,
+                    |s| s.a11y_reduce_motion = !s.a11y_reduce_motion,
+                )),
+        )
     }
 
     fn security_tab(&self, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
@@ -973,26 +1053,42 @@ impl Screen {
             .filter(|h| h.profile.environment == Environment::Production)
             .count();
 
-        let summary_card = |label: &'static str, value: String| {
+        let summary_card = |label: &'static str, value: String, highlight: bool| {
             div()
                 .flex_1()
                 .min_w(px(130.))
                 .p_3()
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(theme::border()))
-                .bg(rgb(theme::surface()))
+                .border_color(rgb(if highlight {
+                    theme::prod()
+                } else {
+                    theme::border()
+                }))
+                .bg(rgb(if highlight {
+                    theme::prod_row_bg()
+                } else {
+                    theme::surface()
+                }))
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(theme::muted()))
+                        .text_color(rgb(if highlight {
+                            theme::prod()
+                        } else {
+                            theme::muted()
+                        }))
                         .child(label),
                 )
                 .child(
                     div()
                         .text_size(px(18.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::text()))
+                        .text_color(rgb(if highlight {
+                            theme::prod()
+                        } else {
+                            theme::text()
+                        }))
                         .child(value),
                 )
         };
@@ -1006,178 +1102,256 @@ impl Screen {
                     .flex()
                     .flex_wrap()
                     .gap_3()
-                    .child(summary_card("Total hosts", total.to_string()))
-                    .child(summary_card("SSH hosts", ssh_count.to_string()))
-                    .child(summary_card("RDP hosts", rdp_count.to_string()))
-                    .child(summary_card("Production", prod_count.to_string())),
+                    .child(summary_card(
+                        t("Total hosts", "Tổng máy chủ"),
+                        total.to_string(),
+                        false,
+                    ))
+                    .child(summary_card(
+                        t("SSH hosts", "Máy chủ SSH"),
+                        ssh_count.to_string(),
+                        false,
+                    ))
+                    .child(summary_card(
+                        t("RDP hosts", "Máy chủ RDP"),
+                        rdp_count.to_string(),
+                        false,
+                    ))
+                    .child(summary_card(
+                        "Production",
+                        prod_count.to_string(),
+                        prod_count > 0,
+                    )),
             )
-            .child(
+            .child(section_card(
+                t("Transport & credential policy", "Chính sách kết nối & xác thực"),
+                None::<&'static str>,
                 div()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .bg(rgb(theme::surface()))
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(heading("Transport & credential policy"))
-                    .child(note(
+                    .child(note(t(
                         "StrictHostKeyChecking is enforced before authentication. Unknown keys require explicit approval; mismatches block connection.",
-                    ))
-                    .child(note(
+                        "StrictHostKeyChecking luôn bắt buộc trước khi xác thực. Khóa lạ cần xác nhận thủ công; khóa sai lệch sẽ bị chặn ngay.",
+                    )))
+                    .child(note(t(
                         "Credentials and passphrases are never persisted in SQLite, logs, or exports.",
-                    )),
-            )
-            .child(
+                        "Thông tin đăng nhập và mật khẩu không bao giờ được lưu trong SQLite, nhật ký hoặc tệp xuất.",
+                    ))),
+            ))
+            .child(section_card(
+                t("Trusted SSH host keys", "Khóa máy chủ SSH đã tin cậy"),
+                Some(t(
+                    "Pinned host keys stored in the local ssh-host-trust known_hosts file.",
+                    "Các khóa máy chủ đã ghim trong tệp ssh-host-trust/known_hosts cục bộ.",
+                )),
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .child(heading("Trusted SSH host keys"))
-                            .child(note(
-                                "Pinned host keys stored in the local ssh-host-trust known_hosts file.",
-                            )),
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().w(px(220.)).children(self.known_hosts_search.clone()))
+                            .child(
+                                button("refresh-known-hosts", t("Refresh", "Làm mới"), false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.refresh_known_hosts(cx);
+                                    })),
+                            ),
                     )
-                    .child(div().w(px(190.)).children(self.known_hosts_search.clone()))
+                    .when_some(self.known_hosts_error, |panel, error| {
+                        panel.child(note(error).text_color(rgb(theme::prod())))
+                    })
+                    .child(if self.known_hosts.is_empty() {
+                        empty_state(
+                            ShellIcon::Lock,
+                            t("No trusted SSH host keys", "Chưa có khóa máy chủ SSH nào"),
+                            t(
+                                "Connect to an SSH host and approve its fingerprint to pin it here.",
+                                "Kết nối tới máy chủ SSH và xác nhận dấu vân tay khóa để lưu tại đây.",
+                            ),
+                            None,
+                        )
+                    } else {
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme::border()))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .px_3()
+                                    .min_h(px(32.))
+                                    .items_center()
+                                    .bg(rgb(theme::surface_elevated()))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(div().flex_1().min_w(px(140.)).child(t("Host", "Máy chủ")))
+                                    .child(div().w(px(110.)).child(t("Algorithm", "Thuật toán")))
+                                    .child(div().flex_1().min_w(px(160.)).child(t("Key", "Khóa")))
+                                    .child(div().w(px(136.)).text_right().child(t("Action", "Hành động"))),
+                            )
+                            .children(
+                                self.known_hosts
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, row)| {
+                                        let query = self.known_hosts_search.as_ref().map_or(
+                                            String::new(),
+                                            |input| input.read(cx).value.trim().to_lowercase(),
+                                        );
+                                        query.is_empty()
+                                            || row.host.to_lowercase().contains(&query)
+                                            || row.key_preview.to_lowercase().contains(&query)
+                                    })
+                                    .map(|(idx, row)| {
+                                        let raw_line = row.raw_line.clone();
+                                        let host = row.host.clone();
+                                        let pending = self.revoke_pending.as_deref()
+                                            == Some(raw_line.as_str());
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .px_3()
+                                            .min_h(px(36.))
+                                            .items_center()
+                                            .border_t_1()
+                                            .border_color(rgb(theme::border()))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(140.))
+                                                    .truncate()
+                                                    .child(row.host.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(110.))
+                                                    .font_family(MONO)
+                                                    .text_size(px(12.))
+                                                    .child(row.algorithm.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(160.))
+                                                    .font_family(MONO)
+                                                    .text_size(px(12.))
+                                                    .truncate()
+                                                    .child(row.key_preview.clone()),
+                                            )
+                                            .child(
+                                                div().w(px(136.)).flex().justify_end().child(
+                                                    button(
+                                                        "remove-known-host",
+                                                        if pending {
+                                                            t("Confirm revoke", "Xác nhận thu hồi")
+                                                        } else {
+                                                            t("Revoke", "Thu hồi")
+                                                        },
+                                                        false,
+                                                    )
+                                                    .id(("remove-known-host", idx))
+                                                    .min_h(px(26.))
+                                                    .py_0()
+                                                    .when(pending, |btn| {
+                                                        btn.border_color(rgb(theme::status_danger()))
+                                                            .text_color(rgb(theme::status_danger()))
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if this.settings.revoke_pending.as_deref()
+                                                            == Some(raw_line.as_str())
+                                                        {
+                                                            this.settings.revoke_pending = None;
+                                                            this.settings.remove_known_host(
+                                                                raw_line.clone(),
+                                                                host.clone(),
+                                                                cx,
+                                                            );
+                                                            this.show_toast(
+                                                                t(
+                                                                    "SSH host key revoked",
+                                                                    "Đã thu hồi khóa máy chủ SSH",
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            this.settings.revoke_pending =
+                                                                Some(raw_line.clone());
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                                ),
+                                            )
+                                    }),
+                            )
+                    }),
+            ))
+            .child(section_card(
+                t("SSH Agent Inspector", "Kiểm tra SSH Agent"),
+                Some(t(
+                    "Read-only public keys and comments. Private key material is never loaded.",
+                    "Chỉ đọc khóa công khai và chú thích. Không bao giờ nạp nội dung khóa riêng tư.",
+                )),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .child(
-                        button("refresh-known-hosts", "Refresh", false).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.settings.refresh_known_hosts(cx);
+                        div().child(
+                            button(
+                                "refresh-agent",
+                                if self.agent_loading {
+                                    t("Inspecting…", "Đang kiểm tra…")
+                                } else {
+                                    t("Inspect ssh-add -L", "Kiểm tra ssh-add -L")
+                                },
+                                false,
+                            )
+                            .when(!self.agent_loading, |button| {
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.refresh_agent_keys(cx)
+                                }))
+                            }),
+                        ),
+                    )
+                    .child(match &self.agent_keys {
+                        None => note(t(
+                            "Agent not inspected yet.",
+                            "Chưa kiểm tra SSH agent.",
+                        )),
+                        Some(keys) if keys.is_empty() => note(t(
+                            "No agent keys available.",
+                            "Không có khóa nào trong SSH agent.",
+                        )),
+                        Some(keys) => div().flex().flex_col().gap_1().children(keys.iter().map(
+                            |key| {
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .truncate()
+                                    .child(key.clone())
                             },
                         )),
-                    ),
-            )
-            .when_some(self.known_hosts_error, |panel, error| {
-                panel.child(note(error).text_color(rgb(theme::prod())))
-            })
-            .child(if self.known_hosts.is_empty() {
-                empty_state(
-                    ShellIcon::Lock,
-                    "No trusted SSH host keys",
-                    "Connect to an SSH host and approve its fingerprint to pin it here.",
-                    None,
-                )
-            } else {
-                div()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .px_3()
-                            .min_h(px(32.))
-                            .items_center()
-                            .bg(rgb(theme::surface()))
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child(div().flex_1().min_w(px(140.)).child("Host"))
-                            .child(div().w(px(120.)).child("Algorithm"))
-                            .child(div().flex_1().min_w(px(160.)).child("Key"))
-                            .child(div().w(px(136.)).text_right().child("Action")),
-                    )
-                    .children(self.known_hosts.iter().enumerate().filter(|(_, row)| {
-                        let query = self.known_hosts_search.as_ref().map_or(String::new(), |input| input.read(cx).value.trim().to_lowercase());
-                        query.is_empty() || row.host.to_lowercase().contains(&query) || row.key_preview.to_lowercase().contains(&query)
-                    }).map(|(idx, row)| {
-                        let raw_line = row.raw_line.clone();
-                        let host = row.host.clone();
-                        div()
-                            .flex()
-                            .gap_2()
-                            .px_3()
-                            .min_h(px(36.))
-                            .items_center()
-                            .border_t_1()
-                            .border_color(rgb(theme::border()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(140.))
-                                    .truncate()
-                                    .child(row.host.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(120.))
-                                    .font_family(MONO)
-                                    .text_size(px(12.))
-                                    .child(row.algorithm.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(160.))
-                                    .font_family(MONO)
-                                    .text_size(px(12.))
-                                    .truncate()
-                                    .child(row.key_preview.clone()),
-                            )
-                            .child(
-                                div().w(px(136.)).flex().justify_end().child(
-                                    button("remove-known-host", if self.revoke_pending.as_deref() == Some(raw_line.as_str()) { "Confirm revoke" } else { "Revoke" }, false)
-                                        .id(("remove-known-host", idx))
-                                        .min_h(px(26.))
-                                        .py_0()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.settings.revoke_pending.as_deref() == Some(raw_line.as_str()) {
-                                                this.settings.revoke_pending = None;
-                                                this.settings.remove_known_host(raw_line.clone(), host.clone(), cx);
-                                                this.show_toast("SSH host key revoked", cx);
-                                            } else {
-                                                this.settings.revoke_pending = Some(raw_line.clone());
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                            )
-                    }))
-            })
-            .child(
-                div().p_3().rounded_md().border_1().border_color(rgb(theme::border())).bg(rgb(theme::surface())).flex().flex_col().gap_2()
-                    .child(div().flex().items_center().justify_between()
-                        .child(heading("SSH Agent Inspector"))
-                        .child(button("refresh-agent", if self.agent_loading { "Inspecting…" } else { "Inspect ssh-add -L" }, false).when(!self.agent_loading, |button| button.on_click(cx.listener(|this, _, _, cx| this.settings.refresh_agent_keys(cx)))))
-                    )
-                    .child(note("Read-only public keys and comments. Private key material is never loaded."))
-                    .child(match &self.agent_keys {
-                        None => note("Agent not inspected yet."),
-                        Some(keys) if keys.is_empty() => note("No agent keys available."),
-                        Some(keys) => div().flex().flex_col().children(keys.iter().map(|key| div().font_family(MONO).text_size(px(11.)).child(key.clone()))),
                     }),
-            )
+            ))
             .child(self.credentials_panel(cx))
     }
 
     fn credentials_panel(&self, cx: &mut Context<Desktop>) -> Div {
         let label_input = self.credential_label.clone();
         let secret_input = self.credential_secret.clone();
-        let mut panel = div()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .bg(rgb(theme::surface()))
+        let mut body = div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(heading("Credential references"))
-                    .child(note(
-                        "Keychain-backed secrets; references and labels only are stored here.",
-                    )),
-            )
             .child(
                 div()
                     .flex()
@@ -1194,9 +1368,9 @@ impl Screen {
                         button(
                             "save-credential-reference",
                             if self.credential_busy {
-                                "Saving…"
+                                t("Saving…", "Đang lưu…")
                             } else {
-                                "Save reference"
+                                t("Save reference", "Lưu tham chiếu")
                             },
                             true,
                         )
@@ -1212,9 +1386,12 @@ impl Screen {
             });
 
         if self.credential_references.is_empty() {
-            panel = panel.child(note("No credential references saved."));
+            body = body.child(note(t(
+                "No credential references saved.",
+                "Chưa lưu tham chiếu thông tin đăng nhập nào.",
+            )));
         } else {
-            panel = panel.child(
+            body = body.child(
                 div().flex().flex_col().gap_1().children(
                     self.credential_references
                         .iter()
@@ -1235,24 +1412,34 @@ impl Screen {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .child(item.label.clone())
+                                        .child(div().truncate().child(item.label.clone()))
                                         .child(
                                             div()
                                                 .font_family(MONO)
                                                 .text_size(px(11.))
                                                 .text_color(rgb(theme::muted()))
+                                                .truncate()
                                                 .child(reference.clone()),
                                         ),
                                 )
                                 .child(
                                     button(
                                         "delete-credential-reference",
-                                        if confirm { "Confirm delete" } else { "Delete" },
+                                        if confirm {
+                                            t("Confirm delete", "Xác nhận xóa")
+                                        } else {
+                                            t("Delete", "Xóa")
+                                        },
                                         false,
                                     )
                                     .id(("delete-credential-reference", index))
+                                    .when(confirm, |btn| {
+                                        btn.border_color(rgb(theme::status_danger()))
+                                            .text_color(rgb(theme::status_danger()))
+                                    })
                                     .when(
                                         !self.credential_busy,
                                         |button| {
@@ -1269,92 +1456,104 @@ impl Screen {
                 ),
             );
         }
-        panel
+        section_card(
+            t("Credential references", "Tham chiếu thông tin đăng nhập"),
+            Some(t(
+                "Keychain-backed secrets; only references and labels are stored here.",
+                "Bí mật được lưu trong Keychain hệ thống; nơi này chỉ giữ tham chiếu và nhãn.",
+            )),
+            body,
+        )
     }
 
     fn activity_tab(&self, cx: &mut Context<Desktop>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(note(
-                        "Live session and workspace metadata events (secrets and terminal output are never recorded).",
-                    ))
-                    .when(!self.activity_log.is_empty(), |row| {
-                        row.child(button("clear-activity", "Clear log", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.settings.activity_log.clear();
-                                cx.notify();
-                            }),
-                        ))
-                    }),
-            )
-            .child(if self.activity_log.is_empty() {
-                empty_state(
-                    ShellIcon::Activity,
-                    "No activity recorded yet",
-                    "Actions like starting a terminal, launching RDP, or updating preferences will appear here.",
-                    None,
-                )
-            } else {
-                div()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .px_3()
-                            .min_h(px(32.))
-                            .items_center()
-                            .bg(rgb(theme::surface()))
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child(div().w(px(88.)).child("Time (UTC)"))
-                            .child(div().flex_1().min_w(px(120.)).child("Target"))
-                            .child(div().flex_1().min_w(px(140.)).child("Event"))
-                            .child(div().w(px(110.)).child("Result")),
+        section_card(
+            t("Session & workspace activity", "Nhật ký phiên & không gian làm việc"),
+            Some(t(
+                "Live metadata events only. Secrets and terminal output are never recorded.",
+                "Chỉ ghi nhận sự kiện siêu dữ liệu trực tiếp. Không bao giờ ghi bí mật hoặc nội dung terminal.",
+            )),
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .when(!self.activity_log.is_empty(), |col| {
+                    col.child(
+                        div().flex().justify_end().child(
+                            button("clear-activity", t("Clear log", "Xóa nhật ký"), false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.activity_log.clear();
+                                    cx.notify();
+                                })),
+                        ),
                     )
-                    .children(self.activity_log.iter().rev().map(|entry| {
-                        div()
-                            .flex()
-                            .gap_2()
-                            .px_3()
-                            .min_h(px(34.))
-                            .items_center()
-                            .border_t_1()
-                            .border_color(rgb(theme::border()))
-                            .child(
-                                div()
-                                    .w(px(88.))
-                                    .font_family(MONO)
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme::muted()))
-                                    .child(entry.time.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(120.))
-                                    .truncate()
-                                    .child(entry.host.clone()),
-                            )
-                            .child(div().flex_1().min_w(px(140.)).truncate().child(entry.event))
-                            .child(
-                                div()
-                                    .w(px(110.))
-                                    .text_color(rgb(theme::accent()))
-                                    .child(entry.result),
-                            )
-                    }))
-            })
+                })
+                .child(if self.activity_log.is_empty() {
+                    empty_state(
+                        ShellIcon::Activity,
+                        t("No activity recorded yet", "Chưa có hoạt động nào"),
+                        t(
+                            "Actions like starting a terminal, launching RDP, or updating preferences will appear here.",
+                            "Các thao tác như mở terminal, chạy RDP hoặc đổi cài đặt sẽ hiển thị tại đây.",
+                        ),
+                        None,
+                    )
+                } else {
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .px_3()
+                                .min_h(px(32.))
+                                .items_center()
+                                .bg(rgb(theme::surface_elevated()))
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::muted()))
+                                .child(div().w(px(88.)).child(t("Time (UTC)", "Giờ (UTC)")))
+                                .child(div().flex_1().min_w(px(120.)).child(t("Target", "Đối tượng")))
+                                .child(div().flex_1().min_w(px(140.)).child(t("Event", "Sự kiện")))
+                                .child(div().w(px(110.)).child(t("Result", "Kết quả"))),
+                        )
+                        .children(self.activity_log.iter().rev().map(|entry| {
+                            div()
+                                .flex()
+                                .gap_2()
+                                .px_3()
+                                .min_h(px(34.))
+                                .items_center()
+                                .border_t_1()
+                                .border_color(rgb(theme::border()))
+                                .child(
+                                    div()
+                                        .w(px(88.))
+                                        .font_family(MONO)
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(entry.time.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(120.))
+                                        .truncate()
+                                        .child(entry.host.clone()),
+                                )
+                                .child(div().flex_1().min_w(px(140.)).truncate().child(entry.event))
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .text_color(rgb(theme::accent()))
+                                        .truncate()
+                                        .child(entry.result),
+                                )
+                        }))
+                }),
+        )
     }
 
     pub(super) fn activate(&mut self, action: &'static str) {
@@ -1366,24 +1565,45 @@ impl Screen {
     pub(super) fn view(&self, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
         let (description, content) = match self.section {
             Section::Appearance => (
-                "Theme, accent color, terminal font, and quick links",
+                t(
+                    "Language, theme, and accent color",
+                    "Ngôn ngữ, chủ đề và màu nhấn",
+                ),
                 self.appearance(cx),
             ),
             Section::Terminal => (
-                "Terminal typography and PTY session behavior",
+                t(
+                    "Terminal typography and PTY session behavior",
+                    "Kiểu chữ terminal và hành vi phiên PTY",
+                ),
                 self.terminal_tab(cx),
             ),
-            Section::KeyboardShortcuts => ("Workspace keyboard shortcuts", self.shortcuts_tab()),
+            Section::KeyboardShortcuts => (
+                t(
+                    "Workspace and navigation keyboard shortcuts",
+                    "Phím tắt không gian làm việc và điều hướng",
+                ),
+                self.shortcuts_tab(),
+            ),
             Section::Security => (
-                "SSH host-key trust store, transport policy, and inventory summary",
+                t(
+                    "SSH host-key trust store, transport policy, and credentials",
+                    "Kho tin cậy khóa SSH, chính sách kết nối và thông tin đăng nhập",
+                ),
                 self.security_tab(home, cx),
             ),
             Section::Activity => (
-                "Live workspace and session metadata events",
+                t(
+                    "Live workspace and session metadata events",
+                    "Sự kiện siêu dữ liệu không gian làm việc và phiên",
+                ),
                 self.activity_tab(cx),
             ),
             Section::Accessibility => (
-                "VoiceOver, keyboard focus, and motion preferences",
+                t(
+                    "VoiceOver, keyboard focus, and motion preferences",
+                    "Tùy chọn VoiceOver, tiêu điểm bàn phím và chuyển động",
+                ),
                 self.accessibility_tab(cx),
             ),
         };
@@ -1399,7 +1619,7 @@ impl Screen {
             .text_color(rgb(theme::text()))
             .text_sm()
             .child(div().px_5().pt_5().bg(rgb(theme::bg())).child(page_header(
-                "Settings",
+                t("Settings", "Cài đặt"),
                 description,
                 div(),
             )))
@@ -1413,12 +1633,11 @@ impl Screen {
                     .border_b_1()
                     .border_color(rgb(theme::border()))
                     .children(SECTIONS.map(|(id, section, icon)| {
-                        section_tab(id, icon, section.title(), self.section == section).on_click(
-                            cx.listener(move |this, _, _, cx| {
+                        section_tab(id, icon, section.display_title(), self.section == section)
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.activate(id);
                                 cx.notify();
-                            }),
-                        )
+                            }))
                     })),
             )
             .child(
@@ -1666,11 +1885,7 @@ fn known_hosts_path() -> Result<PathBuf, &'static str> {
     Ok(home::ssh_trust_directory()?.join("known_hosts"))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn known_hosts_path() -> Result<PathBuf, &'static str> {
-    Err("SSH host-key trust store is unavailable on this platform.")
-}
-
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn parse_known_hosts(content: &str) -> Vec<KnownHostRow> {
     content
         .lines()
@@ -1701,6 +1916,7 @@ fn parse_known_hosts(content: &str) -> Vec<KnownHostRow> {
         .collect()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_known_hosts_from_store() -> Result<Vec<KnownHostRow>, &'static str> {
     let path = known_hosts_path()?;
     match fs::read_to_string(&path) {
@@ -1710,6 +1926,7 @@ fn read_known_hosts_from_store() -> Result<Vec<KnownHostRow>, &'static str> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn remove_known_host_from_store(target_line: &str) -> Result<Vec<KnownHostRow>, &'static str> {
     let path = known_hosts_path()?;
     let content = fs::read_to_string(&path).map_err(|_| "Could not read known_hosts.")?;
@@ -1730,6 +1947,19 @@ fn remove_known_host_from_store(target_line: &str) -> Result<Vec<KnownHostRow>, 
     file.persist(&path)
         .map_err(|_| "Could not save known_hosts.")?;
     Ok(parse_known_hosts(&remaining.join("\n")))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const TRUST_STORE_UNAVAILABLE: &str = "SSH host-key trust store is unavailable on this platform.";
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_known_hosts_from_store() -> Result<Vec<KnownHostRow>, &'static str> {
+    Err(TRUST_STORE_UNAVAILABLE)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn remove_known_host_from_store(_target_line: &str) -> Result<Vec<KnownHostRow>, &'static str> {
+    Err(TRUST_STORE_UNAVAILABLE)
 }
 
 fn read_agent_keys() -> Vec<String> {
@@ -1800,11 +2030,14 @@ fn theme_sample(
     right: u32,
     selected: bool,
 ) -> Stateful<Div> {
+    let ring = focus_ring();
     div()
         .id(id)
         .tab_index(0)
         .cursor_pointer()
         .w(px(112.))
+        .rounded_md()
+        .focus(move |style| style.shadow(ring.clone()))
         .child(
             div()
                 .flex()
@@ -1897,12 +2130,17 @@ fn note(text: &'static str) -> Div {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::parse_known_hosts;
     use super::{
         CREDENTIAL_METADATA_VERSION, CREDENTIAL_SERVICE, CredentialMetadataFile,
         CredentialReference, DEFAULT_FONT_SIZE, Language, Preferences, Screen, Section, ThemeMode,
-        parse_known_hosts, read_font_size, read_preferences, valid_credential_label,
-        valid_credential_reference, validate_credential_references, write_font_size,
-        write_preferences,
+        read_font_size, read_preferences, valid_credential_label, valid_credential_reference,
+        validate_credential_references, write_font_size, write_preferences,
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    use super::{
+        TRUST_STORE_UNAVAILABLE, read_known_hosts_from_store, remove_known_host_from_store,
     };
 
     #[test]
@@ -1940,6 +2178,20 @@ mod tests {
         assert_eq!(read_preferences(&path).unwrap(), prefs);
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn unsupported_trust_store_rejects_reads_and_removals() {
+        assert_eq!(
+            read_known_hosts_from_store().err(),
+            Some(TRUST_STORE_UNAVAILABLE)
+        );
+        assert_eq!(
+            remove_known_host_from_store("fixture").err(),
+            Some(TRUST_STORE_UNAVAILABLE)
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn known_hosts_parser_ignores_comments_and_computes_sha256_fingerprint() {
         let content = "# comment\n\n[127.0.0.1]:2222 ssh-ed25519 AAAA\n";

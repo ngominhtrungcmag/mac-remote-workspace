@@ -61,6 +61,7 @@ impl SessionMetadata {
         })
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn same_connection(&self, other: &Self) -> bool {
         self.address == other.address && self.port == other.port && self.user == other.user
     }
@@ -150,6 +151,7 @@ pub(super) fn save(rows: &[SessionMetadata]) -> Result<(), &'static str> {
     result
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn upsert(
     rows: &mut Vec<SessionMetadata>,
     session: SessionMetadata,
