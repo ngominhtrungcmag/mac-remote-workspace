@@ -13,6 +13,7 @@ use super::{
     Desktop, Tab,
     components::{ShellIcon, button, callout_box, heading, key_value_row, status_pill},
     home::{Host, Input, ssh_trust_directory},
+    terminal_ui::Session,
     theme,
 };
 
@@ -61,17 +62,25 @@ impl Drop for Connection {
 }
 
 impl Desktop {
-    pub(super) fn open_ssh(&mut self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
+    /// False when no new setup was created, so callers must not prefill the pending one.
+    pub(super) fn open_ssh(
+        &mut self,
+        host: &Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.select(Tab::Terminal, window, cx);
         if self.ssh.is_some() {
-            return;
+            self.show_ssh_setup(window, cx);
+            self.show_toast("Finish or cancel the pending SSH connection first", cx);
+            return false;
         }
         let profile = &host.profile;
         let endpoint = match Endpoint::new(&profile.address, profile.port) {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 self.error = Some(error);
-                return;
+                return false;
             }
         };
         let address = if profile.address.contains(':') {
@@ -100,7 +109,31 @@ impl Desktop {
             cancelled: None,
             task: None,
         });
+        self.ssh_shown = true;
+        self.invalidate_terminal_input();
+        self.preedit = None;
         cx.notify();
+        true
+    }
+
+    pub(super) fn show_ssh_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(setup) = &self.ssh else {
+            return;
+        };
+        window.focus(&setup.username.read(cx).focus);
+        self.ssh_shown = true;
+        self.invalidate_terminal_input();
+        self.preedit = None;
+        cx.notify();
+    }
+
+    pub(super) fn pending_ssh_label(&self) -> Option<String> {
+        let setup = self.ssh.as_ref()?;
+        Some(format!(
+            "{} · {}",
+            theme::t("SSH setup", "Thiết lập SSH"),
+            setup.label
+        ))
     }
 
     fn check_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,20 +221,27 @@ impl Desktop {
                         let username = setup.username.read(cx).value.trim().to_owned();
                         let retry_host = setup.retry_host.clone();
                         this.remember_ssh_session(label.clone(), address, port, username, cx);
+                        // Take the screen only if the user is still on this setup.
+                        let show = this.ssh_shown && !this.palette_open;
                         this.ssh = None;
-                        this.attach_terminal(terminal, Some(label), window, cx);
-                        this.terminal_retry_host = Some(retry_host);
-                        this.ssh_environment = environment;
+                        this.ssh_shown = false;
+                        let mut session = Session::new(terminal, Some(label.clone()));
+                        session.retry_host = Some(retry_host);
+                        session.environment = environment;
+                        this.attach_terminal(session, show, window, cx);
+                        if !show {
+                            this.show_toast(format!("Connected in a background tab: {label}"), cx);
+                        }
                     }
                     Ok(Checked::Review(key)) => {
                         setup.phase = Phase::Review(key);
-                        if this.tab == Tab::Terminal {
+                        if this.tab == Tab::Terminal && this.ssh_shown {
                             window.focus(&setup.cancel_focus);
                         }
                     }
                     Ok(Checked::Changed { expected, observed }) => {
                         setup.phase = Phase::Changed { expected, observed };
-                        if this.tab == Tab::Terminal {
+                        if this.tab == Tab::Terminal && this.ssh_shown {
                             window.focus(&setup.cancel_focus);
                         }
                     }
@@ -225,19 +265,28 @@ impl Desktop {
         };
         let key = key.clone();
         setup.phase = Phase::Saving;
+        // A late save result must not touch a setup opened after this one.
+        let request = Arc::new(AtomicBool::new(false));
+        setup.cancelled = Some(request.clone());
         let task = cx
             .background_executor()
             .spawn(async move { ssh::accept(&ssh_trust_directory()?, &key) });
         setup.task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
-                if let Some(setup) = &mut this.ssh {
+                if let Some(setup) = &mut this.ssh
+                    && setup
+                        .cancelled
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &request))
+                {
+                    setup.cancelled = None;
                     setup.phase = Phase::Ready;
                     setup.message = Some(match result {
                         Ok(()) => ("Host key saved. Connect to start SSH.", false),
                         Err(error) => (error, true),
                     });
-                    if this.tab == Tab::Terminal {
+                    if this.tab == Tab::Terminal && this.ssh_shown {
                         window.focus(&setup.username.read(cx).focus);
                     }
                 }
@@ -436,6 +485,7 @@ impl Connection {
                         .track_focus(&self.cancel_focus)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.ssh = None;
+                            this.ssh_shown = false;
                             this.select(Tab::Home, window, cx);
                         })),
                 )

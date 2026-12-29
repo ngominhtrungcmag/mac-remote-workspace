@@ -71,6 +71,8 @@ pub(super) fn availability_message(reason: AiAvailability) -> &'static str {
 
 #[derive(Default)]
 pub(super) struct TerminalPanel {
+    /// The session the request was made from; a draft is never inserted elsewhere.
+    session: Option<u64>,
     state: State,
     error: Option<&'static str>,
 }
@@ -142,8 +144,9 @@ fn insertion(review: &mut CommandDraftReview, production: bool) -> Option<Vec<u8
 impl Desktop {
     pub(super) fn ai_eligible(&self) -> bool {
         self.accepts_terminal_input()
-            && self.terminal.as_ref().is_some_and(|t| t.accepts_input())
-            && (self.terminal_host.is_none() || self.ssh_environment.is_some())
+            && self.sessions.current().is_some_and(|s| {
+                s.terminal.accepts_input() && (s.host.is_none() || s.environment.is_some())
+            })
     }
 
     pub(super) fn ask_ai(
@@ -164,6 +167,7 @@ impl Desktop {
         let input = cx.new(|cx| Input::new(hint, text, limit, cx));
         window.focus(&input.read(cx).focus);
         self.terminal_ai = TerminalPanel {
+            session: self.sessions.selected(),
             state: State::Ask(task, input),
             error: None,
         };
@@ -181,8 +185,9 @@ impl Desktop {
             return;
         }
         let line = self
-            .snapshot
-            .as_ref()
+            .sessions
+            .current()
+            .and_then(|s| s.snapshot.as_ref())
             .filter(|s| s.revision == revision)
             .and_then(|s| s.lines.get(row))
             .map(|s| s.trim_end());
@@ -226,6 +231,7 @@ impl Desktop {
             };
         });
         self.terminal_ai = TerminalPanel {
+            session: self.sessions.selected(),
             state: State::Loading { _job: job },
             error: None,
         };
@@ -233,9 +239,14 @@ impl Desktop {
     }
 
     fn ai_target(&self) -> (&str, &str) {
+        let session = self.sessions.current();
         (
-            self.terminal_host.as_deref().unwrap_or("Local shell"),
-            self.ssh_environment.map_or("Local", |e| e.label()),
+            session
+                .and_then(|s| s.host.as_deref())
+                .unwrap_or("Local shell"),
+            session
+                .and_then(|s| s.environment)
+                .map_or("Local", |e| e.label()),
         )
     }
 
@@ -252,8 +263,14 @@ impl Desktop {
         match review {
             Ok(review) => {
                 self.terminal_ai.error = None;
-                self.terminal_ai.state =
-                    State::Review(review, self.snapshot.as_ref().unwrap().revision);
+                if let Some(revision) = self
+                    .sessions
+                    .current()
+                    .and_then(|s| s.snapshot.as_ref())
+                    .map(|s| s.revision)
+                {
+                    self.terminal_ai.state = State::Review(review, revision);
+                }
             }
             Err(_) => {
                 self.terminal_ai.error = Some(
@@ -273,15 +290,15 @@ impl Desktop {
             | (State::Production(review, revision), true) => (review.clone(), *revision),
             _ => return,
         };
-        if (review.target(), review.environment()) != self.ai_target()
-            || self
-                .terminal
-                .as_ref()
-                .is_none_or(|t| t.snapshot(revision).is_some())
-            || !self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.revision == revision)
+        if self.terminal_ai.session != self.sessions.selected()
+            || (review.target(), review.environment()) != self.ai_target()
+            || !self.sessions.current().is_some_and(|session| {
+                session.terminal.snapshot(revision).is_none()
+                    && session
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.revision == revision)
+            })
         {
             self.terminal_ai.state =
                 State::Failed("Terminal changed. Review a new draft at an empty shell prompt.");
@@ -422,6 +439,7 @@ mod tests {
     fn typing_or_dropping_the_panel_revokes_pending_work() {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut panel = TerminalPanel {
+            session: None,
             state: State::Loading {
                 _job: Job(cancelled.clone()),
             },
