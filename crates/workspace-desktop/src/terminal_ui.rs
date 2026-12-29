@@ -9,6 +9,23 @@ use std::{
 use workspace_core::ai::AiTask;
 use workspace_core::terminal::{Color, Status};
 
+#[derive(Default)]
+pub(super) struct Viewport {
+    wheel: f32,
+}
+
+impl Desktop {
+    pub(super) fn scroll_terminal(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(term) = &self.terminal {
+            term.scroll(delta);
+            if let Some(frame) = term.snapshot(self.snapshot.as_ref().map_or(0, |s| s.revision)) {
+                self.snapshot = Some(frame);
+                cx.notify();
+            }
+        }
+    }
+}
+
 fn terminal_bg() -> u32 {
     if theme::is_dark() {
         TERMINAL_BG
@@ -211,6 +228,16 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             output.key_context("TerminalInput")
         })
         .on_key_down(cx.listener(Desktop::terminal_key))
+        .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+            let height = px(this.settings.terminal_font_size() + 6.);
+            this.terminal_view.wheel += event.delta.pixel_delta(height).y / height;
+            let delta = this.terminal_view.wheel as isize;
+            this.terminal_view.wheel -= delta as f32;
+            if delta != 0 {
+                this.scroll_terminal(delta, cx);
+            }
+            cx.stop_propagation();
+        }))
         .overflow_hidden()
         .flex_1()
         .min_h_0()

@@ -400,6 +400,7 @@ struct Desktop {
     restored_sessions: Vec<RestoredSession>,
     focus: FocusHandle,
     route_focus: [FocusHandle; Tab::COUNT],
+    terminal_view: terminal_ui::Viewport,
     terminal_focus: FocusHandle,
     terminal: Option<Terminal>,
     terminal_watch: Option<Task<()>>,
@@ -584,6 +585,7 @@ impl Desktop {
                 .collect(),
             focus,
             route_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            terminal_view: Default::default(),
             terminal_focus,
             input_generation,
             terminal: None,
@@ -899,6 +901,7 @@ impl Desktop {
     ) {
         self.error = None;
         self.invalidate_terminal_input();
+        self.terminal_view = Default::default();
         self.terminal = Some(terminal);
         self.terminal_ai = Default::default();
         self.ssh_environment = None;
@@ -962,6 +965,7 @@ impl Desktop {
         self.terminal_ai = Default::default();
         self.ssh_environment = None;
         self.invalidate_terminal_input();
+        self.terminal_view = Default::default();
         self.terminal_watch = None;
         self.terminal = None;
         self.terminal_host = None;
@@ -1054,6 +1058,12 @@ impl Desktop {
         }
         let key = &event.keystroke;
         if key.modifiers.alt || key.modifiers.platform {
+            return;
+        }
+        if key.modifiers.shift && matches!(key.key.as_str(), "pageup" | "pagedown") {
+            let page = isize::try_from(self.snapshot.as_ref().unwrap().size.0).unwrap();
+            self.scroll_terminal(if key.key == "pageup" { page } else { -page }, cx);
+            cx.stop_propagation();
             return;
         }
         let ctrl_byte;

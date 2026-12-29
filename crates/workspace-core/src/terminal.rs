@@ -109,7 +109,7 @@ fn styled_row(screen: &vt100::Screen, row: u16) -> Vec<Run> {
         if text.is_empty() {
             run.text.push(' ')
         } else {
-            run.text.push_str(&text)
+            run.text.push_str(text)
         }
         join = simple;
     }
@@ -117,6 +117,7 @@ fn styled_row(screen: &vt100::Screen, row: u16) -> Vec<Run> {
 }
 
 pub struct Snapshot {
+    pub offset: usize,
     pub runs: Vec<Vec<Run>>,
     pub size: (u16, u16),
     pub revision: u64,
@@ -133,12 +134,21 @@ struct Display {
 }
 
 impl Display {
+    fn scroll(&mut self, delta: isize) {
+        let screen = self.parser.screen_mut();
+        let old = screen.scrollback();
+        screen.set_scrollback(old.saturating_add_signed(delta));
+        if old != screen.scrollback() {
+            self.revision += 1;
+        }
+    }
+
     fn new() -> Self {
         Self {
             revision: 1,
             status: Status::Starting,
             pending_size: None,
-            parser: vt100::Parser::new(ROWS, COLS, 0),
+            parser: vt100::Parser::new(ROWS, COLS, 10_000),
         }
     }
 }
@@ -226,7 +236,13 @@ impl Terminal {
             .map_err(|error| match error {
                 TrySendError::Full(_) => "Terminal input is busy. Try again.",
                 TrySendError::Disconnected(_) => "The terminal has ended.",
-            })
+            })?;
+        self.scroll(isize::MIN);
+        Ok(())
+    }
+
+    pub fn scroll(&self, delta: isize) {
+        self.display.lock().unwrap().scroll(delta);
     }
 
     /// Only the latest pane geometry matters at the next worker tick.
@@ -262,8 +278,11 @@ impl Terminal {
                 .collect(),
             size: screen.size(),
             lines: screen.rows(0, screen.size().1).collect(),
-            cursor: (display.status == Status::Running && !screen.hide_cursor())
-                .then(|| screen.cursor_position()),
+            offset: screen.scrollback(),
+            cursor: (display.status == Status::Running
+                && screen.scrollback() == 0
+                && !screen.hide_cursor())
+            .then(|| screen.cursor_position()),
         })
     }
 }
@@ -449,7 +468,7 @@ fn apply_resize(
                 })
                 .map_err(|_| "Could not resize PTY")?;
         }
-        d.parser.set_size(rows, cols);
+        d.parser.screen_mut().set_size(rows, cols);
         d.revision += 1;
     }
     Ok(())
@@ -1131,6 +1150,23 @@ mod tests {
         let mut value = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(fd, &mut value) }, 0);
         value
+    }
+
+    #[test]
+    fn deep_scrollback_is_bounded_and_separate_from_alt_screen() {
+        let mut d = Display::new();
+        d.parser.process(&b"past\r\n".repeat(10_050));
+        d.scroll(isize::MAX);
+        assert_eq!(d.parser.screen().scrollback(), 10_000);
+        assert_eq!(d.parser.screen().rows(0, COLS).count(), ROWS as usize);
+        d.parser.process(b"\x1b[?1049halt");
+        d.scroll(50);
+        assert_eq!(d.parser.screen().scrollback(), 0);
+        assert_eq!(d.parser.screen().contents(), "alt");
+        d.parser.process(b"\x1b[?1049l");
+        d.scroll(isize::MIN);
+        assert_eq!(d.parser.screen().scrollback(), 0);
+        assert!(!d.parser.screen().contents().contains("alt"));
     }
 
     #[test]
