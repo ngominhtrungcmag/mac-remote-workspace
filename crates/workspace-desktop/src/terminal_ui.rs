@@ -1005,44 +1005,6 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 )
                 .when_some(remote, |layout, host| {
                     layout.child(host_inspector(host, state, status.clone(), color))
-                })
-                .when(false, |panes| {
-                    panes.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .border_1()
-                            .border_color(rgb(theme::border()))
-                            .rounded_md()
-                            .overflow_hidden()
-                            .bg(rgb(TERMINAL_BG))
-                            .child(
-                                pane_header("web-01 · SSH")
-                                    .child(
-                                        div()
-                                            .rounded_sm()
-                                            .bg(rgb(theme::warning_bg()))
-                                            .px_1()
-                                            .text_color(rgb(theme::prod()))
-                                            .child("Prod"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(rgb(theme::muted()))
-                                            .child("Disconnected · Offline fixture"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .p_3()
-                                    .text_sm()
-                                    .text_color(rgb(theme::MUTED))
-                                    .child("Offline split preview pane."),
-                            ),
-                    )
                 }),
         )
         .when(desktop.accepts_terminal_input(), |panel| {
