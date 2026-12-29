@@ -115,6 +115,119 @@ enum OverwriteAction {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverwriteKind {
+    Download,
+    Upload,
+    Rename,
+}
+
+impl From<sftp::TransferKind> for OverwriteKind {
+    fn from(kind: sftp::TransferKind) -> Self {
+        match kind {
+            sftp::TransferKind::Download => Self::Download,
+            sftp::TransferKind::Upload => Self::Upload,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OverwritePromptCopy {
+    warns_production: bool,
+    title: String,
+    summary: String,
+    host_row_label: &'static str,
+    ack_label: String,
+}
+
+fn overwrite_prompt_copy(
+    kind: OverwriteKind,
+    name: &str,
+    host: &HostTarget,
+    vi: bool,
+) -> OverwritePromptCopy {
+    let host_label = host.display_label();
+    let warns_production = kind != OverwriteKind::Download && host.is_production();
+    let title = if vi {
+        format!("Ghi đè \"{name}\"?")
+    } else {
+        format!("Overwrite \"{name}\"?")
+    };
+    let (summary, host_row_label, ack_label) = match kind {
+        OverwriteKind::Download => (
+            if vi {
+                format!(
+                    "Tệp cục bộ trên máy Mac này sẽ bị thay bằng bản tải từ {host_label}. Mặc định là giữ tệp cục bộ."
+                )
+            } else {
+                format!(
+                    "The local file on this Mac will be replaced with the download from {host_label}. The default is to keep the local file."
+                )
+            },
+            if vi {
+                "Máy chủ nguồn"
+            } else {
+                "Source host"
+            },
+            if vi {
+                "Tôi hiểu tệp cục bộ trên máy Mac này sẽ bị thay thế vĩnh viễn.".to_owned()
+            } else {
+                "I understand the local file on this Mac will be permanently replaced.".to_owned()
+            },
+        ),
+        OverwriteKind::Upload | OverwriteKind::Rename => (
+            if warns_production {
+                if vi {
+                    format!(
+                        "Thao tác này ghi đè vĩnh viễn tệp trên máy chủ Production {host_label}. Mặc định là giữ tệp hiện có."
+                    )
+                } else {
+                    format!(
+                        "This permanently overwrites the remote file on Production host {host_label}. The default is to keep the existing file."
+                    )
+                }
+            } else if vi {
+                format!(
+                    "Tệp đích trên {host_label} đã tồn tại và sẽ bị thay thế. Mặc định là giữ tệp hiện có."
+                )
+            } else {
+                format!(
+                    "The destination file on {host_label} already exists and will be replaced. The default is to keep the existing file."
+                )
+            },
+            if vi {
+                "Máy chủ đích"
+            } else {
+                "Target host"
+            },
+            if warns_production {
+                if vi {
+                    format!(
+                        "Tôi hiểu tệp trên máy chủ Production ({host_label}) sẽ bị ghi đè vĩnh viễn."
+                    )
+                } else {
+                    format!(
+                        "I understand the file on Production host ({host_label}) will be permanently overwritten."
+                    )
+                }
+            } else if vi {
+                format!("Tôi hiểu tệp hiện có trên {host_label} sẽ bị thay thế vĩnh viễn.")
+            } else {
+                format!(
+                    "I understand the existing file on {host_label} will be permanently replaced."
+                )
+            },
+        ),
+    };
+    OverwritePromptCopy {
+        warns_production,
+        title,
+        summary,
+        host_row_label,
+        ack_label,
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum SafetyDialog {
     SwitchHostConfirm {
@@ -124,6 +237,7 @@ enum SafetyDialog {
         active_count: usize,
     },
     OverwriteConfirm {
+        kind: OverwriteKind,
         source: String,
         destination: String,
         name: String,
@@ -379,6 +493,7 @@ impl Screen {
 
     fn open_overwrite_confirm(
         &mut self,
+        kind: OverwriteKind,
         source: String,
         destination: String,
         host: HostTarget,
@@ -386,6 +501,7 @@ impl Screen {
     ) {
         let name = file_basename(&destination).to_owned();
         self.safety_dialog = Some(SafetyDialog::OverwriteConfirm {
+            kind,
             source,
             destination,
             name,
@@ -414,6 +530,7 @@ impl Screen {
                     .or_else(|| self.active_host.clone())
                     .unwrap_or_else(|| HostTarget::from_endpoint("unknown", 22));
                 self.open_overwrite_confirm(
+                    OverwriteKind::from(transfer.kind),
                     transfer.source.clone(),
                     transfer.destination.clone(),
                     host,
@@ -430,6 +547,7 @@ impl Screen {
             return;
         };
         self.open_overwrite_confirm(
+            OverwriteKind::from(context.kind),
             context.source.clone(),
             context.destination.clone(),
             context.host.clone(),
@@ -1126,6 +1244,7 @@ impl Screen {
                     }
                     Err(sftp::Error::Collision) => {
                         files.open_overwrite_confirm(
+                            OverwriteKind::Rename,
                             from_path.clone(),
                             to_path.clone(),
                             host,
@@ -2734,6 +2853,7 @@ impl Screen {
                     )
             }
             SafetyDialog::OverwriteConfirm {
+                kind,
                 source,
                 destination,
                 name,
@@ -2741,222 +2861,223 @@ impl Screen {
                 acknowledged,
             } => {
                 let ack = *acknowledged;
-                let is_prod = host.is_production();
+                let copy = overwrite_prompt_copy(*kind, name, host, theme::is_vi());
+                let warns_prod = copy.warns_production;
                 let host_label = host.display_label();
                 let ring = focus_ring();
                 div()
-                    .p_4()
+                    .max_h(px(500.))
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .overflow_hidden()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .px_4()
+                            .pt_4()
+                            .pb_3()
+                            .min_w_0()
                             .child(ShellIcon::AlertTriangle.sized(
-                                20.,
-                                if is_prod {
+                                18.,
+                                if warns_prod {
                                     theme::prod()
                                 } else {
                                     theme::accent()
                                 },
                             ))
-                            .child(
-                                div()
-                                    .text_size(px(17.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::text()))
-                                    .child(if theme::is_vi() {
-                                        format!("Ghi đè \"{name}\"?")
-                                    } else {
-                                        format!("Overwrite \"{name}\"?")
-                                    }),
-                            ),
-                    )
-                    .when(is_prod, |col| {
-                        col.child(callout_box(
-                            ShellIcon::AlertTriangle,
-                            theme::prod(),
-                            theme::warning_bg(),
-                            theme::prod(),
-                            t(
-                                "Production host — overwrite cannot be undone",
-                                "Máy chủ Production — ghi đè không thể hoàn tác",
-                            ),
-                            if theme::is_vi() {
-                                format!(
-                                    "Bạn sắp ghi đè tệp \"{name}\" trên máy chủ Production {host_label}. Mặc định là giữ nguyên tệp hiện có."
-                                )
-                            } else {
-                                format!(
-                                    "You are about to overwrite \"{name}\" on Production host {host_label}. The default is to keep the existing file."
-                                )
-                            },
-                        ))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child(if theme::is_vi() {
-                                format!(
-                                    "Tệp \"{name}\" đã tồn tại. Xác nhận bên dưới nếu bạn muốn thay thế tệp hiện có trên {host_label}."
-                                )
-                            } else {
-                                format!(
-                                    "\"{name}\" already exists. Confirm below if you want to replace the existing file on {host_label}."
-                                )
-                            }),
+                            .child(div().flex_1().min_w_0().child(ellipsis_text(
+                                copy.title,
+                                theme::text(),
+                                16.,
+                                FontWeight::SEMIBOLD,
+                                false,
+                            ))),
                     )
                     .child(
                         div()
-                            .p_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(if is_prod {
-                                theme::prod()
-                            } else {
-                                theme::border()
-                            }))
-                            .bg(rgb(theme::bg()))
+                            .id("overwrite-modal-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_4()
+                            .pb_3()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(key_value_row(
-                                t("Host", "Máy chủ"),
-                                host_label.clone(),
-                                true,
-                            ))
-                            .child(key_value_row(t("File", "Tệp"), name.clone(), true))
-                            .child(key_value_row(t("Source", "Nguồn"), source.clone(), true))
-                            .child(key_value_row(
-                                t("Destination", "Đích"),
-                                destination.clone(),
-                                true,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("overwrite-ack-toggle")
-                            .tab_index(0)
-                            .cursor_pointer()
-                            .flex()
-                            .items_start()
                             .gap_2()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(if ack {
-                                if is_prod {
-                                    theme::prod()
-                                } else {
-                                    theme::accent()
-                                }
-                            } else {
-                                theme::border()
-                            }))
-                            .bg(rgb(theme::bg()))
-                            .focus(move |style| style.shadow(ring.clone()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(SafetyDialog::OverwriteConfirm {
-                                    acknowledged, ..
-                                }) = &mut this.files.safety_dialog
-                                {
-                                    *acknowledged = !*acknowledged;
-                                    cx.notify();
-                                }
-                            }))
+                            .when(warns_prod, |col| {
+                                col.child(callout_box(
+                                    ShellIcon::AlertTriangle,
+                                    theme::prod(),
+                                    theme::warning_bg(),
+                                    theme::prod(),
+                                    t(
+                                        "Production host — cannot be undone",
+                                        "Máy chủ Production — không thể hoàn tác",
+                                    ),
+                                    copy.summary.clone(),
+                                ))
+                            })
+                            .when(!warns_prod, |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(copy.summary.clone()),
+                                )
+                            })
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .mt(px(1.))
-                                    .size(px(16.))
-                                    .rounded(px(4.))
+                                    .p_2()
+                                    .rounded_md()
                                     .border_1()
-                                    .border_color(rgb(if ack {
-                                        if is_prod {
-                                            theme::prod()
-                                        } else {
-                                            theme::accent()
-                                        }
+                                    .border_color(rgb(if warns_prod {
+                                        theme::prod()
                                     } else {
-                                        theme::muted()
+                                        theme::border()
                                     }))
-                                    .bg(rgb(if ack {
-                                        if is_prod {
-                                            theme::prod()
-                                        } else {
-                                            theme::accent()
-                                        }
-                                    } else {
-                                        theme::surface()
-                                    }))
+                                    .bg(rgb(theme::bg()))
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme::button_selected_fg()))
-                                    .child(if ack { "✓" } else { "" }),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().text_size(px(12.)).child(if is_prod {
-                                    if theme::is_vi() {
-                                        format!(
-                                            "Tôi hiểu thao tác này sẽ ghi đè vĩnh viễn \"{name}\" trên Production ({host_label})."
-                                        )
-                                    } else {
-                                        format!(
-                                            "I understand this will permanently overwrite \"{name}\" on Production ({host_label})."
-                                        )
-                                    }
-                                } else {
-                                    t(
-                                        "I understand this will permanently replace the existing file.",
-                                        "Tôi hiểu thao tác này sẽ thay thế vĩnh viễn tệp hiện có.",
-                                    )
-                                    .to_owned()
-                                }),
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(key_value_row(copy.host_row_label, host_label, true))
+                                    .child(key_value_row(
+                                        t("Source", "Nguồn"),
+                                        source.clone(),
+                                        true,
+                                    ))
+                                    .child(key_value_row(
+                                        t("Destination", "Đích"),
+                                        destination.clone(),
+                                        true,
+                                    )),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .px_4()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(rgb(theme::border()))
                             .flex()
-                            .justify_end()
-                            .gap_2()
+                            .flex_col()
+                            .gap_3()
                             .child(
-                                button(
-                                    "overwrite-cancel",
-                                    t("Keep existing", "Giữ tệp hiện có"),
-                                    true,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.files.safety_dialog = None;
-                                    this.files.pending_overwrite = None;
-                                    cx.notify();
-                                })),
+                                div()
+                                    .id("overwrite-ack-toggle")
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_start()
+                                    .gap_2()
+                                    .p_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(if ack {
+                                        if warns_prod {
+                                            theme::prod()
+                                        } else {
+                                            theme::accent()
+                                        }
+                                    } else {
+                                        theme::border()
+                                    }))
+                                    .bg(rgb(theme::bg()))
+                                    .focus(move |style| style.shadow(ring.clone()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(SafetyDialog::OverwriteConfirm {
+                                            acknowledged,
+                                            ..
+                                        }) = &mut this.files.safety_dialog
+                                        {
+                                            *acknowledged = !*acknowledged;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .mt(px(1.))
+                                            .size(px(16.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(rgb(if ack {
+                                                if warns_prod {
+                                                    theme::prod()
+                                                } else {
+                                                    theme::accent()
+                                                }
+                                            } else {
+                                                theme::muted()
+                                            }))
+                                            .bg(rgb(if ack {
+                                                if warns_prod {
+                                                    theme::prod()
+                                                } else {
+                                                    theme::accent()
+                                                }
+                                            } else {
+                                                theme::surface()
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::button_selected_fg()))
+                                            .child(if ack { "✓" } else { "" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .child(copy.ack_label),
+                                    ),
                             )
                             .child(
-                                button(
-                                    "overwrite-confirm",
-                                    t("Overwrite", "Ghi đè"),
-                                    false,
-                                )
-                                .when(is_prod && ack, |btn| {
-                                    btn.bg(rgb(theme::warning_bg()))
-                                        .border_color(rgb(theme::prod()))
-                                        .text_color(rgb(theme::prod()))
-                                })
-                                .when(!is_prod && ack, |btn| {
-                                    btn.border_color(rgb(theme::accent()))
-                                        .text_color(rgb(theme::accent()))
-                                })
-                                .when(!ack, |btn| btn.opacity(0.45).cursor_default())
-                                .when(ack, |btn| {
-                                    btn.on_click(cx.listener(|this, _, _, cx| {
-                                        this.files.execute_confirmed_overwrite(cx);
-                                    }))
-                                }),
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        button(
+                                            "overwrite-cancel",
+                                            t("Keep existing", "Giữ tệp hiện có"),
+                                            true,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.files.safety_dialog = None;
+                                                this.files.pending_overwrite = None;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button(
+                                            "overwrite-confirm",
+                                            t("Overwrite", "Ghi đè"),
+                                            false,
+                                        )
+                                        .when(warns_prod && ack, |btn| {
+                                            btn.bg(rgb(theme::warning_bg()))
+                                                .border_color(rgb(theme::prod()))
+                                                .text_color(rgb(theme::prod()))
+                                        })
+                                        .when(!warns_prod && ack, |btn| {
+                                            btn.border_color(rgb(theme::accent()))
+                                                .text_color(rgb(theme::accent()))
+                                        })
+                                        .when(!ack, |btn| btn.opacity(0.45).cursor_default())
+                                        .when(ack, |btn| {
+                                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                                this.files.execute_confirmed_overwrite(cx);
+                                            }))
+                                        }),
+                                    ),
                             ),
                     )
             }
@@ -3542,6 +3663,7 @@ mod tests {
         assert!(matches!(
             screen.safety_dialog,
             Some(SafetyDialog::OverwriteConfirm {
+                kind: OverwriteKind::Upload,
                 ref name,
                 ref host,
                 acknowledged: false,
@@ -3554,9 +3676,10 @@ mod tests {
 
         // Explicit acknowledgment flips acknowledged from false -> true; cancel clears dialog.
         screen.open_overwrite_confirm(
+            OverwriteKind::Upload,
             "/local/app.tar.gz".into(),
             "/srv/releases/app.tar.gz".into(),
-            prod_host,
+            prod_host.clone(),
             None,
         );
         if let Some(SafetyDialog::OverwriteConfirm { acknowledged, .. }) = &mut screen.safety_dialog
@@ -3572,6 +3695,53 @@ mod tests {
         ));
         screen.safety_dialog = None;
         assert!(screen.safety_dialog.is_none());
+
+        // Download collision replaces a local file on this Mac: host is source only, never Production warning.
+        let dl_en = overwrite_prompt_copy(OverwriteKind::Download, "app.tar.gz", &prod_host, false);
+        let dl_vi = overwrite_prompt_copy(OverwriteKind::Download, "app.tar.gz", &prod_host, true);
+        assert!(!dl_en.warns_production);
+        assert!(!dl_vi.warns_production);
+        assert_eq!(dl_en.host_row_label, "Source host");
+        assert_eq!(dl_vi.host_row_label, "Máy chủ nguồn");
+        assert!(dl_en.summary.contains("local file on this Mac"));
+        assert!(dl_en.ack_label.contains("local file on this Mac"));
+        assert!(dl_vi.summary.contains("Tệp cục bộ trên máy Mac này"));
+        assert!(!dl_en.summary.contains("Production"));
+        assert!(!dl_vi.summary.contains("Production"));
+
+        // Upload collision on Production warns Production and marks host as Target host.
+        let ul_en = overwrite_prompt_copy(OverwriteKind::Upload, "app.tar.gz", &prod_host, false);
+        let ul_vi = overwrite_prompt_copy(OverwriteKind::Upload, "app.tar.gz", &prod_host, true);
+        assert!(ul_en.warns_production);
+        assert!(ul_vi.warns_production);
+        assert_eq!(ul_en.host_row_label, "Target host");
+        assert_eq!(ul_vi.host_row_label, "Máy chủ đích");
+        assert!(ul_en.summary.contains("Production"));
+        assert!(ul_vi.summary.contains("Production"));
+
+        // Rename collision on Production also warns Production and marks host as Target host.
+        let rn_en = overwrite_prompt_copy(OverwriteKind::Rename, "app.tar.gz", &prod_host, false);
+        let rn_vi = overwrite_prompt_copy(OverwriteKind::Rename, "app.tar.gz", &prod_host, true);
+        assert!(rn_en.warns_production);
+        assert!(rn_vi.warns_production);
+        assert_eq!(rn_en.host_row_label, "Target host");
+        assert_eq!(rn_vi.host_row_label, "Máy chủ đích");
+
+        // Non-production upload/rename does not show Production warning.
+        let dev_host = HostTarget {
+            name: "dev-sandbox-01".into(),
+            address: "sandbox-01.dev.mrw.test".into(),
+            port: 22,
+            environment: Some(Environment::Development),
+        };
+        assert!(
+            !overwrite_prompt_copy(OverwriteKind::Upload, "app.tar.gz", &dev_host, false)
+                .warns_production
+        );
+        assert!(
+            !overwrite_prompt_copy(OverwriteKind::Rename, "app.tar.gz", &dev_host, false)
+                .warns_production
+        );
     }
 
     #[test]

@@ -12,8 +12,6 @@ A native, local-first macOS workspace for SSH, SFTP, local tunnels, and remote-d
 
 Requires macOS 14 or later on Apple Silicon or Intel.
 
-> **Note:** Documentation for multi-tab terminal sessions and ProxyJump behavior is left for the maintainer to update once those changes are finalized.
-
 ## Not yet implemented
 
 - **Live split terminal panes:** Only a single active terminal session is supported; the terminal screen does not run live split panes.
