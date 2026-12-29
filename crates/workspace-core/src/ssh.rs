@@ -90,23 +90,6 @@ impl Endpoint {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProxyJumpEndpoint {
-    pub host: Endpoint,
-    pub user: String,
-}
-
-impl ProxyJumpEndpoint {
-    pub fn new(host: &str, port: u16, user: &str) -> Result<Self, &'static str> {
-        let host = Endpoint::new(host, port)?;
-        validate_user(user)?;
-        Ok(Self {
-            host,
-            user: user.to_owned(),
-        })
-    }
-}
-
 #[derive(Clone)]
 pub struct HostKey {
     endpoint: Endpoint,
@@ -268,7 +251,7 @@ pub fn connect_with_secret_and_options(
         .filter(|socket| {
             fs::metadata(socket).is_ok_and(|metadata| metadata.file_type().is_socket())
         });
-    if secret.is_none() && agent.is_none() && identity_file.is_none() {
+    if agent.is_none() && (jumps.is_some() || (secret.is_none() && identity_file.is_none())) {
         return Err("Start an SSH agent and load a key before connecting.");
     }
     let home = transport_directory()?;
@@ -982,6 +965,158 @@ mod tests {
             .err(),
             Some("SSH connection cancelled."),
         );
+    }
+
+    #[test]
+    #[ignore = "requires run-ssh-fixture.sh's disposable sshd and agent"]
+    fn loopback_jump_and_selected_identity() {
+        use crate::{
+            sftp,
+            tunnel::{
+                ForwardTarget, LocalForward, ProxyJumpChain, ProxyJumpHop, SshTunnel,
+                SshTunnelStatus,
+            },
+        };
+        use std::net::{TcpListener, TcpStream};
+        let socket = PathBuf::from(env::var_os("SSH_AUTH_SOCK").unwrap());
+        let fixture = socket.parent().unwrap();
+        assert!(
+            fixture
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mrw-native-ssh-fixture.")
+        );
+        let port = |name| env::var(name).unwrap().parse::<u16>().unwrap();
+        let destination = Endpoint::new("127.0.0.1", port("MRW_RUST_TEST_SSH_PORT")).unwrap();
+        let jump = Endpoint::new("127.0.0.1", port("MRW_RUST_TEST_JUMP_PORT")).unwrap();
+        let user = env::var("MRW_RUST_TEST_SSH_USER").unwrap();
+        let parent = tempfile::tempdir_in(fixture).unwrap();
+        let store = parent.path().join("pins");
+        for endpoint in [&destination, &jump] {
+            let HostTrust::Unknown(candidate) = probe(&store, endpoint).unwrap() else {
+                panic!("expected unknown fixture pin")
+            };
+            accept(&store, &candidate).unwrap();
+        }
+        let mut chain = ProxyJumpChain::new(vec![
+            ProxyJumpHop::new(jump.address(), jump.port(), &user).unwrap(),
+        ])
+        .unwrap();
+        let route_attempt = |chain: &ProxyJumpChain| {
+            connect_with_secret_and_options(
+                &store,
+                &destination,
+                &user,
+                None,
+                None,
+                Some(chain),
+                Arc::default(),
+            )
+        };
+        assert!(route_attempt(&chain).is_err());
+        chain.mark_trusted(0).unwrap();
+        let terminal = route_attempt(&chain).unwrap();
+        terminal
+            .send(b"printf '%s\\n' mrw-jump-ready; exit\r")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while terminal.is_active() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            terminal
+                .snapshot(0)
+                .unwrap()
+                .lines
+                .iter()
+                .any(|line| line.trim() == "mrw-jump-ready")
+        );
+
+        let client = || {
+            sftp::SftpClient::new(
+                sftp::Endpoint::new(destination.address(), destination.port()).unwrap(),
+                &user,
+                destination.known_hosts_file(&store),
+            )
+            .unwrap()
+            .with_proxy_jumps(&store, &chain)
+            .unwrap()
+        };
+        client().list(parent.path().to_str().unwrap()).unwrap();
+        let local = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let forward = LocalForward::new(
+            local.port(),
+            ForwardTarget::new("127.0.0.1", port("MRW_RUST_TEST_ECHO_PORT")).unwrap(),
+        )
+        .unwrap();
+        let tunnel = SshTunnel::start_with_options(
+            &store,
+            destination.address(),
+            destination.port(),
+            &user,
+            &forward,
+            None,
+            Some(&chain),
+            Arc::default(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut stream = loop {
+            if let Ok(stream) = TcpStream::connect(local) {
+                break stream;
+            }
+            assert!(
+                Instant::now() < deadline && tunnel.status() == SshTunnelStatus::Running,
+                "{:?}",
+                tunnel.status()
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream.write_all(b"hop").unwrap();
+        let mut echoed = [0; 3];
+        stream.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"hop");
+        drop(stream);
+        drop(tunnel);
+
+        fs::write(
+            jump.known_hosts_file(&store),
+            format!("{} ssh-ed25519 AQ==\n", jump.known_host()),
+        )
+        .unwrap();
+        assert!(client().list(parent.path().to_str().unwrap()).is_err());
+
+        let direct = || {
+            sftp::SftpClient::new(
+                sftp::Endpoint::new(destination.address(), destination.port()).unwrap(),
+                &user,
+                destination.known_hosts_file(&store),
+            )
+            .unwrap()
+        };
+        direct()
+            .with_identity_file(&fixture.join("agent_key"))
+            .unwrap()
+            .list(parent.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            direct()
+                .with_identity_file(&fixture.join("host_key"))
+                .unwrap()
+                .list(parent.path().to_str().unwrap()),
+            Err(sftp::Error::Remote)
+        );
+        let overly_broad = parent.path().join("not-a-key");
+        fs::write(&overly_broad, b"placeholder").unwrap();
+        fs::set_permissions(&overly_broad, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(direct().with_identity_file(&overly_broad).is_err());
     }
 
     #[test]

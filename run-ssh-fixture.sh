@@ -23,6 +23,7 @@ done
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 fixture_dir="$(mktemp -d "$task_tmp_root/mrw-native-ssh-fixture.XXXXXX")"
 sshd_pid=''
+jump_pid=''
 agent_pid=''
 echo_server_pid=''
 askpass_service=''
@@ -39,6 +40,10 @@ cleanup() {
     if [[ -n "$agent_pid" ]]; then
         kill "$agent_pid" >/dev/null 2>&1 || true
         wait "$agent_pid" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$jump_pid" ]]; then
+        kill "$jump_pid" >/dev/null 2>&1 || true
+        wait "$jump_pid" >/dev/null 2>&1 || true
     fi
     if [[ -n "$sshd_pid" ]]; then
         kill "$sshd_pid" >/dev/null 2>&1 || true
@@ -92,6 +97,8 @@ SSH_AUTH_SOCK="$agent_sock" ssh-add "$fixture_dir/agent_key" >/dev/null 2>&1
 # Pick random available loopback port
 fixture_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 target_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+jump_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+[[ "$jump_port" != "$fixture_port" && "$jump_port" != "$target_port" ]]
 fixture_user="$(/usr/bin/id -un)"
 
 python3 -c '
@@ -146,6 +153,18 @@ chmod 600 "$fixture_dir/sshd_config"
 /usr/sbin/sshd -t -f "$fixture_dir/sshd_config"
 /usr/sbin/sshd -D -e -f "$fixture_dir/sshd_config" >"$fixture_dir/sshd.log" 2>&1 &
 sshd_pid=$!
+
+/usr/sbin/sshd -t -f "$fixture_dir/sshd_config" -p "$jump_port" \
+    -h "$fixture_dir/wrong_host_key" -o "PidFile=$fixture_dir/jump.pid"
+/usr/sbin/sshd -D -e -f "$fixture_dir/sshd_config" -p "$jump_port" \
+    -h "$fixture_dir/wrong_host_key" -o "PidFile=$fixture_dir/jump.pid" >"$fixture_dir/jump.log" 2>&1 &
+jump_pid=$!
+for _ in {1..50}; do
+    if nc -z 127.0.0.1 "$jump_port" >/dev/null 2>&1; then break; fi
+    kill -0 "$jump_pid"
+    sleep 0.1
+done
+nc -z 127.0.0.1 "$jump_port"
 
 ready=0
 for _ in {1..50}; do
@@ -319,6 +338,7 @@ run_sftp_cli_fixture
 echo "Running Rust SSH trust, PTY, diagnostics, tunnel and SFTP tests on loopback..."
 MRW_RUST_TEST_ECHO_PORT="$target_port" \
 MRW_RUST_TEST_SSH_PORT="$fixture_port" \
+MRW_RUST_TEST_JUMP_PORT="$jump_port" \
 MRW_RUST_TEST_SSH_USER="$fixture_user" \
 SSH_AUTH_SOCK="$agent_sock" \
 cargo test --locked --package workspace-core --lib tests::loopback_ -- --ignored --nocapture

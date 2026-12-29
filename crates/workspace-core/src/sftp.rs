@@ -1,6 +1,6 @@
 //! Bounded OpenSSH SFTP operations with explicit host-key configuration.
 
-use crate::ssh::{self, ProxyJumpEndpoint};
+use crate::{ssh, tunnel::ProxyJumpChain};
 
 use std::{
     ffi::OsString,
@@ -183,7 +183,7 @@ pub struct SftpClient {
     download_idle_timeout: Duration,
     progress: Option<ProgressTarget>,
     identity_file: Option<PathBuf>,
-    proxy_jumps: Vec<ProxyJumpEndpoint>,
+    proxy_route: Option<(PathBuf, ProxyJumpChain)>,
     #[cfg(test)]
     bandwidth_limit_kbit: Option<u32>,
 }
@@ -214,7 +214,7 @@ impl SftpClient {
             download_idle_timeout: DOWNLOAD_IDLE_TIMEOUT,
             progress: None,
             identity_file: None,
-            proxy_jumps: Vec::new(),
+            proxy_route: None,
             #[cfg(test)]
             bandwidth_limit_kbit: None,
         })
@@ -228,11 +228,9 @@ impl SftpClient {
 
     /// Configure already-trusted jump endpoints; the managed known-hosts file
     /// remains the authority for every hop and the destination.
-    pub fn with_proxy_jumps(mut self, jumps: &[ProxyJumpEndpoint]) -> Result<Self, Error> {
-        if jumps.is_empty() || jumps.len() > 8 {
-            return Err(Error::InvalidEndpoint);
-        }
-        self.proxy_jumps = jumps.to_vec();
+    pub fn with_proxy_jumps(mut self, store: &Path, chain: &ProxyJumpChain) -> Result<Self, Error> {
+        chain.argument().map_err(|_| Error::InvalidEndpoint)?;
+        self.proxy_route = Some((store.to_owned(), chain.clone()));
         Ok(self)
     }
 
@@ -414,7 +412,7 @@ impl SftpClient {
             download_idle_timeout: self.download_idle_timeout,
             progress: None,
             identity_file: self.identity_file.clone(),
-            proxy_jumps: self.proxy_jumps.clone(),
+            proxy_route: self.proxy_route.clone(),
             #[cfg(test)]
             bandwidth_limit_kbit: self.bandwidth_limit_kbit,
         }
@@ -444,31 +442,6 @@ impl SftpClient {
         }
     }
 
-    fn write_proxy_config(&self) -> Result<tempfile::NamedTempFile, Error> {
-        let mut file = tempfile::NamedTempFile::new().map_err(|_| Error::Local)?;
-        let mut config = format!(
-            "Host *\\n  UserKnownHostsFile {}\\n  GlobalKnownHostsFile none\\n  StrictHostKeyChecking yes\\n",
-            self.known_hosts.display()
-        );
-        if let Some(identity) = &self.identity_file {
-            config.push_str(&format!(
-                "  IdentityFile {}\\n  IdentitiesOnly yes\\n",
-                identity.display()
-            ));
-        }
-        for (index, jump) in self.proxy_jumps.iter().enumerate() {
-            config.push_str(&format!(
-                "Host mrw-jump-{index}\\n  HostName {}\\n  Port {}\\n  User {}\\n",
-                jump.host.address(),
-                jump.host.port(),
-                jump.user
-            ));
-        }
-        file.write_all(config.as_bytes())
-            .map_err(|_| Error::Local)?;
-        Ok(file)
-    }
-
     fn report_progress(&self, bytes_transferred: Option<u64>, total_bytes: Option<u64>) {
         if let Some(target) = &self.progress {
             update_snapshot(&target.jobs, target.id, |job| {
@@ -487,16 +460,31 @@ impl SftpClient {
             return Err(Error::Cancelled);
         }
         let destination = format!("{}@{}", self.user, self.endpoint.address);
-        let config = self.write_proxy_config()?;
+        let route_dir = self
+            .proxy_route
+            .as_ref()
+            .map(|_| ssh::transport_directory())
+            .transpose()
+            .map_err(|_| Error::Local)?;
+        let route = if let Some((dir, (store, chain))) =
+            route_dir.as_ref().zip(self.proxy_route.as_ref())
+        {
+            let endpoint = ssh::Endpoint::new(&self.endpoint.address, self.endpoint.port)
+                .map_err(|_| Error::InvalidEndpoint)?;
+            Some(
+                ssh::prepare_jump_route(dir.path(), store, &endpoint, chain)
+                    .map_err(|_| Error::Remote)?,
+            )
+        } else {
+            None
+        };
         let mut command = Command::new("/usr/bin/sftp");
-        command.args([
-            "-F",
-            config.path().to_str().ok_or(Error::Local)?,
-            "-b",
-            "-",
-            "-P",
-            &self.endpoint.port.to_string(),
-        ]);
+        command.arg("-F").arg(
+            route
+                .as_ref()
+                .map_or(Path::new("/dev/null"), |route| &route.config),
+        );
+        command.args(["-b", "-", "-P", &self.endpoint.port.to_string()]);
         #[cfg(test)]
         if let Some(limit) = self.bandwidth_limit_kbit {
             command.args(["-l", &limit.to_string()]);
@@ -516,24 +504,31 @@ impl SftpClient {
             command.args(["-o", option]);
         }
         if let Some(identity) = &self.identity_file {
+            let identity = ssh::validate_identity_file(identity).map_err(|_| Error::Local)?;
+            command
+                .arg("-i")
+                .arg(identity)
+                .args(["-o", "IdentitiesOnly=yes"]);
+        }
+        if let Some(route) = &route {
+            command.args(["-J", &route.argument]);
+        } else {
             command.args([
-                "-i",
-                identity.to_str().ok_or(Error::Local)?,
                 "-o",
-                "IdentitiesOnly=yes",
+                &format!("UserKnownHostsFile={}", self.known_hosts.display()),
             ]);
         }
-        if !self.proxy_jumps.is_empty() {
-            command.args(["-o", "ProxyJump=mrw-jump-0"]);
-        }
         command.args(["--", &destination]);
-        let agent_socket = self.agent_socket.as_ref().ok_or(Error::Process)?;
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/dev/null")
-            .env("LC_ALL", "C")
-            .env("SSH_AUTH_SOCK", agent_socket);
+            .env("LC_ALL", "C");
+        if let Some(agent) = &self.agent_socket {
+            command.env("SSH_AUTH_SOCK", agent);
+        } else if self.identity_file.is_none() || route.is_some() {
+            return Err(Error::Process);
+        }
         // sftp starts ssh as a child; interrupt the whole group before joining
         // pipe readers or performing any cleanup on a fresh connection.
         command

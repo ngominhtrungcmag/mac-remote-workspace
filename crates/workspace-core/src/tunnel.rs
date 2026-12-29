@@ -112,8 +112,7 @@ pub struct SshTunnel {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<SshTunnelStatus>>,
     worker: Option<thread::JoinHandle<()>>,
-    #[allow(dead_code)]
-    route_dir: Option<tempfile::TempDir>,
+    _route_dir: Option<tempfile::TempDir>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -150,25 +149,30 @@ impl SshTunnel {
         let identity_file = identity_file
             .map(crate::ssh::validate_identity_file)
             .transpose()?;
-        if std::env::var_os("SSH_AUTH_SOCK")
-            .filter(|socket| Path::new(socket).is_absolute())
-            .is_none_or(|socket| {
-                std::fs::metadata(&socket).is_err_and(|_| true)
-                    || !std::fs::metadata(&socket)
-                        .is_ok_and(|metadata| metadata.file_type().is_socket())
-            })
+        if (identity_file.is_none() || jumps.is_some())
+            && std::env::var_os("SSH_AUTH_SOCK")
+                .filter(|socket| Path::new(socket).is_absolute())
+                .is_none_or(|socket| {
+                    std::fs::metadata(&socket).is_err_and(|_| true)
+                        || !std::fs::metadata(&socket)
+                            .is_ok_and(|metadata| metadata.file_type().is_socket())
+                })
         {
             return Err(
                 "SSH tunnels require an SSH agent; password authentication is not supported.",
             );
         }
-        match crate::ssh::probe(store, &endpoint)? {
-            crate::ssh::HostTrust::Trusted => {}
-            crate::ssh::HostTrust::Unknown(_) => {
-                return Err("Verify and approve the SSH host key before starting a tunnel.");
-            }
-            crate::ssh::HostTrust::Changed { .. } => {
-                return Err("The server host key changed. Verify the new key before reconnecting.");
+        if jumps.is_none() {
+            match crate::ssh::probe(store, &endpoint)? {
+                crate::ssh::HostTrust::Trusted => {}
+                crate::ssh::HostTrust::Unknown(_) => {
+                    return Err("Verify and approve the SSH host key before starting a tunnel.");
+                }
+                crate::ssh::HostTrust::Changed { .. } => {
+                    return Err(
+                        "The server host key changed. Verify the new key before reconnecting.",
+                    );
+                }
             }
         }
         if cancelled.load(Ordering::Acquire) {
@@ -211,6 +215,8 @@ impl SshTunnel {
         command.stdin(std::process::Stdio::null());
         command.stdout(std::process::Stdio::null());
         command.stderr(std::process::Stdio::piped());
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
         let child = command
             .spawn()
             .map_err(|_| "Could not start the SSH tunnel process.")?;
@@ -226,7 +232,7 @@ impl SshTunnel {
             stop,
             status,
             worker: Some(worker),
-            route_dir,
+            _route_dir: route_dir,
         })
     }
 
@@ -257,7 +263,8 @@ fn monitor_tunnel(
 ) {
     loop {
         if stop.load(Ordering::Acquire) {
-            let _ = child.kill();
+            // SAFETY: the owned SSH child was started in a new process group.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
             let _ = child.wait();
             *status.lock().expect("tunnel status lock") = SshTunnelStatus::Stopped;
             return;
@@ -285,7 +292,8 @@ fn monitor_tunnel(
             }
             Ok(None) => thread::sleep(Duration::from_millis(25)),
             Err(error) => {
-                let _ = child.kill();
+                // SAFETY: the owned SSH child was started in a new process group.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
                 let _ = child.wait();
                 *status.lock().expect("tunnel status lock") =
                     SshTunnelStatus::Failed(format!("Could not read SSH tunnel status: {error}"));
@@ -357,9 +365,13 @@ fn tunnel_arguments(
     if let Some(route) = route {
         args.extend(["-J".into(), route.argument.clone()]);
     }
+    if route.is_none() {
+        args.extend([
+            "-o".into(),
+            format!("UserKnownHostsFile={}", known_hosts.display()),
+        ]);
+    }
     args.extend([
-        "-o".into(),
-        format!("UserKnownHostsFile={}", known_hosts.display()),
         "-p".into(),
         ssh_port.to_string(),
         "-l".into(),
