@@ -851,16 +851,31 @@ mod tests {
             "LOOPBACK_OK: redacted DNS/TCP/SSH, occupied port, binary echo, listener cleanup"
         );
         let terminal = start().unwrap();
-        terminal.send(b"echo rust-ssh-fixture-ok; exit\r").unwrap();
+        terminal.send(b"echo rust-ssh-fixture-ok\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !terminal
+            .snapshot(0)
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.trim() == "rust-ssh-fixture-ok")
+        {
+            assert!(
+                terminal.is_active() && Instant::now() < deadline,
+                "SSH shell did not start"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        terminal.resize(37, 103);
+        terminal
+            .send(b"while [ \"$(stty size)\" != '37 103' ]; do sleep 0.1; done; stty size; exit\r")
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let frame = terminal.snapshot(0).unwrap();
             if !frame.status.active() {
                 assert!(
-                    frame
-                        .lines
-                        .iter()
-                        .any(|line| line.trim() == "rust-ssh-fixture-ok"),
+                    frame.lines.iter().any(|line| line.trim() == "37 103"),
                     "{:?}",
                     frame.lines
                 );
