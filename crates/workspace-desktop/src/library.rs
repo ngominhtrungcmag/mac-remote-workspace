@@ -1,14 +1,14 @@
 use gpui::{
-    BoxShadow, ClickEvent, Context, Div, FontWeight, Image, ImageFormat, ScrollHandle,
+    BoxShadow, ClickEvent, Context, Div, FocusHandle, FontWeight, Image, ImageFormat, ScrollHandle,
     SharedString, Stateful, Window, div, img, point, prelude::*, px, rgb,
 };
 use std::sync::{Arc, LazyLock};
 
 use super::{
-    Desktop, MONO,
+    Desktop,
     components::{
-        ShellIcon, button, empty_state, focus_ring, heading, page_header, sidebar_group,
-        sidebar_item, sidebar_section_label, status_pill,
+        ShellIcon, button, ellipsis_text, empty_state, focus_ring, heading, page_header,
+        sidebar_group, sidebar_item, sidebar_section_label, status_pill, text_tooltip,
     },
     home::{self, Environment, Host, Load},
     theme::{self, t},
@@ -26,9 +26,22 @@ pub(super) struct Screen {
     selected: Option<String>,
     page: usize,
     scroll: ScrollHandle,
+    list_focus: Option<FocusHandle>,
 }
 
 impl Screen {
+    pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
+        Self {
+            list_focus: Some(cx.focus_handle().tab_stop(true)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn list_focused(&self, window: &Window) -> bool {
+        self.list_focus
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window))
+    }
     fn shows(&self, pc: &Host) -> bool {
         self.environment
             .is_none_or(|environment| environment == pc.profile.environment)
@@ -179,7 +192,7 @@ impl Screen {
             .to_owned(),
             Load::Ready if theme::is_vi() => {
                 if prod_count > 0 {
-                    format!("{count} máy tính · {prod_count} Sản xuất")
+                    format!("{count} máy tính · {prod_count} Production")
                 } else {
                     format!("{count} máy tính")
                 }
@@ -422,14 +435,25 @@ impl Screen {
                     )
                 })
                 .when(count > 0, |view| {
+                    let ring = focus_ring();
                     view.child(
-                        div().flex().flex_wrap().gap_4().children(
-                            visible
-                                .into_iter()
-                                .skip(page * PAGE_SIZE)
-                                .take(PAGE_SIZE)
-                                .map(|pc| self.card(pc, ready, home.rdp_pending(), cx)),
-                        ),
+                        div()
+                            .id("library-items-container")
+                            .when_some(self.list_focus.clone(), |el, focus| {
+                                el.track_focus(&focus)
+                                    .focus(move |style| style.shadow(ring.clone()))
+                            })
+                            .rounded_md()
+                            .flex()
+                            .flex_wrap()
+                            .gap_4()
+                            .children(
+                                visible
+                                    .into_iter()
+                                    .skip(page * PAGE_SIZE)
+                                    .take(PAGE_SIZE)
+                                    .map(|pc| self.card(pc, ready, home.rdp_pending(), cx)),
+                            ),
                     )
                 });
 
@@ -514,10 +538,12 @@ impl Screen {
                 let ring = ring.clone();
                 move |style| style.shadow(ring.clone())
             })
-            .tab_index(0)
             .cursor_pointer()
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.library.select(&selection_id);
+                if let Some(focus) = &this.library.list_focus {
+                    window.focus(focus);
+                }
                 if event.click_count() >= 2
                     && !this.home.inventory_busy()
                     && !this.home.rdp_pending()
@@ -548,25 +574,40 @@ impl Screen {
                         row.border_l(px(3.)).border_color(rgb(theme::prod()))
                     })
                     .child(monitor(16.))
-                    .child(
+                    .child({
+                        let full_name = pc.profile.name.clone();
                         div()
+                            .id(SharedString::from(format!("library-list-name-{}", pc.id)))
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(pc.profile.name.clone()),
-                    )
-                    .child(
+                            .tooltip(move |_, cx| text_tooltip(full_name.clone(), cx))
+                            .child(ellipsis_text(
+                                pc.profile.name.clone(),
+                                theme::text(),
+                                14.,
+                                FontWeight::MEDIUM,
+                                false,
+                            ))
+                    })
+                    .child({
+                        let full_endpoint = endpoint(pc);
+                        let tooltip_endpoint = full_endpoint.clone();
                         div()
+                            .id(SharedString::from(format!(
+                                "library-list-endpoint-{}",
+                                pc.id
+                            )))
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .font_family(MONO)
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child(endpoint(pc)),
-                    )
+                            .tooltip(move |_, cx| text_tooltip(tooltip_endpoint.clone(), cx))
+                            .child(ellipsis_text(
+                                full_endpoint,
+                                theme::muted(),
+                                12.,
+                                FontWeight::NORMAL,
+                                true,
+                            ))
+                    })
                     .child(badge(environment))
                     .when(ready, |row| {
                         row.child(
@@ -603,37 +644,48 @@ impl Screen {
                     .child(
                         div()
                             .flex()
+                            .w_full()
                             .items_center()
                             .gap_2()
                             .min_w_0()
                             .pr(px(28.))
                             .child(monitor(15.))
-                            .child(
+                            .child({
+                                let full_name = pc.profile.name.clone();
                                 div()
+                                    .id(SharedString::from(format!("library-tile-name-{}", pc.id)))
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::text()))
-                                    .child(pc.profile.name.clone()),
-                            )
+                                    .tooltip(move |_, cx| text_tooltip(full_name.clone(), cx))
+                                    .child(ellipsis_text(
+                                        pc.profile.name.clone(),
+                                        theme::text(),
+                                        13.,
+                                        FontWeight::SEMIBOLD,
+                                        false,
+                                    ))
+                            })
                             .child(badge(environment)),
                     )
-                    .child(
-                        div().flex().w_full().min_w_0().pr(px(28.)).child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .font_family(MONO)
-                                .text_size(px(11.))
-                                .text_color(rgb(theme::muted()))
-                                .child(endpoint(pc)),
-                        ),
-                    )
+                    .child(div().flex().w_full().min_w_0().pr(px(28.)).child({
+                        let full_endpoint = endpoint(pc);
+                        let tooltip_endpoint = full_endpoint.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "library-tile-endpoint-{}",
+                                pc.id
+                            )))
+                            .flex_1()
+                            .min_w_0()
+                            .tooltip(move |_, cx| text_tooltip(tooltip_endpoint.clone(), cx))
+                            .child(ellipsis_text(
+                                full_endpoint,
+                                theme::muted(),
+                                11.,
+                                FontWeight::NORMAL,
+                                true,
+                            ))
+                    }))
             });
 
         div()
@@ -824,21 +876,21 @@ fn badge(environment: Environment) -> Div {
     let (icon, label, background, foreground, border) = match environment {
         Environment::Production => (
             Some(ShellIcon::AlertTriangle),
-            t("Prod", "Sản xuất"),
+            "Prod",
             theme::warning_bg(),
             theme::prod(),
             theme::prod(),
         ),
         Environment::Development => (
             None,
-            t("Dev", "Phát triển"),
+            "Dev",
             theme::muted_pill_bg(),
             theme::muted(),
             theme::border(),
         ),
         Environment::Staging => (
             None,
-            t("Staging", "Tiền SX"),
+            "Staging",
             theme::info_bg(),
             theme::accent(),
             theme::border(),

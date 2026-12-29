@@ -1118,7 +1118,7 @@ impl Screen {
                         false,
                     ))
                     .child(summary_card(
-                        t("Production", "Sản xuất"),
+                        "Production",
                         prod_count.to_string(),
                         prod_count > 0,
                     )),

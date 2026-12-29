@@ -1,11 +1,79 @@
 use gpui::{
-    AssetSource, BoxShadow, Div, FontWeight, SharedString, Stateful, Svg, div, point, prelude::*,
-    px, rgb, svg,
+    AnyView, App, AssetSource, BoxShadow, Context, Div, FontWeight, SharedString, Stateful, Svg,
+    TextRun, Window, canvas, div, point, prelude::*, px, rgb, svg,
 };
 
 use std::borrow::Cow;
 
 use super::theme::{self, RADIUS_LG, RADIUS_MD, ROW_HEIGHT};
+
+struct TooltipText(SharedString);
+
+impl Render for TooltipText {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .max_w(px(420.))
+            .rounded(px(RADIUS_MD))
+            .bg(rgb(theme::surface_elevated()))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .text_size(px(12.))
+            .text_color(rgb(theme::text()))
+            .child(self.0.clone())
+    }
+}
+
+pub(super) fn text_tooltip(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
+    let text = text.into();
+    cx.new(move |_| TooltipText(text)).into()
+}
+
+pub(super) fn ellipsis_text(
+    text: impl Into<SharedString>,
+    color: u32,
+    size_px: f32,
+    weight: FontWeight,
+    mono: bool,
+) -> Div {
+    let text = text.into();
+    let line_height_px = (size_px * 1.45).ceil();
+    div().w_full().min_w_0().h(px(line_height_px)).child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                if bounds.size.width <= px(1.) || text.is_empty() {
+                    return;
+                }
+                let mut font = window.text_style().font();
+                font.weight = weight;
+                if mono {
+                    font.family = super::MONO.into();
+                }
+                let font_size = px(size_px);
+                let mut runs = vec![TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color: rgb(color).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let display = window
+                    .text_system()
+                    .line_wrapper(font, font_size)
+                    .truncate_line(text.clone(), bounds.size.width, "…", &mut runs);
+                let shaped = window
+                    .text_system()
+                    .shape_line(display, font_size, &runs, None);
+                let _ = shaped.paint(bounds.origin, px(line_height_px), window, cx);
+            },
+        )
+        .w_full()
+        .h(px(line_height_px)),
+    )
+}
 
 pub(super) fn focus_ring() -> Vec<BoxShadow> {
     if !theme::focus_ring_enabled() {

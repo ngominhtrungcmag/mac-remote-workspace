@@ -14,9 +14,9 @@ use self::store::Change;
 use super::{
     Desktop, MONO,
     components::{
-        ShellIcon, button, callout_box, empty_state, focus_ring, heading, key_value_row,
-        modal_overlay, page_header, sidebar_group, sidebar_item, sidebar_section_label,
-        status_pill,
+        ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, heading,
+        key_value_row, modal_overlay, page_header, sidebar_group, sidebar_item,
+        sidebar_section_label, status_pill, text_tooltip,
     },
     theme::{self, t},
 };
@@ -69,11 +69,7 @@ impl Environment {
     }
 
     pub(super) fn display_label(self) -> &'static str {
-        match self {
-            Self::Development => t("Development", "Phát triển"),
-            Self::Staging => t("Staging", "Tiền sản xuất"),
-            Self::Production => t("Production", "Sản xuất"),
-        }
+        self.label()
     }
 
     fn parse(value: &str) -> Option<Self> {
@@ -162,6 +158,38 @@ enum EditorSection {
     Advanced,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DismissOutcome {
+    None,
+    Dismissed,
+    KeptOpen,
+    ReturnToLibrary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditorSnapshot {
+    name: String,
+    address: String,
+    port: String,
+    tags: String,
+    protocol: Protocol,
+    environment: Environment,
+}
+
+fn editor_is_dirty(initial: &EditorSnapshot, current: &EditorSnapshot) -> bool {
+    initial != current
+}
+
+fn editor_dismiss_outcome(dirty: bool, from_library: bool) -> DismissOutcome {
+    if dirty {
+        DismissOutcome::KeptOpen
+    } else if from_library {
+        DismissOutcome::ReturnToLibrary
+    } else {
+        DismissOutcome::Dismissed
+    }
+}
+
 struct Editor {
     target: Option<(String, i64)>,
     fields: [Entity<Input>; 4],
@@ -169,6 +197,8 @@ struct Editor {
     environment: Environment,
     section: EditorSection,
     from_library: bool,
+    initial: EditorSnapshot,
+    discard_confirm: bool,
 }
 
 impl Editor {
@@ -201,27 +231,71 @@ impl Editor {
                 )
             },
         );
+        let initial = EditorSnapshot {
+            name: name.clone(),
+            address: address.clone(),
+            port: port.clone(),
+            tags: tags.clone(),
+            protocol,
+            environment,
+        };
+        let fields = [
+            ("Name", "Tên máy chủ", name, 120),
+            ("Hostname or IP", "Tên miền hoặc địa chỉ IP", address, 253),
+            ("Port", "Cổng", port, 5),
+            (
+                "Comma-separated tags",
+                "Thẻ phân tách bằng dấu phẩy",
+                tags,
+                240,
+            ),
+        ]
+        .map(|(label, label_vi, value, limit)| {
+            let input =
+                cx.new(|cx| Input::new(label, value, limit, cx).with_placeholder_vi(label_vi));
+            cx.observe(&input, |desktop, _, _| {
+                if let Some(editor) = &mut desktop.home.editor {
+                    editor.discard_confirm = false;
+                }
+            })
+            .detach();
+            input
+        });
         Self {
             target: host.map(|host| (host.id.clone(), host.revision)),
-            fields: [
-                ("Name", "Tên máy chủ", name, 120),
-                ("Hostname or IP", "Tên miền hoặc địa chỉ IP", address, 253),
-                ("Port", "Cổng", port, 5),
-                (
-                    "Comma-separated tags",
-                    "Thẻ phân tách bằng dấu phẩy",
-                    tags,
-                    240,
-                ),
-            ]
-            .map(|(label, label_vi, value, limit)| {
-                cx.new(|cx| Input::new(label, value, limit, cx).with_placeholder_vi(label_vi))
-            }),
+            fields,
             protocol,
             environment,
             section: EditorSection::Host,
             from_library,
+            initial,
+            discard_confirm: false,
         }
+    }
+
+    fn snapshot(&self, cx: &Context<Desktop>) -> EditorSnapshot {
+        let [name, address, port, tags] = self
+            .fields
+            .each_ref()
+            .map(|field| field.read(cx).value.clone());
+        EditorSnapshot {
+            name,
+            address,
+            port,
+            tags,
+            protocol: self.protocol,
+            environment: self.environment,
+        }
+    }
+
+    fn is_dirty(&self, cx: &Context<Desktop>) -> bool {
+        editor_is_dirty(&self.initial, &self.snapshot(cx))
+    }
+
+    fn has_marked_text(&self, cx: &Context<Desktop>) -> bool {
+        self.fields
+            .iter()
+            .any(|field| field.read(cx).has_marked_text())
     }
 
     fn change(&self, cx: &Context<Desktop>) -> Result<Change, &'static str> {
@@ -256,9 +330,20 @@ impl Editor {
         let previous = self.protocol.default_port().to_string();
         let port = &mut self.fields[2];
         if port.read(cx).value == previous {
-            *port = cx.new(|cx| Input::new("Port", protocol.default_port().to_string(), 5, cx));
+            let input = cx.new(|cx| {
+                Input::new("Port", protocol.default_port().to_string(), 5, cx)
+                    .with_placeholder_vi("Cổng")
+            });
+            cx.observe(&input, |desktop, _, _| {
+                if let Some(editor) = &mut desktop.home.editor {
+                    editor.discard_confirm = false;
+                }
+            })
+            .detach();
+            *port = input;
         }
         self.protocol = protocol;
+        self.discard_confirm = false;
     }
 }
 
@@ -272,6 +357,7 @@ pub(super) struct Screen {
     query: String,
     search: Entity<Input>,
     search_focus: FocusHandle,
+    list_focus: FocusHandle,
     pending_query: Task<()>,
     editor: Option<Editor>,
     deleting: Option<Host>,
@@ -314,6 +400,7 @@ impl Screen {
             view_mode: ViewMode::List,
             query: String::new(),
             search_focus: search.read(cx).focus.clone(),
+            list_focus: cx.focus_handle().tab_stop(true),
             search,
             pending_query: Task::ready(()),
             editor: None,
@@ -596,41 +683,69 @@ impl Screen {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Desktop>,
-    ) -> bool {
+    ) -> DismissOutcome {
         if self.ssh_import.is_some() {
             self.ssh_import = None;
             self.ssh_import_selected.clear();
             cx.notify();
-            return true;
+            return DismissOutcome::Dismissed;
         }
         if self.deleting.is_some() {
             self.deleting = None;
             self.error = None;
             self.focus_search(window);
             cx.notify();
-            return true;
+            return DismissOutcome::Dismissed;
         }
-        if let Some(editor) = self.editor.take() {
-            self.error = None;
-            if editor.from_library {
-                // Caller will handle switching back if needed.
-                self.focus_search(window);
-            } else {
-                self.focus_search(window);
+        if let Some(editor) = self.editor.as_mut() {
+            let outcome = editor_dismiss_outcome(editor.is_dirty(cx), editor.from_library);
+            if outcome == DismissOutcome::KeptOpen {
+                editor.discard_confirm = true;
+                cx.notify();
+                return outcome;
             }
-            cx.notify();
-            return true;
+            return self.discard_editor_changes(window, cx);
         }
         if self.metadata.review.is_some() {
             self.metadata.review = None;
             cx.notify();
-            return true;
+            return DismissOutcome::Dismissed;
         }
-        false
+        DismissOutcome::None
     }
 
-    pub(super) fn search_focused(&self, window: &Window) -> bool {
-        self.search_focus.is_focused(window)
+    pub(super) fn discard_editor_changes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> DismissOutcome {
+        let Some(editor) = self.editor.take() else {
+            return DismissOutcome::None;
+        };
+        self.error = None;
+        cx.notify();
+        if editor.from_library {
+            DismissOutcome::ReturnToLibrary
+        } else {
+            self.focus_search(window);
+            DismissOutcome::Dismissed
+        }
+    }
+
+    pub(super) fn list_or_search_focused(&self, window: &Window) -> bool {
+        self.search_focus.is_focused(window) || self.list_focus.is_focused(window)
+    }
+
+    pub(super) fn search_has_marked_text(&self, cx: &Context<Desktop>) -> bool {
+        self.search.read(cx).has_marked_text()
+    }
+
+    pub(super) fn has_marked_text(&self, cx: &Context<Desktop>) -> bool {
+        self.search_has_marked_text(cx)
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.has_marked_text(cx))
     }
 
     pub(super) fn clear_filters(&mut self, cx: &mut Context<Desktop>) {
@@ -656,10 +771,6 @@ impl Screen {
         next
     }
 
-    pub(super) fn matching_hosts(&self, query: &str, limit: usize) -> Vec<Host> {
-        rank_matching_hosts(&self.hosts, query, limit)
-    }
-
     pub(super) fn focus_search(&self, window: &mut Window) {
         // The search control stays mounted while the inspector edits a host.
         window.focus(&self.search_focus);
@@ -671,6 +782,10 @@ impl Screen {
 
     pub(super) fn all_hosts(&self) -> impl Iterator<Item = &Host> {
         self.hosts.iter()
+    }
+
+    pub(super) fn all_hosts_slice(&self) -> &[Host] {
+        &self.hosts
     }
 
     pub(super) fn rdp_hosts(&self) -> impl Iterator<Item = &Host> {
@@ -713,7 +828,9 @@ impl Screen {
                 match result {
                     Ok(hosts) => {
                         home.hosts = hosts;
-                        home.error = None;
+                        if home.editor.is_none() {
+                            home.error = None;
+                        }
                         home.load = Load::Ready;
                         home.keep_visible_selection();
                     }
@@ -1171,7 +1288,7 @@ impl Screen {
 
         let subtitle = if theme::is_vi() {
             if prod_count > 0 {
-                format!("{count} máy chủ · {prod_count} Sản xuất")
+                format!("{count} máy chủ · {prod_count} Production")
             } else {
                 format!("{count} máy chủ")
             }
@@ -1471,8 +1588,12 @@ impl Screen {
                 }))
             })
             .when(count > 0 && self.view_mode == ViewMode::List, |inventory| {
+                let ring = focus_ring();
                 inventory.child(
                     div()
+                        .id("home-host-list")
+                        .track_focus(&self.list_focus)
+                        .focus(move |style| style.shadow(ring.clone()))
                         .rounded_md()
                         .border_1()
                         .border_color(rgb(theme::border()))
@@ -1486,8 +1607,8 @@ impl Screen {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::muted()))
                                 .child(div().w(px(24.)).text_center().child("★"))
-                                .child(div().flex_1().min_w(px(120.)).child(t("Name", "Tên")))
-                                .child(div().flex_1().min_w(px(140.)).child(t("Address", "Địa chỉ")))
+                                .child(div().flex_1().min_w_0().child(t("Name", "Tên")))
+                                .child(div().flex_1().min_w_0().child(t("Address", "Địa chỉ")))
                                 .child(div().w(px(116.)).flex_shrink_0().child(t("Environment", "Môi trường")))
                                 .child(div().w(px(64.)).flex_shrink_0().child(t("Protocol", "Giao thức")))
                                 .child(div().w(px(164.)).flex_shrink_0().text_right().child(t("Actions", "Hành động"))),
@@ -1526,11 +1647,20 @@ impl Screen {
                 )
             })
             .when(count > 0 && self.view_mode == ViewMode::Grid, |inventory| {
-                inventory.child(div().flex().flex_wrap().gap_3().children(
-                    self.visible_hosts().take(100).map(|host| {
-                        host_card(host, self.selected.as_ref() == Some(&host.id), editing, cx)
-                    }),
-                ))
+                let ring = focus_ring();
+                inventory.child(
+                    div()
+                        .id("home-host-grid")
+                        .track_focus(&self.list_focus)
+                        .focus(move |style| style.shadow(ring.clone()))
+                        .rounded_md()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .children(self.visible_hosts().take(100).map(|host| {
+                            host_card(host, self.selected.as_ref() == Some(&host.id), editing, cx)
+                        })),
+                )
             });
 
         let mut root = div()
@@ -1695,7 +1825,6 @@ impl Screen {
                 div()
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .truncate()
                     .child(profile.name.clone()),
             )
             .child(
@@ -1746,7 +1875,7 @@ impl Screen {
                     theme::prod(),
                     theme::warning_bg(),
                     theme::prod(),
-                    t("Production host", "Máy chủ Sản xuất"),
+                    t("Production host", "Máy chủ Production"),
                     t(
                         "Double-check commands and transfers before acting on this host.",
                         "Kiểm tra kỹ lệnh và thao tác tệp trước khi thực hiện trên máy chủ này.",
@@ -2037,6 +2166,7 @@ impl Screen {
                                 move |home, _, _| {
                                     if let Some(editor) = &mut home.editor {
                                         editor.environment = environment;
+                                        editor.discard_confirm = false;
                                     }
                                 },
                             )
@@ -2154,18 +2284,10 @@ impl Screen {
                             .min_h(px(24.))
                             .py_0()
                             .on_click(cx.listener(|desktop, _, window, cx| {
-                                let return_to_library = desktop
-                                    .home
-                                    .editor
-                                    .as_ref()
-                                    .is_some_and(|editor| editor.from_library);
-                                desktop.home.editor = None;
-                                desktop.home.error = None;
-                                if return_to_library {
+                                if desktop.home.dismiss_overlay(window, cx)
+                                    == DismissOutcome::ReturnToLibrary
+                                {
                                     desktop.select(super::Tab::Library, window, cx);
-                                } else {
-                                    desktop.home.focus_search(window);
-                                    cx.notify();
                                 }
                             })),
                     ),
@@ -2209,6 +2331,74 @@ impl Screen {
                     )
                     .child(div().flex_1().min_w(px(220.)).child(section_body)),
             )
+            .when(editor.discard_confirm, |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::prod()))
+                        .bg(rgb(theme::warning_bg()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::prod()))
+                                .child(ShellIcon::AlertTriangle.sized(15., theme::prod()))
+                                .child(t("Discard unsaved changes?", "Bỏ các thay đổi chưa lưu?")),
+                        )
+                        .child(
+                            note(t(
+                                "You edited this host form. Stay to keep editing, or discard your unsaved changes.",
+                                "Bạn đã chỉnh sửa biểu mẫu này. Ở lại để tiếp tục sửa hoặc bỏ các thay đổi chưa lưu.",
+                            ))
+                            .text_color(rgb(theme::text())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    button(
+                                        "editor-keep-editing",
+                                        t("Keep editing", "Tiếp tục sửa"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|desktop, _, window, cx| {
+                                        if let Some(editor) = &mut desktop.home.editor {
+                                            editor.discard_confirm = false;
+                                            let focus = editor.fields[0].read(cx).focus.clone();
+                                            window.focus(&focus);
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    button(
+                                        "editor-discard-confirm",
+                                        t("Discard changes", "Bỏ thay đổi"),
+                                        false,
+                                    )
+                                    .border_color(rgb(theme::prod()))
+                                    .text_color(rgb(theme::prod()))
+                                    .on_click(cx.listener(|desktop, _, window, cx| {
+                                        if desktop.home.discard_editor_changes(window, cx)
+                                            == DismissOutcome::ReturnToLibrary
+                                        {
+                                            desktop.select(super::Tab::Library, window, cx);
+                                        }
+                                    })),
+                                ),
+                        ),
+                )
+            })
             .children(self.error.map(|error| {
                 note(error)
                     .px_3()
@@ -2256,19 +2446,10 @@ impl Screen {
             .child(
                 button("cancel-host-change", t("Cancel", "Hủy"), false)
                     .on_click(cx.listener(|desktop, _, window, cx| {
-                        let home = &mut desktop.home;
-                        let return_to_library = home
-                            .editor
-                            .as_ref()
-                            .is_some_and(|editor| editor.from_library);
-                        home.editor = None;
-                        home.deleting = None;
-                        home.error = None;
-                        if return_to_library {
+                        if desktop.home.dismiss_overlay(window, cx)
+                            == DismissOutcome::ReturnToLibrary
+                        {
                             desktop.select(super::Tab::Library, window, cx);
-                        } else {
-                            home.focus_search(window);
-                            cx.notify();
                         }
                     }))
                     .when(self.deleting.is_some(), |cancel| {
@@ -2546,33 +2727,41 @@ fn host_row(
                 }))
                 .child(if host.favorite { "★" } else { "☆" }),
         )
-        .child(
+        .child({
+            let full_name = profile.name.clone();
             div()
+                .id(("row-name", key))
                 .flex_1()
-                .min_w(px(120.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .truncate()
-                .font_weight(if is_prod {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(rgb(theme::text()))
-                .child(profile.name.clone()),
-        )
-        .child(
+                .min_w_0()
+                .tooltip(move |_, cx| text_tooltip(full_name.clone(), cx))
+                .child(ellipsis_text(
+                    profile.name.clone(),
+                    theme::text(),
+                    13.,
+                    if is_prod {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    },
+                    false,
+                ))
+        })
+        .child({
+            let full_addr = format!("{}:{}", profile.address, profile.port);
+            let tooltip_addr = full_addr.clone();
             div()
+                .id(("row-addr", key))
                 .flex_1()
-                .min_w(px(140.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .truncate()
-                .font_family(MONO)
-                .text_size(px(12.))
-                .text_color(rgb(theme::muted()))
-                .child(format!("{}:{}", profile.address, profile.port)),
-        )
+                .min_w_0()
+                .tooltip(move |_, cx| text_tooltip(tooltip_addr.clone(), cx))
+                .child(ellipsis_text(
+                    full_addr,
+                    theme::muted(),
+                    12.,
+                    FontWeight::NORMAL,
+                    true,
+                ))
+        })
         .child(
             div()
                 .w(px(116.))
@@ -2582,14 +2771,13 @@ fn host_row(
         .child(div().w(px(64.)).flex_shrink_0().child(protocol_pill))
         .child(host_row_actions(host, selected, cx))
         .when(!editing, |row| {
-            row.tab_index(0)
-                .cursor_pointer()
+            row.cursor_pointer()
                 .hover(move |style| style.bg(rgb(hover_bg)))
-                .focus(move |style| style.shadow(ring.clone()))
                 .on_click(
                     cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
                         if desktop.home.visible_hosts().any(|host| host.id == id) {
                             desktop.home.selected = Some(id.clone());
+                            window.focus(&desktop.home.list_focus);
                             if event.click_count() >= 2 {
                                 desktop.connect_host(&host_for_dblclick, window, cx);
                             } else {
@@ -2627,7 +2815,9 @@ fn host_card(
     } else {
         theme::surface_elevated()
     };
-    let ring = focus_ring();
+    let full_name = profile.name.clone();
+    let full_addr = format!("{}:{}", profile.address, profile.port);
+    let tooltip_addr = full_addr.clone();
     div()
         .id(gpui::SharedString::from(format!("card-{id}")))
         .w(px(268.))
@@ -2656,12 +2846,17 @@ fn host_card(
                 .min_w_0()
                 .child(
                     div()
+                        .id(("card-name", key))
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::text()))
-                        .child(profile.name.clone()),
+                        .tooltip(move |_, cx| text_tooltip(full_name.clone(), cx))
+                        .child(ellipsis_text(
+                            profile.name.clone(),
+                            theme::text(),
+                            13.,
+                            FontWeight::SEMIBOLD,
+                            false,
+                        )),
                 )
                 .child(
                     div()
@@ -2685,12 +2880,17 @@ fn host_card(
         )
         .child(
             div()
+                .id(("card-addr", key))
+                .w_full()
                 .min_w_0()
-                .truncate()
-                .font_family(MONO)
-                .text_size(px(12.))
-                .text_color(rgb(theme::muted()))
-                .child(format!("{}:{}", profile.address, profile.port)),
+                .tooltip(move |_, cx| text_tooltip(tooltip_addr.clone(), cx))
+                .child(ellipsis_text(
+                    full_addr,
+                    theme::muted(),
+                    12.,
+                    FontWeight::NORMAL,
+                    true,
+                )),
         )
         .child(
             div()
@@ -2712,14 +2912,13 @@ fn host_card(
         )
         .child(host_quick_actions(host, selected, cx))
         .when(!editing, |card| {
-            card.tab_index(0)
-                .cursor_pointer()
+            card.cursor_pointer()
                 .hover(move |style| style.bg(rgb(card_hover)))
-                .focus(move |style| style.shadow(ring.clone()))
                 .on_click(
                     cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
                         if desktop.home.visible_hosts().any(|host| host.id == id) {
                             desktop.home.selected = Some(id.clone());
+                            window.focus(&desktop.home.list_focus);
                             if event.click_count() >= 2 {
                                 desktop.connect_host(&host_for_dblclick, window, cx);
                             } else {
@@ -2771,7 +2970,7 @@ fn select_adjacent_id(ids: &[String], current: Option<&str>, delta: isize) -> Op
     Some(ids[next_idx].clone())
 }
 
-fn rank_matching_hosts(hosts: &[Host], query: &str, limit: usize) -> Vec<Host> {
+pub(super) fn rank_matching_hosts(hosts: &[Host], query: &str, limit: usize) -> Vec<Host> {
     let needle = query.trim().to_lowercase();
     let mut matches: Vec<(u8, Host)> = hosts
         .iter()
@@ -2904,5 +3103,48 @@ mod tests {
         host.favorite = true;
         assert!(filter.shows(&host, "desktop"));
         assert!(!filter.shows(&host, "staging"));
+    }
+
+    #[test]
+    fn dirty_editor_esc_preserves_unsaved_edits_and_clean_returns_to_origin() {
+        let initial = EditorSnapshot {
+            name: "prod-api-01".into(),
+            address: "10.0.1.15".into(),
+            port: "22".into(),
+            tags: "core".into(),
+            protocol: Protocol::Ssh,
+            environment: Environment::Production,
+        };
+        let mut current = initial.clone();
+        assert!(!editor_is_dirty(&initial, &current));
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &current), false),
+            DismissOutcome::Dismissed
+        );
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &current), true),
+            DismissOutcome::ReturnToLibrary
+        );
+
+        // Editing any field marks the editor dirty so Esc keeps the form open instead of dropping edits.
+        current.name = "prod-api-01-renamed".into();
+        assert!(editor_is_dirty(&initial, &current));
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &current), false),
+            DismissOutcome::KeptOpen
+        );
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &current), true),
+            DismissOutcome::KeptOpen
+        );
+
+        // Changing environment or protocol alone also marks dirty.
+        let mut env_changed = initial.clone();
+        env_changed.environment = Environment::Staging;
+        assert!(editor_is_dirty(&initial, &env_changed));
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &env_changed), false),
+            DismissOutcome::KeptOpen
+        );
     }
 }

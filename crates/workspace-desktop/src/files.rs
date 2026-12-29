@@ -13,8 +13,8 @@ use workspace_core::sftp::{
 use super::{
     Desktop, MONO,
     components::{
-        ShellIcon, button, callout_box, empty_state, focus_ring, heading, key_value_row,
-        modal_overlay, page_header, section_tab, status_pill,
+        ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, heading,
+        key_value_row, modal_overlay, page_header, section_tab, status_pill,
     },
     home::Input,
     theme::{self, t},
@@ -122,6 +122,20 @@ impl Screen {
         } else {
             false
         }
+    }
+
+    pub(super) fn has_marked_text(&self, cx: &Context<Desktop>) -> bool {
+        [
+            &self.sftp_host,
+            &self.sftp_user,
+            &self.sftp_path,
+            &self.sftp_name,
+            &self.local_filter,
+            &self.remote_filter,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|input| input.read(cx).has_marked_text())
     }
 
     pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
@@ -1252,24 +1266,27 @@ impl Screen {
                     .py_2()
                     .border_t_1()
                     .border_color(rgb(theme::border()))
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::muted()))
-                    .truncate()
-                    .child(self.remote_selected.as_ref().map_or_else(
-                        || {
-                            if theme::is_vi() {
-                                format!("{} mục", entries.len())
-                            } else {
-                                format!("{} items", entries.len())
-                            }
-                        },
-                        |e| {
-                            if theme::is_vi() {
-                                format!("Đã chọn: {} ({})", e.name, format_size(e.size))
-                            } else {
-                                format!("Selected: {} ({})", e.name, format_size(e.size))
-                            }
-                        },
+                    .child(ellipsis_text(
+                        self.remote_selected.as_ref().map_or_else(
+                            || {
+                                if theme::is_vi() {
+                                    format!("{} mục", entries.len())
+                                } else {
+                                    format!("{} items", entries.len())
+                                }
+                            },
+                            |e| {
+                                if theme::is_vi() {
+                                    format!("Đã chọn: {} ({})", e.name, format_size(e.size))
+                                } else {
+                                    format!("Selected: {} ({})", e.name, format_size(e.size))
+                                }
+                            },
+                        ),
+                        theme::muted(),
+                        12.,
+                        FontWeight::NORMAL,
+                        false,
                     )),
             )
     }
@@ -1757,12 +1774,13 @@ impl Screen {
                                 .min_w_0()
                                 .flex_1()
                                 .child(dir_icon.sized(15., theme::accent()))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(format!("{title} · {filename}")),
-                                )
+                                .child(div().flex_1().min_w_0().child(ellipsis_text(
+                                    format!("{title} · {filename}"),
+                                    theme::text(),
+                                    13.,
+                                    FontWeight::SEMIBOLD,
+                                    false,
+                                )))
                                 .child(status_pill_el),
                         )
                         .child(
@@ -1800,9 +1818,21 @@ impl Screen {
                         .font_family(MONO)
                         .text_size(px(11.))
                         .text_color(rgb(theme::muted()))
-                        .child(div().min_w_0().truncate().child(transfer.source))
+                        .child(div().flex_1().min_w_0().child(ellipsis_text(
+                            transfer.source,
+                            theme::muted(),
+                            11.,
+                            FontWeight::NORMAL,
+                            true,
+                        )))
                         .child("→")
-                        .child(div().min_w_0().truncate().child(transfer.destination)),
+                        .child(div().flex_1().min_w_0().child(ellipsis_text(
+                            transfer.destination,
+                            theme::muted(),
+                            11.,
+                            FontWeight::NORMAL,
+                            true,
+                        ))),
                 );
             if let TransferStatus::Failed(error) = transfer.status {
                 card = card.child(
@@ -2303,18 +2333,22 @@ fn columns_with_icon(
             div()
                 .flex_1()
                 .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(icon)
-                .child(name.into()),
+                .child(div().flex_1().min_w_0().child(ellipsis_text(
+                    name,
+                    theme::text(),
+                    13.,
+                    FontWeight::NORMAL,
+                    false,
+                ))),
         )
         .child(
             div()
-                .w(px(56.))
-                .min_w_0()
+                .w(px(68.))
+                .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_right()
@@ -2324,8 +2358,8 @@ fn columns_with_icon(
         )
         .child(
             div()
-                .w(px(72.))
-                .min_w_0()
+                .w(px(84.))
+                .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_right()
@@ -2371,8 +2405,8 @@ fn columns(
         )
         .child(
             div()
-                .w(px(56.))
-                .min_w_0()
+                .w(px(64.))
+                .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_right()

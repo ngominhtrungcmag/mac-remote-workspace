@@ -47,6 +47,10 @@ impl Input {
         self
     }
 
+    pub fn has_marked_text(&self) -> bool {
+        self.marked.is_some()
+    }
+
     fn display_placeholder(&self) -> &'static str {
         if theme::is_vi() {
             self.placeholder_vi.unwrap_or(self.placeholder)
