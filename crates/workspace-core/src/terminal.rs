@@ -698,6 +698,18 @@ impl Terminal {
         self.display.lock().unwrap().status.active()
     }
 
+    /// Revision and status without building a snapshot, for panes that are not drawn.
+    pub fn state(&self) -> (u64, Status) {
+        let display = self.display.lock().unwrap();
+        (display.revision, display.status)
+    }
+
+    /// Reports whether the worker is still running, even after the handle is dropped.
+    pub fn activity(&self) -> impl Fn() -> bool + 'static {
+        let display = self.display.clone();
+        move || display.lock().unwrap().status.active()
+    }
+
     pub fn accepts_input(&self) -> bool {
         self.display.lock().unwrap().status.accepts_input()
     }
