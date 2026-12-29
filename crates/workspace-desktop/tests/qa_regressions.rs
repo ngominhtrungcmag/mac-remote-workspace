@@ -44,10 +44,11 @@ fn ssh_config_import_failure_rolls_back_the_entire_batch() {
         "Host first\n HostName first.example.test\nHost second\n HostName second.example.test\n",
     )
     .unwrap();
-    let rows = entries
+    let rows: Vec<_> = entries
         .into_iter()
-        .map(|entry| store::ImportRow {
-            id: format!("{}-id", entry.host),
+        .enumerate()
+        .map(|(index, entry)| store::ImportRow {
+            id: format!("00000000-0000-4000-8000-{index:012}"),
             profile: store::Profile {
                 name: entry.host,
                 address: entry.hostname,
@@ -60,7 +61,13 @@ fn ssh_config_import_failure_rolls_back_the_entire_batch() {
             expected: None,
         })
         .collect();
-    let result = store::import_batch(&path, rows, store::ConflictPolicy::Skip);
-    assert!(result.is_err(), "the trigger must fail the second insert");
+    assert!(store::import_batch(&path, rows.clone(), store::ConflictPolicy::Skip).is_err());
     assert!(store::load(&path).unwrap().is_empty());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER qa_fail_second")
+        .unwrap();
+    let (hosts, result) = store::import_batch(&path, rows, store::ConflictPolicy::Skip).unwrap();
+    assert_eq!(result.added, 2);
+    assert_eq!(hosts.len(), 2);
 }
