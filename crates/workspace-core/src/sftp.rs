@@ -166,6 +166,8 @@ pub enum Error {
     Local,
     /// Remote staging could not be confirmed clean; the final path was not removed.
     Cleanup,
+    /// No-clobber rename is available only for ordinary files with hard-link support.
+    UnsupportedRename,
 }
 
 pub struct SftpClient {
@@ -337,19 +339,40 @@ impl SftpClient {
         self.delete(path, EntryKind::Directory)
     }
 
+    /// Replace delegates to server rename. Reject uses a no-clobber hard link
+    /// followed by unlink, not an atomic move. If unlink fails, both names may
+    /// remain; callers should refresh the listing. The source must not be edited
+    /// or replaced by another writer during the operation.
     pub fn rename(&self, from: &str, to: &str, policy: ConflictPolicy) -> Result<(), Error> {
         let from = mutable_remote_path(from)?;
         let to = mutable_remote_path(to)?;
         if from == to {
             return Ok(());
         }
-        if policy == ConflictPolicy::Reject && remote_exists(self, &to)? {
+        if policy == ConflictPolicy::Replace {
+            return self
+                .batch(&format!("rename {} {}", quote(&from), quote(&to)))
+                .map(|_| ());
+        }
+        match remote_entry(self, &from)? {
+            Some(entry) if entry.kind == EntryKind::File => {}
+            Some(_) => return Err(Error::UnsupportedRename),
+            None => return Err(Error::Remote),
+        }
+        if remote_exists(self, &to)? {
             return Err(Error::Collision);
         }
-        // OpenSSH's rename is atomic on the server. The existence check protects the
-        // normal case, while the server still owns the final rename operation.
-        self.batch(&format!("rename {} {}", quote(&from), quote(&to)))
-            .map(|_| ())
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        self.rename_file_no_replace(&from, &to)
+    }
+
+    fn rename_file_no_replace(&self, from: &str, to: &str) -> Result<(), Error> {
+        // Existing destination (even one created after preflight) makes ln
+        // fail before rm is reached. Never fall back to a replacing rename.
+        let script = format!("ln {} {}\nrm {}", quote(from), quote(to), quote(from));
+        self.independent(self.timeout).batch(&script).map(|_| ())
     }
 
     pub fn mkdir(&self, path: &str) -> Result<(), Error> {
@@ -729,6 +752,10 @@ fn update_snapshot(
 }
 
 fn remote_exists(client: &SftpClient, remote: &str) -> Result<bool, Error> {
+    remote_entry(client, remote).map(|entry| entry.is_some())
+}
+
+fn remote_entry(client: &SftpClient, remote: &str) -> Result<Option<RemoteEntry>, Error> {
     let (parent, name) = match remote.rsplit_once('/') {
         Some(("", name)) => ("/", name),
         Some((parent, name)) => (parent, name),
@@ -737,7 +764,7 @@ fn remote_exists(client: &SftpClient, remote: &str) -> Result<bool, Error> {
     Ok(client
         .list_directory(parent)?
         .into_iter()
-        .any(|entry| entry.name == name || entry.name.ends_with(&format!("/{name}"))))
+        .find(|entry| entry.name.rsplit('/').next() == Some(name)))
 }
 
 fn commit_download_stage(
@@ -1182,6 +1209,60 @@ mod tests {
         assert_eq!(queue.snapshot()[1].status, TransferStatus::Cancelled);
         assert!(!destination.exists());
         assert_no_staging(temp.path());
+    }
+
+    #[test]
+    #[ignore = "requires run-ssh-fixture.sh's disposable sshd and agent"]
+    fn loopback_sftp_rename_reject_preserves_both_paths_on_collision() {
+        let socket = PathBuf::from(std::env::var_os("SSH_AUTH_SOCK").unwrap());
+        let sandbox = socket.parent().unwrap();
+        assert!(
+            sandbox
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mrw-native-ssh-fixture.")
+        );
+        let temp = tempfile::tempdir_in(sandbox).unwrap();
+        let port = std::env::var("MRW_RUST_TEST_SSH_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let user = std::env::var("MRW_RUST_TEST_SSH_USER").unwrap();
+        let client = SftpClient::new(
+            Endpoint::new("127.0.0.1", port).unwrap(),
+            &user,
+            sandbox.join("known_hosts"),
+        )
+        .unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        let from = source.to_str().unwrap();
+        let to = destination.to_str().unwrap();
+        fs::write(&source, b"original").unwrap();
+        assert!(!remote_exists(&client, to).unwrap());
+        fs::write(&destination, b"new destination").unwrap();
+        assert_eq!(client.rename_file_no_replace(from, to), Err(Error::Remote));
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        assert_eq!(fs::read(&destination).unwrap(), b"new destination");
+        assert_eq!(
+            client.rename(from, to, ConflictPolicy::Reject),
+            Err(Error::Collision)
+        );
+        fs::remove_file(&destination).unwrap();
+        client.rename(from, to, ConflictPolicy::Reject).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        let link = temp.path().join("symlink");
+        std::os::unix::fs::symlink(&destination, &link).unwrap();
+        assert_eq!(
+            client.rename(link.to_str().unwrap(), from, ConflictPolicy::Reject),
+            Err(Error::UnsupportedRename)
+        );
+        assert_eq!(
+            client.rename(temp.path().to_str().unwrap(), from, ConflictPolicy::Reject),
+            Err(Error::UnsupportedRename)
+        );
     }
 
     fn wait_for(mut condition: impl FnMut() -> bool) {
