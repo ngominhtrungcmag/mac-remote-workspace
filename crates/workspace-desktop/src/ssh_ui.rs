@@ -7,6 +7,7 @@ use gpui::{Context, Div, Entity, FocusHandle, FontWeight, Task, Window, div, pre
 use workspace_core::{
     ssh::{self, Endpoint, HostKey, HostTrust},
     terminal::Terminal,
+    tunnel::ProxyJumpChain,
 };
 
 use super::{
@@ -20,7 +21,7 @@ use super::{
 enum Phase {
     Ready,
     Checking,
-    Review(HostKey),
+    Review(HostKey, Option<ProxyJumpChain>),
     Changed { expected: String, observed: String },
     Saving,
 }
@@ -32,7 +33,7 @@ enum AuthMode {
 }
 
 enum Checked {
-    Review(HostKey),
+    Review(HostKey, Option<ProxyJumpChain>),
     Changed { expected: String, observed: String },
     Started(Terminal),
 }
@@ -40,6 +41,7 @@ enum Checked {
 pub(super) struct Connection {
     label: String,
     retry_host: Host,
+    route: Option<ProxyJumpChain>,
     environment: Option<super::home::Environment>,
     address: String,
     endpoint: Endpoint,
@@ -101,6 +103,7 @@ impl Desktop {
         self.ssh = Some(Connection {
             label: profile.name.clone(),
             retry_host: host.clone(),
+            route: None,
             // Quick Connect has no verified inventory environment. Keep AI
             // draft insertion off instead of assuming a development target.
             environment: (host.revision != 0).then_some(profile.environment),
@@ -163,16 +166,10 @@ impl Desktop {
             cx.notify();
             return;
         }
-        // Validate the selected host through the shared, secret-free workspace context
-        // before starting any trust probe or authentication work.
-        if self.home.selected_workspace(&user).is_err()
-            && self
-                .quick_host
-                .as_ref()
-                .and_then(|host| host.context_with_username(&user).ok())
-                .is_none()
-        {
-            setup.message = Some(("Select a host before opening an SSH session.", true));
+        // Retry and background sessions must validate the host carried by this
+        // form, not the current Home selection (which may be empty or changed).
+        if let Err(error) = setup.retry_host.context_with_username(&user) {
+            setup.message = Some((error, true));
             cx.notify();
             return;
         }
@@ -181,28 +178,62 @@ impl Desktop {
         let request = cancelled.clone();
         setup.phase = Phase::Checking;
         let endpoint = setup.endpoint.clone();
+        let route = setup.retry_host.options.proxy_jump.clone();
+        let identity = setup.retry_host.options.identity_path.clone();
         let task = cx.background_executor().spawn(async move {
             let store = ssh_trust_directory()?;
-            match ssh::probe(&store, &endpoint)? {
-                HostTrust::Trusted => {
-                    let result = ssh::connect_with_secret(
-                        &store,
-                        &endpoint,
-                        &user,
-                        secret.as_deref(),
-                        cancelled,
-                    )
-                    .map(Checked::Started);
-                    if let Some(secret) = secret.as_mut() {
-                        secret.fill(0);
+            let mut chain = route
+                .as_deref()
+                .map(|spec| ProxyJumpChain::parse(spec, &user))
+                .transpose()?;
+            if let Some(chain_ref) = chain.as_mut() {
+                for index in 0..chain_ref.hops().len() {
+                    let hop_endpoint =
+                        Endpoint::new(&chain_ref.hops()[index].host, chain_ref.hops()[index].port)?;
+                    let trust = if index == 0 {
+                        ssh::probe(&store, &hop_endpoint)?
+                    } else {
+                        let prefix = ProxyJumpChain::new(chain_ref.hops()[..index].to_vec())?;
+                        ssh::probe_via_proxy(&store, &hop_endpoint, &prefix, cancelled.clone())?
+                    };
+                    match trust {
+                        HostTrust::Trusted => chain_ref.mark_trusted(index)?,
+                        HostTrust::Unknown(key) => {
+                            return Ok(Checked::Review(
+                                key,
+                                (index > 0).then(|| chain_ref.clone()),
+                            ));
+                        }
+                        HostTrust::Changed { expected, observed } => {
+                            return Ok(Checked::Changed { expected, observed });
+                        }
                     }
-                    result
                 }
-                HostTrust::Unknown(key) => Ok(Checked::Review(key)),
+            }
+            let trust = match chain.as_ref() {
+                Some(chain) => ssh::probe_via_proxy(&store, &endpoint, chain, cancelled.clone())?,
+                None => ssh::probe(&store, &endpoint)?,
+            };
+            let result = match trust {
+                HostTrust::Trusted => ssh::connect_with_secret_and_options(
+                    &store,
+                    &endpoint,
+                    &user,
+                    secret.as_deref(),
+                    identity.as_deref(),
+                    chain.as_ref(),
+                    cancelled,
+                )
+                .map(Checked::Started),
+                HostTrust::Unknown(key) => Ok(Checked::Review(key, chain)),
                 HostTrust::Changed { expected, observed } => {
                     Ok(Checked::Changed { expected, observed })
                 }
+            };
+            if let Some(secret) = secret.as_mut() {
+                secret.fill(0);
             }
+            result
         });
         setup.task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
@@ -241,8 +272,9 @@ impl Desktop {
                             this.show_toast(format!("{prefix}: {label}"), cx);
                         }
                     }
-                    Ok(Checked::Review(key)) => {
-                        setup.phase = Phase::Review(key);
+                    Ok(Checked::Review(key, route)) => {
+                        setup.route = route.clone();
+                        setup.phase = Phase::Review(key, route);
                         if this.tab == Tab::Terminal && this.ssh_shown {
                             window.focus(&setup.cancel_focus);
                         }
@@ -268,17 +300,24 @@ impl Desktop {
         let Some(setup) = self.ssh.as_mut() else {
             return;
         };
-        let Phase::Review(key) = &setup.phase else {
+        let Phase::Review(key, route) = &setup.phase else {
             return;
         };
         let key = key.clone();
+        let route = route.clone();
         setup.phase = Phase::Saving;
         // A late save result must not touch a setup opened after this one.
         let request = Arc::new(AtomicBool::new(false));
         setup.cancelled = Some(request.clone());
-        let task = cx
-            .background_executor()
-            .spawn(async move { ssh::accept(&ssh_trust_directory()?, &key) });
+        let accept_request = request.clone();
+        let task = cx.background_executor().spawn(async move {
+            let store = ssh_trust_directory()?;
+            if let Some(route) = route.as_ref() {
+                ssh::accept_via_proxy(&store, &key, route, accept_request)
+            } else {
+                ssh::accept(&store, &key)
+            }
+        });
         setup.task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
@@ -358,7 +397,7 @@ impl Connection {
                 .bg(rgb(theme::bg()))
                 .child(ShellIcon::Refresh.sized(16., theme::muted()))
                 .child("Checking the SSH host key…"),
-            Phase::Review(key) => div()
+            Phase::Review(key, _) => div()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -511,7 +550,7 @@ impl Connection {
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.check_ssh(window, cx))),
             ),
-            Phase::Review(_) => controls.child(
+            Phase::Review(_, _) => controls.child(
                 button("trust-ssh-key", "✓ Trust and save", false)
                     .bg(rgb(theme::success_bg()))
                     .border_color(rgb(theme::status_success()))
