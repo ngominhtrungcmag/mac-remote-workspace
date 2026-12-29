@@ -435,7 +435,18 @@ fn update_profile(
     Ok(())
 }
 
+/// Compatibility wrapper for existing metadata import callers.
 pub(super) fn import(
+    path: &Path,
+    rows: Vec<ImportRow>,
+    policy: ConflictPolicy,
+) -> Result<(Vec<Host>, ImportResult), Failure> {
+    import_batch(path, rows, policy)
+}
+
+/// Imports all rows in one immediate transaction. Any validation or SQLite
+/// failure rolls back the entire batch; callers never observe a partial import.
+pub(super) fn import_batch(
     path: &Path,
     rows: Vec<ImportRow>,
     policy: ConflictPolicy,
