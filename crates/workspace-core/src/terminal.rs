@@ -117,6 +117,7 @@ fn styled_row(screen: &vt100::Screen, row: u16) -> Vec<Run> {
 }
 
 pub struct Snapshot {
+    alternate: bool,
     wrapped: Vec<bool>,
     pub offset: usize,
     pub runs: Vec<Vec<Run>>,
@@ -143,6 +144,19 @@ impl Run {
 }
 
 impl Snapshot {
+    /// The selection is viewport-relative. Never apply it to different text or
+    /// to an alternate screen, even if its coordinates are still in bounds.
+    pub fn same_selection_rows(&self, next: &Self, a: (usize, u16), b: (usize, u16)) -> bool {
+        let rows = a.0.min(b.0)..=a.0.max(b.0);
+        self.alternate == next.alternate
+            && a.1.max(b.1) < next.size.1
+            && self
+                .lines
+                .get(rows.clone())
+                .is_some_and(|old| next.lines.get(rows.clone()) == Some(old))
+            && self.wrapped.get(rows.clone()) == next.wrapped.get(rows)
+    }
+
     pub fn word(&self, row: usize, col: u16) -> Option<(u16, u16)> {
         let mut start = None;
         let mut hit = false;
@@ -673,6 +687,7 @@ impl Terminal {
                 .collect(),
             size: screen.size(),
             lines: screen.rows(0, screen.size().1).collect(),
+            alternate: screen.alternate_screen(),
             wrapped: (0..screen.size().0)
                 .map(|row| screen.row_wrapped(row))
                 .collect(),
@@ -1548,6 +1563,30 @@ mod tests {
         let mut value = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(fd, &mut value) }, 0);
         value
+    }
+
+    #[test]
+    fn selection_rows_survive_unrelated_output_but_not_edits_or_scroll() {
+        let (input, _rx) = mpsc::sync_channel(1);
+        let term = Terminal {
+            input,
+            display: Arc::new(Mutex::new(Display::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let process = |bytes: &[u8]| {
+            term.display.lock().unwrap().parser.process(bytes);
+            term.snapshot(0).unwrap()
+        };
+        let first = process("dòng một\r\ndòng hai\r\n".as_bytes());
+        let next = process(b"unrelated log line");
+        assert!(first.same_selection_rows(&next, (1, 7), (0, 0)));
+        assert_eq!(next.selected((0, 0), (1, 7)), "dòng một\ndòng hai");
+        let changed = process(b"\x1b[2;1Hchanged");
+        assert!(!first.same_selection_rows(&changed, (0, 0), (1, 7)));
+        let scrolled = process(&b"more output\r\n".repeat(30));
+        assert!(!first.same_selection_rows(&scrolled, (0, 0), (1, 7)));
+        let alt = process(b"\x1b[?1049h");
+        assert!(!scrolled.same_selection_rows(&alt, (0, 0), (1, 7)));
     }
 
     #[test]

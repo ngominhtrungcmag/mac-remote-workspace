@@ -48,6 +48,18 @@ impl Viewport {
         self.anchor = None;
         self.selection = None;
     }
+    pub(super) fn retain_selection(
+        &mut self,
+        old: Option<&workspace_core::terminal::Snapshot>,
+        next: &workspace_core::terminal::Snapshot,
+    ) {
+        if let Some((a, b)) = self.selection.or_else(|| self.anchor.map(|a| (a, a)))
+            && !old.is_some_and(|old| old.same_selection_rows(next, a, b))
+        {
+            self.clear_selection();
+        }
+    }
+
     fn highlight(&self, row: usize, cols: u16) -> Option<(u16, u16)> {
         let (a, b) = self.selection?;
         let (first, last) = (a.min(b), a.max(b));
