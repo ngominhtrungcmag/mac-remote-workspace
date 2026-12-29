@@ -138,7 +138,12 @@ pub fn parse_config(content: &str) -> Result<Vec<SshConfigEntry>, ParseError> {
                 validate_token(&value, "Invalid SSH config user.")?;
                 user = Some(value);
             }
-            "proxyjump" if !value.eq_ignore_ascii_case("none") => {
+            // OpenSSH keeps the first value, including "none".
+            "proxyjump" if !options.proxy_seen => {
+                options.proxy_seen = true;
+                if value.eq_ignore_ascii_case("none") {
+                    continue;
+                }
                 if ProxyJumpChain::parse(&value, "destination").is_err() {
                     options.warning = Some(ImportWarning::ProxySyntax);
                 }
@@ -203,6 +208,7 @@ pub fn parse_config(content: &str) -> Result<Vec<SshConfigEntry>, ParseError> {
 #[derive(Default)]
 struct ImportOptions {
     proxy_jump: Option<String>,
+    proxy_seen: bool,
     identity_file: Option<String>,
     identity_seen: bool,
     warning: Option<ImportWarning>,
@@ -284,6 +290,17 @@ mod tests {
             let entries =
                 parse_config(&format!("Host dest\nHostName dest.example.test\n{options}")).unwrap();
             assert_eq!(entries[0].warning, Some(expected));
+        }
+    }
+
+    #[test]
+    fn the_first_proxy_jump_wins() {
+        for (options, expected) in [
+            ("ProxyJump first\nProxyJump second", Some("first")),
+            ("ProxyJump none\nProxyJump second", None),
+        ] {
+            let entries = parse_config(&format!("Host dest\n{options}")).unwrap();
+            assert_eq!(entries[0].proxy_jump.as_deref(), expected);
         }
     }
 

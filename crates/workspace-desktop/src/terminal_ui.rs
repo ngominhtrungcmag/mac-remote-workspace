@@ -2523,7 +2523,10 @@ mod tests {
     fn retry_uses_the_host_of_that_session() {
         let (mut tabs, ids) = shells(2);
         let host = super::super::home::Host {
-            options: Default::default(),
+            options: super::super::home::ConnectionOptions {
+                identity_path: None,
+                proxy_jump: Some("bastion".into()),
+            },
             id: "a".into(),
             revision: 1,
             favorite: false,
@@ -2545,6 +2548,7 @@ mod tests {
             (target.profile.address.as_str(), target.profile.port),
             ("db.test", 2222)
         );
+        assert_eq!(target.options.proxy_jump.as_deref(), Some("bastion"));
         assert!(retry_target(&tabs, ids[1]).is_none());
     }
 

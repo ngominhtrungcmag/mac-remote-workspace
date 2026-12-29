@@ -225,6 +225,14 @@ pub(super) fn explain(error: &'static str) -> &'static str {
             "Verify and approve every ProxyJump host key first.",
             "Hãy xác minh và chấp nhận khóa của mọi chặng ProxyJump trước.",
         ),
+        "Invalid ProxyJump address." => t(
+            "Invalid ProxyJump address.",
+            "Địa chỉ ProxyJump không hợp lệ.",
+        ),
+        "The SSH key path must not be a symlink." => t(
+            "The SSH key path must not be a symlink.",
+            "Đường dẫn khóa SSH không được là liên kết.",
+        ),
         other => other,
     }
 }

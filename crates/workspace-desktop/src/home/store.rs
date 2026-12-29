@@ -771,6 +771,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load(&path).unwrap()[0].options, options);
+        // An edit that carries no options (metadata import, favorites) keeps them.
+        let current = load(&path).unwrap().pop().unwrap();
+        write(
+            &path,
+            Change::Update {
+                id: current.id,
+                revision: current.revision,
+                profile: current.profile,
+            },
+        )
+        .unwrap();
+        assert_eq!(load(&path).unwrap()[0].options, options);
     }
 
     #[test]
