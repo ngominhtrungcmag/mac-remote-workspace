@@ -1325,6 +1325,22 @@ mod tests {
     }
 
     #[test]
+    fn delayed_result_from_changed_or_closed_session_is_discarded() {
+        let first = Terminal::start().unwrap();
+        wait_for(&first, |s| s.status == Status::Running);
+        first.send(b"echo stale-result\r").unwrap();
+        let result = first.search("stale-result".into(), 0)().unwrap();
+        first.send(b"echo changed\r").unwrap();
+        wait_for(&first, |s| {
+            s.lines.iter().any(|line| line.trim() == "changed")
+        });
+        assert!(first.reveal(&result).is_none());
+        first.stop();
+        wait_for(&first, |s| !s.status.active());
+        assert!(first.reveal(&result).is_none());
+    }
+
+    #[test]
     fn cloned_session_handles_keep_input_isolated() {
         let first = Terminal::start().unwrap();
         let second = Terminal::start().unwrap();
