@@ -28,8 +28,7 @@ inventory_enum!(Protocol { Ssh => "SSH", Rdp => "RDP" });
 mod store;
 
 #[test]
-#[ignore = "BUG-1: SSH config import commits earlier rows when a later insert fails"]
-fn ssh_config_import_failure_should_leave_inventory_unchanged() {
+fn ssh_config_import_failure_rolls_back_the_entire_batch() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("private/inventory.sqlite3");
     assert!(store::load(&path).unwrap().is_empty());
@@ -45,26 +44,23 @@ fn ssh_config_import_failure_should_leave_inventory_unchanged() {
         "Host first\n HostName first.example.test\nHost second\n HostName second.example.test\n",
     )
     .unwrap();
-    // Mirrors home::Screen::import_selected_ssh_config, targeting the real store.
-    let result = entries.into_iter().try_for_each(|entry| {
-        store::write(
-            &path,
-            store::Change::Insert(store::Profile {
+    let rows = entries
+        .into_iter()
+        .map(|entry| store::ImportRow {
+            id: format!("{}-id", entry.host),
+            profile: store::Profile {
                 name: entry.host,
                 address: entry.hostname,
                 port: entry.port,
                 protocol: Protocol::Ssh,
                 environment: Environment::Development,
                 tags: String::new(),
-            }),
-        )
-        .map(|_| ())
-    });
-    assert!(result.is_err(), "the trigger must fail the second insert");
-    let names: Vec<_> = store::load(&path)
-        .unwrap()
-        .into_iter()
-        .map(|host| host.profile.name)
+            },
+            favorite: false,
+            expected: None,
+        })
         .collect();
-    assert!(names.is_empty(), "failed import persisted rows: {names:?}");
+    let result = store::import_batch(&path, rows, store::ConflictPolicy::Skip);
+    assert!(result.is_err(), "the trigger must fail the second insert");
+    assert!(store::load(&path).unwrap().is_empty());
 }

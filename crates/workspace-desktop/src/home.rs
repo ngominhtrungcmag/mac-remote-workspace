@@ -3,16 +3,17 @@ mod metadata;
 mod metadata_ui;
 mod store;
 
-use std::time::Duration;
+use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
 
 use gpui::{
-    Context, Div, Entity, FocusHandle, FontWeight, Stateful, Task, Window, div, prelude::*, px, rgb,
+    Context, Div, Entity, FocusHandle, FontWeight, ScrollStrategy, Stateful, Task,
+    UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
 pub(super) use self::input::Input;
 use self::store::Change;
 use super::{
-    Desktop, MONO,
+    Desktop,
     components::{
         ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, heading,
         key_value_row, modal_overlay, page_header, sidebar_group, sidebar_item,
@@ -359,6 +360,9 @@ pub(super) struct Screen {
     search: Entity<Input>,
     search_focus: FocusHandle,
     list_focus: FocusHandle,
+    list_scroll: UniformListScrollHandle,
+    grid_scroll: UniformListScrollHandle,
+    grid_cols: Cell<usize>,
     pending_query: Task<()>,
     editor: Option<Editor>,
     deleting: Option<Host>,
@@ -371,6 +375,8 @@ pub(super) struct Screen {
     ssh_import: Option<Vec<workspace_core::ssh_config::SshConfigEntry>>,
     ssh_import_selected: Vec<bool>,
     ssh_import_error: Option<String>,
+    ssh_import_modal_error: Option<String>,
+    ssh_import_notice: Option<String>,
 }
 
 impl Screen {
@@ -402,6 +408,9 @@ impl Screen {
             query: String::new(),
             search_focus: search.read(cx).focus.clone(),
             list_focus: cx.focus_handle().tab_stop(true),
+            list_scroll: UniformListScrollHandle::new(),
+            grid_scroll: UniformListScrollHandle::new(),
+            grid_cols: Cell::new(3),
             search,
             pending_query: Task::ready(()),
             editor: None,
@@ -415,6 +424,8 @@ impl Screen {
             ssh_import: None,
             ssh_import_selected: Vec::new(),
             ssh_import_error: None,
+            ssh_import_modal_error: None,
+            ssh_import_notice: None,
         }
     }
 
@@ -425,6 +436,7 @@ impl Screen {
     }
 
     fn import_ssh_config_preview(&mut self, cx: &mut Context<Desktop>) {
+        self.ssh_import_notice = None;
         let task = cx.background_executor().spawn(async {
             let path = dirs::home_dir()
                 .ok_or_else(|| "Home directory unavailable".to_owned())?
@@ -439,6 +451,7 @@ impl Screen {
                         desktop.home.ssh_import_selected = vec![false; entries.len()];
                         desktop.home.ssh_import = Some(entries);
                         desktop.home.ssh_import_error = None;
+                        desktop.home.ssh_import_modal_error = None;
                     }
                     Err(error) => desktop.home.ssh_import_error = Some(error),
                 }
@@ -449,65 +462,51 @@ impl Screen {
     }
 
     fn import_selected_ssh_config(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
-        let Some(entries) = self.ssh_import.take() else {
+        if self.inventory_busy() {
+            return;
+        }
+        let Some(entries) = self.ssh_import.clone() else {
             return;
         };
-        let mut profiles = Vec::new();
-        for (index, entry) in entries.into_iter().enumerate() {
-            if !self
-                .ssh_import_selected
-                .get(index)
-                .copied()
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let mut profile = Profile {
-                name: entry.host.clone(),
-                address: entry.hostname,
-                port: entry.port,
-                protocol: Protocol::Ssh,
-                environment: Environment::Development,
-                tags: entry
-                    .proxy_jump
-                    .map(|jump| format!("ProxyJump {jump}"))
-                    .unwrap_or_default(),
-            };
-            if profile.validate().is_ok() {
-                profiles.push(profile);
-            }
-        }
-        self.ssh_import_selected.clear();
-        self.ssh_import_error = None;
-        if profiles.is_empty() || self.inventory_busy() {
-            cx.notify();
+        let selected = self.ssh_import_selected.clone();
+        if !selected.iter().any(|value| *value) {
             return;
         }
+        let existing_hosts = self.hosts.clone();
         self.saving = true;
         self.error = None;
+        self.ssh_import_error = None;
+        self.ssh_import_modal_error = None;
+        self.ssh_import_notice = None;
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             let path =
                 store::path().ok_or("The OS did not provide a local inventory directory.")?;
-            let mut latest = None;
-            for profile in profiles {
-                latest = Some(store::write(&path, Change::Insert(profile))?);
-            }
-            latest.ok_or("No valid SSH config entries were selected.")
+            execute_ssh_config_import(&path, &entries, &selected, &existing_hosts)
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |desktop, _window, cx| {
                 let home = &mut desktop.home;
                 home.saving = false;
-                match result {
-                    Ok((hosts, target)) => {
-                        home.hosts = hosts;
-                        home.selected = target;
-                        home.keep_visible_selection();
-                    }
-                    Err(error) => home.error = Some(error),
+                let mut modal_state = SshImportModalState {
+                    entries: home.ssh_import.take(),
+                    selected: std::mem::take(&mut home.ssh_import_selected),
+                    modal_error: None,
+                    notice: None,
+                };
+                if apply_ssh_import_outcome(
+                    &mut home.hosts,
+                    &mut modal_state,
+                    result,
+                    theme::is_vi(),
+                ) {
+                    home.keep_visible_selection();
                 }
+                home.ssh_import = modal_state.entries;
+                home.ssh_import_selected = modal_state.selected;
+                home.ssh_import_modal_error = modal_state.modal_error;
+                home.ssh_import_notice = modal_state.notice;
                 cx.notify();
             });
         })
@@ -523,16 +522,22 @@ impl Screen {
             .iter()
             .filter(|selected| **selected)
             .count();
+        let has_proxy_jump = ssh_import_has_proxy_jump(entries);
+        let saving = self.saving;
         let body = div()
-            .p_4()
+            .max_h(px(540.))
             .flex()
             .flex_col()
-            .gap_3()
+            .overflow_hidden()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .px_4()
+                    .pt_4()
+                    .pb_2()
                     .child(heading(t(
                         "Import ~/.ssh/config",
                         "Nhập từ ~/.ssh/config",
@@ -541,121 +546,201 @@ impl Screen {
                         button("ssh-import-esc", "Esc", false)
                             .min_h(px(24.))
                             .py_0()
-                            .on_click(cx.listener(|desktop, _, _, cx| {
-                                desktop.home.ssh_import = None;
-                                desktop.home.ssh_import_selected.clear();
-                                cx.notify();
-                            })),
+                            .when(saving, |btn| btn.opacity(0.45).cursor_default())
+                            .when(!saving, |btn| {
+                                btn.on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.home.ssh_import = None;
+                                    desktop.home.ssh_import_selected.clear();
+                                    desktop.home.ssh_import_modal_error = None;
+                                    cx.notify();
+                                }))
+                            }),
                     ),
             )
-            .child(note(t(
-                "Only Host, HostName, Port, User, and ProxyJump metadata is read. Private keys are never opened.",
-                "Chỉ đọc siêu dữ liệu Host, HostName, Port, User và ProxyJump. Không bao giờ mở khóa riêng tư.",
-            )))
-            .child(if entries.is_empty() {
-                empty_state(
-                    ShellIcon::Server,
-                    t("No importable hosts found", "Không tìm thấy máy chủ để nhập"),
-                    t(
-                        "Your ~/.ssh/config has no concrete Host entries with HostName.",
-                        "Tệp ~/.ssh/config không có mục Host hợp lệ kèm HostName.",
-                    ),
-                    None,
-                )
-            } else {
-                div().flex().flex_col().gap_2().children(
-                    entries.iter().enumerate().map(|(index, entry)| {
-                        let selected = self
-                            .ssh_import_selected
-                            .get(index)
-                            .copied()
-                            .unwrap_or(false);
-                        div()
-                            .id(("ssh-import-entry", index))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(if selected {
-                                theme::accent()
-                            } else {
-                                theme::border()
-                            }))
-                            .bg(rgb(if selected {
-                                theme::selected()
-                            } else {
-                                theme::bg()
-                            }))
-                            .child(
-                                button(
-                                    "ssh-import-toggle",
-                                    if selected { "✓" } else { "○" },
-                                    selected,
-                                )
-                                .id(("ssh-import-toggle", index))
-                                .min_h(px(26.))
-                                .w(px(28.))
-                                .px_0()
-                                .py_0()
-                                .on_click(cx.listener(
-                                    move |desktop, _, _, cx| {
-                                        if let Some(value) =
-                                            desktop.home.ssh_import_selected.get_mut(index)
-                                        {
-                                            *value = !*value;
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(MONO)
-                                    .text_size(px(12.))
-                                    .child(format!(
-                                        "{} → {}:{} · user={} · jump={}",
-                                        entry.host,
-                                        entry.hostname,
-                                        entry.port,
-                                        entry.user.as_deref().unwrap_or("—"),
-                                        entry.proxy_jump.as_deref().unwrap_or("—")
-                                    )),
-                            )
-                    }),
-                )
-            })
             .child(
                 div()
+                    .id("ssh-import-scroll-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(note(t(
+                        "Only Host, HostName, Port, User, and ProxyJump metadata is read. Private keys are never opened. Existing matching hosts are skipped automatically.",
+                        "Chỉ đọc siêu dữ liệu Host, HostName, Port, User và ProxyJump. Không bao giờ mở khóa riêng tư. Máy chủ đã có sẵn sẽ tự động được bỏ qua.",
+                    )))
+                    .when(has_proxy_jump, |col| {
+                        col.child(callout_box(
+                            ShellIcon::AlertTriangle,
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                            t(
+                                "ProxyJump is not saved as connection config yet",
+                                "ProxyJump chưa được lưu thành cấu hình kết nối",
+                            ),
+                            t(
+                                "Host profiles do not store active ProxyJump chains yet. Entries with ProxyJump are tagged for reference only; configure jump hops separately in Network → ProxyJump.",
+                                "Hồ sơ máy chủ hiện chưa lưu chuỗi ProxyJump đang hoạt động. Các mục có ProxyJump chỉ được gắn thẻ tham chiếu; hãy cấu hình chặng trung gian riêng trong Mạng → ProxyJump.",
+                            ),
+                        ))
+                    })
+                    .children(self.ssh_import_modal_error.as_ref().map(|error| {
+                        callout_box(
+                            ShellIcon::AlertTriangle,
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                            t("Import failed — no hosts imported", "Nhập thất bại — chưa nhập máy chủ nào"),
+                            error.clone(),
+                        )
+                    }))
+                    .child(if entries.is_empty() {
+                        empty_state(
+                            ShellIcon::Server,
+                            t("No importable hosts found", "Không tìm thấy máy chủ để nhập"),
+                            t(
+                                "Your ~/.ssh/config has no concrete Host entries with HostName.",
+                                "Tệp ~/.ssh/config không có mục Host hợp lệ kèm HostName.",
+                            ),
+                            None,
+                        )
+                    } else {
+                        div().flex().flex_col().gap_2().children(
+                            entries.iter().enumerate().map(|(index, entry)| {
+                                let selected = self
+                                    .ssh_import_selected
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or(false);
+                                let already_exists =
+                                    find_existing_ssh_host(&self.hosts, entry).is_some();
+                                let has_jump = entry.proxy_jump.is_some();
+                                div()
+                                    .id(("ssh-import-entry", index))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .p_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::border()
+                                    }))
+                                    .bg(rgb(if selected {
+                                        theme::selected()
+                                    } else {
+                                        theme::bg()
+                                    }))
+                                    .child(
+                                        button(
+                                            "ssh-import-toggle",
+                                            if selected { "✓" } else { "○" },
+                                            selected,
+                                        )
+                                        .id(("ssh-import-toggle", index))
+                                        .min_h(px(26.))
+                                        .w(px(28.))
+                                        .px_0()
+                                        .py_0()
+                                        .when(saving, |btn| btn.opacity(0.45).cursor_default())
+                                        .when(!saving, |btn| {
+                                            btn.on_click(cx.listener(
+                                                move |desktop, _, _, cx| {
+                                                    if let Some(value) = desktop
+                                                        .home
+                                                        .ssh_import_selected
+                                                        .get_mut(index)
+                                                    {
+                                                        *value = !*value;
+                                                    }
+                                                    desktop.home.ssh_import_modal_error = None;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                        }),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().child(ellipsis_text(
+                                            format!(
+                                                "{} → {}:{} · user={} · jump={}",
+                                                entry.host,
+                                                entry.hostname,
+                                                entry.port,
+                                                entry.user.as_deref().unwrap_or("—"),
+                                                entry.proxy_jump.as_deref().unwrap_or("—")
+                                            ),
+                                            theme::text(),
+                                            12.,
+                                            FontWeight::NORMAL,
+                                            true,
+                                        )),
+                                    )
+                                    .when(has_jump, |row| {
+                                        row.child(status_pill(
+                                            Some(ShellIcon::AlertTriangle),
+                                            t("Jump tag only", "Chỉ gắn thẻ Jump"),
+                                            theme::prod(),
+                                            theme::warning_bg(),
+                                            theme::prod(),
+                                        ))
+                                    })
+                                    .when(already_exists, |row| {
+                                        row.child(status_pill(
+                                            None,
+                                            t("Already added", "Đã có sẵn"),
+                                            theme::muted(),
+                                            theme::muted_pill_bg(),
+                                            theme::border(),
+                                        ))
+                                    })
+                            }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
                     .flex()
                     .justify_end()
                     .gap_2()
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(rgb(theme::border()))
                     .child(
-                        button("ssh-import-cancel", t("Cancel", "Hủy"), false).on_click(
-                            cx.listener(|desktop, _, _, cx| {
-                                desktop.home.ssh_import = None;
-                                desktop.home.ssh_import_selected.clear();
-                                cx.notify();
+                        button("ssh-import-cancel", t("Cancel", "Hủy"), false)
+                            .when(saving, |btn| btn.opacity(0.45).cursor_default())
+                            .when(!saving, |btn| {
+                                btn.on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.home.ssh_import = None;
+                                    desktop.home.ssh_import_selected.clear();
+                                    desktop.home.ssh_import_modal_error = None;
+                                    cx.notify();
+                                }))
                             }),
-                        ),
                     )
                     .when(!entries.is_empty(), |row| {
+                        let can_submit = selected_count > 0 && !saving;
                         row.child(
                             button(
                                 "ssh-import-confirm",
-                                if theme::is_vi() {
+                                if saving {
+                                    t("Importing…", "Đang nhập…").to_owned()
+                                } else if theme::is_vi() {
                                     format!("Nhập đã chọn ({selected_count})")
                                 } else {
                                     format!("Import selected ({selected_count})")
                                 },
-                                selected_count > 0,
+                                can_submit,
                             )
-                            .when(selected_count == 0, |btn| btn.opacity(0.45).cursor_default())
-                            .when(selected_count > 0, |btn| {
+                            .when(!can_submit, |btn| btn.opacity(0.45).cursor_default())
+                            .when(can_submit, |btn| {
                                 btn.on_click(cx.listener(|desktop, _, window, cx| {
                                     desktop.home.import_selected_ssh_config(window, cx)
                                 }))
@@ -666,9 +751,12 @@ impl Screen {
         modal_overlay("ssh-config-import-modal", 720., body).on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(|desktop, _, _, cx| {
-                desktop.home.ssh_import = None;
-                desktop.home.ssh_import_selected.clear();
-                cx.notify();
+                if !desktop.home.saving {
+                    desktop.home.ssh_import = None;
+                    desktop.home.ssh_import_selected.clear();
+                    desktop.home.ssh_import_modal_error = None;
+                    cx.notify();
+                }
             }),
         )
     }
@@ -686,8 +774,12 @@ impl Screen {
         cx: &mut Context<Desktop>,
     ) -> DismissOutcome {
         if self.ssh_import.is_some() {
+            if self.saving {
+                return DismissOutcome::KeptOpen;
+            }
             self.ssh_import = None;
             self.ssh_import_selected.clear();
+            self.ssh_import_modal_error = None;
             cx.notify();
             return DismissOutcome::Dismissed;
         }
@@ -762,14 +854,18 @@ impl Screen {
     }
 
     pub(super) fn move_selection(&mut self, delta: isize) -> Option<String> {
-        let ids: Vec<String> = self
-            .visible_hosts()
-            .take(100)
-            .map(|host| host.id.clone())
-            .collect();
-        let next = select_adjacent_id(&ids, self.selected.as_deref(), delta);
-        self.selected = next.clone();
-        next
+        let ids: Vec<String> = self.visible_hosts().map(|host| host.id.clone()).collect();
+        let (next_idx, next_id) = select_adjacent_index(&ids, self.selected.as_deref(), delta)?;
+        self.selected = Some(next_id.clone());
+        let strategy = if delta >= 0 {
+            ScrollStrategy::Bottom
+        } else {
+            ScrollStrategy::Top
+        };
+        self.list_scroll.scroll_to_item(next_idx, strategy);
+        let cols = self.grid_cols.get().max(1);
+        self.grid_scroll.scroll_to_item(next_idx / cols, strategy);
+        Some(next_id)
     }
 
     pub(super) fn focus_search(&self, window: &mut Window) {
@@ -896,6 +992,23 @@ impl Screen {
             });
         })
         .detach();
+    }
+
+    fn visible_host_indices(&self) -> Vec<usize> {
+        self.hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, host)| {
+                self.filter.shows(host, &self.query)
+                    && self.selected_tag.as_deref().is_none_or(|tag| {
+                        host.profile
+                            .tags
+                            .split(',')
+                            .any(|value| value.trim().eq_ignore_ascii_case(tag))
+                    })
+            })
+            .map(|(idx, _)| idx)
+            .collect()
     }
 
     fn visible_hosts(&self) -> impl Iterator<Item = &Host> {
@@ -1447,8 +1560,8 @@ impl Screen {
             .flex()
             .flex_col()
             .gap_3()
-            .flex_grow()
-            .flex_basis(px(520.))
+            .flex_1()
+            .min_h_0()
             .min_w_0()
             .child(header)
             .when(!editing, |inventory| inventory.child(utility_bar))
@@ -1589,19 +1702,58 @@ impl Screen {
                     )
                 }))
             })
+            .when(!editing, |inventory| {
+                inventory.children(self.ssh_import_notice.as_ref().map(|notice| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(callout_box(
+                                ShellIcon::CheckCircle,
+                                theme::status_success(),
+                                theme::success_bg(),
+                                theme::border(),
+                                t("SSH config imported", "Đã nhập ~/.ssh/config"),
+                                notice.clone(),
+                            )),
+                        )
+                        .child(
+                            button("dismiss-ssh-import-notice", "", false)
+                                .min_h(px(26.))
+                                .h(px(26.))
+                                .w(px(26.))
+                                .px_0()
+                                .py_0()
+                                .child(ShellIcon::Close.sized(13., theme::muted()))
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.home.ssh_import_notice = None;
+                                    cx.notify();
+                                })),
+                        )
+                }))
+            })
             .when(count > 0 && self.view_mode == ViewMode::List, |inventory| {
                 let ring = focus_ring();
+                let visible_indices = self.visible_host_indices();
+                let list_len = visible_indices.len();
                 inventory.child(
                     div()
                         .id("home-host-list")
                         .track_focus(&self.list_focus)
                         .focus(move |style| style.shadow(ring.clone()))
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(220.))
                         .rounded_md()
                         .border_1()
                         .border_color(rgb(theme::border()))
                         .overflow_hidden()
                         .child(
                             columns()
+                                .flex_shrink_0()
                                 .bg(rgb(theme::surface_elevated()))
                                 .border_b_1()
                                 .border_color(rgb(theme::border()))
@@ -1615,11 +1767,34 @@ impl Screen {
                                 .child(div().w(px(64.)).flex_shrink_0().child(t("Protocol", "Giao thức")))
                                 .child(div().w(px(164.)).flex_shrink_0().text_right().child(t("Actions", "Hành động"))),
                         )
-                        .children(self.visible_hosts().take(100).map(|host| {
-                            host_row(host, self.selected.as_ref() == Some(&host.id), editing, cx)
-                        }))
+                        .child(
+                            uniform_list(
+                                "home-host-uniform-list",
+                                list_len,
+                                cx.processor(
+                                    move |desktop, range: std::ops::Range<usize>, _window, cx| {
+                                        let is_editing = desktop.home.editor.is_some()
+                                            || desktop.home.deleting.is_some();
+                                        range
+                                            .filter_map(|row_idx| {
+                                                let host_idx = *visible_indices.get(row_idx)?;
+                                                let host = desktop.home.hosts.get(host_idx)?.clone();
+                                                let selected = desktop.home.selected.as_deref()
+                                                    == Some(host.id.as_str());
+                                                Some(host_row(&host, selected, is_editing, cx))
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .track_scroll(self.list_scroll.clone()),
+                        )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px_3()
                                 .py(px(6.))
                                 .border_t_1()
@@ -1634,13 +1809,7 @@ impl Screen {
                                     "↑↓ Select · Enter or double-click to connect",
                                     "↑↓ Chọn · Nhấn Enter hoặc nhấp đúp để kết nối",
                                 ))
-                                .child(if count > 100 {
-                                    if theme::is_vi() {
-                                        format!("Hiển thị 100 / {count} máy chủ")
-                                    } else {
-                                        format!("Showing 100 of {count} hosts")
-                                    }
-                                } else if theme::is_vi() {
+                                .child(if theme::is_vi() {
                                     format!("{count} máy chủ hiển thị")
                                 } else {
                                     format!("{count} visible")
@@ -1650,18 +1819,78 @@ impl Screen {
             })
             .when(count > 0 && self.view_mode == ViewMode::Grid, |inventory| {
                 let ring = focus_ring();
+                let max_cols = if compact || show_inspector { 2 } else { 3 };
+                let cols = self.grid_cols.get().clamp(1, max_cols);
+                self.grid_cols.set(cols);
+                let visible_indices = self.visible_host_indices();
+                let row_count = visible_indices.len().div_ceil(cols);
                 inventory.child(
                     div()
                         .id("home-host-grid")
                         .track_focus(&self.list_focus)
                         .focus(move |style| style.shadow(ring.clone()))
-                        .rounded_md()
                         .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .children(self.visible_hosts().take(100).map(|host| {
-                            host_card(host, self.selected.as_ref() == Some(&host.id), editing, cx)
-                        })),
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(220.))
+                        .rounded_md()
+                        .child(
+                            uniform_list(
+                                "home-host-uniform-grid",
+                                row_count,
+                                cx.processor(
+                                    move |desktop, range: std::ops::Range<usize>, window, cx| {
+                                        let desired_cols = grid_columns_for_viewport(
+                                            f32::from(window.viewport_size().width),
+                                            compact,
+                                            show_inspector,
+                                        );
+                                        if desired_cols != desktop.home.grid_cols.get() {
+                                            desktop.home.grid_cols.set(desired_cols);
+                                            cx.notify();
+                                        }
+                                        let is_editing = desktop.home.editor.is_some()
+                                            || desktop.home.deleting.is_some();
+                                        range
+                                            .map(|row_idx| {
+                                                let start = row_idx * cols;
+                                                let mut row = div()
+                                                    .h(px(164.))
+                                                    .pb_3()
+                                                    .flex()
+                                                    .gap_3()
+                                                    .w_full();
+                                                for offset in 0..cols {
+                                                    if let Some(&host_idx) =
+                                                        visible_indices.get(start + offset)
+                                                        && let Some(host) =
+                                                            desktop.home.hosts.get(host_idx).cloned()
+                                                    {
+                                                        let selected =
+                                                            desktop.home.selected.as_deref()
+                                                                == Some(host.id.as_str());
+                                                        row = row.child(
+                                                            host_card(
+                                                                &host, selected, is_editing, cx,
+                                                            )
+                                                            .flex_1()
+                                                            .min_w_0(),
+                                                        );
+                                                    } else {
+                                                        row = row.child(div().flex_1().min_w_0());
+                                                    }
+                                                }
+                                                row
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .track_scroll(self.grid_scroll.clone()),
+                        ),
                 )
             });
 
@@ -1675,22 +1904,24 @@ impl Screen {
             .text_sm()
             .child(
                 div()
-                    .id("home-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
                     .p_5()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_start()
-                            .gap_4()
-                            .when(editing, |body| body.child(self.inspector(cx)))
-                            .child(inventory)
-                            .when(!editing && show_inspector, |body| {
-                                body.child(self.inspector(cx))
-                            }),
-                    ),
+                    .gap_4()
+                    .child(inventory)
+                    .when(!editing && show_inspector, |body| {
+                        body.child(
+                            div()
+                                .id("home-inspector-scroll")
+                                .w(px(if compact { 260. } else { 300. }))
+                                .flex_shrink_0()
+                                .max_h_full()
+                                .overflow_y_scroll()
+                                .child(self.inspector(cx)),
+                        )
+                    }),
             );
         if self.ssh_import.is_some() {
             root = root.child(self.ssh_import_modal(cx));
@@ -1961,6 +2192,12 @@ impl Screen {
                     false,
                 )
                 .on_click(cx.listener(move |desktop, _, window, cx| {
+                    desktop.files.set_pending_host_identity(
+                        &host.profile.name,
+                        &host.profile.address,
+                        host.profile.port,
+                        host.profile.environment,
+                    );
                     desktop.open_files_for_host(&host, window, cx);
                 }))
             })
@@ -2514,9 +2751,10 @@ fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) ->
     };
     let mut primary = button("host-connect", primary_label, selected)
         .id(("host-connect", key))
-        .min_h(px(28.))
+        .min_h(px(26.))
         .py_1()
-        .px_3()
+        .px_2()
+        .text_size(px(12.))
         .on_click(cx.listener(move |desktop, _, window, cx| {
             cx.stop_propagation();
             desktop.connect_host(&host_for_connect, window, cx);
@@ -2539,20 +2777,28 @@ fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) ->
             .child(
                 button("host-sftp", "SFTP", false)
                     .id(("host-sftp", key))
-                    .min_h(px(28.))
+                    .min_h(px(26.))
                     .py_1()
                     .px_2()
+                    .text_size(px(12.))
                     .on_click(cx.listener(move |desktop, _, window, cx| {
                         cx.stop_propagation();
+                        desktop.files.set_pending_host_identity(
+                            &host_for_files.profile.name,
+                            &host_for_files.profile.address,
+                            host_for_files.profile.port,
+                            host_for_files.profile.environment,
+                        );
                         desktop.open_files_for_host(&host_for_files, window, cx)
                     })),
             )
             .child(
                 button("host-tunnel", t("Tunnel", "Đường hầm"), false)
                     .id(("host-tunnel", key))
-                    .min_h(px(28.))
+                    .min_h(px(26.))
                     .py_1()
                     .px_2()
+                    .text_size(px(12.))
                     .on_click(cx.listener(move |desktop, _, window, cx| {
                         cx.stop_propagation();
                         desktop.open_tunnel_for_host(&host_for_tunnel, window, cx)
@@ -2562,9 +2808,10 @@ fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) ->
     row.child(
         button("host-edit", t("Edit", "Sửa"), false)
             .id(("host-edit", key))
-            .min_h(px(28.))
+            .min_h(px(26.))
             .py_1()
             .px_2()
+            .text_size(px(12.))
             .on_click(cx.listener({
                 let id = id.clone();
                 move |desktop, _, window, cx| {
@@ -2683,6 +2930,8 @@ fn host_row(
     columns()
         .id(gpui::SharedString::from(id.clone()))
         .relative()
+        .h(px(44.))
+        .w_full()
         .min_w_0()
         .border_t_1()
         .border_color(rgb(if selected {
@@ -2822,8 +3071,9 @@ fn host_card(
     let tooltip_addr = full_addr.clone();
     div()
         .id(gpui::SharedString::from(format!("card-{id}")))
-        .w(px(268.))
-        .max_w_full()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap_2()
@@ -2957,7 +3207,214 @@ fn environment_badge(environment: Environment) -> Div {
     )
 }
 
-fn select_adjacent_id(ids: &[String], current: Option<&str>, delta: isize) -> Option<String> {
+struct SshImportModalState {
+    entries: Option<Vec<workspace_core::ssh_config::SshConfigEntry>>,
+    selected: Vec<bool>,
+    modal_error: Option<String>,
+    notice: Option<String>,
+}
+
+fn fnv1a_64(seed: u64, parts: &[&str]) -> u64 {
+    let mut hash = seed;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+fn deterministic_ssh_import_id(name: &str, address: &str, port: u16) -> String {
+    let name_norm = name.trim().to_ascii_lowercase();
+    let addr_norm = address.trim().to_ascii_lowercase();
+    let port_str = port.to_string();
+    let parts = [name_norm.as_str(), addr_norm.as_str(), port_str.as_str()];
+    let hi = fnv1a_64(0xcbf2_9ce4_8422_2325, &parts);
+    let lo = fnv1a_64(0xaf63_dc4c_8601_ec8c, &parts);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+fn find_existing_ssh_host<'a>(
+    hosts: &'a [Host],
+    entry: &workspace_core::ssh_config::SshConfigEntry,
+) -> Option<&'a Host> {
+    let target_id = deterministic_ssh_import_id(&entry.host, &entry.hostname, entry.port);
+    let target_name = entry.host.trim();
+    let target_addr = entry.hostname.trim();
+    hosts.iter().find(|host| {
+        host.id == target_id
+            || (host.profile.protocol == Protocol::Ssh
+                && host.profile.port == entry.port
+                && host.profile.address.eq_ignore_ascii_case(target_addr)
+                && host.profile.name.eq_ignore_ascii_case(target_name))
+    })
+}
+
+fn ssh_import_has_proxy_jump(entries: &[workspace_core::ssh_config::SshConfigEntry]) -> bool {
+    entries.iter().any(|entry| entry.proxy_jump.is_some())
+}
+
+fn ssh_import_profile(entry: &workspace_core::ssh_config::SshConfigEntry) -> Profile {
+    let tags = entry
+        .proxy_jump
+        .as_deref()
+        .map(|jump| {
+            let mut value = format!("ProxyJump {jump}");
+            if value.len() > 240 {
+                value.truncate(value.floor_char_boundary(240));
+            }
+            value
+        })
+        .unwrap_or_default();
+    Profile {
+        name: entry.host.clone(),
+        address: entry.hostname.clone(),
+        port: entry.port,
+        protocol: Protocol::Ssh,
+        environment: Environment::Development,
+        tags,
+    }
+}
+
+fn execute_ssh_config_import(
+    path: &Path,
+    entries: &[workspace_core::ssh_config::SshConfigEntry],
+    selected: &[bool],
+    existing_hosts: &[Host],
+) -> Result<(Vec<Host>, store::ImportResult), &'static str> {
+    let mut rows = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut intra_batch_skipped = 0usize;
+    for (index, entry) in entries.iter().enumerate() {
+        if !selected.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut profile = ssh_import_profile(entry);
+        profile.validate()?;
+        let existing = find_existing_ssh_host(existing_hosts, entry).cloned();
+        let id = existing.as_ref().map_or_else(
+            || deterministic_ssh_import_id(&profile.name, &profile.address, profile.port),
+            |host| host.id.clone(),
+        );
+        if !seen_ids.insert(id.clone()) {
+            intra_batch_skipped += 1;
+            continue;
+        }
+        let favorite = existing.as_ref().is_some_and(|host| host.favorite);
+        rows.push(store::ImportRow {
+            id,
+            profile,
+            favorite,
+            expected: existing,
+        });
+    }
+    if rows.is_empty() && intra_batch_skipped == 0 {
+        return Err("Select at least one SSH config entry to import.");
+    }
+    let (hosts, mut summary) = store::import_batch(path, rows, store::ConflictPolicy::Skip)?;
+    summary.skipped += intra_batch_skipped;
+    Ok((hosts, summary))
+}
+
+fn format_ssh_import_summary(result: &store::ImportResult, vi: bool) -> String {
+    match (result.added, result.skipped, vi) {
+        (0, skipped, true) => {
+            format!("Không có máy chủ mới nào được nhập (bỏ qua {skipped} máy chủ đã có sẵn).")
+        }
+        (0, skipped, false) => {
+            format!(
+                "No new hosts imported ({skipped} {} already in inventory).",
+                if skipped == 1 { "host" } else { "hosts" }
+            )
+        }
+        (added, 0, true) => format!("Đã nhập {added} máy chủ từ ~/.ssh/config."),
+        (added, 0, false) => format!(
+            "Imported {added} {} from ~/.ssh/config.",
+            if added == 1 { "host" } else { "hosts" }
+        ),
+        (added, skipped, true) => {
+            format!("Đã nhập {added} máy chủ, bỏ qua {skipped} máy chủ đã có sẵn.")
+        }
+        (added, skipped, false) => format!(
+            "Imported {added} {}, skipped {skipped} already in inventory.",
+            if added == 1 { "host" } else { "hosts" }
+        ),
+    }
+}
+
+fn format_ssh_import_failure(error: &str, vi: bool) -> String {
+    if vi {
+        format!("Chưa có máy chủ nào được nhập. {error}")
+    } else {
+        format!("No hosts were imported. {error}")
+    }
+}
+
+fn apply_ssh_import_outcome(
+    hosts: &mut Vec<Host>,
+    modal: &mut SshImportModalState,
+    outcome: Result<(Vec<Host>, store::ImportResult), &'static str>,
+    vi: bool,
+) -> bool {
+    match outcome {
+        Ok((updated_hosts, summary)) => {
+            *hosts = updated_hosts;
+            modal.entries = None;
+            modal.selected.clear();
+            modal.modal_error = None;
+            modal.notice = Some(format_ssh_import_summary(&summary, vi));
+            true
+        }
+        Err(error) => {
+            modal.modal_error = Some(format_ssh_import_failure(error, vi));
+            modal.notice = None;
+            false
+        }
+    }
+}
+
+fn grid_columns_for_viewport(viewport_width: f32, compact: bool, show_inspector: bool) -> usize {
+    let sidebar_w = if compact { 60. } else { 220. };
+    let inspector_w = if show_inspector {
+        if compact { 276. } else { 316. }
+    } else {
+        0.
+    };
+    let available = (viewport_width - sidebar_w - inspector_w - 40.).max(0.);
+    ((available + 12.) / 312.).floor().clamp(1., 3.) as usize
+}
+
+fn select_adjacent_index(
+    ids: &[String],
+    current: Option<&str>,
+    delta: isize,
+) -> Option<(usize, String)> {
     if ids.is_empty() {
         return None;
     }
@@ -2969,7 +3426,12 @@ fn select_adjacent_id(ids: &[String], current: Option<&str>, delta: isize) -> Op
         None if delta >= 0 => 0,
         None => ids.len() - 1,
     };
-    Some(ids[next_idx].clone())
+    Some((next_idx, ids[next_idx].clone()))
+}
+
+#[cfg(test)]
+fn select_adjacent_id(ids: &[String], current: Option<&str>, delta: isize) -> Option<String> {
+    select_adjacent_index(ids, current, delta).map(|(_, id)| id)
 }
 
 pub(super) fn rank_matching_hosts(hosts: &[Host], query: &str, limit: usize) -> Vec<Host> {
@@ -3148,5 +3610,202 @@ mod tests {
             editor_dismiss_outcome(editor_is_dirty(&initial, &env_changed), false),
             DismissOutcome::KeptOpen
         );
+    }
+
+    #[test]
+    fn ssh_config_import_failure_rolls_back_and_preserves_modal_and_selections() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("private/inventory.sqlite3");
+        let (initial_hosts, _) = store::write(
+            &path,
+            Change::Insert(Profile {
+                name: "existing-host".into(),
+                address: "existing.example.test".into(),
+                port: 22,
+                protocol: Protocol::Ssh,
+                environment: Environment::Development,
+                tags: String::new(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(initial_hosts.len(), 1);
+
+        // Fail the second inserted row inside SQLite to verify single-transaction rollback.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER test_fail_second BEFORE INSERT ON hosts
+             WHEN NEW.name = 'second' BEGIN SELECT RAISE(ABORT, 'mid-batch failure'); END;",
+        )
+        .unwrap();
+        drop(db);
+
+        let entries = workspace_core::ssh_config::parse_config(
+            "Host first\n HostName first.example.test\nHost second\n HostName second.example.test\n",
+        )
+        .unwrap();
+        let selected = vec![true, true];
+        let outcome = execute_ssh_config_import(&path, &entries, &selected, &initial_hosts);
+        assert!(outcome.is_err());
+        // SQLite inventory is completely unchanged: neither 'first' nor 'second' committed.
+        let on_disk = store::load(&path).unwrap();
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk[0].profile.name, "existing-host");
+
+        // UI state keeps existing hosts, modal entries, and checkbox selections intact, with clear notice.
+        let mut hosts_state = initial_hosts;
+        let mut modal = SshImportModalState {
+            entries: Some(entries.clone()),
+            selected: selected.clone(),
+            modal_error: None,
+            notice: None,
+        };
+        assert!(!apply_ssh_import_outcome(
+            &mut hosts_state,
+            &mut modal,
+            outcome,
+            false
+        ));
+        assert_eq!(hosts_state.len(), 1);
+        assert_eq!(modal.entries.as_ref().map(Vec::len), Some(2));
+        assert_eq!(modal.selected, vec![true, true]);
+        assert!(modal.notice.is_none());
+        let err_msg = modal.modal_error.as_deref().unwrap_or_default();
+        assert!(err_msg.contains("No hosts were imported"));
+        assert!(
+            format_ssh_import_failure("Write error", true)
+                .contains("Chưa có máy chủ nào được nhập")
+        );
+    }
+
+    #[test]
+    fn ssh_config_reimport_skips_duplicates_and_reports_added_and_skipped_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("private/inventory.sqlite3");
+        // Seed one manually added host matching one SSH config entry to verify cross-ID dedupe too.
+        let (seeded_hosts, _) = store::write(
+            &path,
+            Change::Insert(Profile {
+                name: "manual-web".into(),
+                address: "web.example.test".into(),
+                port: 2222,
+                protocol: Protocol::Ssh,
+                environment: Environment::Staging,
+                tags: "web".into(),
+            }),
+        )
+        .unwrap();
+
+        let entries = workspace_core::ssh_config::parse_config(
+            "Host manual-web\n HostName web.example.test\n Port 2222\n\
+             Host alpha\n HostName alpha.example.test\n ProxyJump bastion.example.test\n\
+             Host beta\n HostName beta.example.test\n",
+        )
+        .unwrap();
+        assert!(ssh_import_has_proxy_jump(&entries));
+
+        // First import: manual-web is skipped, alpha & beta are added in one transaction.
+        let (hosts_after_first, first_summary) =
+            execute_ssh_config_import(&path, &entries, &[true, true, true], &seeded_hosts).unwrap();
+        assert_eq!(first_summary.added, 2);
+        assert_eq!(first_summary.skipped, 1);
+        assert_eq!(hosts_after_first.len(), 3);
+        let summary_en = format_ssh_import_summary(&first_summary, false);
+        let summary_vi = format_ssh_import_summary(&first_summary, true);
+        assert!(summary_en.contains("Imported 2") && summary_en.contains("skipped 1"));
+        assert!(summary_vi.contains("Đã nhập 2") && summary_vi.contains("bỏ qua 1"));
+
+        // Second import of the exact same SSH config: zero duplicates created, all 3 skipped.
+        let (hosts_after_second, second_summary) =
+            execute_ssh_config_import(&path, &entries, &[true, true, true], &hosts_after_first)
+                .unwrap();
+        assert_eq!(second_summary.added, 0);
+        assert_eq!(second_summary.skipped, 3);
+        assert_eq!(hosts_after_second.len(), 3);
+        assert_eq!(store::load(&path).unwrap().len(), 3);
+
+        // Modal closes cleanly on success and records summary notice.
+        let mut ui_hosts = hosts_after_first;
+        let mut modal = SshImportModalState {
+            entries: Some(entries),
+            selected: vec![true, true, true],
+            modal_error: Some("stale".into()),
+            notice: None,
+        };
+        assert!(apply_ssh_import_outcome(
+            &mut ui_hosts,
+            &mut modal,
+            Ok((hosts_after_second, second_summary)),
+            true,
+        ));
+        assert!(modal.entries.is_none());
+        assert!(modal.selected.is_empty());
+        assert!(modal.modal_error.is_none());
+        assert!(
+            modal
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("bỏ qua 3")
+        );
+    }
+
+    #[test]
+    fn host_list_supports_1000_hosts_and_scrolls_to_selected_index() {
+        let hosts: Vec<Host> = (0..1000)
+            .map(|i| Host {
+                id: format!("host-{i:04}"),
+                revision: 1,
+                favorite: i % 50 == 0,
+                profile: Profile {
+                    name: format!("server-{i:04}"),
+                    address: format!("srv-{i:04}.example.test"),
+                    port: 22,
+                    protocol: Protocol::Ssh,
+                    environment: match i % 3 {
+                        0 => Environment::Development,
+                        1 => Environment::Staging,
+                        _ => Environment::Production,
+                    },
+                    tags: "scale".into(),
+                },
+            })
+            .collect();
+        let ids: Vec<String> = hosts.iter().map(|h| h.id.clone()).collect();
+        assert_eq!(ids.len(), 1000);
+
+        let list_scroll = UniformListScrollHandle::new();
+        let grid_scroll = UniformListScrollHandle::new();
+        // Start from None, step backward -> wraps to 1000th host (index 999, well beyond old 100 cap).
+        let (last_idx, last_id) = select_adjacent_index(&ids, None, -1).unwrap();
+        assert_eq!(last_idx, 999);
+        assert_eq!(last_id, "host-0999");
+        list_scroll.scroll_to_item(last_idx, ScrollStrategy::Top);
+        grid_scroll.scroll_to_item(last_idx / 3, ScrollStrategy::Top);
+
+        // Step forward from 100th host (index 99) -> reaches 101st host (index 100).
+        let (idx_101, id_101) = select_adjacent_index(&ids, Some("host-0099"), 1).unwrap();
+        assert_eq!(idx_101, 100);
+        assert_eq!(id_101, "host-0100");
+        list_scroll.scroll_to_item(idx_101, ScrollStrategy::Bottom);
+        grid_scroll.scroll_to_item(idx_101 / 3, ScrollStrategy::Bottom);
+
+        // Step forward from 999 -> wraps back to 0.
+        let (wrap_idx, wrap_id) = select_adjacent_index(&ids, Some("host-0999"), 1).unwrap();
+        assert_eq!(wrap_idx, 0);
+        assert_eq!(wrap_id, "host-0000");
+
+        // Filter still matches entries past index 100.
+        let matching_999: Vec<&Host> = hosts
+            .iter()
+            .filter(|h| Filter::default().shows(h, "server-0999"))
+            .collect();
+        assert_eq!(matching_999.len(), 1);
+        assert_eq!(matching_999[0].id, "host-0999");
+
+        // Responsive grid columns keep action buttons on one line at 960x640 and 1440x900.
+        assert_eq!(grid_columns_for_viewport(1440., false, false), 3);
+        assert_eq!(grid_columns_for_viewport(1440., false, true), 2);
+        assert_eq!(grid_columns_for_viewport(960., false, false), 2);
+        assert_eq!(grid_columns_for_viewport(960., false, true), 1);
     }
 }

@@ -7,6 +7,14 @@ impl Screen {
     pub(super) fn new(_cx: &mut Context<Desktop>) -> Self {
         Self
     }
+    pub(super) fn set_pending_host_identity(
+        &mut self,
+        _name: &str,
+        _address: &str,
+        _port: u16,
+        _environment: super::home::Environment,
+    ) {
+    }
     pub(super) fn prefill_host(
         &mut self,
         _address: &str,
