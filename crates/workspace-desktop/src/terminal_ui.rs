@@ -498,9 +498,8 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         )
         .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
     } else if remote.is_some() {
-        button("close-ssh-terminal", "Close", false).on_click(cx.listener(|this, _, _, cx| {
-            this.clear_terminal();
-            cx.notify();
+        button("close-ssh-terminal", "Close", false).on_click(cx.listener(|this, _, window, cx| {
+            this.close_active_terminal(window, cx);
         }))
     } else {
         button("shell-control", "Start local shell", true)
@@ -714,8 +713,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 if this.terminal_host.is_some() {
-                                    this.clear_terminal();
-                                    cx.notify();
+                                    this.close_active_terminal(window, cx);
                                 } else {
                                     this.start(window, cx);
                                 }
@@ -745,7 +743,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 .children([
                     button("session-local", "Local", remote.is_none()).on_click(cx.listener(
                         |this, _, window, cx| {
-                            this.clear_terminal();
+                            this.start(window, cx);
                             this.select(super::Tab::Terminal, window, cx);
                             cx.notify();
                         },
@@ -887,19 +885,18 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                     .border_color(rgb(theme::cyan_accent()))
                                     .text_color(rgb(theme::cyan_accent()))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(host) = this.home.selected_host().cloned() {
+                                        if let Some(host) = this.terminal_retry_host.clone() {
                                             this.open_ssh(&host, window, cx);
                                         } else {
-                                            this.clear_terminal();
+                                            this.close_active_terminal(window, cx);
                                             this.select(super::Tab::Home, window, cx);
                                         }
                                     })),
                             )
                             .child(
                                 button("close-interrupted-session", "Close", false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.clear_terminal();
-                                        cx.notify();
+                                    cx.listener(|this, _, window, cx| {
+                                        this.close_active_terminal(window, cx);
                                     }),
                                 ),
                             ),

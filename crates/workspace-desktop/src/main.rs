@@ -440,6 +440,8 @@ struct TerminalTab {
     snapshot: Option<Snapshot>,
     host: Option<String>,
     environment: Option<home::Environment>,
+    retry_host: Option<home::Host>,
+    stopping: bool,
 }
 
 struct Desktop {
@@ -471,10 +473,12 @@ struct Desktop {
     terminal_focus: FocusHandle,
     terminal: Option<Terminal>,
     terminal_tabs: Vec<TerminalTab>,
+    terminal_order: Vec<u64>,
     active_terminal_id: u64,
     next_terminal_id: u64,
     terminal_watch: Option<Task<()>>,
     terminal_host: Option<String>,
+    terminal_retry_host: Option<home::Host>,
     ssh_environment: Option<home::Environment>,
     terminal_ai: ai_ui::TerminalPanel,
     quick_host: Option<home::Host>,
@@ -571,14 +575,14 @@ impl Desktop {
             this.save_restored_sessions();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             this.ssh.take();
-            let terminal = this.terminal.take();
+            let terminals = this.stop_all_terminals();
             let executor = cx.background_executor().clone();
             async move {
-                if let Some(terminal) = terminal {
-                    terminal.stop();
-                    while terminal.is_active() {
-                        executor.timer(Duration::from_millis(10)).await;
-                    }
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while terminals.iter().any(Terminal::is_active)
+                    && std::time::Instant::now() < deadline
+                {
+                    executor.timer(Duration::from_millis(10)).await;
                 }
             }
         })
@@ -588,7 +592,7 @@ impl Desktop {
         window.on_window_should_close(cx, move |window, cx| {
             shutdown.cancel.close();
             let terminal_stopping = view
-                .update(cx, |this, cx| {
+                .update(cx, |this, _cx| {
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     this.ssh.take();
                     this.network.reset_ai();
@@ -596,18 +600,13 @@ impl Desktop {
                     this.network.stop_tunnels();
                     this.save_restored_sessions();
                     this.invalidate_terminal_input();
-                    if this
-                        .terminal
-                        .as_ref()
-                        .is_some_and(|terminal| terminal.is_active())
-                    {
-                        this.closing = true;
-                        this.stop(cx);
+                    let terminals = this.stop_all_terminals();
+                    let stopping = terminals.iter().any(Terminal::is_active);
+                    this.closing = stopping;
+                    if stopping {
                         window.refresh();
-                        true
-                    } else {
-                        false
                     }
+                    stopping
                 })
                 .unwrap_or(false);
             if !terminal_stopping {
@@ -678,10 +677,12 @@ impl Desktop {
             input_generation,
             terminal: None,
             terminal_tabs: Vec::new(),
+            terminal_order: Vec::new(),
             active_terminal_id: 0,
             next_terminal_id: 1,
             terminal_watch: None,
             terminal_host: None,
+            terminal_retry_host: None,
             ssh_environment: None,
             terminal_ai: Default::default(),
             quick_host: None,
@@ -973,7 +974,10 @@ impl Desktop {
             snapshot: self.snapshot.take(),
             host: self.terminal_host.take(),
             environment: self.ssh_environment.take(),
+            retry_host: self.terminal_retry_host.take(),
+            stopping: self.stopping,
         });
+        // Retry metadata travels with the same tab as the PTY.
     }
 
     fn watch_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1028,13 +1032,16 @@ impl Desktop {
         };
         self.stash_active_terminal();
         let tab = self.terminal_tabs.remove(index);
+        self.invalidate_terminal_input();
         self.active_terminal_id = tab.id;
         self.terminal = Some(tab.terminal);
         self.snapshot = tab
             .snapshot
             .or_else(|| self.terminal.as_ref().and_then(|t| t.snapshot(0)));
         self.terminal_host = tab.host;
+        self.terminal_retry_host = tab.retry_host;
         self.ssh_environment = tab.environment;
+        self.stopping = tab.stopping;
         self.terminal_view = Default::default();
         self.terminal_ai = Default::default();
         self.preedit = None;
@@ -1050,20 +1057,35 @@ impl Desktop {
             self.ssh = None;
         }
         let id = self.active_terminal_id;
+        let old_position = self.terminal_order.iter().position(|tab_id| *tab_id == id);
+        self.invalidate_terminal_input();
         if let Some(terminal) = self.terminal.take() {
             terminal.stop();
         }
         self.terminal_watch = None;
         self.terminal_tabs.retain(|tab| tab.id != id);
+        self.terminal_order.retain(|tab_id| *tab_id != id);
         self.snapshot = None;
         self.terminal_host = None;
+        self.terminal_retry_host = None;
         self.ssh_environment = None;
         self.terminal_view = Default::default();
         self.terminal_ai = Default::default();
         self.preedit = None;
-        if let Some(next) = self.terminal_tabs.last().map(|tab| tab.id) {
-            self.active_terminal_id = 0;
-            self.switch_terminal(next, window, cx);
+        if let Some(position) = old_position {
+            let next = self.terminal_order.get(position).copied().or_else(|| {
+                position
+                    .checked_sub(1)
+                    .and_then(|p| self.terminal_order.get(p).copied())
+            });
+            if let Some(next) = next {
+                self.active_terminal_id = 0;
+                self.switch_terminal(next, window, cx);
+            } else {
+                self.active_terminal_id = 0;
+                self.invalidate_terminal_input();
+                cx.notify();
+            }
         } else {
             self.active_terminal_id = 0;
             self.invalidate_terminal_input();
@@ -1120,10 +1142,12 @@ impl Desktop {
         self.terminal_view = Default::default();
         self.active_terminal_id = self.next_terminal_id;
         self.next_terminal_id = self.next_terminal_id.wrapping_add(1).max(1);
+        self.terminal_order.push(self.active_terminal_id);
         self.terminal = Some(terminal);
         self.terminal_ai = Default::default();
         self.ssh_environment = None;
         self.terminal_host = host;
+        self.terminal_retry_host = None;
         self.snapshot = None;
         self.preedit = None;
         self.stopping = false;
@@ -1139,6 +1163,13 @@ impl Desktop {
         self.invalidate_terminal_input();
         if let Some(terminal) = &self.terminal {
             terminal.stop();
+            if let Some(tab) = self
+                .terminal_tabs
+                .iter_mut()
+                .find(|tab| tab.id == self.active_terminal_id)
+            {
+                tab.stopping = true;
+            }
             self.stopping = true;
             self.preedit = None;
             self.settings.record_activity(
@@ -1150,25 +1181,18 @@ impl Desktop {
         }
     }
 
-    fn clear_terminal(&mut self) {
+    fn stop_all_terminals(&mut self) -> Vec<Terminal> {
+        self.terminal_watch = None;
+        let mut terminals = Vec::new();
         if let Some(terminal) = self.terminal.take() {
             terminal.stop();
+            terminals.push(terminal);
         }
         for tab in self.terminal_tabs.drain(..) {
             tab.terminal.stop();
+            terminals.push(tab.terminal);
         }
-        self.terminal_watch = None;
-        self.active_terminal_id = 0;
-        self.terminal_ai = Default::default();
-        self.ssh_environment = None;
-        self.invalidate_terminal_input();
-        self.terminal_view = Default::default();
-        self.terminal = None;
-        self.terminal_host = None;
-        self.snapshot = None;
-        self.preedit = None;
-        self.error = None;
-        self.stopping = false;
+        terminals
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
