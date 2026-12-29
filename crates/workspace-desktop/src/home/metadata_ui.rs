@@ -1,7 +1,8 @@
-use gpui::{Context, Div, PathPromptOptions, div, prelude::*};
+use gpui::{Context, Div, PathPromptOptions, div, prelude::*, px, rgb};
 
 use super::metadata::{self, ConflictPolicy, Preview};
 use super::{Desktop, Screen, action, heading, note};
+use crate::theme::{self, t};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -16,21 +17,28 @@ enum Outcome {
 }
 
 impl Screen {
-    fn choose_metadata(&mut self, import: bool, cx: &mut Context<Desktop>) {
+    pub(super) fn choose_metadata(&mut self, import: bool, cx: &mut Context<Desktop>) {
         if self.inventory_busy() || self.editor.is_some() || self.deleting.is_some() {
             return;
         }
         let directory = dirs::document_dir().or_else(dirs::home_dir);
         if !import && directory.is_none() {
-            self.error = Some("Couldn’t find a starting location for the save dialog.");
+            self.error = Some(t(
+                "Couldn’t find a starting location for the save dialog.",
+                "Không tìm thấy thư mục mặc định cho hộp thoại lưu tệp.",
+            ));
             return;
         }
         self.saving = true;
         self.error = None;
         self.metadata.status = Some(if import {
-            "Reading host metadata…".into()
+            t("Reading host metadata…", "Đang đọc siêu dữ liệu máy chủ…").into()
         } else {
-            "Exporting host metadata…".into()
+            t(
+                "Exporting host metadata…",
+                "Đang xuất siêu dữ liệu máy chủ…",
+            )
+            .into()
         });
         let executor = cx.background_executor().clone();
         let task = if import {
@@ -38,7 +46,13 @@ impl Screen {
                 files: true,
                 directories: false,
                 multiple: false,
-                prompt: Some("Choose a host metadata JSON file".into()),
+                prompt: Some(
+                    t(
+                        "Choose a host metadata JSON file",
+                        "Chọn tệp JSON siêu dữ liệu máy chủ",
+                    )
+                    .into(),
+                ),
             });
             cx.spawn(async move |_, _| match selected.await {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => {
@@ -72,7 +86,11 @@ impl Screen {
                     Ok(Outcome::Cancelled) => {}
                     Ok(Outcome::Review(review)) => home.metadata.review = Some(review),
                     Ok(Outcome::Exported(count)) => {
-                        home.metadata.status = Some(format!("Exported {count} host profiles."));
+                        home.metadata.status = Some(if theme::is_vi() {
+                            format!("Đã xuất {count} hồ sơ máy chủ.")
+                        } else {
+                            format!("Exported {count} host profiles.")
+                        });
                     }
                     Err(error) => home.error = Some(error),
                 }
@@ -88,7 +106,13 @@ impl Screen {
         };
         self.saving = true;
         self.error = None;
-        self.metadata.status = Some("Importing host metadata…".into());
+        self.metadata.status = Some(
+            t(
+                "Importing host metadata…",
+                "Đang nhập siêu dữ liệu máy chủ…",
+            )
+            .into(),
+        );
         let task = cx
             .background_executor()
             .spawn(async move { metadata::apply(review, policy) });
@@ -102,10 +126,17 @@ impl Screen {
                     Ok((hosts, result)) => {
                         home.hosts = hosts;
                         home.keep_visible_selection();
-                        home.metadata.status = Some(format!(
-                            "Added {}, updated {}, skipped {}.",
-                            result.added, result.updated, result.skipped
-                        ));
+                        home.metadata.status = Some(if theme::is_vi() {
+                            format!(
+                                "Đã thêm {}, cập nhật {}, bỏ qua {}.",
+                                result.added, result.updated, result.skipped
+                            )
+                        } else {
+                            format!(
+                                "Added {}, updated {}, skipped {}.",
+                                result.added, result.updated, result.skipped
+                            )
+                        });
                     }
                     Err(error) => home.error = Some(error),
                 }
@@ -115,17 +146,12 @@ impl Screen {
         .detach();
     }
 
-    pub(super) fn metadata_controls(&self, cx: &mut Context<Desktop>) -> Div {
-        let panel = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .children(self.metadata.status.clone().map(note));
+    pub(super) fn metadata_banner(&self, cx: &mut Context<Desktop>) -> Option<Div> {
         if let Some(review) = &self.metadata.review {
             let summary = review.summary();
             let mut controls = div().flex().flex_wrap().gap_2().child(action(
                 "cancel-import",
-                "Cancel",
+                t("Cancel", "Hủy"),
                 false,
                 cx,
                 |home, _, _| home.metadata.review = None,
@@ -133,7 +159,7 @@ impl Screen {
             if summary.duplicates == 0 {
                 controls = controls.child(action(
                     "confirm-import",
-                    "Import hosts",
+                    t("Import hosts", "Nhập máy chủ"),
                     true,
                     cx,
                     |home, _, cx| {
@@ -142,11 +168,19 @@ impl Screen {
                 ));
             } else {
                 for (id, label, policy) in [
-                    ("import-skip", "Skip existing", ConflictPolicy::Skip),
-                    ("import-keep", "Keep both", ConflictPolicy::KeepBoth),
+                    (
+                        "import-skip",
+                        t("Skip existing", "Bỏ qua mục trùng"),
+                        ConflictPolicy::Skip,
+                    ),
+                    (
+                        "import-keep",
+                        t("Keep both", "Giữ cả hai"),
+                        ConflictPolicy::KeepBoth,
+                    ),
                     (
                         "import-overwrite",
-                        "Overwrite existing",
+                        t("Overwrite existing", "Ghi đè mục trùng"),
                         ConflictPolicy::Overwrite,
                     ),
                 ] {
@@ -155,39 +189,40 @@ impl Screen {
                     }));
                 }
             }
-            return panel
-                .child(heading("Review import"))
-                .child(note(format!(
+            let summary_text = if theme::is_vi() {
+                format!(
+                    "{} hồ sơ · {} mới · {} đã tồn tại",
+                    summary.total, summary.new, summary.duplicates
+                )
+            } else {
+                format!(
                     "{} profiles · {} new · {} existing",
                     summary.total, summary.new, summary.duplicates
-                )))
-                .child(controls);
-        }
-        panel.when(!self.inventory_busy(), |panel| {
-            panel.child(
+                )
+            };
+            return Some(
                 div()
+                    .p_3()
+                    .rounded(px(theme::RADIUS_MD))
+                    .border_1()
+                    .border_color(rgb(theme::accent()))
+                    .bg(rgb(theme::surface()))
                     .flex()
-                    .flex_wrap()
+                    .flex_col()
                     .gap_2()
-                    .child(action(
-                        "import-hosts",
-                        "Import…",
-                        false,
-                        cx,
-                        |home, _, cx| {
-                            home.choose_metadata(true, cx);
-                        },
-                    ))
-                    .child(action(
-                        "export-hosts",
-                        "Export…",
-                        false,
-                        cx,
-                        |home, _, cx| {
-                            home.choose_metadata(false, cx);
-                        },
-                    )),
-            )
+                    .child(heading(t("Review import", "Xem lại dữ liệu nhập")))
+                    .child(note(summary_text))
+                    .child(controls),
+            );
+        }
+        self.metadata.status.clone().map(|status| {
+            note(status)
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::surface()))
         })
     }
 }

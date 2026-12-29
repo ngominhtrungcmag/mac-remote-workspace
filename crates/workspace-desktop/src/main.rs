@@ -236,7 +236,9 @@ use std::{
     time::Duration,
 };
 
-use components::{ShellIcon, button, count_badge, heading, sidebar_item, sidebar_section_label};
+use components::{
+    ShellIcon, button, count_badge, focus_ring, heading, sidebar_item, sidebar_section_label,
+};
 use gpui::{
     App, Application, Bounds, Context, Div, EntityInputHandler, FocusHandle, FontWeight,
     KeyBinding, KeyDownEvent, Menu, MenuItem, ObjectFit, Pixels, Point, RenderImage, SharedString,
@@ -245,7 +247,7 @@ use gpui::{
 };
 use replay::{FRAME_COUNT, HEIGHT, WIDTH};
 use smol::channel::{Receiver, Sender};
-use theme::{COLLAPSE_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
+use theme::{COLLAPSE_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, t};
 use workspace_core::{
     quick_connect,
     terminal::{Snapshot, Status, Terminal},
@@ -410,6 +412,7 @@ struct Desktop {
     sidebar_preference: Option<bool>,
     split_preview: bool,
     palette_open: bool,
+    palette_selected: usize,
     palette_query: gpui::Entity<home::Input>,
     palette_snippet: Option<usize>,
     palette_snippet_label: Option<gpui::Entity<home::Input>>,
@@ -572,13 +575,18 @@ impl Desktop {
 
         let palette_query = cx.new(|cx| {
             home::Input::new(
-                "Search commands, snippets, and sessions",
+                "Search hosts, commands, and snippets",
                 String::new(),
                 120,
                 cx,
             )
+            .with_placeholder_vi("Tìm máy chủ, lệnh và đoạn lệnh…")
         });
-        cx.observe(&palette_query, |_, _, cx| cx.notify()).detach();
+        cx.observe(&palette_query, |desktop, _, cx| {
+            desktop.palette_selected = 0;
+            cx.notify();
+        })
+        .detach();
 
         let mut desktop = Self {
             tab: Tab::initial(smoke_replay),
@@ -590,10 +598,11 @@ impl Desktop {
             } else {
                 settings::Screen::load(cx)
             },
-            library: library::Screen::default(),
+            library: library::Screen::new(cx),
             sidebar_preference: None,
             split_preview: false,
             palette_open: false,
+            palette_selected: 0,
             palette_query,
             palette_snippet: None,
             palette_snippet_label: None,
@@ -665,6 +674,7 @@ impl Desktop {
         }
         self.restored_open = false;
         self.palette_open = !self.palette_open;
+        self.palette_selected = 0;
         self.clear_snippet_selection();
         self.palette_notice = None;
         if self.palette_open {
@@ -674,6 +684,21 @@ impl Desktop {
             window.focus(&self.route_focus[self.tab as usize]);
         }
         cx.notify();
+    }
+
+    fn connect_host(&mut self, host: &home::Host, window: &mut Window, cx: &mut Context<Self>) {
+        match host.profile.protocol {
+            home::Protocol::Ssh => {
+                self.open_ssh(host, window, cx);
+            }
+            home::Protocol::Rdp => {
+                if cfg!(target_os = "macos") {
+                    self.launch_pc(&host.id, cx);
+                } else {
+                    self.copy_pc_endpoint(&host.id, cx);
+                }
+            }
+        }
     }
 
     fn add_pc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1193,29 +1218,64 @@ impl Desktop {
         let status = self.snapshot.as_ref().map(|state| state.status);
         if self.terminal_host.is_some() {
             return match status {
-                Some(Status::Starting | Status::Running) if self.stopping => {
-                    ("Disconnecting…".into(), theme::muted())
-                }
-                Some(Status::Running) => ("SSH client running".into(), theme::text()),
-                Some(Status::Exited(code)) => {
-                    (format!("SSH client exited · {code}").into(), theme::muted())
-                }
-                Some(Status::Stopped) => ("SSH stopped".into(), theme::muted()),
-                Some(Status::Failed(_)) => ("SSH client error".into(), theme::status_danger()),
-                _ => ("Starting SSH client…".into(), theme::muted()),
+                Some(Status::Starting | Status::Running) if self.stopping => (
+                    t("Disconnecting…", "Đang ngắt kết nối…").into(),
+                    theme::muted(),
+                ),
+                Some(Status::Running) => (
+                    t("SSH connected", "SSH đang kết nối").into(),
+                    theme::status_success(),
+                ),
+                Some(Status::Exited(code)) => (
+                    if theme::is_vi() {
+                        format!("SSH đã thoát · {code}")
+                    } else {
+                        format!("SSH exited · {code}")
+                    }
+                    .into(),
+                    theme::muted(),
+                ),
+                Some(Status::Stopped) => (t("SSH stopped", "SSH đã dừng").into(), theme::muted()),
+                Some(Status::Failed(_)) => (
+                    t("SSH client error", "Lỗi phiên SSH").into(),
+                    theme::status_danger(),
+                ),
+                _ => (
+                    t("Starting SSH…", "Đang khởi tạo SSH…").into(),
+                    theme::muted(),
+                ),
             };
         }
         match status {
             Some(Status::Starting | Status::Running) if self.stopping => {
-                ("Stopping…".into(), theme::muted())
+                (t("Stopping…", "Đang dừng…").into(), theme::muted())
             }
-            Some(Status::Running) => ("Shell running".into(), theme::status_success()),
-            Some(Status::Starting) => ("Starting shell…".into(), theme::muted()),
-            Some(Status::Exited(code)) => (format!("Shell exited · {code}").into(), theme::muted()),
-            Some(Status::Stopped) => ("Shell stopped".into(), theme::muted()),
-            Some(Status::Failed(_)) => ("Shell error".into(), theme::status_danger()),
-            None if self.terminal.is_some() => ("Starting shell…".into(), theme::muted()),
-            None => ("Shell idle".into(), theme::muted()),
+            Some(Status::Running) => (
+                t("Shell running", "Shell đang chạy").into(),
+                theme::status_success(),
+            ),
+            Some(Status::Starting) => (
+                t("Starting shell…", "Đang mở shell…").into(),
+                theme::muted(),
+            ),
+            Some(Status::Exited(code)) => (
+                if theme::is_vi() {
+                    format!("Shell đã thoát · {code}")
+                } else {
+                    format!("Shell exited · {code}")
+                }
+                .into(),
+                theme::muted(),
+            ),
+            Some(Status::Stopped) => (t("Shell stopped", "Shell đã dừng").into(), theme::muted()),
+            Some(Status::Failed(_)) => {
+                (t("Shell error", "Lỗi shell").into(), theme::status_danger())
+            }
+            None if self.terminal.is_some() => (
+                t("Starting shell…", "Đang mở shell…").into(),
+                theme::muted(),
+            ),
+            None => (t("Shell idle", "Shell chờ").into(), theme::muted()),
         }
     }
 
@@ -1331,12 +1391,12 @@ impl Desktop {
     fn terminal_title(&self) -> &'static str {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.ssh.is_some() {
-            return "SSH terminal";
+            return t("SSH terminal", "Terminal SSH");
         }
         if self.terminal_host.is_some() {
-            "SSH terminal"
+            t("SSH terminal", "Terminal SSH")
         } else {
-            "Local terminal"
+            t("Local terminal", "Terminal cục bộ")
         }
     }
 
@@ -1383,13 +1443,13 @@ impl Desktop {
         base.px(px(8.))
             .py_2()
             .gap(px(components::ROW_GAP))
-            .child(sidebar_section_label("Workspace").pt(px(4.)))
+            .child(sidebar_section_label(t("Workspace", "Không gian làm việc")).pt(px(4.)))
             .children(
                 Tab::PRIMARY
                     .into_iter()
                     .map(|tab| self.route_button(tab, false, cx)),
             )
-            .child(sidebar_section_label("Sessions"))
+            .child(sidebar_section_label(t("Sessions", "Phiên làm việc")))
             .children(
                 Tab::SESSIONS
                     .into_iter()
@@ -1424,8 +1484,11 @@ impl Desktop {
 
     fn replay_panel(&self, cx: &mut Context<Self>) -> Div {
         let panel = panel(
-            "Offline replay",
-            "Offline RDP test frames decoded by the local helper.",
+            t("Offline replay", "Phát lại ngoại tuyến"),
+            t(
+                "Offline RDP test frames decoded by the local helper.",
+                "Khung hình kiểm thử RDP ngoại tuyến do trình hỗ trợ cục bộ giải mã.",
+            ),
         );
         let frames = match &self.frames {
             Some(Ok(frames)) => frames,
@@ -1433,11 +1496,10 @@ impl Desktop {
                 return panel.child(div().text_color(rgb(theme::status_danger())).child(*error));
             }
             None => {
-                return panel.child(
-                    div()
-                        .text_color(rgb(theme::muted()))
-                        .child("Loading offline replay…"),
-                );
+                return panel.child(div().text_color(rgb(theme::muted())).child(t(
+                    "Loading offline replay…",
+                    "Đang tải bản phát lại ngoại tuyến…",
+                )));
             }
         };
         let frame = frames[self.frame_index].clone();
@@ -1449,34 +1511,37 @@ impl Desktop {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(theme::muted()))
-                            .child(format!(
+                    .child(div().text_sm().text_color(rgb(theme::muted())).child(
+                        if theme::is_vi() {
+                            format!(
+                                "{WIDTH} × {HEIGHT} · Khung {} / {FRAME_COUNT}",
+                                self.frame_index + 1
+                            )
+                        } else {
+                            format!(
                                 "{WIDTH} × {HEIGHT} · Frame {} of {FRAME_COUNT}",
                                 self.frame_index + 1
-                            )),
-                    )
+                            )
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
                             .gap_2()
                             .child(
-                                button("next-frame", "Next frame", false).on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                button("next-frame", t("Next frame", "Khung tiếp"), false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.frame_index = (this.frame_index + 1) % FRAME_COUNT;
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             )
                             .child(
                                 button(
                                     "play-replay",
                                     if self.playback.is_some() {
-                                        "Pause"
+                                        t("Pause", "Tạm dừng")
                                     } else {
-                                        "Play"
+                                        t("Play", "Phát")
                                     },
                                     true,
                                 )
@@ -1642,6 +1707,8 @@ impl Render for Desktop {
             ),
         };
         theme::set_runtime_theme(is_dark, self.settings.accent_color());
+        theme::set_runtime_locale(self.settings.is_vietnamese());
+        theme::set_runtime_focus_ring(self.settings.focus_ring_enabled());
 
         let collapsed = sidebar_collapsed(window.viewport_size().width, self.sidebar_preference);
         let mut root = div()
@@ -1649,11 +1716,151 @@ impl Render for Desktop {
             .track_focus(&self.focus)
             .key_context("Workspace")
             .tab_group()
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && (this.palette_open || this.restored_open) {
-                    this.palette_open = false;
-                    this.restored_open = false;
-                    cx.notify();
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.tab == Tab::Terminal
+                    && this.accepts_terminal_input()
+                    && !this.palette_open
+                    && !this.restored_open
+                {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let unmodified = !event.keystroke.modifiers.modified();
+                if key == "escape" && unmodified {
+                    if this.palette_open {
+                        if this.palette_has_marked_text(cx) {
+                            return;
+                        }
+                        if this.palette_snippet.is_some() {
+                            this.clear_snippet_selection();
+                            let focus = this.palette_query.read(cx).focus.clone();
+                            window.focus(&focus);
+                        } else {
+                            this.palette_open = false;
+                            window.focus(&this.route_focus[this.tab as usize]);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.restored_open {
+                        this.restored_open = false;
+                        window.focus(&this.route_focus[this.tab as usize]);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.files.has_marked_text(cx) {
+                        return;
+                    }
+                    if this.files.dismiss_safety_dialog(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.home.has_marked_text(cx) {
+                        return;
+                    }
+                    match this.home.dismiss_overlay(window, cx) {
+                        home::DismissOutcome::ReturnToLibrary => {
+                            this.select(Tab::Library, window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        home::DismissOutcome::Dismissed | home::DismissOutcome::KeptOpen => {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        home::DismissOutcome::None => {}
+                    }
+                    return;
+                }
+                if this.palette_open && unmodified {
+                    if this.palette_has_marked_text(cx) {
+                        return;
+                    }
+                    let count = this.palette_items(cx).len();
+                    match key {
+                        "down" => {
+                            this.palette_selected = palette_step(this.palette_selected, count, 1);
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            cx.notify();
+                        }
+                        "up" => {
+                            this.palette_selected = palette_step(this.palette_selected, count, -1);
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            cx.notify();
+                        }
+                        "enter" if this.palette_snippet.is_none() => {
+                            let items = this.palette_items(cx);
+                            if let Some(item) = items.get(this.palette_selected).cloned() {
+                                this.execute_palette_item(item, window, cx);
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if !this.restored_open
+                    && !this.files.has_safety_dialog()
+                    && !this.home.has_overlay()
+                    && unmodified
+                {
+                    match this.tab {
+                        Tab::Home => match list_key_action(
+                            this.home.list_or_search_focused(window),
+                            this.home.search_has_marked_text(cx),
+                            this.home.selected_host().is_some(),
+                            key,
+                        ) {
+                            ListKeyAction::Move(delta) => {
+                                this.home.move_selection(delta);
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                cx.notify();
+                            }
+                            ListKeyAction::ActivateSelected => {
+                                if let Some(host) = this.home.selected_host().cloned() {
+                                    this.connect_host(&host, window, cx);
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                }
+                            }
+                            ListKeyAction::Ignore => {}
+                        },
+                        Tab::Library => match list_key_action(
+                            this.library.list_focused(window),
+                            false,
+                            this.library.selected_host_id(&this.home).is_some(),
+                            key,
+                        ) {
+                            ListKeyAction::Move(delta) => {
+                                this.library.move_selection(&this.home, delta);
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                cx.notify();
+                            }
+                            ListKeyAction::ActivateSelected => {
+                                if let Some(id) = this.library.selected_host_id(&this.home)
+                                    && !this.home.inventory_busy()
+                                    && !this.home.rdp_pending()
+                                {
+                                    if cfg!(target_os = "macos") {
+                                        this.launch_pc(&id, cx);
+                                    } else {
+                                        this.copy_pc_endpoint(&id, cx);
+                                    }
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                }
+                            }
+                            ListKeyAction::Ignore => {}
+                        },
+                        _ => {}
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| {
@@ -1722,10 +1929,7 @@ impl Render for Desktop {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::text()))
-                                            .child(self.localized(
-                                                "Remote Workspace",
-                                                "Không gian làm việc từ xa",
-                                            )),
+                                            .child("Remote Workspace"),
                                     ),
                             ),
                     )
@@ -1886,7 +2090,7 @@ impl Render for Desktop {
                                             .gap_2()
                                             .child(div().text_color(rgb(color)).child(status))
                                             .child("·")
-                                            .child("⌘, Settings"),
+                                            .child(t("⌘, Settings", "⌘, Cài đặt")),
                                     )
                             }),
                     ),
@@ -2012,59 +2216,143 @@ impl Desktop {
         cx.notify();
     }
 
-    fn palette_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let query = self.palette_query.read(cx).value.trim().to_lowercase();
-        let commands = [
+    fn palette_commands() -> [(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        PaletteAction,
+    ); 9] {
+        [
             (
                 "cmd-hosts",
-                self.localized("All hosts inventory", "Danh sách máy chủ"),
+                "All hosts inventory",
+                "Danh sách máy chủ",
                 "Home",
-                Tab::Home,
+                PaletteAction::Tab(Tab::Home),
+            ),
+            (
+                "cmd-library",
+                "Remote desktops",
+                "Máy tính từ xa",
+                "RDP",
+                PaletteAction::Tab(Tab::Library),
             ),
             (
                 "cmd-terminal",
-                self.localized("SSH / Local terminal", "Terminal SSH / cục bộ"),
+                "SSH / Local terminal",
+                "Terminal SSH / cục bộ",
                 "⌘1",
-                Tab::Terminal,
+                PaletteAction::Tab(Tab::Terminal),
             ),
             (
                 "cmd-files",
-                self.localized("SFTP file manager", "Trình quản lý tệp SFTP"),
+                "SFTP file manager",
+                "Trình quản lý tệp SFTP",
                 "Files",
-                Tab::Files,
+                PaletteAction::Tab(Tab::Files),
             ),
             (
                 "cmd-network",
-                self.localized(
-                    "RDP, Tunnels, ProxyJump & Diagnostics",
-                    "RDP, đường hầm, ProxyJump & chẩn đoán",
-                ),
+                "Network · RDP, Tunnels, ProxyJump & Diagnostics",
+                "Mạng · RDP, Đường hầm, ProxyJump & Chẩn đoán",
                 "Network",
-                Tab::Network,
+                PaletteAction::Tab(Tab::Network),
             ),
             (
                 "cmd-settings",
-                self.localized("Settings & Accessibility", "Cài đặt & trợ năng"),
+                "Settings & Accessibility",
+                "Cài đặt & Trợ năng",
                 "⌘,",
-                Tab::Settings,
+                PaletteAction::Tab(Tab::Settings),
             ),
-        ];
-        let filtered_commands: Vec<_> = commands
-            .into_iter()
-            .filter(|(_, label, _, _)| query.is_empty() || label.to_lowercase().contains(&query))
-            .collect();
-        let filtered_snippets: Vec<_> = self
-            .snippets
-            .iter()
-            .enumerate()
-            .filter(|(_, snippet)| {
-                let label = &snippet.label;
-                let cmd = &snippet.command;
-                query.is_empty()
-                    || label.to_lowercase().contains(&query)
-                    || cmd.to_lowercase().contains(&query)
-            })
-            .collect();
+            (
+                "cmd-add-host",
+                "Add new host",
+                "Thêm máy chủ mới",
+                "+ Host",
+                PaletteAction::AddHost,
+            ),
+            (
+                "cmd-toggle-theme",
+                "Toggle Dark / Light theme",
+                "Chuyển giao diện Sáng / Tối",
+                "Theme",
+                PaletteAction::ToggleTheme,
+            ),
+            (
+                "cmd-toggle-lang",
+                "Switch language (English / Tiếng Việt)",
+                "Đổi ngôn ngữ (Tiếng Việt / English)",
+                "EN/VI",
+                PaletteAction::ToggleLanguage,
+            ),
+        ]
+    }
+
+    fn palette_has_marked_text(&self, cx: &Context<Self>) -> bool {
+        self.palette_query.read(cx).has_marked_text()
+            || self
+                .palette_snippet_label
+                .as_ref()
+                .is_some_and(|input| input.read(cx).has_marked_text())
+            || self
+                .palette_snippet_command
+                .as_ref()
+                .is_some_and(|input| input.read(cx).has_marked_text())
+            || self
+                .palette_snippet_params
+                .iter()
+                .any(|(_, input)| input.read(cx).has_marked_text())
+    }
+
+    fn palette_items(&self, cx: &Context<Self>) -> Vec<PaletteItem> {
+        let raw_query = self.palette_query.read(cx).value.trim().to_owned();
+        build_palette_items(&raw_query, self.home.all_hosts_slice(), &self.snippets)
+    }
+
+    fn execute_palette_item(
+        &mut self,
+        item: PaletteItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match item {
+            PaletteItem::QuickConnect(target) => {
+                self.palette_open = false;
+                self.open_quick_connect(target, window, cx);
+            }
+            PaletteItem::Host(host) => {
+                self.palette_open = false;
+                self.connect_host(&host, window, cx);
+            }
+            PaletteItem::Command(command) => {
+                self.palette_open = false;
+                match command.action {
+                    PaletteAction::Tab(tab) => self.select(tab, window, cx),
+                    PaletteAction::AddHost => {
+                        self.select(Tab::Home, window, cx);
+                        self.home.open_editor(false, window, cx);
+                    }
+                    PaletteAction::ToggleTheme => self.settings.toggle_theme_mode(cx),
+                    PaletteAction::ToggleLanguage => self.settings.toggle_language(cx),
+                }
+            }
+            PaletteItem::Snippet { index, .. } => {
+                self.select_snippet(index, cx);
+            }
+        }
+    }
+
+    fn palette_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let items = self.palette_items(cx);
+        let total_items = items.len();
+        let active_index = if total_items == 0 {
+            0
+        } else {
+            self.palette_selected.min(total_items - 1)
+        };
+        let ring = focus_ring();
 
         let mut card = div()
             .p_4()
@@ -2076,92 +2364,391 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(components::heading(
-                        self.localized("Command palette", "Bảng lệnh"),
-                    ))
+                    .child(components::heading(t("Command palette", "Bảng lệnh")))
                     .child(
                         button("close-palette", "Esc", false)
                             .min_h(px(24.))
                             .py_0()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.palette_open = false;
+                                window.focus(&this.route_focus[this.tab as usize]);
                                 cx.notify();
                             })),
                     ),
             )
-            .child(self.palette_query.clone())
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::muted()))
-                    .child("Commands"),
-            )
-            .when(quick_connect::parse(query.trim()).is_ok(), |card| {
-                let target = quick_connect::parse(query.trim()).expect("validated quick connect");
-                card.child(
-                    div()
-                        .id("palette-quick-connect")
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(theme::accent()))
-                        .bg(rgb(theme::info_bg()))
-                        .child(format!("Quick connect {}:{}", target.host, target.port))
-                        .child(
-                            button("quick-connect", "Connect…", true).on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.palette_open = false;
-                                    this.open_quick_connect(target.clone(), window, cx);
-                                },
-                            )),
-                        ),
-                )
-            })
-            .children(
-                filtered_commands
-                    .into_iter()
-                    .map(|(id, label, shortcut, tab)| {
+            .child(self.palette_query.clone());
+
+        let mut current_section: Option<PaletteSection> = None;
+        let mut rendered_snippets_header = false;
+
+        for (item_index, item) in items.into_iter().enumerate() {
+            let highlighted = item_index == active_index;
+            let section = item.section();
+            if current_section != Some(section) {
+                current_section = Some(section);
+                match section {
+                    PaletteSection::QuickConnect if item_index > 0 => {
+                        card = card.child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::muted()))
+                                .child(t("Quick connect", "Kết nối nhanh")),
+                        );
+                    }
+                    PaletteSection::QuickConnect => {}
+                    PaletteSection::Host => {
+                        card = card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::muted()))
+                                .child(t("Hosts", "Máy chủ"))
+                                .child(t("Enter to connect", "Enter để kết nối")),
+                        );
+                    }
+                    PaletteSection::Command => {
+                        card = card.child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::muted()))
+                                .child(t("Actions", "Hành động")),
+                        );
+                    }
+                    PaletteSection::Snippet => {
+                        rendered_snippets_header = true;
+                        card = card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::muted()))
+                                .child(t(
+                                    "Snippets — confirm before run",
+                                    "Đoạn lệnh — luôn xác nhận trước khi chạy",
+                                ))
+                                .child(
+                                    button("add-snippet", t("+ Add", "+ Thêm"), false)
+                                        .min_h(px(26.))
+                                        .py_0()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.add_snippet(cx)),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+            }
+
+            match item {
+                PaletteItem::QuickConnect(target) => {
+                    let click_target = target.clone();
+                    let ring = ring.clone();
+                    card = card.child(
                         div()
-                            .id(id)
+                            .id("palette-quick-connect")
                             .tab_index(0)
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgb(theme::bg()))
                             .border_1()
-                            .border_color(rgb(theme::border()))
-                            .hover(|s| s.border_color(rgb(theme::accent())))
+                            .border_color(rgb(if highlighted {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            }))
+                            .bg(rgb(if highlighted {
+                                theme::selected()
+                            } else {
+                                theme::info_bg()
+                            }))
+                            .focus(move |style| style.shadow(ring.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.palette_open = false;
-                                this.select(tab, window, cx);
+                                this.open_quick_connect(click_target.clone(), window, cx);
+                            }))
+                            .child(div().flex_1().min_w_0().child(components::ellipsis_text(
+                                if theme::is_vi() {
+                                    format!("Kết nối nhanh {}:{}", target.host, target.port)
+                                } else {
+                                    format!("Quick connect {}:{}", target.host, target.port)
+                                },
+                                theme::text(),
+                                13.,
+                                FontWeight::MEDIUM,
+                                false,
+                            )))
+                            .child(
+                                button("quick-connect", t("Connect ↵", "Kết nối ↵"), highlighted)
+                                    .min_h(px(26.))
+                                    .py_0()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.palette_open = false;
+                                        this.open_quick_connect(target.clone(), window, cx);
+                                    })),
+                            ),
+                    );
+                }
+                PaletteItem::Host(host) => {
+                    let is_prod = host.profile.environment == home::Environment::Production;
+                    let connect_host = host.clone();
+                    let ring = ring.clone();
+                    card = card.child(
+                        div()
+                            .id(("palette-host", item_index))
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(if highlighted {
+                                theme::selected()
+                            } else if is_prod {
+                                theme::prod_row_bg()
+                            } else {
+                                theme::bg()
+                            }))
+                            .border_1()
+                            .border_color(rgb(if highlighted {
+                                theme::accent()
+                            } else if is_prod {
+                                theme::prod()
+                            } else {
+                                theme::border()
+                            }))
+                            .when(is_prod, |row| row.border_l(px(3.)))
+                            .hover(|s| s.border_color(rgb(theme::accent())))
+                            .focus(move |s| s.shadow(ring.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.palette_open = false;
+                                this.connect_host(&connect_host, window, cx);
                             }))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(ShellIcon::Command.sized(14., theme::accent()))
-                                    .child(label),
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        match host.profile.protocol {
+                                            home::Protocol::Ssh => ShellIcon::Server,
+                                            home::Protocol::Rdp => ShellIcon::Pc,
+                                        }
+                                        .sized(
+                                            14.,
+                                            if is_prod {
+                                                theme::prod()
+                                            } else {
+                                                theme::accent()
+                                            },
+                                        ),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(
+                                        components::ellipsis_text(
+                                            host.profile.name.clone(),
+                                            theme::text(),
+                                            13.,
+                                            FontWeight::MEDIUM,
+                                            false,
+                                        ),
+                                    ))
+                                    .when(host.favorite, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(rgb(theme::prod()))
+                                                .child("★"),
+                                        )
+                                    })
+                                    .when(is_prod, |row| {
+                                        row.child(components::status_pill(
+                                            Some(ShellIcon::AlertTriangle),
+                                            "Prod",
+                                            theme::prod(),
+                                            theme::warning_bg(),
+                                            theme::prod(),
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .max_w(px(210.))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .line_clamp(1)
+                                            .font_family(MONO)
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::muted()))
+                                            .child(format!(
+                                                "{}:{}",
+                                                host.profile.address, host.profile.port
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(11.))
+                                            .text_color(rgb(if highlighted {
+                                                theme::accent()
+                                            } else {
+                                                theme::muted()
+                                            }))
+                                            .child(if highlighted {
+                                                "↵"
+                                            } else {
+                                                host.profile.protocol.label()
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+                PaletteItem::Command(command) => {
+                    let ring = ring.clone();
+                    let action = command.action;
+                    card = card.child(
+                        div()
+                            .id(command.id)
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(if highlighted {
+                                theme::selected()
+                            } else {
+                                theme::bg()
+                            }))
+                            .border_1()
+                            .border_color(rgb(if highlighted {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            }))
+                            .hover(|s| s.border_color(rgb(theme::accent())))
+                            .focus(move |s| s.shadow(ring.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.execute_palette_item(
+                                    PaletteItem::Command(PaletteCommand {
+                                        id: command.id,
+                                        en: command.en,
+                                        vi: command.vi,
+                                        shortcut: command.shortcut,
+                                        action,
+                                    }),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(ShellIcon::Command.sized(14., theme::accent()))
+                                    .child(div().flex_1().min_w_0().child(
+                                        components::ellipsis_text(
+                                            t(command.en, command.vi),
+                                            theme::text(),
+                                            13.,
+                                            FontWeight::NORMAL,
+                                            false,
+                                        ),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
                                     .font_family(MONO)
                                     .text_size(px(11.))
-                                    .text_color(rgb(theme::muted()))
-                                    .child(shortcut),
-                            )
-                    }),
-            )
-            .child(
+                                    .text_color(rgb(if highlighted {
+                                        theme::accent()
+                                    } else {
+                                        theme::muted()
+                                    }))
+                                    .child(if highlighted { "↵" } else { command.shortcut }),
+                            ),
+                    );
+                }
+                PaletteItem::Snippet { index, label } => {
+                    let selected = self.palette_snippet == Some(index);
+                    let ring = ring.clone();
+                    card = card.child(
+                        div()
+                            .id(("palette-snippet", index))
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(if selected || highlighted {
+                                theme::selected()
+                            } else {
+                                theme::bg()
+                            }))
+                            .border_1()
+                            .border_color(rgb(if selected || highlighted {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            }))
+                            .focus(move |s| s.shadow(ring.clone()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_snippet(index, cx);
+                            }))
+                            .child(div().flex_1().min_w_0().child(components::ellipsis_text(
+                                label,
+                                theme::text(),
+                                13.,
+                                FontWeight::NORMAL,
+                                false,
+                            )))
+                            .child(components::status_pill(
+                                None,
+                                t("snippet", "đoạn lệnh"),
+                                theme::accent(),
+                                theme::info_bg(),
+                                theme::border(),
+                            )),
+                    );
+                }
+            }
+        }
+
+        if !rendered_snippets_header {
+            card = card.child(
                 div()
                     .flex()
                     .items_center()
@@ -2169,48 +2756,30 @@ impl Desktop {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme::muted()))
-                    .child("Snippets — confirm before run")
+                    .child(t(
+                        "Snippets — confirm before run",
+                        "Đoạn lệnh — luôn xác nhận trước khi chạy",
+                    ))
                     .child(
-                        button("add-snippet", "+ Add", false)
+                        button("add-snippet", t("+ Add", "+ Thêm"), false)
+                            .min_h(px(26.))
+                            .py_0()
                             .on_click(cx.listener(|this, _, _, cx| this.add_snippet(cx))),
                     ),
-            )
-            .children(filtered_snippets.into_iter().map(|(index, snippet)| {
-                let label = snippet.label.clone();
-                let selected = self.palette_snippet == Some(index);
-                div()
-                    .id(("palette-snippet", index))
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(if selected {
-                        theme::selected()
-                    } else {
-                        theme::bg()
-                    }))
-                    .border_1()
-                    .border_color(rgb(if selected {
-                        theme::accent()
-                    } else {
-                        theme::border()
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_snippet(index, cx);
-                    }))
-                    .child(label)
-                    .child(components::status_pill(
-                        None,
-                        "snippet",
-                        theme::accent(),
-                        theme::info_bg(),
-                        theme::border(),
-                    ))
-            }));
+            );
+        }
+
+        if total_items == 0 {
+            card = card.child(components::empty_state(
+                ShellIcon::Search,
+                t("No matching results", "Không tìm thấy kết quả"),
+                t(
+                    "Try a host name, IP address, action, or quick-connect target (user@host:port).",
+                    "Thử nhập tên máy chủ, địa chỉ IP, hành động hoặc kết nối nhanh (user@host:port).",
+                ),
+                None,
+            ));
+        }
 
         if let Some(idx) = self.palette_snippet {
             let template = self
@@ -2227,7 +2796,10 @@ impl Desktop {
             let rendered = if all_filled {
                 workspace_core::snippets::render(&template, &param_values)
             } else {
-                Err("Fill all snippet parameters above to preview and confirm.")
+                Err(t(
+                    "Fill all snippet parameters above to preview and confirm.",
+                    "Điền đầy đủ tham số ở trên để xem trước và xác nhận.",
+                ))
             };
             let checked = self.palette_run_after_confirm;
             let can_confirm = rendered.is_ok();
@@ -2255,7 +2827,7 @@ impl Desktop {
                             div()
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Draft command"),
+                                .child(t("Draft command", "Lệnh nháp")),
                         )
                         .child(
                             div()
@@ -2266,6 +2838,10 @@ impl Desktop {
                                 .items_center()
                                 .gap_2()
                                 .text_size(px(12.))
+                                .focus({
+                                    let ring = ring.clone();
+                                    move |s| s.shadow(ring.clone())
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.palette_run_after_confirm =
                                         !this.palette_run_after_confirm;
@@ -2296,7 +2872,7 @@ impl Desktop {
                                             )
                                         }),
                                 )
-                                .child("Copy & open terminal"),
+                                .child(t("Copy & open terminal", "Sao chép & mở terminal")),
                         ),
                 );
 
@@ -2310,7 +2886,7 @@ impl Desktop {
                         .gap_2()
                         .child(div().w(px(170.)).child(label_input.clone()))
                         .child(div().flex_1().child(cmd_input.clone()))
-                        .child(button("save-snippet", "Save", false).on_click(
+                        .child(button("save-snippet", t("Save", "Lưu"), false).on_click(
                             cx.listener(move |this, _, _, cx| this.save_selected_snippet(idx, cx)),
                         )),
                 );
@@ -2361,33 +2937,46 @@ impl Desktop {
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(theme::muted()))
-                                .child("You'll review and confirm before any command runs"),
+                                .child(t(
+                                    "You'll review and confirm before any command runs",
+                                    "Bạn luôn xem lại và xác nhận trước khi bất kỳ lệnh nào chạy",
+                                )),
                         )
                         .child(
                             div()
                                 .flex()
                                 .gap_2()
-                                .child(button("draft-cancel", "Cancel", false).on_click(
+                                .child(button("draft-cancel", t("Cancel", "Hủy"), false).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.clear_snippet_selection();
                                         cx.notify();
                                     }),
                                 ))
-                                .child(button("delete-snippet", "Delete", false).on_click(
-                                    cx.listener(move |this, _, _, cx| this.delete_snippet(idx, cx)),
-                                ))
                                 .child(
-                                    button("draft-confirm", "Confirm…", can_confirm)
-                                        .when(!can_confirm, |btn| {
-                                            btn.opacity(0.45).cursor_default()
-                                        })
-                                        .when_some(confirm_cmd, |btn, cmd| {
+                                    button("delete-snippet", t("Delete", "Xóa"), false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.delete_snippet(idx, cx)
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    button(
+                                        "draft-confirm",
+                                        t("Confirm…", "Xác nhận…"),
+                                        can_confirm,
+                                    )
+                                    .when(!can_confirm, |btn| btn.opacity(0.45).cursor_default())
+                                    .when_some(
+                                        confirm_cmd,
+                                        |btn, cmd| {
                                             btn.on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.write_to_clipboard(
                                                     gpui::ClipboardItem::new_string(cmd.clone()),
                                                 );
-                                                this.palette_notice =
-                                                    Some("Draft command copied to clipboard");
+                                                this.palette_notice = Some(t(
+                                                    "Draft command copied to clipboard",
+                                                    "Đã sao chép lệnh nháp vào bảng tạm",
+                                                ));
                                                 if this.palette_run_after_confirm {
                                                     this.run_confirmed_snippet(
                                                         cmd.clone(),
@@ -2396,13 +2985,17 @@ impl Desktop {
                                                     );
                                                 } else {
                                                     this.show_toast(
-                                                        "Snippet command copied to clipboard",
+                                                        t(
+                                                            "Snippet command copied to clipboard",
+                                                            "Đã sao chép lệnh vào bảng tạm",
+                                                        ),
                                                         cx,
                                                     );
                                                     cx.notify();
                                                 }
                                             }))
-                                        }),
+                                        },
+                                    ),
                                 ),
                         ),
                 );
@@ -2416,11 +3009,32 @@ impl Desktop {
                     .child(notice),
             );
         }
+        card = card.child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(theme::border()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.))
+                .text_color(rgb(theme::muted()))
+                .child(t(
+                    "↑↓ Navigate · Enter Select · Esc Close",
+                    "↑↓ Di chuyển · Enter Chọn · Esc Đóng",
+                ))
+                .child(if theme::is_vi() {
+                    format!("{total_items} mục")
+                } else {
+                    format!("{total_items} items")
+                }),
+        );
 
-        components::modal_overlay("command-palette-modal", 620., card).on_mouse_down(
+        components::modal_overlay("command-palette-modal", 640., card).on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.palette_open = false;
+                window.focus(&this.route_focus[this.tab as usize]);
                 cx.notify();
             }),
         )
@@ -2443,12 +3057,16 @@ impl Desktop {
                             .items_center()
                             .gap_2()
                             .child(ShellIcon::History.sized(20., theme::accent()))
-                            .child(components::heading("Restored sessions")),
+                            .child(components::heading(t(
+                                "Restored sessions",
+                                "Phiên đã khôi phục",
+                            ))),
                     )
                     .child(
-                        button("close-restored", "Close", false).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        button("close-restored", t("Close", "Đóng"), false).on_click(cx.listener(
+                            |this, _, window, cx| {
                                 this.restored_open = false;
+                                window.focus(&this.route_focus[this.tab as usize]);
                                 cx.notify();
                             },
                         )),
@@ -2458,23 +3076,22 @@ impl Desktop {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(theme::muted()))
-                    .child(
+                    .child(t(
                         "Previously open tabs are restored disconnected and never auto-connect.",
-                    ),
+                        "Các thẻ mở trước đó được khôi phục ở trạng thái ngắt kết nối và không tự động kết nối lại.",
+                    )),
             );
 
         if self.restored_sessions.is_empty() {
-            card = card.child(
-                div()
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .bg(rgb(theme::bg()))
-                    .text_size(px(13.))
-                    .text_color(rgb(theme::muted()))
-                    .child("No disconnected sessions from a previous launch"),
-            );
+            card = card.child(components::empty_state(
+                ShellIcon::History,
+                t("No previous sessions", "Không có phiên trước đó"),
+                t(
+                    "No disconnected sessions were recorded from a previous launch.",
+                    "Không có phiên ngắt kết nối nào từ lần mở trước.",
+                ),
+                None,
+            ));
         } else {
             for (index, item) in self.restored_sessions.iter().enumerate() {
                 let metadata = item.metadata.clone();
@@ -2490,37 +3107,53 @@ impl Desktop {
                         .border_color(rgb(theme::border()))
                         .bg(rgb(theme::bg()))
                         .child(
-                            div().flex().flex_col().child(metadata.label.clone()).child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme::muted()))
-                                    .child(format!(
-                                        "{}@{}:{}",
-                                        metadata.user, metadata.address, metadata.port
-                                    )),
-                            ),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .flex_1()
+                                .child(div().truncate().child(metadata.label.clone()))
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .truncate()
+                                        .child(format!(
+                                            "{}@{}:{}",
+                                            metadata.user, metadata.address, metadata.port
+                                        )),
+                                ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                .flex_shrink_0()
                                 .child(components::status_pill(
                                     None,
-                                    "Disconnected",
+                                    t("Disconnected", "Ngắt kết nối"),
                                     theme::muted(),
                                     theme::muted_pill_bg(),
                                     theme::border(),
                                 ))
                                 .child(
-                                    button("restore-reconnect", "Reconnect", true)
-                                        .id(("restore-reconnect", index))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    button(
+                                        "restore-reconnect",
+                                        t("Reconnect", "Kết nối lại"),
+                                        true,
+                                    )
+                                    .id(("restore-reconnect", index))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.restored_open = false;
                                             this.reconnect_restored(index, window, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    button("restore-discard", "Discard", false)
+                                    button("restore-discard", t("Discard", "Bỏ qua"), false)
                                         .id(("restore-discard", index))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.discard_restored(index, cx);
@@ -2531,14 +3164,147 @@ impl Desktop {
             }
         }
 
-        components::modal_overlay("restored-sessions-modal", 560., card).on_mouse_down(
+        components::modal_overlay("restored-sessions-modal", 580., card).on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.restored_open = false;
+                window.focus(&this.route_focus[this.tab as usize]);
                 cx.notify();
             }),
         )
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListKeyAction {
+    Ignore,
+    Move(isize),
+    ActivateSelected,
+}
+
+fn list_key_action(
+    in_list_or_search: bool,
+    has_marked_text: bool,
+    has_selection: bool,
+    key: &str,
+) -> ListKeyAction {
+    if !in_list_or_search || has_marked_text {
+        return ListKeyAction::Ignore;
+    }
+    match key {
+        "down" => ListKeyAction::Move(1),
+        "up" => ListKeyAction::Move(-1),
+        "enter" if has_selection => ListKeyAction::ActivateSelected,
+        _ => ListKeyAction::Ignore,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteAction {
+    Tab(Tab),
+    AddHost,
+    ToggleTheme,
+    ToggleLanguage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PaletteCommand {
+    id: &'static str,
+    en: &'static str,
+    vi: &'static str,
+    shortcut: &'static str,
+    action: PaletteAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteSection {
+    QuickConnect,
+    Host,
+    Command,
+    Snippet,
+}
+
+#[derive(Clone)]
+enum PaletteItem {
+    QuickConnect(quick_connect::QuickConnect),
+    Host(home::Host),
+    Command(PaletteCommand),
+    Snippet { index: usize, label: String },
+}
+
+impl PaletteItem {
+    fn section(&self) -> PaletteSection {
+        match self {
+            Self::QuickConnect(_) => PaletteSection::QuickConnect,
+            Self::Host(_) => PaletteSection::Host,
+            Self::Command(_) => PaletteSection::Command,
+            Self::Snippet { .. } => PaletteSection::Snippet,
+        }
+    }
+}
+
+fn is_explicit_quick_connect(raw_query: &str) -> bool {
+    let trimmed = raw_query.trim();
+    !trimmed.is_empty()
+        && (trimmed.contains('@')
+            || trimmed.contains(':')
+            || trimmed.parse::<std::net::IpAddr>().is_ok())
+}
+
+fn build_palette_items(
+    raw_query: &str,
+    hosts: &[home::Host],
+    snippets: &[UserSnippet],
+) -> Vec<PaletteItem> {
+    let trimmed = raw_query.trim();
+    let query = trimmed.to_lowercase();
+    let quick_target = quick_connect::parse(trimmed).ok();
+    let quick_first = quick_target.is_some() && is_explicit_quick_connect(trimmed);
+    let mut items = Vec::new();
+    if quick_first && let Some(target) = quick_target.clone() {
+        items.push(PaletteItem::QuickConnect(target));
+    }
+    for host in home::rank_matching_hosts(hosts, &query, 6) {
+        items.push(PaletteItem::Host(host));
+    }
+    for (id, en, vi, shortcut, action) in Desktop::palette_commands() {
+        if query.is_empty()
+            || en.to_lowercase().contains(&query)
+            || vi.to_lowercase().contains(&query)
+            || shortcut.to_lowercase().contains(&query)
+        {
+            items.push(PaletteItem::Command(PaletteCommand {
+                id,
+                en,
+                vi,
+                shortcut,
+                action,
+            }));
+        }
+    }
+    for (index, snippet) in snippets.iter().enumerate() {
+        if query.is_empty()
+            || snippet.label.to_lowercase().contains(&query)
+            || snippet.command.to_lowercase().contains(&query)
+        {
+            items.push(PaletteItem::Snippet {
+                index,
+                label: snippet.label.clone(),
+            });
+        }
+    }
+    if !quick_first && let Some(target) = quick_target {
+        items.push(PaletteItem::QuickConnect(target));
+    }
+    items
+}
+
+fn palette_step(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let clamped = current.min(len - 1) as isize;
+    (clamped + delta).rem_euclid(len as isize) as usize
 }
 
 fn panel(title: &'static str, text: &'static str) -> Div {
@@ -2648,7 +3414,137 @@ fn main() {
 mod tests {
     use gpui::{KeyBindingContextPredicate, KeyContext};
 
-    use super::{FOCUS_TRAVERSAL_CONTEXT, Tab, px, sidebar_collapsed};
+    use super::{
+        FOCUS_TRAVERSAL_CONTEXT, ListKeyAction, PaletteItem, Tab, UserSnippet, build_palette_items,
+        home, is_explicit_quick_connect, list_key_action, palette_step, px, sidebar_collapsed,
+    };
+
+    fn sample_hosts() -> Vec<home::Host> {
+        vec![
+            home::Host {
+                id: "h-prod".into(),
+                revision: 1,
+                favorite: true,
+                profile: home::Profile {
+                    name: "prod-api-01".into(),
+                    address: "10.0.1.15".into(),
+                    port: 22,
+                    protocol: home::Protocol::Ssh,
+                    environment: home::Environment::Production,
+                    tags: "core".into(),
+                },
+            },
+            home::Host {
+                id: "h-staging".into(),
+                revision: 1,
+                favorite: false,
+                profile: home::Profile {
+                    name: "staging-web-02".into(),
+                    address: "10.0.2.21".into(),
+                    port: 22,
+                    protocol: home::Protocol::Ssh,
+                    environment: home::Environment::Staging,
+                    tags: "web".into(),
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn enter_does_not_connect_when_focus_is_on_other_control_or_ime_composing() {
+        // Focus on "+ Add host", "Edit", Delete, filter chip, or sidebar -> Enter/Up/Down pass through.
+        assert_eq!(
+            list_key_action(false, false, true, "enter"),
+            ListKeyAction::Ignore
+        );
+        assert_eq!(
+            list_key_action(false, false, true, "down"),
+            ListKeyAction::Ignore
+        );
+        assert_eq!(
+            list_key_action(false, false, true, "up"),
+            ListKeyAction::Ignore
+        );
+
+        // IME composing (Vietnamese marked text) -> Enter/Up/Down belong to IME.
+        assert_eq!(
+            list_key_action(true, true, true, "enter"),
+            ListKeyAction::Ignore
+        );
+        assert_eq!(
+            list_key_action(true, true, true, "down"),
+            ListKeyAction::Ignore
+        );
+        assert_eq!(
+            list_key_action(true, true, true, "up"),
+            ListKeyAction::Ignore
+        );
+
+        // Nothing selected (e.g. initial launch with no pre-selected Production host) -> Enter does not connect.
+        assert_eq!(
+            list_key_action(true, false, false, "enter"),
+            ListKeyAction::Ignore
+        );
+        assert_eq!(
+            list_key_action(true, false, false, "down"),
+            ListKeyAction::Move(1)
+        );
+
+        // Explicitly selected host while focus is in search/list and no IME marked text -> Enter connects.
+        assert_eq!(
+            list_key_action(true, false, true, "enter"),
+            ListKeyAction::ActivateSelected
+        );
+    }
+
+    #[test]
+    fn palette_query_prod_selects_saved_host_and_puts_quick_connect_last() {
+        let hosts = sample_hosts();
+        let snippets = vec![UserSnippet {
+            label: "Check prod".into(),
+            command: "uptime".into(),
+        }];
+        let items = build_palette_items("prod", &hosts, &snippets);
+        assert!(items.len() >= 2);
+        match &items[0] {
+            PaletteItem::Host(host) => assert_eq!(host.id, "h-prod"),
+            _ => panic!("expected saved host at index 0 for query 'prod'"),
+        }
+        assert!(matches!(items.last(), Some(PaletteItem::QuickConnect(_))));
+    }
+
+    #[test]
+    fn palette_explicit_quick_connect_ranks_first() {
+        let hosts = sample_hosts();
+        let snippets = Vec::new();
+        for query in [
+            "ops@prod.example.test",
+            "prod.example.test:2222",
+            "192.0.2.10",
+        ] {
+            assert!(
+                is_explicit_quick_connect(query),
+                "expected explicit: {query}"
+            );
+            let items = build_palette_items(query, &hosts, &snippets);
+            assert!(
+                matches!(items.first(), Some(PaletteItem::QuickConnect(_))),
+                "expected QuickConnect first for {query}"
+            );
+        }
+        assert!(!is_explicit_quick_connect("prod"));
+        assert!(!is_explicit_quick_connect("prod.example.test"));
+    }
+
+    #[test]
+    fn palette_keyboard_stepping_wraps_and_handles_empty_results() {
+        assert_eq!(palette_step(0, 0, 1), 0);
+        assert_eq!(palette_step(3, 0, -1), 0);
+        assert_eq!(palette_step(0, 4, 1), 1);
+        assert_eq!(palette_step(3, 4, 1), 0);
+        assert_eq!(palette_step(0, 4, -1), 3);
+        assert_eq!(palette_step(10, 4, 1), 0);
+    }
 
     #[test]
     fn focus_traversal_yields_to_nested_terminal_input() {

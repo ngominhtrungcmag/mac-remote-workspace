@@ -15,6 +15,15 @@ impl Screen {
         _cx: &mut Context<Desktop>,
     ) {
     }
+    pub(super) fn has_marked_text(&self, _cx: &Context<Desktop>) -> bool {
+        false
+    }
+    pub(super) fn has_safety_dialog(&self) -> bool {
+        false
+    }
+    pub(super) fn dismiss_safety_dialog(&mut self, _cx: &mut Context<Desktop>) -> bool {
+        false
+    }
     pub(super) fn view(&self, _cx: &mut Context<Desktop>) -> Div {
         div().child("File transfers are unavailable on Windows.")
     }

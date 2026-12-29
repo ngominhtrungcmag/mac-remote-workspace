@@ -14,10 +14,11 @@ use self::store::Change;
 use super::{
     Desktop, MONO,
     components::{
-        ShellIcon, button, callout_box, empty_state, heading, key_value_row, modal_overlay,
-        page_header, sidebar_group, sidebar_item, sidebar_section_label, status_pill,
+        ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, heading,
+        key_value_row, modal_overlay, page_header, sidebar_group, sidebar_item,
+        sidebar_section_label, status_pill, text_tooltip,
     },
-    theme,
+    theme::{self, t},
 };
 pub(super) use store::{Host, Profile};
 
@@ -68,6 +69,10 @@ impl Environment {
         }
     }
 
+    pub(super) fn display_label(self) -> &'static str {
+        self.label()
+    }
+
     fn parse(value: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -84,7 +89,7 @@ pub(super) enum Protocol {
 impl Protocol {
     const ALL: [Self; 2] = [Self::Ssh, Self::Rdp];
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Ssh => "SSH",
             Self::Rdp => "RDP",
@@ -154,6 +159,38 @@ enum EditorSection {
     Advanced,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DismissOutcome {
+    None,
+    Dismissed,
+    KeptOpen,
+    ReturnToLibrary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditorSnapshot {
+    name: String,
+    address: String,
+    port: String,
+    tags: String,
+    protocol: Protocol,
+    environment: Environment,
+}
+
+fn editor_is_dirty(initial: &EditorSnapshot, current: &EditorSnapshot) -> bool {
+    initial != current
+}
+
+fn editor_dismiss_outcome(dirty: bool, from_library: bool) -> DismissOutcome {
+    if dirty {
+        DismissOutcome::KeptOpen
+    } else if from_library {
+        DismissOutcome::ReturnToLibrary
+    } else {
+        DismissOutcome::Dismissed
+    }
+}
+
 struct Editor {
     target: Option<(String, i64)>,
     fields: [Entity<Input>; 4],
@@ -161,6 +198,8 @@ struct Editor {
     environment: Environment,
     section: EditorSection,
     from_library: bool,
+    initial: EditorSnapshot,
+    discard_confirm: bool,
 }
 
 impl Editor {
@@ -193,20 +232,71 @@ impl Editor {
                 )
             },
         );
+        let initial = EditorSnapshot {
+            name: name.clone(),
+            address: address.clone(),
+            port: port.clone(),
+            tags: tags.clone(),
+            protocol,
+            environment,
+        };
+        let fields = [
+            ("Name", "Tên máy chủ", name, 120),
+            ("Hostname or IP", "Tên miền hoặc địa chỉ IP", address, 253),
+            ("Port", "Cổng", port, 5),
+            (
+                "Comma-separated tags",
+                "Thẻ phân tách bằng dấu phẩy",
+                tags,
+                240,
+            ),
+        ]
+        .map(|(label, label_vi, value, limit)| {
+            let input =
+                cx.new(|cx| Input::new(label, value, limit, cx).with_placeholder_vi(label_vi));
+            cx.observe(&input, |desktop, _, _| {
+                if let Some(editor) = &mut desktop.home.editor {
+                    editor.discard_confirm = false;
+                }
+            })
+            .detach();
+            input
+        });
         Self {
             target: host.map(|host| (host.id.clone(), host.revision)),
-            fields: [
-                ("Name", name, 120),
-                ("Hostname or IP", address, 253),
-                ("Port", port, 5),
-                ("Comma-separated tags", tags, 240),
-            ]
-            .map(|(label, value, limit)| cx.new(|cx| Input::new(label, value, limit, cx))),
+            fields,
             protocol,
             environment,
             section: EditorSection::Host,
             from_library,
+            initial,
+            discard_confirm: false,
         }
+    }
+
+    fn snapshot(&self, cx: &Context<Desktop>) -> EditorSnapshot {
+        let [name, address, port, tags] = self
+            .fields
+            .each_ref()
+            .map(|field| field.read(cx).value.clone());
+        EditorSnapshot {
+            name,
+            address,
+            port,
+            tags,
+            protocol: self.protocol,
+            environment: self.environment,
+        }
+    }
+
+    fn is_dirty(&self, cx: &Context<Desktop>) -> bool {
+        editor_is_dirty(&self.initial, &self.snapshot(cx))
+    }
+
+    fn has_marked_text(&self, cx: &Context<Desktop>) -> bool {
+        self.fields
+            .iter()
+            .any(|field| field.read(cx).has_marked_text())
     }
 
     fn change(&self, cx: &Context<Desktop>) -> Result<Change, &'static str> {
@@ -241,9 +331,20 @@ impl Editor {
         let previous = self.protocol.default_port().to_string();
         let port = &mut self.fields[2];
         if port.read(cx).value == previous {
-            *port = cx.new(|cx| Input::new("Port", protocol.default_port().to_string(), 5, cx));
+            let input = cx.new(|cx| {
+                Input::new("Port", protocol.default_port().to_string(), 5, cx)
+                    .with_placeholder_vi("Cổng")
+            });
+            cx.observe(&input, |desktop, _, _| {
+                if let Some(editor) = &mut desktop.home.editor {
+                    editor.discard_confirm = false;
+                }
+            })
+            .detach();
+            *port = input;
         }
         self.protocol = protocol;
+        self.discard_confirm = false;
     }
 }
 
@@ -257,6 +358,7 @@ pub(super) struct Screen {
     query: String,
     search: Entity<Input>,
     search_focus: FocusHandle,
+    list_focus: FocusHandle,
     pending_query: Task<()>,
     editor: Option<Editor>,
     deleting: Option<Host>,
@@ -273,7 +375,9 @@ pub(super) struct Screen {
 
 impl Screen {
     pub(super) fn new(cx: &mut Context<Desktop>, _smoke_replay: bool) -> Self {
-        let search = cx.new(|cx| Input::new("Search hosts", String::new(), 240, cx));
+        let search = cx.new(|cx| {
+            Input::new("Search hosts", String::new(), 240, cx).with_placeholder_vi("Tìm máy chủ…")
+        });
         cx.observe(&search, |desktop, search, cx| {
             let query = search.read(cx).value.trim().to_lowercase();
             let executor = cx.background_executor().clone();
@@ -297,6 +401,7 @@ impl Screen {
             view_mode: ViewMode::List,
             query: String::new(),
             search_focus: search.read(cx).focus.clone(),
+            list_focus: cx.focus_handle().tab_stop(true),
             search,
             pending_query: Task::ready(()),
             editor: None,
@@ -413,14 +518,151 @@ impl Screen {
         let Some(entries) = &self.ssh_import else {
             return div().id("ssh-import-empty");
         };
-        let body = div().p_4().flex().flex_col().gap_2()
-            .child(heading("Import ~/.ssh/config"))
-            .child(note("Only Host, HostName, Port, User, and ProxyJump metadata is read. Private keys are never opened."))
-            .children(entries.iter().enumerate().map(|(index, entry)| {
-                let selected = self.ssh_import_selected.get(index).copied().unwrap_or(false);
-                div().id(("ssh-import-entry", index)).flex().items_center().gap_2().p_2().rounded_md().border_1().border_color(rgb(if selected { theme::accent() } else { theme::border() })).child(button("ssh-import-toggle", if selected { "✓" } else { "○" }, selected).id(("ssh-import-toggle", index)).on_click(cx.listener(move |desktop, _, _, cx| { if let Some(value) = desktop.home.ssh_import_selected.get_mut(index) { *value = !*value; } cx.notify(); }))).child(div().flex_1().child(format!("{} → {}:{} · user={} · jump={}", entry.host, entry.hostname, entry.port, entry.user.as_deref().unwrap_or("—"), entry.proxy_jump.as_deref().unwrap_or("—"))))
-            }))
-            .child(div().flex().justify_end().gap_2().child(button("ssh-import-cancel", "Cancel", false).on_click(cx.listener(|desktop, _, _, cx| { desktop.home.ssh_import = None; desktop.home.ssh_import_selected.clear(); cx.notify(); }))).child(button("ssh-import-confirm", "Import selected", true).on_click(cx.listener(|desktop, _, window, cx| desktop.home.import_selected_ssh_config(window, cx)))));
+        let selected_count = self
+            .ssh_import_selected
+            .iter()
+            .filter(|selected| **selected)
+            .count();
+        let body = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(heading(t(
+                        "Import ~/.ssh/config",
+                        "Nhập từ ~/.ssh/config",
+                    )))
+                    .child(
+                        button("ssh-import-esc", "Esc", false)
+                            .min_h(px(24.))
+                            .py_0()
+                            .on_click(cx.listener(|desktop, _, _, cx| {
+                                desktop.home.ssh_import = None;
+                                desktop.home.ssh_import_selected.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(note(t(
+                "Only Host, HostName, Port, User, and ProxyJump metadata is read. Private keys are never opened.",
+                "Chỉ đọc siêu dữ liệu Host, HostName, Port, User và ProxyJump. Không bao giờ mở khóa riêng tư.",
+            )))
+            .child(if entries.is_empty() {
+                empty_state(
+                    ShellIcon::Server,
+                    t("No importable hosts found", "Không tìm thấy máy chủ để nhập"),
+                    t(
+                        "Your ~/.ssh/config has no concrete Host entries with HostName.",
+                        "Tệp ~/.ssh/config không có mục Host hợp lệ kèm HostName.",
+                    ),
+                    None,
+                )
+            } else {
+                div().flex().flex_col().gap_2().children(
+                    entries.iter().enumerate().map(|(index, entry)| {
+                        let selected = self
+                            .ssh_import_selected
+                            .get(index)
+                            .copied()
+                            .unwrap_or(false);
+                        div()
+                            .id(("ssh-import-entry", index))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(if selected {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            }))
+                            .bg(rgb(if selected {
+                                theme::selected()
+                            } else {
+                                theme::bg()
+                            }))
+                            .child(
+                                button(
+                                    "ssh-import-toggle",
+                                    if selected { "✓" } else { "○" },
+                                    selected,
+                                )
+                                .id(("ssh-import-toggle", index))
+                                .min_h(px(26.))
+                                .w(px(28.))
+                                .px_0()
+                                .py_0()
+                                .on_click(cx.listener(
+                                    move |desktop, _, _, cx| {
+                                        if let Some(value) =
+                                            desktop.home.ssh_import_selected.get_mut(index)
+                                        {
+                                            *value = !*value;
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO)
+                                    .text_size(px(12.))
+                                    .child(format!(
+                                        "{} → {}:{} · user={} · jump={}",
+                                        entry.host,
+                                        entry.hostname,
+                                        entry.port,
+                                        entry.user.as_deref().unwrap_or("—"),
+                                        entry.proxy_jump.as_deref().unwrap_or("—")
+                                    )),
+                            )
+                    }),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("ssh-import-cancel", t("Cancel", "Hủy"), false).on_click(
+                            cx.listener(|desktop, _, _, cx| {
+                                desktop.home.ssh_import = None;
+                                desktop.home.ssh_import_selected.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(!entries.is_empty(), |row| {
+                        row.child(
+                            button(
+                                "ssh-import-confirm",
+                                if theme::is_vi() {
+                                    format!("Nhập đã chọn ({selected_count})")
+                                } else {
+                                    format!("Import selected ({selected_count})")
+                                },
+                                selected_count > 0,
+                            )
+                            .when(selected_count == 0, |btn| btn.opacity(0.45).cursor_default())
+                            .when(selected_count > 0, |btn| {
+                                btn.on_click(cx.listener(|desktop, _, window, cx| {
+                                    desktop.home.import_selected_ssh_config(window, cx)
+                                }))
+                            }),
+                        )
+                    }),
+            );
         modal_overlay("ssh-config-import-modal", 720., body).on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(|desktop, _, _, cx| {
@@ -429,6 +671,105 @@ impl Screen {
                 cx.notify();
             }),
         )
+    }
+
+    pub(super) fn has_overlay(&self) -> bool {
+        self.ssh_import.is_some()
+            || self.deleting.is_some()
+            || self.editor.is_some()
+            || self.metadata.review.is_some()
+    }
+
+    pub(super) fn dismiss_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> DismissOutcome {
+        if self.ssh_import.is_some() {
+            self.ssh_import = None;
+            self.ssh_import_selected.clear();
+            cx.notify();
+            return DismissOutcome::Dismissed;
+        }
+        if self.deleting.is_some() {
+            self.deleting = None;
+            self.error = None;
+            self.focus_search(window);
+            cx.notify();
+            return DismissOutcome::Dismissed;
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            let outcome = editor_dismiss_outcome(editor.is_dirty(cx), editor.from_library);
+            if outcome == DismissOutcome::KeptOpen {
+                editor.discard_confirm = true;
+                cx.notify();
+                return outcome;
+            }
+            return self.discard_editor_changes(window, cx);
+        }
+        if self.metadata.review.is_some() {
+            self.metadata.review = None;
+            cx.notify();
+            return DismissOutcome::Dismissed;
+        }
+        DismissOutcome::None
+    }
+
+    pub(super) fn discard_editor_changes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> DismissOutcome {
+        let Some(editor) = self.editor.take() else {
+            return DismissOutcome::None;
+        };
+        self.error = None;
+        cx.notify();
+        if editor.from_library {
+            DismissOutcome::ReturnToLibrary
+        } else {
+            self.focus_search(window);
+            DismissOutcome::Dismissed
+        }
+    }
+
+    pub(super) fn list_or_search_focused(&self, window: &Window) -> bool {
+        self.search_focus.is_focused(window) || self.list_focus.is_focused(window)
+    }
+
+    pub(super) fn search_has_marked_text(&self, cx: &Context<Desktop>) -> bool {
+        self.search.read(cx).has_marked_text()
+    }
+
+    pub(super) fn has_marked_text(&self, cx: &Context<Desktop>) -> bool {
+        self.search_has_marked_text(cx)
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.has_marked_text(cx))
+    }
+
+    pub(super) fn clear_filters(&mut self, cx: &mut Context<Desktop>) {
+        self.filter = Filter::default();
+        self.selected_tag = None;
+        self.query.clear();
+        self.search.update(cx, |input, cx| {
+            input.value.clear();
+            cx.notify();
+        });
+        self.keep_visible_selection();
+        cx.notify();
+    }
+
+    pub(super) fn move_selection(&mut self, delta: isize) -> Option<String> {
+        let ids: Vec<String> = self
+            .visible_hosts()
+            .take(100)
+            .map(|host| host.id.clone())
+            .collect();
+        let next = select_adjacent_id(&ids, self.selected.as_deref(), delta);
+        self.selected = next.clone();
+        next
     }
 
     pub(super) fn focus_search(&self, window: &mut Window) {
@@ -442,6 +783,10 @@ impl Screen {
 
     pub(super) fn all_hosts(&self) -> impl Iterator<Item = &Host> {
         self.hosts.iter()
+    }
+
+    pub(super) fn all_hosts_slice(&self) -> &[Host] {
+        &self.hosts
     }
 
     pub(super) fn rdp_hosts(&self) -> impl Iterator<Item = &Host> {
@@ -484,7 +829,9 @@ impl Screen {
                 match result {
                     Ok(hosts) => {
                         home.hosts = hosts;
-                        home.error = None;
+                        if home.editor.is_none() {
+                            home.error = None;
+                        }
                         home.load = Load::Ready;
                         home.keep_visible_selection();
                     }
@@ -585,7 +932,12 @@ impl Screen {
         }
     }
 
-    fn open_editor(&mut self, edit: bool, window: &mut Window, cx: &mut Context<Desktop>) {
+    pub(super) fn open_editor(
+        &mut self,
+        edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
         if self.inventory_busy() {
             return;
         }
@@ -707,13 +1059,13 @@ impl Screen {
             .pt_1()
             .border_t_1()
             .border_color(rgb(theme::border()))
-            .child(sidebar_section_label("Filters"))
+            .child(sidebar_section_label(t("Filters", "Bộ lọc")))
             .child(
                 sidebar_item(
                     "home-starred",
                     sidebar_group(
                         div().child(ShellIcon::Star.sized(14., theme::prod())),
-                        "Starred",
+                        t("Starred", "Yêu thích"),
                         starred.to_string(),
                         self.filter.favorites_only,
                     ),
@@ -725,13 +1077,13 @@ impl Screen {
                     cx.notify();
                 })),
             )
-            .child(sidebar_section_label("Environments"))
+            .child(sidebar_section_label(t("Environments", "Môi trường")))
             .child(
                 sidebar_item(
                     "all-environments",
                     sidebar_group(
                         div().child(ShellIcon::Folder.sized(14., theme::text())),
-                        "All environments",
+                        t("All environments", "Tất cả môi trường"),
                         total.to_string(),
                         all_active,
                     ),
@@ -756,7 +1108,7 @@ impl Screen {
                     id,
                     sidebar_group(
                         div().size(px(8.)).rounded(px(999.)).bg(rgb(dot_color)),
-                        environment.label(),
+                        environment.display_label(),
                         env_count(environment).to_string(),
                         active,
                     ),
@@ -773,9 +1125,9 @@ impl Screen {
                     cx.notify();
                 }))
             }))
-            .child(sidebar_section_label("Tags"))
+            .child(sidebar_section_label(t("Tags", "Thẻ")))
             .children({
-                let mut tags = std::collections::BTreeSet::new();
+                let mut tags = std::collections::BTreeMap::<String, usize>::new();
                 for host in &self.hosts {
                     for tag in host
                         .profile
@@ -784,19 +1136,24 @@ impl Screen {
                         .map(str::trim)
                         .filter(|tag| !tag.is_empty())
                     {
-                        tags.insert(tag.to_owned());
+                        *tags.entry(tag.to_owned()).or_insert(0) += 1;
                     }
                 }
                 tags.into_iter()
                     .enumerate()
-                    .map(|(index, tag)| {
+                    .map(|(index, (tag, tag_count))| {
                         let active = self
                             .selected_tag
                             .as_deref()
                             .is_some_and(|selected| selected.eq_ignore_ascii_case(&tag));
                         sidebar_item(
                             "filter-tag",
-                            sidebar_group(div().child("#"), tag.clone(), String::new(), active),
+                            sidebar_group(
+                                div().text_color(rgb(theme::muted())).child("#"),
+                                tag.clone(),
+                                tag_count.to_string(),
+                                active,
+                            ),
                             active,
                         )
                         .id(("filter-tag", index))
@@ -821,6 +1178,10 @@ impl Screen {
 
     pub(super) fn view(&self, compact: bool, cx: &mut Context<Desktop>) -> Div {
         let count = self.visible_hosts().count();
+        let prod_count = self
+            .visible_hosts()
+            .filter(|host| host.profile.environment == Environment::Production)
+            .count();
         let editing = self.editor.is_some() || self.deleting.is_some();
         let show_inspector = editing || self.selected_host().is_some();
 
@@ -858,18 +1219,9 @@ impl Screen {
                 );
         }
 
-        let status = match self.load {
-            Load::Loading => Some("Loading host inventory…"),
-            Load::Failed if !self.hosts.is_empty() => Some("Showing the last successful load."),
-            Load::Ready if !self.hosts.is_empty() && count == 0 => {
-                Some("No hosts match the search and filters.")
-            }
-            _ => None,
-        };
-
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
         actions = actions
-            .child(div().w(px(220.)).child(self.search.clone()))
+            .child(div().w(px(210.)).child(self.search.clone()))
             .child(
                 div()
                     .flex()
@@ -921,32 +1273,175 @@ impl Screen {
                             })),
                     ),
             );
-        if self.load != Load::Loading && !self.saving && self.metadata.review.is_none() && !editing
-        {
-            actions = actions.child(action(
-                "reload-hosts",
-                "Reload",
-                false,
-                cx,
-                |home, window, cx| home.reload(window, cx),
-            ));
-        }
         if !self.inventory_busy() && !editing {
             actions = actions.child(
-                action("add-host", "+ Add host", true, cx, |home, window, cx| {
-                    home.open_editor(false, window, cx);
-                })
+                action(
+                    "add-host",
+                    t("+ Add host", "+ Thêm máy chủ"),
+                    true,
+                    cx,
+                    |home, window, cx| {
+                        home.open_editor(false, window, cx);
+                    },
+                )
                 .gap_1(),
-            );
-            actions = actions.child(
-                button("import-ssh-config", "Import ~/.ssh/config…", false).on_click(
-                    cx.listener(|desktop, _, _, cx| desktop.home.import_ssh_config_preview(cx)),
-                ),
             );
         }
 
-        let subtitle = format!("{count} {}", if count == 1 { "host" } else { "hosts" });
-        let header = page_header("All hosts", subtitle, actions);
+        let subtitle = if theme::is_vi() {
+            if prod_count > 0 {
+                format!("{count} máy chủ · {prod_count} Production")
+            } else {
+                format!("{count} máy chủ")
+            }
+        } else if prod_count > 0 {
+            format!(
+                "{count} {} · {prod_count} Production",
+                if count == 1 { "host" } else { "hosts" }
+            )
+        } else {
+            format!("{count} {}", if count == 1 { "host" } else { "hosts" })
+        };
+        let header = page_header(t("All hosts", "Tất cả máy chủ"), subtitle, actions);
+
+        let utility_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .id("home-protocol-filter")
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(std::iter::once(None).chain(Protocol::ALL.map(Some)).map(
+                        |protocol| {
+                            let (id, label) = match protocol {
+                                None => ("All protocols", t("All", "Tất cả")),
+                                Some(Protocol::Ssh) => ("SSH", "SSH"),
+                                Some(Protocol::Rdp) => ("RDP", "RDP"),
+                            };
+                            let active = self.filter.protocol == protocol;
+                            action(id, label, active, cx, move |home, _, _| {
+                                home.filter.protocol = protocol;
+                                home.keep_visible_selection();
+                            })
+                            .min_h(px(28.))
+                            .py_1()
+                            .px(px(10.))
+                        },
+                    ))
+                    .when(compact && !self.hosts.is_empty(), |row| {
+                        row.child(div().h(px(16.)).w(px(1.)).bg(rgb(theme::border())))
+                            .children(std::iter::once(None).chain(Environment::ALL.map(Some)).map(
+                                |environment| {
+                                    let id =
+                                        environment.map_or("All environments", Environment::label);
+                                    let label = environment.map_or(
+                                        t("All envs", "Tất cả"),
+                                        Environment::display_label,
+                                    );
+                                    action(
+                                        id,
+                                        label,
+                                        self.filter.environment == environment,
+                                        cx,
+                                        move |home, _, _| {
+                                            home.filter.environment = environment;
+                                            home.keep_visible_selection();
+                                        },
+                                    )
+                                    .min_h(px(28.))
+                                    .py_1()
+                                    .px(px(10.))
+                                },
+                            ))
+                            .child(
+                                action(
+                                    "home-compact-favorites",
+                                    t("Starred", "Yêu thích"),
+                                    self.filter.favorites_only,
+                                    cx,
+                                    |home, _, _| {
+                                        home.filter.favorites_only = !home.filter.favorites_only;
+                                        home.keep_visible_selection();
+                                    },
+                                )
+                                .min_h(px(28.))
+                                .py_1()
+                                .px(px(10.)),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(
+                        self.load != Load::Loading
+                            && !self.saving
+                            && self.metadata.review.is_none()
+                            && !editing,
+                        |bar| {
+                            bar.child(
+                                action(
+                                    "reload-hosts",
+                                    t("Reload", "Tải lại"),
+                                    false,
+                                    cx,
+                                    |home, window, cx| home.reload(window, cx),
+                                )
+                                .min_h(px(28.))
+                                .py_1()
+                                .px(px(10.)),
+                            )
+                        },
+                    )
+                    .when(!self.inventory_busy() && !editing, |bar| {
+                        bar.child(
+                            button("import-ssh-config", t("SSH config…", "Nhập SSH…"), false)
+                                .min_h(px(28.))
+                                .py_1()
+                                .px(px(10.))
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.home.import_ssh_config_preview(cx)
+                                })),
+                        )
+                        .child(
+                            action(
+                                "import-hosts",
+                                t("Import…", "Nhập JSON…"),
+                                false,
+                                cx,
+                                |home, _, cx| {
+                                    home.choose_metadata(true, cx);
+                                },
+                            )
+                            .min_h(px(28.))
+                            .py_1()
+                            .px(px(10.)),
+                        )
+                        .child(
+                            action(
+                                "export-hosts",
+                                t("Export…", "Xuất JSON…"),
+                                false,
+                                cx,
+                                |home, _, cx| {
+                                    home.choose_metadata(false, cx);
+                                },
+                            )
+                            .min_h(px(28.))
+                            .py_1()
+                            .px(px(10.)),
+                        )
+                    }),
+            );
 
         let inventory = div()
             .flex()
@@ -956,25 +1451,77 @@ impl Screen {
             .flex_basis(px(520.))
             .min_w_0()
             .child(header)
+            .when(!editing, |inventory| inventory.child(utility_bar))
             .when(!editing, |inventory| {
-                inventory.child(self.metadata_controls(cx))
+                inventory.children(self.metadata_banner(cx))
             })
-            .children(status.map(|message| {
-                note(message)
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .bg(rgb(theme::surface()))
-            }))
+            .when(self.load == Load::Loading, |inventory| {
+                inventory.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .p_4()
+                        .rounded(px(theme::RADIUS_LG))
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::surface()))
+                        .child(ShellIcon::Refresh.sized(16., theme::accent()))
+                        .child(
+                            div()
+                                .text_color(rgb(theme::muted()))
+                                .child(t("Loading host inventory…", "Đang tải danh sách máy chủ…")),
+                        ),
+                )
+            })
+            .when(self.load == Load::Failed && self.hosts.is_empty(), |inventory| {
+                inventory.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(callout_box(
+                            ShellIcon::AlertTriangle,
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                            t("Could not load host inventory", "Không thể tải danh sách máy chủ"),
+                            self.error.unwrap_or(t(
+                                "Check local storage permissions and retry.",
+                                "Kiểm tra quyền lưu trữ cục bộ rồi thử lại.",
+                            )),
+                        ))
+                        .child(
+                            div().child(action(
+                                "retry-load-hosts",
+                                t("Reload inventory", "Tải lại danh sách"),
+                                true,
+                                cx,
+                                |home, window, cx| home.reload(window, cx),
+                            )),
+                        ),
+                )
+            })
+            .when(self.load == Load::Failed && !self.hosts.is_empty(), |inventory| {
+                inventory.child(callout_box(
+                    ShellIcon::AlertTriangle,
+                    theme::prod(),
+                    theme::warning_bg(),
+                    theme::border(),
+                    t("Showing last successful load", "Đang hiển thị lần tải thành công gần nhất"),
+                    self.error.unwrap_or(t(
+                        "Inventory refresh failed.",
+                        "Làm mới danh sách thất bại.",
+                    )),
+                ))
+            })
             .when(
                 self.load == Load::Ready && self.hosts.is_empty() && !editing,
                 |inventory| {
                     let add_cta = (!self.inventory_busy()).then(|| {
                         action(
                             "empty-add-host",
-                            "+ Add host",
+                            t("+ Add host", "+ Thêm máy chủ"),
                             true,
                             cx,
                             |home, window, cx| {
@@ -985,90 +1532,70 @@ impl Screen {
                     inventory.child(
                         empty_state(
                             ShellIcon::Server,
-                            "No hosts yet",
-                            "Add an SSH or RDP host to get started",
+                            t("No hosts yet", "Chưa có máy chủ nào"),
+                            t(
+                                "Add an SSH or RDP host to start connecting from your workspace.",
+                                "Thêm máy chủ SSH hoặc RDP để bắt đầu kết nối từ không gian làm việc.",
+                            ),
                             add_cta,
                         )
                         .flex_none(),
                     )
                 },
             )
-            .when(!editing, |inventory| {
+            .when(
+                self.load == Load::Ready && !self.hosts.is_empty() && count == 0 && !editing,
+                |inventory| {
+                    inventory.child(
+                        empty_state(
+                            ShellIcon::Search,
+                            t("No matching hosts", "Không có máy chủ phù hợp"),
+                            t(
+                                "No hosts match the current search query or active filters.",
+                                "Không có máy chủ nào khớp với từ khóa hoặc bộ lọc hiện tại.",
+                            ),
+                            Some(
+                                button("home-clear-filters", t("Clear filters", "Xóa bộ lọc"), false)
+                                    .on_click(cx.listener(|desktop, _, _, cx| {
+                                        desktop.home.clear_filters(cx);
+                                    })),
+                            ),
+                        )
+                        .flex_none(),
+                    )
+                },
+            )
+            .when(!editing && self.load == Load::Ready, |inventory| {
                 inventory.children(self.error.map(|error| {
-                    note(error)
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(theme::prod()))
-                        .text_color(rgb(theme::prod()))
+                    callout_box(
+                        ShellIcon::AlertTriangle,
+                        theme::prod(),
+                        theme::warning_bg(),
+                        theme::prod(),
+                        t("Inventory notice", "Thông báo danh sách"),
+                        error,
+                    )
                 }))
             })
-            .when(compact && !self.hosts.is_empty(), |inventory| {
-                inventory.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(note("Environment"))
-                        .children(std::iter::once(None).chain(Environment::ALL.map(Some)).map(
-                            |environment| {
-                                let label =
-                                    environment.map_or("All environments", Environment::label);
-                                action(
-                                    label,
-                                    label,
-                                    self.filter.environment == environment,
-                                    cx,
-                                    move |home, _, _| {
-                                        home.filter.environment = environment;
-                                        home.keep_visible_selection();
-                                    },
-                                )
-                            },
-                        ))
-                        .child(action(
-                            "home-compact-favorites",
-                            "Favorites",
-                            self.filter.favorites_only,
-                            cx,
-                            |home, _, _| {
-                                home.filter.favorites_only = !home.filter.favorites_only;
-                                home.keep_visible_selection();
-                            },
-                        )),
-                )
-            })
-            .when(!self.hosts.is_empty(), |inventory| {
-                inventory.child(
-                    div()
-                        .id("home-protocol-filter")
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(note("Protocol"))
-                        .children(std::iter::once(None).chain(Protocol::ALL.map(Some)).map(
-                            |protocol| {
-                                let label = protocol.map_or("All protocols", Protocol::label);
-                                action(
-                                    label,
-                                    label,
-                                    self.filter.protocol == protocol,
-                                    cx,
-                                    move |home, _, _| {
-                                        home.filter.protocol = protocol;
-                                        home.keep_visible_selection();
-                                    },
-                                )
-                            },
-                        )),
-                )
+            .when(!editing, |inventory| {
+                inventory.children(self.ssh_import_error.as_ref().map(|error| {
+                    callout_box(
+                        ShellIcon::AlertTriangle,
+                        theme::prod(),
+                        theme::warning_bg(),
+                        theme::prod(),
+                        t("SSH config import failed", "Nhập ~/.ssh/config thất bại"),
+                        error.clone(),
+                    )
+                }))
             })
             .when(count > 0 && self.view_mode == ViewMode::List, |inventory| {
+                let ring = focus_ring();
                 inventory.child(
                     div()
+                        .id("home-host-list")
+                        .track_focus(&self.list_focus)
+                        .focus(move |style| style.shadow(ring.clone()))
                         .rounded_md()
                         .border_1()
                         .border_color(rgb(theme::border()))
@@ -1079,32 +1606,63 @@ impl Screen {
                                 .border_b_1()
                                 .border_color(rgb(theme::border()))
                                 .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::muted()))
-                                .child(div().w(px(22.)).child("★"))
-                                .child(div().flex_1().min_w(px(110.)).child("Name"))
-                                .child(div().flex_1().min_w(px(120.)).child("Address"))
-                                .child(div().w(px(106.)).child("Environment"))
-                                .child(div().w(px(136.)).child("Trust"))
-                                .child(div().w(px(72.)).child("Last seen"))
-                                .child(div().w(px(96.)).child("Details"))
-                                .child(div().w(px(164.)).text_right().child("Actions")),
+                                .child(div().w(px(24.)).text_center().child("★"))
+                                .child(div().flex_1().min_w_0().child(t("Name", "Tên")))
+                                .child(div().flex_1().min_w_0().child(t("Address", "Địa chỉ")))
+                                .child(div().w(px(116.)).flex_shrink_0().child(t("Environment", "Môi trường")))
+                                .child(div().w(px(64.)).flex_shrink_0().child(t("Protocol", "Giao thức")))
+                                .child(div().w(px(164.)).flex_shrink_0().text_right().child(t("Actions", "Hành động"))),
                         )
                         .children(self.visible_hosts().take(100).map(|host| {
                             host_row(host, self.selected.as_ref() == Some(&host.id), editing, cx)
-                        })),
+                        }))
+                        .child(
+                            div()
+                                .px_3()
+                                .py(px(6.))
+                                .border_t_1()
+                                .border_color(rgb(theme::border()))
+                                .bg(rgb(theme::surface_elevated()))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::muted()))
+                                .child(t(
+                                    "↑↓ Select · Enter or double-click to connect",
+                                    "↑↓ Chọn · Nhấn Enter hoặc nhấp đúp để kết nối",
+                                ))
+                                .child(if count > 100 {
+                                    if theme::is_vi() {
+                                        format!("Hiển thị 100 / {count} máy chủ")
+                                    } else {
+                                        format!("Showing 100 of {count} hosts")
+                                    }
+                                } else if theme::is_vi() {
+                                    format!("{count} máy chủ hiển thị")
+                                } else {
+                                    format!("{count} visible")
+                                }),
+                        ),
                 )
             })
             .when(count > 0 && self.view_mode == ViewMode::Grid, |inventory| {
-                inventory.child(div().flex().flex_wrap().gap_3().children(
-                    self.visible_hosts().take(100).map(|host| {
-                        host_card(host, self.selected.as_ref() == Some(&host.id), editing, cx)
-                    }),
-                ))
-            })
-            .when(count > 100, |inventory| {
-                inventory.child(note(format!(
-                    "Showing the first 100 of {count} hosts. Refine the search for more results."
-                )))
+                let ring = focus_ring();
+                inventory.child(
+                    div()
+                        .id("home-host-grid")
+                        .track_focus(&self.list_focus)
+                        .focus(move |style| style.shadow(ring.clone()))
+                        .rounded_md()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .children(self.visible_hosts().take(100).map(|host| {
+                            host_card(host, self.selected.as_ref() == Some(&host.id), editing, cx)
+                        })),
+                )
             });
 
         let mut root = div()
@@ -1204,32 +1762,44 @@ impl Screen {
         }
         if let Some(host) = &self.deleting {
             return panel
-                .child(heading("Delete host?"))
-                .child(format!(
-                    "Delete {} ({}:{}) from this inventory?",
-                    host.profile.name, host.profile.address, host.profile.port
-                ))
+                .child(heading(t("Delete host?", "Xóa máy chủ?")))
+                .child(if theme::is_vi() {
+                    format!(
+                        "Xóa {} ({}:{}) khỏi danh sách máy chủ?",
+                        host.profile.name, host.profile.address, host.profile.port
+                    )
+                } else {
+                    format!(
+                        "Delete {} ({}:{}) from this inventory?",
+                        host.profile.name, host.profile.address, host.profile.port
+                    )
+                })
                 .children(
                     self.error
                         .map(|error| note(error).text_color(rgb(theme::prod()))),
                 )
-                .child(self.commit_buttons("Delete host", cx, |home, window, cx| {
-                    if let Some(target) = home.deleting.as_ref() {
-                        home.persist(
-                            Change::Delete {
-                                id: target.id.clone(),
-                                revision: target.revision,
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                }));
+                .child(self.commit_buttons(
+                    t("Delete host", "Xóa máy chủ"),
+                    false,
+                    cx,
+                    |home, window, cx| {
+                        if let Some(target) = home.deleting.as_ref() {
+                            home.persist(
+                                Change::Delete {
+                                    id: target.id.clone(),
+                                    revision: target.revision,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                ));
         }
         let Some(host) = self.selected_host() else {
             return panel
-                .child(heading("Host details"))
-                .child(note("Select a host"));
+                .child(heading(t("Host details", "Chi tiết máy chủ")))
+                .child(note(t("Select a host", "Chọn một máy chủ")));
         };
         let profile = &host.profile;
         panel
@@ -1238,7 +1808,7 @@ impl Screen {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(heading("Host details"))
+                    .child(heading(t("Host details", "Chi tiết máy chủ")))
                     .child(
                         button("home-inspector-close", "", false)
                             .min_h(px(24.))
@@ -1263,71 +1833,102 @@ impl Screen {
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_2()
-                    .child(format!("{} · Disconnected", profile.protocol.label()))
-                    .child(
-                        div()
-                            .text_color(rgb(if profile.environment == Environment::Production {
-                                theme::prod()
-                            } else {
-                                theme::text()
-                            }))
-                            .child(profile.environment.label()),
-                    ),
+                    .child(environment_badge(profile.environment))
+                    .child(status_pill(
+                        Some(match profile.protocol {
+                            Protocol::Ssh => ShellIcon::Lock,
+                            Protocol::Rdp => ShellIcon::Pc,
+                        }),
+                        profile.protocol.label(),
+                        theme::muted(),
+                        theme::muted_pill_bg(),
+                        theme::border(),
+                    )),
             )
-            .child(format!("Address: {}", profile.address))
-            .child(format!("Port: {}", profile.port))
+            .child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::bg()))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(key_value_row(
+                        t("Address", "Địa chỉ"),
+                        profile.address.clone(),
+                        true,
+                    ))
+                    .child(key_value_row(
+                        t("Port", "Cổng"),
+                        profile.port.to_string(),
+                        true,
+                    ))
+                    .when(!profile.tags.is_empty(), |box_el| {
+                        box_el.child(key_value_row(t("Tags", "Thẻ"), profile.tags.clone(), false))
+                    }),
+            )
+            .when(profile.environment == Environment::Production, |panel| {
+                panel.child(callout_box(
+                    ShellIcon::AlertTriangle,
+                    theme::prod(),
+                    theme::warning_bg(),
+                    theme::prod(),
+                    t("Production host", "Máy chủ Production"),
+                    t(
+                        "Double-check commands and transfers before acting on this host.",
+                        "Kiểm tra kỹ lệnh và thao tác tệp trước khi thực hiện trên máy chủ này.",
+                    ),
+                ))
+            })
             .when(profile.protocol == Protocol::Ssh, |panel| {
                 panel.child(
-                    note("SSH host-key verification is enforced before authentication.")
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(theme::border()))
-                        .bg(rgb(theme::bg())),
+                    note(t(
+                        "SSH host-key verification is enforced before authentication.",
+                        "Xác minh khóa máy chủ SSH luôn bắt buộc trước khi xác thực.",
+                    ))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::bg())),
                 )
-            })
-            .when(profile.environment == Environment::Production, |panel| {
-                panel.child(
-                    note("Production environment")
-                        .text_color(rgb(theme::prod()))
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(theme::prod())),
-                )
-            })
-            .when(!profile.tags.is_empty(), |panel| {
-                panel.child(format!("Tags: {}", profile.tags))
             })
             .when(profile.protocol == Protocol::Ssh, |panel| {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
                     let host = host.clone();
-                    panel.child(button("open-ssh", "Open SSH terminal", true).on_click(
-                        cx.listener(move |desktop, _, window, cx| {
-                            desktop.open_ssh(&host, window, cx);
-                        }),
-                    ))
+                    panel.child(
+                        button("open-ssh", t("Connect SSH", "Kết nối SSH"), true).on_click(
+                            cx.listener(move |desktop, _, window, cx| {
+                                desktop.open_ssh(&host, window, cx);
+                            }),
+                        ),
+                    )
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                panel.child(note("SSH terminal is unavailable on this platform."))
+                panel.child(note(t(
+                    "SSH terminal is unavailable on this platform.",
+                    "Terminal SSH không khả dụng trên nền tảng này.",
+                )))
             })
             .when(
                 profile.protocol == Protocol::Rdp && self.load == Load::Ready,
                 |panel| {
                     panel
                         .child(if self.rdp_pending() {
-                            note("Opening RDP client…")
+                            note(t("Opening RDP client…", "Đang mở ứng dụng RDP…"))
                         } else {
                             div().child(action(
                                 "launch-rdp",
                                 if cfg!(target_os = "macos") {
-                                    "Open in Windows App"
+                                    t("Open in Windows App", "Mở trong Windows App")
                                 } else {
-                                    "Open RDP client"
+                                    t("Open RDP client", "Mở ứng dụng RDP")
                                 },
                                 true,
                                 cx,
@@ -1340,7 +1941,7 @@ impl Screen {
                         })
                         .child(action(
                             "copy-rdp-endpoint",
-                            "Copy endpoint",
+                            t("Copy endpoint", "Sao chép địa chỉ"),
                             false,
                             cx,
                             |home, _, cx| {
@@ -1354,19 +1955,22 @@ impl Screen {
             )
             .child({
                 let host = host.clone();
-                button("open-files-sftp", "Open in Files (SFTP)", false).on_click(cx.listener(
-                    move |desktop, _, window, cx| {
-                        desktop.open_files_for_host(&host, window, cx);
-                    },
-                ))
+                button(
+                    "open-files-sftp",
+                    t("Open in Files (SFTP)", "Mở trong Tệp (SFTP)"),
+                    false,
+                )
+                .on_click(cx.listener(move |desktop, _, window, cx| {
+                    desktop.open_files_for_host(&host, window, cx);
+                }))
             })
             .child({
                 let host = host.clone();
-                button("add-host-tunnel", "Add Tunnel", false).on_click(cx.listener(
-                    move |desktop, _, window, cx| {
+                button("add-host-tunnel", t("Add Tunnel", "Tạo đường hầm"), false).on_click(
+                    cx.listener(move |desktop, _, window, cx| {
                         desktop.open_tunnel_for_host(&host, window, cx);
-                    },
-                ))
+                    }),
+                )
             })
             .when(!self.inventory_busy(), |panel| {
                 panel.child(
@@ -1377,9 +1981,9 @@ impl Screen {
                         .child(action(
                             "favorite-host",
                             if host.favorite {
-                                "Remove star"
+                                t("Remove star", "Bỏ sao")
                             } else {
-                                "Star host"
+                                t("Star host", "Gắn sao")
                             },
                             host.favorite,
                             cx,
@@ -1391,7 +1995,7 @@ impl Screen {
                         ))
                         .child(action(
                             "edit-host",
-                            "Edit host",
+                            t("Edit host", "Sửa máy chủ"),
                             false,
                             cx,
                             |home, window, cx| {
@@ -1400,7 +2004,7 @@ impl Screen {
                         ))
                         .child(action(
                             "confirm-delete-host",
-                            "Delete host",
+                            t("Delete host", "Xóa máy chủ"),
                             false,
                             cx,
                             |home, window, _| {
@@ -1415,27 +2019,29 @@ impl Screen {
 
     fn editor_view(&self, panel: Div, editor: &Editor, cx: &mut Context<Desktop>) -> Div {
         if self.saving {
-            return panel.child(heading("Saving host…"));
+            return panel.child(heading(t("Saving host…", "Đang lưu máy chủ…")));
         }
         let title = if editor.target.is_some() {
             if editor.from_library {
-                "Edit PC"
+                t("Edit PC", "Sửa máy tính từ xa")
             } else {
-                "Edit SSH host"
+                t("Edit host", "Sửa máy chủ")
             }
         } else if editor.from_library {
-            "Add PC"
+            t("Add PC", "Thêm máy tính từ xa")
         } else {
-            "Add SSH host"
+            t("Add host", "Thêm máy chủ")
         };
 
         let section_button = |section: EditorSection,
+                              id: &'static str,
                               icon: ShellIcon,
                               label: &'static str,
                               cx: &mut Context<Desktop>| {
             let active = editor.section == section;
+            let ring = focus_ring();
             div()
-                .id(label)
+                .id(id)
                 .tab_index(0)
                 .cursor_pointer()
                 .flex()
@@ -1461,6 +2067,7 @@ impl Screen {
                 } else {
                     theme::muted()
                 }))
+                .focus(move |style| style.shadow(ring.clone()))
                 .on_click(cx.listener(move |desktop, _, _, cx| {
                     if let Some(editor) = &mut desktop.home.editor {
                         editor.section = section;
@@ -1490,7 +2097,7 @@ impl Screen {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child("Name")
+                        .child(t("Name", "Tên"))
                         .child(name_input.clone()),
                 )
                 .child(
@@ -1498,16 +2105,22 @@ impl Screen {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child("Address")
+                        .child(t("Address", "Địa chỉ"))
                         .child(addr_input.clone())
-                        .child(note("Hostname or IP only · no URL, username, or port").text_size(px(11.))),
+                        .child(
+                            note(t(
+                                "Hostname or IP only · no URL, username, or port",
+                                "Chỉ tên miền hoặc IP · không gồm URL, tài khoản hoặc cổng",
+                            ))
+                            .text_size(px(11.)),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child("Port")
+                        .child(t("Port", "Cổng"))
                         .child(div().w(px(110.)).child(port_input.clone())),
                 )
                 .when(!editor.from_library, |form| {
@@ -1517,7 +2130,7 @@ impl Screen {
                             .flex_wrap()
                             .gap_2()
                             .items_center()
-                            .child(note("Protocol"))
+                            .child(note(t("Protocol", "Giao thức")))
                             .children(Protocol::ALL.map(|protocol| {
                                 action(
                                     protocol.label(),
@@ -1539,8 +2152,8 @@ impl Screen {
                         .flex_wrap()
                         .gap_2()
                         .items_center()
-                        .child(note("Environment"))
-            .children(Environment::ALL.into_iter().map(|environment| {
+                        .child(note(t("Environment", "Môi trường")))
+                        .children(Environment::ALL.into_iter().map(|environment| {
                             let dot = match environment {
                                 Environment::Production => theme::prod(),
                                 Environment::Staging => theme::accent(),
@@ -1549,12 +2162,13 @@ impl Screen {
                             let active = editor.environment == environment;
                             action(
                                 environment.label(),
-                                environment.label(),
+                                environment.display_label(),
                                 false,
                                 cx,
                                 move |home, _, _| {
                                     if let Some(editor) = &mut home.editor {
                                         editor.environment = environment;
+                                        editor.discard_confirm = false;
                                     }
                                 },
                             )
@@ -1576,8 +2190,14 @@ impl Screen {
                     theme::accent(),
                     theme::info_bg(),
                     theme::border(),
-                    "Authentication happens when you connect",
-                    "Save this host first, then open its SSH terminal to enter a username and choose SSH agent or a one-shot password.",
+                    t(
+                        "Authentication happens when you connect",
+                        "Xác thực diễn ra khi bạn kết nối",
+                    ),
+                    t(
+                        "Save this host first, then open its SSH terminal to enter a username and choose SSH agent or a one-shot password.",
+                        "Lưu máy chủ này trước, sau đó mở terminal SSH để nhập tên đăng nhập và chọn SSH agent hoặc mật khẩu dùng một lần.",
+                    ),
                 ))
                 .child(
                     div()
@@ -1589,9 +2209,27 @@ impl Screen {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(key_value_row("Username", "Entered before connecting", false))
-                        .child(key_value_row("Auth method", "SSH agent or one-shot password", false))
-                        .child(key_value_row("Saved secrets", "Never stored in the host profile", false)),
+                        .child(key_value_row(
+                            t("Username", "Tên đăng nhập"),
+                            t("Entered before connecting", "Nhập trước khi kết nối"),
+                            false,
+                        ))
+                        .child(key_value_row(
+                            t("Auth method", "Phương thức xác thực"),
+                            t(
+                                "SSH agent or one-shot password",
+                                "SSH agent hoặc mật khẩu dùng một lần",
+                            ),
+                            false,
+                        ))
+                        .child(key_value_row(
+                            t("Saved secrets", "Bí mật lưu trữ"),
+                            t(
+                                "Never stored in the host profile",
+                                "Không bao giờ lưu trong hồ sơ máy chủ",
+                            ),
+                            false,
+                        )),
                 ),
             EditorSection::Advanced => div()
                 .flex()
@@ -1602,7 +2240,7 @@ impl Screen {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child("Tags")
+                        .child(t("Tags", "Thẻ"))
                         .child(tags_input.clone()),
                 )
                 .child(callout_box(
@@ -1610,25 +2248,52 @@ impl Screen {
                     theme::status_success(),
                     theme::success_bg(),
                     theme::border(),
-                    "Strict host-key verification",
-                    "Unknown or changed SSH host keys are always verified before authentication.",
+                    t("Strict host-key verification", "Xác minh khóa máy chủ nghiêm ngặt"),
+                    t(
+                        "Unknown or changed SSH host keys are always verified before authentication.",
+                        "Khóa máy chủ SSH lạ hoặc thay đổi luôn được kiểm tra trước khi xác thực.",
+                    ),
                 )),
         };
 
         let commit_label = if editor.target.is_some() {
-            "Save host"
+            t("Save host", "Lưu máy chủ")
         } else {
-            "Add host"
+            t("Add host", "Thêm máy chủ")
         };
 
         let subtitle = if editor.from_library {
-            "Save the Windows endpoint once, then launch it in the external client."
+            t(
+                "Save the Windows endpoint once, then launch it in the external client.",
+                "Lưu địa chỉ Windows một lần, sau đó mở bằng ứng dụng RDP bên ngoài.",
+            )
         } else {
-            "Save the endpoint once. Username and authentication are requested when you connect."
+            t(
+                "Save the endpoint once. Username and authentication are requested when you connect.",
+                "Lưu địa chỉ máy chủ một lần. Tài khoản và xác thực sẽ được hỏi khi kết nối.",
+            )
         };
 
         panel
-            .child(heading(title))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(heading(title))
+                    .child(
+                        button("editor-esc", "Esc", false)
+                            .min_h(px(24.))
+                            .py_0()
+                            .on_click(cx.listener(|desktop, _, window, cx| {
+                                if desktop.home.dismiss_overlay(window, cx)
+                                    == DismissOutcome::ReturnToLibrary
+                                {
+                                    desktop.select(super::Tab::Library, window, cx);
+                                }
+                            })),
+                    ),
+            )
             .child(note(subtitle))
             .child(
                 div()
@@ -1646,25 +2311,96 @@ impl Screen {
                             .border_color(rgb(theme::border()))
                             .child(section_button(
                                 EditorSection::Host,
+                                "editor-section-host",
                                 ShellIcon::Server,
-                                "Host",
+                                t("Host", "Máy chủ"),
                                 cx,
                             ))
                             .child(section_button(
                                 EditorSection::Authentication,
+                                "editor-section-auth",
                                 ShellIcon::Key,
-                                "Authentication",
+                                t("Authentication", "Xác thực"),
                                 cx,
                             ))
                             .child(section_button(
                                 EditorSection::Advanced,
+                                "editor-section-advanced",
                                 ShellIcon::Settings,
-                                "Advanced",
+                                t("Advanced", "Nâng cao"),
                                 cx,
                             )),
                     )
                     .child(div().flex_1().min_w(px(220.)).child(section_body)),
             )
+            .when(editor.discard_confirm, |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::prod()))
+                        .bg(rgb(theme::warning_bg()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::prod()))
+                                .child(ShellIcon::AlertTriangle.sized(15., theme::prod()))
+                                .child(t("Discard unsaved changes?", "Bỏ các thay đổi chưa lưu?")),
+                        )
+                        .child(
+                            note(t(
+                                "You edited this host form. Stay to keep editing, or discard your unsaved changes.",
+                                "Bạn đã chỉnh sửa biểu mẫu này. Ở lại để tiếp tục sửa hoặc bỏ các thay đổi chưa lưu.",
+                            ))
+                            .text_color(rgb(theme::text())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    button(
+                                        "editor-keep-editing",
+                                        t("Keep editing", "Tiếp tục sửa"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|desktop, _, window, cx| {
+                                        if let Some(editor) = &mut desktop.home.editor {
+                                            editor.discard_confirm = false;
+                                            let focus = editor.fields[0].read(cx).focus.clone();
+                                            window.focus(&focus);
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    button(
+                                        "editor-discard-confirm",
+                                        t("Discard changes", "Bỏ thay đổi"),
+                                        false,
+                                    )
+                                    .border_color(rgb(theme::prod()))
+                                    .text_color(rgb(theme::prod()))
+                                    .on_click(cx.listener(|desktop, _, window, cx| {
+                                        if desktop.home.discard_editor_changes(window, cx)
+                                            == DismissOutcome::ReturnToLibrary
+                                        {
+                                            desktop.select(super::Tab::Library, window, cx);
+                                        }
+                                    })),
+                                ),
+                        ),
+                )
+            })
             .children(self.error.map(|error| {
                 note(error)
                     .px_3()
@@ -1682,59 +2418,47 @@ impl Screen {
                     .pt_2()
                     .border_t_1()
                     .border_color(rgb(theme::border()))
-                    .child(self.commit_buttons(commit_label, cx, |home, window, cx| {
-                        if let Some(editor) = &home.editor {
-                            match editor.change(cx) {
-                                Ok(change) => home.persist(change, window, cx),
-                                Err(error) => home.error = Some(error),
+                    .child(
+                        self.commit_buttons(commit_label, true, cx, |home, window, cx| {
+                            if let Some(editor) = &home.editor {
+                                match editor.change(cx) {
+                                    Ok(change) => home.persist(change, window, cx),
+                                    Err(error) => home.error = Some(error),
+                                }
                             }
-                        }
-                    })),
+                        }),
+                    ),
             )
     }
 
     fn commit_buttons(
         &self,
         label: &'static str,
+        primary: bool,
         cx: &mut Context<Desktop>,
         commit: impl Fn(&mut Screen, &mut Window, &mut Context<Desktop>) + 'static,
     ) -> Div {
         if self.saving {
-            return note("Saving…");
+            return note(t("Saving…", "Đang lưu…"));
         }
         div()
             .flex()
             .flex_wrap()
             .gap_2()
             .child(
-                button("cancel-host-change", "Cancel", false)
+                button("cancel-host-change", t("Cancel", "Hủy"), false)
                     .on_click(cx.listener(|desktop, _, window, cx| {
-                        let home = &mut desktop.home;
-                        let return_to_library = home
-                            .editor
-                            .as_ref()
-                            .is_some_and(|editor| editor.from_library);
-                        home.editor = None;
-                        home.deleting = None;
-                        home.error = None;
-                        if return_to_library {
+                        if desktop.home.dismiss_overlay(window, cx)
+                            == DismissOutcome::ReturnToLibrary
+                        {
                             desktop.select(super::Tab::Library, window, cx);
-                        } else {
-                            home.focus_search(window);
-                            cx.notify();
                         }
                     }))
                     .when(self.deleting.is_some(), |cancel| {
                         cancel.track_focus(&self.cancel_delete)
                     }),
             )
-            .child(action(
-                "save-host-change",
-                label,
-                label == "Save host" || label == "Add host",
-                cx,
-                commit,
-            ))
+            .child(action("save-host-change", label, primary, cx, commit))
     }
 }
 
@@ -1769,7 +2493,7 @@ fn note(text: impl Into<gpui::SharedString>) -> Div {
 }
 
 fn columns() -> Div {
-    div().flex().items_center().gap_2().min_h(px(32.)).px_2()
+    div().flex().items_center().gap_2().min_h(px(36.)).px_2()
 }
 
 fn host_action_key(id: &str) -> u64 {
@@ -1778,120 +2502,104 @@ fn host_action_key(id: &str) -> u64 {
     })
 }
 
-fn host_quick_actions(host: &Host, cx: &mut Context<Desktop>) -> Div {
+fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) -> Div {
     let id = host.id.clone();
     let key = host_action_key(&id);
-    let host_for_ssh = host.clone();
+    let host_for_connect = host.clone();
     let host_for_files = host.clone();
     let host_for_tunnel = host.clone();
-    let mut buttons = Vec::new();
-    match host.profile.protocol {
-        Protocol::Ssh => {
-            buttons.push(
-                button("host-ssh", "SSH", false)
-                    .id(("host-ssh", key))
-                    .on_click(cx.listener(move |desktop, _, window, cx| {
-                        cx.stop_propagation();
-                        desktop.open_ssh(&host_for_ssh, window, cx);
-                    }))
-                    .into_any_element(),
-            );
-            buttons.push(
+    let primary_label = match host.profile.protocol {
+        Protocol::Ssh => t("Connect", "Kết nối"),
+        Protocol::Rdp => t("Open RDP", "Mở RDP"),
+    };
+    let mut primary = button("host-connect", primary_label, selected)
+        .id(("host-connect", key))
+        .min_h(px(28.))
+        .py_1()
+        .px_3()
+        .on_click(cx.listener(move |desktop, _, window, cx| {
+            cx.stop_propagation();
+            desktop.connect_host(&host_for_connect, window, cx);
+        }));
+    if !selected {
+        primary = primary
+            .bg(rgb(theme::info_bg()))
+            .border_color(rgb(theme::accent()))
+            .text_color(rgb(theme::accent()));
+    }
+
+    let mut row = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .child(primary);
+    if host.profile.protocol == Protocol::Ssh {
+        row = row
+            .child(
                 button("host-sftp", "SFTP", false)
                     .id(("host-sftp", key))
+                    .min_h(px(28.))
+                    .py_1()
+                    .px_2()
                     .on_click(cx.listener(move |desktop, _, window, cx| {
                         cx.stop_propagation();
                         desktop.open_files_for_host(&host_for_files, window, cx)
-                    }))
-                    .into_any_element(),
-            );
-            buttons.push(
-                button("host-tunnel", "Tunnel", false)
+                    })),
+            )
+            .child(
+                button("host-tunnel", t("Tunnel", "Đường hầm"), false)
                     .id(("host-tunnel", key))
+                    .min_h(px(28.))
+                    .py_1()
+                    .px_2()
                     .on_click(cx.listener(move |desktop, _, window, cx| {
                         cx.stop_propagation();
                         desktop.open_tunnel_for_host(&host_for_tunnel, window, cx)
-                    }))
-                    .into_any_element(),
+                    })),
             );
-        }
-        Protocol::Rdp => {
-            let rdp_id = id.clone();
-            buttons.push(
-                button("host-rdp", "RDP", false)
-                    .id(("host-rdp", key))
-                    .on_click(cx.listener(move |desktop, _, _, cx| {
-                        cx.stop_propagation();
-                        desktop.launch_pc(&rdp_id, cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
     }
-    buttons.push(
-        button("host-edit", "Edit", false)
+    row.child(
+        button("host-edit", t("Edit", "Sửa"), false)
             .id(("host-edit", key))
+            .min_h(px(28.))
+            .py_1()
+            .px_2()
             .on_click(cx.listener({
                 let id = id.clone();
                 move |desktop, _, window, cx| {
                     cx.stop_propagation();
                     desktop.home.edit_host(&id, window, cx);
                 }
-            }))
-            .into_any_element(),
-    );
-    buttons.push(
-        button(
-            "host-star",
-            if host.favorite { "Unstar" } else { "Star" },
-            false,
-        )
-        .id(("host-star", key))
-        .on_click(cx.listener(move |desktop, _, window, cx| {
-            cx.stop_propagation();
-            desktop.home.toggle_favorite(&id, window, cx);
-        }))
-        .into_any_element(),
-    );
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_1()
-        .children(buttons)
+            })),
+    )
 }
 
-fn host_row_actions(host: &Host, cx: &mut Context<Desktop>) -> Div {
+fn host_row_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) -> Div {
     let id = host.id.clone();
     let key = host_action_key(&id);
-    let primary = match host.profile.protocol {
-        Protocol::Ssh => {
-            let host_for_ssh = host.clone();
-            button("row-ssh", "SSH", false)
-                .id(("row-ssh", key))
-                .min_h(px(26.))
-                .h(px(26.))
-                .px_2()
-                .py_0()
-                .on_click(cx.listener(move |desktop, _, window, cx| {
-                    cx.stop_propagation();
-                    desktop.open_ssh(&host_for_ssh, window, cx);
-                }))
-        }
-        Protocol::Rdp => {
-            let rdp_id = id.clone();
-            button("row-rdp", "RDP", false)
-                .id(("row-rdp", key))
-                .min_h(px(26.))
-                .h(px(26.))
-                .px_2()
-                .py_0()
-                .on_click(cx.listener(move |desktop, _, _, cx| {
-                    cx.stop_propagation();
-                    desktop.launch_pc(&rdp_id, cx);
-                }))
-        }
+    let host_for_connect = host.clone();
+    let primary_label = match host.profile.protocol {
+        Protocol::Ssh => t("Connect", "Kết nối"),
+        Protocol::Rdp => t("Open RDP", "Mở RDP"),
     };
+    let mut primary = button("row-connect", primary_label, selected)
+        .id(("row-connect", key))
+        .min_h(px(26.))
+        .h(px(26.))
+        .px(px(10.))
+        .py_0()
+        .text_size(px(12.))
+        .on_click(cx.listener(move |desktop, _, window, cx| {
+            cx.stop_propagation();
+            desktop.connect_host(&host_for_connect, window, cx);
+        }));
+    if !selected {
+        primary = primary
+            .bg(rgb(theme::info_bg()))
+            .border_color(rgb(theme::accent()))
+            .text_color(rgb(theme::accent()));
+    }
     let edit_id = id.clone();
     let more_id = id.clone();
     div()
@@ -1903,12 +2611,13 @@ fn host_row_actions(host: &Host, cx: &mut Context<Desktop>) -> Div {
         .gap_1()
         .child(primary)
         .child(
-            button("row-edit", "Edit", false)
+            button("row-edit", t("Edit", "Sửa"), false)
                 .id(("row-edit", key))
                 .min_h(px(26.))
                 .h(px(26.))
                 .px_2()
                 .py_0()
+                .text_size(px(12.))
                 .on_click(cx.listener(move |desktop, _, window, cx| {
                     cx.stop_propagation();
                     desktop.home.edit_host(&edit_id, window, cx);
@@ -1940,37 +2649,40 @@ fn host_row(
     cx: &mut Context<Desktop>,
 ) -> Stateful<Div> {
     let id = host.id.clone();
+    let star_id = host.id.clone();
+    let key = host_action_key(&id);
+    let host_for_dblclick = host.clone();
     let profile = &host.profile;
-    let trust_pill = match profile.protocol {
-        Protocol::Ssh => status_pill(
-            Some(ShellIcon::AlertTriangle),
-            "Verify on connect",
-            theme::prod(),
-            theme::warning_bg(),
-            theme::border(),
-        ),
-        Protocol::Rdp => status_pill(
-            Some(ShellIcon::Pc),
-            "External RDP",
-            theme::muted(),
-            theme::muted_pill_bg(),
-            theme::border(),
-        ),
-    };
-    let details = format!(
-        "{} :{}",
-        profile.protocol.label().to_lowercase(),
-        profile.port
+    let is_prod = profile.environment == Environment::Production;
+    let protocol_pill = status_pill(
+        Some(match profile.protocol {
+            Protocol::Ssh => ShellIcon::Lock,
+            Protocol::Rdp => ShellIcon::Pc,
+        }),
+        profile.protocol.label(),
+        theme::muted(),
+        theme::muted_pill_bg(),
+        theme::border(),
     );
+    let base_bg = if selected {
+        theme::selected()
+    } else if is_prod {
+        theme::prod_row_bg()
+    } else {
+        theme::surface()
+    };
     let hover_bg = if selected {
         theme::selected()
+    } else if is_prod {
+        theme::warning_bg()
     } else {
-        theme::bg()
+        theme::surface_elevated()
     };
-    let focus_border = theme::text();
+    let ring = focus_ring();
 
     columns()
         .id(gpui::SharedString::from(id.clone()))
+        .relative()
         .min_w_0()
         .border_t_1()
         .border_color(rgb(if selected {
@@ -1978,72 +2690,104 @@ fn host_row(
         } else {
             theme::border()
         }))
-        .bg(rgb(if selected {
-            theme::selected()
-        } else {
-            theme::surface()
-        }))
+        .bg(rgb(base_bg))
+        .when(is_prod, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.))
+                    .bg(rgb(theme::prod())),
+            )
+        })
         .child(
             div()
-                .w(px(22.))
+                .id(("row-star", key))
+                .tab_index(0)
+                .cursor_pointer()
+                .w(px(24.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .flex_shrink_0()
                 .text_color(rgb(if host.favorite {
                     theme::prod()
                 } else {
                     theme::muted()
                 }))
+                .focus({
+                    let ring = ring.clone();
+                    move |style| style.shadow(ring.clone())
+                })
+                .on_click(cx.listener(move |desktop, _, window, cx| {
+                    cx.stop_propagation();
+                    desktop.home.toggle_favorite(&star_id, window, cx);
+                }))
                 .child(if host.favorite { "★" } else { "☆" }),
         )
-        .child(
+        .child({
+            let full_name = profile.name.clone();
             div()
+                .id(("row-name", key))
                 .flex_1()
-                .min_w(px(110.))
-                .overflow_hidden()
-                .font_weight(FontWeight::MEDIUM)
-                .child(profile.name.clone()),
-        )
-        .child(
+                .min_w_0()
+                .tooltip(move |_, cx| text_tooltip(full_name.clone(), cx))
+                .child(ellipsis_text(
+                    profile.name.clone(),
+                    theme::text(),
+                    13.,
+                    if is_prod {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    },
+                    false,
+                ))
+        })
+        .child({
+            let full_addr = format!("{}:{}", profile.address, profile.port);
+            let tooltip_addr = full_addr.clone();
             div()
+                .id(("row-addr", key))
                 .flex_1()
-                .min_w(px(120.))
-                .overflow_hidden()
-                .font_family(MONO)
-                .text_size(px(12.))
-                .text_color(rgb(theme::muted()))
-                .child(format!("{}:{}", profile.address, profile.port)),
-        )
+                .min_w_0()
+                .tooltip(move |_, cx| text_tooltip(tooltip_addr.clone(), cx))
+                .child(ellipsis_text(
+                    full_addr,
+                    theme::muted(),
+                    12.,
+                    FontWeight::NORMAL,
+                    true,
+                ))
+        })
         .child(
             div()
-                .w(px(106.))
+                .w(px(116.))
+                .flex_shrink_0()
                 .child(environment_badge(profile.environment)),
         )
-        .child(div().w(px(136.)).child(trust_pill))
-        .child(
-            div()
-                .w(px(72.))
-                .text_size(px(12.))
-                .text_color(rgb(theme::muted()))
-                .child("—"),
-        )
-        .child(
-            div()
-                .w(px(96.))
-                .font_family(MONO)
-                .text_size(px(12.))
-                .text_color(rgb(theme::muted()))
-                .child(details),
-        )
-        .child(host_row_actions(host, cx))
+        .child(div().w(px(64.)).flex_shrink_0().child(protocol_pill))
+        .child(host_row_actions(host, selected, cx))
         .when(!editing, |row| {
-            row.tab_index(0)
-                .cursor_pointer()
+            row.cursor_pointer()
                 .hover(move |style| style.bg(rgb(hover_bg)))
-                .focus(move |style| style.border_color(rgb(focus_border)))
-                .on_click(cx.listener(move |desktop, _, _, cx| {
-                    if desktop.home.visible_hosts().any(|host| host.id == id) {
-                        desktop.home.selected = Some(id.clone());
-                        cx.notify();
-                    }
-                }))
+                .on_click(
+                    cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
+                        if desktop.home.visible_hosts().any(|host| host.id == id) {
+                            desktop.home.selected = Some(id.clone());
+                            window.focus(&desktop.home.list_focus);
+                            if event.click_count() >= 2 {
+                                desktop.connect_host(&host_for_dblclick, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    }),
+                )
         })
 }
 
@@ -2054,11 +2798,32 @@ fn host_card(
     cx: &mut Context<Desktop>,
 ) -> Stateful<Div> {
     let id = host.id.clone();
+    let star_id = host.id.clone();
+    let key = host_action_key(&id);
+    let host_for_dblclick = host.clone();
     let profile = &host.profile;
-    let card_hover = theme::surface_elevated();
+    let is_prod = profile.environment == Environment::Production;
+    let base_bg = if selected {
+        theme::selected()
+    } else if is_prod {
+        theme::prod_row_bg()
+    } else {
+        theme::surface()
+    };
+    let card_hover = if selected {
+        theme::selected()
+    } else if is_prod {
+        theme::warning_bg()
+    } else {
+        theme::surface_elevated()
+    };
+    let full_name = profile.name.clone();
+    let full_addr = format!("{}:{}", profile.address, profile.port);
+    let tooltip_addr = full_addr.clone();
     div()
         .id(gpui::SharedString::from(format!("card-{id}")))
-        .w(px(240.))
+        .w(px(268.))
+        .max_w_full()
         .flex()
         .flex_col()
         .gap_2()
@@ -2067,42 +2832,67 @@ fn host_card(
         .border_1()
         .border_color(rgb(if selected {
             theme::accent()
+        } else if is_prod {
+            theme::prod()
         } else {
             theme::border()
         }))
-        .bg(rgb(if selected {
-            theme::selected()
-        } else {
-            theme::bg()
-        }))
+        .when(is_prod, |card| card.border_l(px(3.)))
+        .bg(rgb(base_bg))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_2()
+                .min_w_0()
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::text()))
-                        .child(profile.name.clone()),
+                        .id(("card-name", key))
+                        .flex_1()
+                        .min_w_0()
+                        .tooltip(move |_, cx| text_tooltip(full_name.clone(), cx))
+                        .child(ellipsis_text(
+                            profile.name.clone(),
+                            theme::text(),
+                            13.,
+                            FontWeight::SEMIBOLD,
+                            false,
+                        )),
                 )
                 .child(
                     div()
+                        .id(("card-star", key))
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px_1()
+                        .rounded(px(4.))
                         .text_color(rgb(if host.favorite {
                             theme::prod()
                         } else {
                             theme::muted()
+                        }))
+                        .on_click(cx.listener(move |desktop, _, window, cx| {
+                            cx.stop_propagation();
+                            desktop.home.toggle_favorite(&star_id, window, cx);
                         }))
                         .child(if host.favorite { "★" } else { "☆" }),
                 ),
         )
         .child(
             div()
-                .font_family(MONO)
-                .text_size(px(12.))
-                .text_color(rgb(theme::muted()))
-                .child(format!("{}:{}", profile.address, profile.port)),
+                .id(("card-addr", key))
+                .w_full()
+                .min_w_0()
+                .tooltip(move |_, cx| text_tooltip(tooltip_addr.clone(), cx))
+                .child(ellipsis_text(
+                    full_addr,
+                    theme::muted(),
+                    12.,
+                    FontWeight::NORMAL,
+                    true,
+                )),
         )
         .child(
             div()
@@ -2111,46 +2901,160 @@ fn host_card(
                 .justify_between()
                 .gap_2()
                 .child(environment_badge(profile.environment))
-                .child(
-                    div()
-                        .font_family(MONO)
-                        .text_size(px(11.))
-                        .text_color(rgb(theme::muted()))
-                        .child(profile.protocol.label()),
-                ),
+                .child(status_pill(
+                    Some(match profile.protocol {
+                        Protocol::Ssh => ShellIcon::Lock,
+                        Protocol::Rdp => ShellIcon::Pc,
+                    }),
+                    profile.protocol.label(),
+                    theme::muted(),
+                    theme::muted_pill_bg(),
+                    theme::border(),
+                )),
         )
-        .child(host_quick_actions(host, cx))
+        .child(host_quick_actions(host, selected, cx))
         .when(!editing, |card| {
-            card.tab_index(0)
-                .cursor_pointer()
+            card.cursor_pointer()
                 .hover(move |style| style.bg(rgb(card_hover)))
-                .on_click(cx.listener(move |desktop, _, _, cx| {
-                    if desktop.home.visible_hosts().any(|host| host.id == id) {
-                        desktop.home.selected = Some(id.clone());
-                        cx.notify();
-                    }
-                }))
+                .on_click(
+                    cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
+                        if desktop.home.visible_hosts().any(|host| host.id == id) {
+                            desktop.home.selected = Some(id.clone());
+                            window.focus(&desktop.home.list_focus);
+                            if event.click_count() >= 2 {
+                                desktop.connect_host(&host_for_dblclick, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    }),
+                )
         })
 }
 
 fn environment_badge(environment: Environment) -> Div {
-    let (background, foreground) = match environment {
-        Environment::Development => (theme::muted_pill_bg(), theme::muted()),
-        Environment::Staging => (theme::info_bg(), theme::accent()),
-        Environment::Production => (theme::warning_bg(), theme::prod()),
+    let (icon, background, foreground, border) = match environment {
+        Environment::Development => (
+            None,
+            theme::muted_pill_bg(),
+            theme::muted(),
+            theme::border(),
+        ),
+        Environment::Staging => (None, theme::info_bg(), theme::accent(), theme::border()),
+        Environment::Production => (
+            Some(ShellIcon::AlertTriangle),
+            theme::warning_bg(),
+            theme::prod(),
+            theme::prod(),
+        ),
     };
     status_pill(
-        None,
-        environment.label(),
+        icon,
+        environment.display_label(),
         foreground,
         background,
-        theme::border(),
+        border,
     )
+}
+
+fn select_adjacent_id(ids: &[String], current: Option<&str>, delta: isize) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let next_idx = match current.and_then(|id| ids.iter().position(|item| item == id)) {
+        Some(index) => {
+            let len = ids.len() as isize;
+            (index as isize + delta).rem_euclid(len) as usize
+        }
+        None if delta >= 0 => 0,
+        None => ids.len() - 1,
+    };
+    Some(ids[next_idx].clone())
+}
+
+pub(super) fn rank_matching_hosts(hosts: &[Host], query: &str, limit: usize) -> Vec<Host> {
+    let needle = query.trim().to_lowercase();
+    let mut matches: Vec<(u8, Host)> = hosts
+        .iter()
+        .filter(|host| needle.is_empty() || Filter::default().matches(&host.profile, &needle))
+        .map(|host| {
+            let rank =
+                if !needle.is_empty() && host.profile.name.to_lowercase().starts_with(&needle) {
+                    0
+                } else if host.favorite {
+                    1
+                } else {
+                    2
+                };
+            (rank, host.clone())
+        })
+        .collect();
+    matches.sort_by(|(a_rank, a), (b_rank, b)| {
+        a_rank
+            .cmp(b_rank)
+            .then_with(|| b.favorite.cmp(&a.favorite))
+            .then_with(|| {
+                a.profile
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.profile.name.to_lowercase())
+            })
+    });
+    matches
+        .into_iter()
+        .take(limit)
+        .map(|(_, host)| host)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_selection_wraps_and_handles_empty_list() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(select_adjacent_id(&empty, None, 1), None);
+        assert_eq!(select_adjacent_id(&empty, Some("a"), -1), None);
+
+        let ids = vec!["a".into(), "b".into(), "c".into()];
+        assert_eq!(select_adjacent_id(&ids, None, 1), Some("a".into()));
+        assert_eq!(select_adjacent_id(&ids, None, -1), Some("c".into()));
+        assert_eq!(select_adjacent_id(&ids, Some("a"), 1), Some("b".into()));
+        assert_eq!(select_adjacent_id(&ids, Some("c"), 1), Some("a".into()));
+        assert_eq!(select_adjacent_id(&ids, Some("a"), -1), Some("c".into()));
+        assert_eq!(
+            select_adjacent_id(&ids, Some("missing"), 1),
+            Some("a".into())
+        );
+    }
+
+    #[test]
+    fn matching_hosts_ranks_prefix_and_favorites_and_respects_limit() {
+        let mk = |id: &str, name: &str, addr: &str, favorite: bool| Host {
+            id: id.into(),
+            revision: 1,
+            favorite,
+            profile: Profile {
+                name: name.into(),
+                address: addr.into(),
+                port: 22,
+                protocol: Protocol::Ssh,
+                environment: Environment::Production,
+                tags: "core".into(),
+            },
+        };
+        let hosts = vec![
+            mk("1", "z-prod-api", "z.prod.test", false),
+            mk("2", "prod-db", "db.prod.test", false),
+            mk("3", "api-fav", "fav.prod.test", true),
+        ];
+        let matched = rank_matching_hosts(&hosts, "prod", 2);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].id, "2");
+        assert_eq!(matched[1].id, "3");
+        assert!(rank_matching_hosts(&hosts, "nonexistent", 5).is_empty());
+    }
 
     #[test]
     fn inventory_query_combines_case_insensitive_term_and_filters() {
@@ -2201,5 +3105,48 @@ mod tests {
         host.favorite = true;
         assert!(filter.shows(&host, "desktop"));
         assert!(!filter.shows(&host, "staging"));
+    }
+
+    #[test]
+    fn dirty_editor_esc_preserves_unsaved_edits_and_clean_returns_to_origin() {
+        let initial = EditorSnapshot {
+            name: "prod-api-01".into(),
+            address: "10.0.1.15".into(),
+            port: "22".into(),
+            tags: "core".into(),
+            protocol: Protocol::Ssh,
+            environment: Environment::Production,
+        };
+        let mut current = initial.clone();
+        assert!(!editor_is_dirty(&initial, &current));
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &current), false),
+            DismissOutcome::Dismissed
+        );
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &current), true),
+            DismissOutcome::ReturnToLibrary
+        );
+
+        // Editing any field marks the editor dirty so Esc keeps the form open instead of dropping edits.
+        current.name = "prod-api-01-renamed".into();
+        assert!(editor_is_dirty(&initial, &current));
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &current), false),
+            DismissOutcome::KeptOpen
+        );
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &current), true),
+            DismissOutcome::KeptOpen
+        );
+
+        // Changing environment or protocol alone also marks dirty.
+        let mut env_changed = initial.clone();
+        env_changed.environment = Environment::Staging;
+        assert!(editor_is_dirty(&initial, &env_changed));
+        assert_eq!(
+            editor_dismiss_outcome(editor_is_dirty(&initial, &env_changed), false),
+            DismissOutcome::KeptOpen
+        );
     }
 }

@@ -6,12 +6,13 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
-use super::super::theme;
+use super::super::{components, theme};
 
 pub(crate) struct Input {
     pub value: String,
     pub focus: FocusHandle,
     placeholder: &'static str,
+    placeholder_vi: Option<&'static str>,
     limit: usize,
     secret: bool,
     anchor: usize,
@@ -33,10 +34,28 @@ impl Input {
             value,
             focus: cx.focus_handle().tab_stop(true),
             placeholder,
+            placeholder_vi: None,
             limit,
             secret: false,
             marked: None,
             layout: None,
+        }
+    }
+
+    pub fn with_placeholder_vi(mut self, placeholder_vi: &'static str) -> Self {
+        self.placeholder_vi = Some(placeholder_vi);
+        self
+    }
+
+    pub fn has_marked_text(&self) -> bool {
+        self.marked.is_some()
+    }
+
+    fn display_placeholder(&self) -> &'static str {
+        if theme::is_vi() {
+            self.placeholder_vi.unwrap_or(self.placeholder)
+        } else {
+            self.placeholder
         }
     }
 
@@ -330,11 +349,13 @@ impl Render for Input {
         let input = cx.entity();
         let focus = self.focus.clone();
         let focus_border = theme::accent();
+        let ring = components::focus_ring();
         div()
             .id(self.placeholder)
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .w_full()
+            .min_w_0()
             .min_h_8()
             .px_2()
             .py_1()
@@ -342,7 +363,7 @@ impl Render for Input {
             .border_color(rgb(theme::border()))
             .rounded_md()
             .bg(rgb(theme::bg()))
-            .focus(move |style| style.border_color(rgb(focus_border)))
+            .focus(move |style| style.border_color(rgb(focus_border)).shadow(ring.clone()))
             .overflow_hidden()
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
@@ -381,7 +402,7 @@ fn paint(
     let field = input.read(cx);
     let placeholder = field.value.is_empty();
     let value: SharedString = if placeholder {
-        field.placeholder.into()
+        field.display_placeholder().into()
     } else if field.secret {
         "•".repeat(field.value.chars().count()).into()
     } else {
