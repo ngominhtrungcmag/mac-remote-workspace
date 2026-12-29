@@ -5,13 +5,16 @@ use std::{
     ffi::CString,
     fs,
     io::{self, Read, Write},
-    net::IpAddr,
+    net::{IpAddr, TcpListener},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::{
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -31,6 +34,11 @@ const KEY_LIMIT: usize = 1024;
 const STORAGE_ERROR: &str = "Could not access the Rust SSH host-key store.";
 const KEY_ERROR: &str = "Could not read a valid ED25519 host key from the SSH server.";
 const CHANGED: &str = "The server host key changed. Verify the new key before reconnecting.";
+const HOP_UNTRUSTED: &str = "Verify and approve every ProxyJump host key first.";
+const HOP_CHANGED: &str = "A ProxyJump host key changed. Verify the hop before reconnecting.";
+const ROUTE_UNREACHABLE: &str = "Could not reach the SSH destination through ProxyJump.";
+const CANCELLED: &str = "SSH connection cancelled.";
+const PROXY_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_FIRST: &str = "Verify and approve the SSH host key before connecting.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,6 +103,7 @@ pub struct HostKey {
     endpoint: Endpoint,
     entry: String,
     fingerprint: String,
+    route: Option<String>,
 }
 
 impl HostKey {
@@ -136,8 +145,77 @@ pub fn probe(store: &Path, endpoint: &Endpoint) -> Result<HostTrust, &'static st
     })
 }
 
-/// Call only after the user verifies the fingerprint independently and explicitly approves it.
+/// Probes a destination over an already trusted ProxyJump chain. The chain
+/// is checked hop-by-hop by the same route; no direct destination socket is opened.
+pub fn probe_via_proxy(
+    store: &Path,
+    endpoint: &Endpoint,
+    chain: &ProxyJumpChain,
+    cancelled: Arc<AtomicBool>,
+) -> Result<HostTrust, &'static str> {
+    let stored = read_entry(store, endpoint)?;
+    let deadline = Instant::now() + PROXY_SCAN_TIMEOUT;
+    let entry = scan_through_jump(store, endpoint, chain, &cancelled, deadline)?;
+    let observed = fingerprint_until(&entry, deadline, &cancelled).map_err(|_| {
+        if cancelled.load(Ordering::Acquire) {
+            CANCELLED
+        } else {
+            KEY_ERROR
+        }
+    })?;
+    Ok(match stored {
+        Some(value) if value == entry => HostTrust::Trusted,
+        Some(value) => HostTrust::Changed {
+            expected: fingerprint_until(&value, deadline, &cancelled).map_err(|_| {
+                if cancelled.load(Ordering::Acquire) {
+                    CANCELLED
+                } else {
+                    STORAGE_ERROR
+                }
+            })?,
+            observed,
+        },
+        None => HostTrust::Unknown(HostKey {
+            fingerprint: observed,
+            endpoint: endpoint.clone(),
+            entry,
+            route: Some(chain.argument().map_err(|_| HOP_UNTRUSTED)?),
+        }),
+    })
+}
+
+/// Re-probes on the reviewed route and saves the pin only after explicit approval.
+pub fn accept_via_proxy(
+    store: &Path,
+    candidate: &HostKey,
+    chain: &ProxyJumpChain,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(), &'static str> {
+    let argument = chain.argument().map_err(|_| HOP_UNTRUSTED)?;
+    if candidate.route.as_deref() != Some(argument.as_str()) {
+        return Err("Review the host key again on the selected ProxyJump route.");
+    }
+    let entry = scan_through_jump(
+        store,
+        &candidate.endpoint,
+        chain,
+        &cancelled,
+        Instant::now() + PROXY_SCAN_TIMEOUT,
+    )?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CANCELLED);
+    }
+    if entry != candidate.entry {
+        return Err(CHANGED);
+    }
+    write_accepted_entry(store, candidate)
+}
+
+/// Call only after independently verifying and explicitly approving the fingerprint.
 pub fn accept(store: &Path, candidate: &HostKey) -> Result<(), &'static str> {
+    if candidate.route.is_some() {
+        return Err("Review the host key again on a direct connection.");
+    }
     let (key, stored) = inspect(store, &candidate.endpoint)?;
     if candidate.entry != key.entry {
         return Err(CHANGED);
@@ -150,6 +228,10 @@ pub fn accept(store: &Path, candidate: &HostKey) -> Result<(), &'static str> {
         };
     }
 
+    write_accepted_entry(store, candidate)
+}
+
+fn write_accepted_entry(store: &Path, key: &HostKey) -> Result<(), &'static str> {
     let directory = key.endpoint.port_dir(store);
     for path in [store, directory.as_path()] {
         match fs::DirBuilder::new().mode(0o700).create(path) {
@@ -170,7 +252,7 @@ pub fn accept(store: &Path, candidate: &HostKey) -> Result<(), &'static str> {
             .and_then(|directory| directory.sync_all())
             .map_err(|_| STORAGE_ERROR),
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            match read_entry(store, &candidate.endpoint)? {
+            match read_entry(store, &key.endpoint)? {
                 Some(entry) if entry == key.entry => Ok(()),
                 _ => Err(CHANGED),
             }
@@ -419,12 +501,21 @@ pub(crate) fn prepare_jump_route(
     endpoint: &Endpoint,
     chain: &ProxyJumpChain,
 ) -> Result<JumpRoute, &'static str> {
-    let argument = chain.argument()?;
-    let mut pins = read_entry(store, endpoint)?.ok_or(ACCEPT_FIRST)?;
+    let target_pin = read_entry(store, endpoint)?.ok_or(ACCEPT_FIRST)?;
+    prepare_hop_route(home, store, chain, target_pin)
+}
+
+fn prepare_hop_route(
+    home: &Path,
+    store: &Path,
+    chain: &ProxyJumpChain,
+    mut pins: String,
+) -> Result<JumpRoute, &'static str> {
+    let argument = chain.argument().map_err(|_| HOP_UNTRUSTED)?;
     for hop in chain.hops() {
         let endpoint = Endpoint::new(&hop.host, hop.port)?;
         validate_user(&hop.user)?;
-        pins.push_str(&read_entry(store, &endpoint)?.ok_or(ACCEPT_FIRST)?);
+        pins.push_str(&read_entry(store, &endpoint)?.ok_or(HOP_UNTRUSTED)?);
     }
     let known = home.join("known_hosts");
     write_private(&known, &pins)?;
@@ -437,6 +528,204 @@ pub(crate) fn prepare_jump_route(
         ),
     )?;
     Ok(JumpRoute { config, argument })
+}
+
+fn scan_through_jump(
+    store: &Path,
+    endpoint: &Endpoint,
+    chain: &ProxyJumpChain,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<String, &'static str> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CANCELLED);
+    }
+    let home = transport_directory()?;
+    let route = prepare_hop_route(home.path(), store, chain, String::new())?;
+    let (last, _) = chain.hops().split_last().ok_or(HOP_UNTRUSTED)?;
+    let (host, port) = (&last.host, last.port.to_string());
+    let mut command = Command::new("/usr/bin/ssh");
+    command.arg("-F").arg(&route.config);
+    if let Some((previous, _)) = route.argument.rsplit_once(',') {
+        command.args(["-J", previous]);
+    }
+    let address = if endpoint.address.contains(':') {
+        format!("[{}]:{}", endpoint.address, endpoint.port)
+    } else {
+        format!("{}:{}", endpoint.address, endpoint.port)
+    };
+    let agent = env::var_os("SSH_AUTH_SOCK")
+        .filter(|p| {
+            Path::new(p).is_absolute() && fs::metadata(p).is_ok_and(|m| m.file_type().is_socket())
+        })
+        .ok_or("SSH agent is required for ProxyJump host verification.")?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| ROUTE_UNREACHABLE)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| ROUTE_UNREACHABLE)?;
+    let local = listener.local_addr().map_err(|_| ROUTE_UNREACHABLE)?;
+    let local_endpoint = Endpoint::new("127.0.0.1", local.port())?;
+    let mut forward = ScanForward(
+        command
+            .args(["-W", &address, "-p", &port, "-l", &last.user, "--", host])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("SSH_AUTH_SOCK", agent)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| ROUTE_UNREACHABLE)?,
+    );
+    let mut input = forward.0.stdin.take().expect("piped stdin");
+    let mut output = forward.0.stdout.take().expect("piped stdout");
+    let mut stderr = forward.0.stderr.take().expect("piped stderr");
+    for fd in [input.as_raw_fd(), output.as_raw_fd(), stderr.as_raw_fd()] {
+        set_nonblocking(fd).map_err(|_| ROUTE_UNREACHABLE)?;
+    }
+    let done = AtomicBool::new(false);
+    let scanned = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        if socket.set_nonblocking(true).is_ok() {
+                            relay_scan(&mut socket, &mut input, &mut output, &done, deadline);
+                        }
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let result = limited_output_until(
+            Command::new("/usr/bin/ssh-keyscan")
+                .stdin(Stdio::null())
+                .args([
+                    "-T",
+                    "3",
+                    "-t",
+                    "ed25519",
+                    "-p",
+                    &local.port().to_string(),
+                    "127.0.0.1",
+                ]),
+            deadline,
+            cancelled,
+        );
+        done.store(true, Ordering::Release);
+        result
+    });
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CANCELLED);
+    }
+    // Locale is fixed and only local OpenSSH diagnostic lines are used, never
+    // returned verbatim. Ambiguous failures still fail closed.
+    let mut diagnostic = [0; 8192];
+    let size = stderr.read(&mut diagnostic).unwrap_or(0);
+    let text = String::from_utf8_lossy(&diagnostic[..size]);
+    if text
+        .lines()
+        .any(|line| line.trim() == "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @")
+    {
+        return Err(HOP_CHANGED);
+    }
+    let scanned = parse_scan(&scanned.map_err(|_| ROUTE_UNREACHABLE)?, &local_endpoint)
+        .map_err(|_| ROUTE_UNREACHABLE)?;
+    let public = scanned.split_ascii_whitespace().nth(2).ok_or(KEY_ERROR)?;
+    Ok(format!("{} {KEY_TYPE} {public}\n", endpoint.known_host()))
+}
+
+struct ScanForward(Child);
+
+impl Drop for ScanForward {
+    fn drop(&mut self) {
+        // SAFETY: ssh is owned and unwaited, and was spawned as group leader.
+        unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = self.0.wait();
+    }
+}
+
+struct RelayBuffer {
+    bytes: [u8; 1024],
+    start: usize,
+    end: usize,
+}
+
+impl Default for RelayBuffer {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 1024],
+            start: 0,
+            end: 0,
+        }
+    }
+}
+
+impl RelayBuffer {
+    fn fill(&mut self, read: &mut impl Read) -> io::Result<()> {
+        if self.start == self.end {
+            match read.read(&mut self.bytes) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    self.start = 0;
+                    self.end = n;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, write: &mut impl Write) -> io::Result<()> {
+        if self.start != self.end {
+            match write.write(&self.bytes[self.start..self.end]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.start += n,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+// ssh-keyscan only accepts TCP. Relay its one connection into the stdio
+// channel of ssh -W; all I/O is bounded and no destination auth is performed.
+fn relay_scan(
+    socket: &mut std::net::TcpStream,
+    input: &mut impl Write,
+    output: &mut impl Read,
+    done: &AtomicBool,
+    deadline: Instant,
+) {
+    let (mut to_hop, mut to_scan) = (RelayBuffer::default(), RelayBuffer::default());
+    while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+        if to_hop
+            .fill(socket)
+            .and_then(|()| to_hop.drain(input))
+            .and_then(|()| to_scan.fill(output))
+            .and_then(|()| to_scan.drain(socket))
+            .is_err()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 struct AskpassSecret(Vec<u8>);
@@ -527,6 +816,7 @@ fn inspect(store: &Path, endpoint: &Endpoint) -> Result<(HostKey, Option<String>
         fingerprint: fingerprint_at(&entry, deadline).map_err(|_| KEY_ERROR)?,
         endpoint: endpoint.clone(),
         entry,
+        route: None,
     };
     Ok((key, stored))
 }
@@ -597,16 +887,21 @@ fn fingerprint(entry: &str) -> io::Result<String> {
 }
 
 fn fingerprint_at(entry: &str, deadline: Instant) -> io::Result<String> {
+    fingerprint_until(entry, deadline, &AtomicBool::new(false))
+}
+
+fn fingerprint_until(entry: &str, deadline: Instant, cancelled: &AtomicBool) -> io::Result<String> {
     use std::io::Seek;
 
     let mut input = tempfile::tempfile()?;
     input.write_all(entry.as_bytes())?;
     input.rewind()?;
-    let output = limited_output(
+    let output = limited_output_until(
         Command::new("/usr/bin/ssh-keygen")
             .args(["-l", "-E", "sha256", "-f", "-"])
             .stdin(input),
         deadline,
+        cancelled,
     )?;
     let mut fields = output.split_ascii_whitespace();
     let _bits = fields.next();
@@ -700,7 +995,27 @@ fn encode_base64_unpadded(bytes: &[u8]) -> String {
     out
 }
 
+fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: fcntl reads/sets flags on a file descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn limited_output(command: &mut Command, deadline: Instant) -> io::Result<String> {
+    limited_output_until(command, deadline, &AtomicBool::new(false))
+}
+
+fn limited_output_until(
+    command: &mut Command,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let mut child = command
         .env_clear()
         .env("LANG", "C")
@@ -709,16 +1024,14 @@ fn limited_output(command: &mut Command, deadline: Instant) -> io::Result<String
         .spawn()?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let result = (|| {
-        let fd = stdout.as_raw_fd();
-        // Poll the single child with a byte limit and a wall-clock deadline.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        set_nonblocking(stdout.as_raw_fd())?;
         let mut output = Vec::new();
         let mut buffer = [0; KEY_LIMIT + 1];
         let mut eof = false;
         loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -993,12 +1306,10 @@ mod tests {
         let user = env::var("MRW_RUST_TEST_SSH_USER").unwrap();
         let parent = tempfile::tempdir_in(fixture).unwrap();
         let store = parent.path().join("pins");
-        for endpoint in [&destination, &jump] {
-            let HostTrust::Unknown(candidate) = probe(&store, endpoint).unwrap() else {
-                panic!("expected unknown fixture pin")
-            };
-            accept(&store, &candidate).unwrap();
-        }
+        let HostTrust::Unknown(jump_candidate) = probe(&store, &jump).unwrap() else {
+            panic!("expected unknown fixture jump pin")
+        };
+        accept(&store, &jump_candidate).unwrap();
         let mut chain = ProxyJumpChain::new(vec![
             ProxyJumpHop::new(jump.address(), jump.port(), &user).unwrap(),
         ])
@@ -1015,7 +1326,45 @@ mod tests {
             )
         };
         assert!(route_attempt(&chain).is_err());
+        assert_eq!(
+            probe_via_proxy(&store, &destination, &chain, Arc::default()).err(),
+            Some(HOP_UNTRUSTED)
+        );
         chain.mark_trusted(0).unwrap();
+        let jump_log = fixture.join("jump.log");
+        let forwarded_scans = || {
+            let pattern = format!(
+                "target {} port {}",
+                destination.address(),
+                destination.port()
+            );
+            fs::read_to_string(&jump_log)
+                .unwrap()
+                .lines()
+                .filter(|line| {
+                    line.contains("server_request_direct_tcpip") && line.contains(&pattern)
+                })
+                .count()
+        };
+        let before = forwarded_scans();
+        let HostTrust::Unknown(destination_candidate) =
+            probe_via_proxy(&store, &destination, &chain, Arc::default()).unwrap()
+        else {
+            panic!("expected unknown destination pin through bastion")
+        };
+        assert!(read_entry(&store, &destination).unwrap().is_none());
+        assert!(accept(&store, &destination_candidate).is_err());
+        assert_eq!(
+            forwarded_scans(),
+            before + 1,
+            "probe did not use the bastion"
+        );
+        accept_via_proxy(&store, &destination_candidate, &chain, Arc::default()).unwrap();
+        assert_eq!(
+            forwarded_scans(),
+            before + 2,
+            "approval did not rescan through the bastion"
+        );
         let terminal = route_attempt(&chain).unwrap();
         terminal
             .send(b"printf '%s\\n' mrw-jump-ready; exit\r")
@@ -1086,12 +1435,34 @@ mod tests {
         drop(stream);
         drop(tunnel);
 
-        fs::write(
-            jump.known_hosts_file(&store),
-            format!("{} ssh-ed25519 AQ==\n", jump.known_host()),
-        )
-        .unwrap();
-        assert!(client().list(parent.path().to_str().unwrap()).is_err());
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let silent_endpoint =
+            Endpoint::new("127.0.0.1", silent.local_addr().unwrap().port()).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            let token = cancelled.clone();
+            let worker = scope.spawn(|| probe_via_proxy(&store, &silent_endpoint, &chain, token));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let connection = loop {
+                match silent.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    error => panic!("the bastion did not open the scan channel: {error:?}"),
+                }
+            };
+            cancelled.store(true, Ordering::Release);
+            assert_eq!(worker.join().unwrap().err(), Some(CANCELLED));
+            connection
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            io::copy(&mut &connection, &mut io::sink()).expect("cancelled forward did not close");
+        });
 
         let direct = || {
             sftp::SftpClient::new(
