@@ -72,7 +72,13 @@ impl Desktop {
         self.select(Tab::Terminal, window, cx);
         if self.ssh.is_some() {
             self.show_ssh_setup(window, cx);
-            self.show_toast("Finish or cancel the pending SSH connection first", cx);
+            self.show_toast(
+                self.localized(
+                    "Finish or cancel the pending SSH connection first",
+                    "Hãy hoàn tất hoặc hủy kết nối SSH đang chờ trước",
+                ),
+                cx,
+            );
             return false;
         }
         let profile = &host.profile;
@@ -230,7 +236,9 @@ impl Desktop {
                         session.environment = environment;
                         this.attach_terminal(session, show, window, cx);
                         if !show {
-                            this.show_toast(format!("Connected in a background tab: {label}"), cx);
+                            let prefix = this
+                                .localized("Connected in a background tab", "Đã kết nối ở tab nền");
+                            this.show_toast(format!("{prefix}: {label}"), cx);
                         }
                     }
                     Ok(Checked::Review(key)) => {

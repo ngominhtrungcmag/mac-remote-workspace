@@ -1254,7 +1254,13 @@ impl Desktop {
             }
         };
         if self.sessions.selected() != self.palette_session {
-            self.show_toast("The active terminal changed. Run the snippet again.", cx);
+            self.show_toast(
+                self.localized(
+                    "The active terminal changed. Run the snippet again.",
+                    "Terminal đang chọn đã đổi. Hãy chạy lại đoạn lệnh.",
+                ),
+                cx,
+            );
             return;
         }
         if self.sessions.current().is_some_and(|s| s.host.is_some()) || self.has_ssh_session() {
