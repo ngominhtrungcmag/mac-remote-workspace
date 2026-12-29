@@ -750,8 +750,10 @@ pub(super) fn key_value_row(
     let label = label.into();
     let value = value.into();
     div()
+        .w_full()
+        .min_w_0()
         .flex()
-        .items_baseline()
+        .items_start()
         .gap(px(12.))
         .py(px(2.))
         .child(
@@ -995,5 +997,13 @@ mod tests {
             assert!(contrast(theme::accent(), surface) >= 3.);
             assert!(contrast(theme::text(), surface) >= 4.5);
         }
+    }
+
+    #[test]
+    fn key_value_row_top_aligns_multiline_values() {
+        let mut row = key_value_row("Route", "This machine -> bastion -> dest", true);
+        let style = row.style();
+        assert_eq!(style.align_items, Some(gpui::AlignItems::FlexStart));
+        assert_eq!(style.min_size.width, Some(px(0.).into()));
     }
 }
