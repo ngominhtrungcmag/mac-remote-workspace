@@ -1246,13 +1246,25 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if key.modifiers.platform && key.key == "tab" {
-            let id = self
+        if key.modifiers.control && key.key == "tab" {
+            let mut ids = self
                 .terminal_tabs
-                .first()
+                .iter()
                 .map(|tab| tab.id)
-                .unwrap_or(self.active_terminal_id);
-            self.switch_terminal(id, window, cx);
+                .collect::<Vec<_>>();
+            ids.push(self.active_terminal_id);
+            if !ids.is_empty() {
+                let current = ids
+                    .iter()
+                    .position(|id| *id == self.active_terminal_id)
+                    .unwrap_or(0);
+                let step = if key.modifiers.shift {
+                    ids.len() - 1
+                } else {
+                    1
+                };
+                self.switch_terminal(ids[(current + step) % ids.len()], window, cx);
+            }
             window.prevent_default();
             cx.stop_propagation();
             return;
