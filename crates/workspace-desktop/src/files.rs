@@ -1054,7 +1054,8 @@ impl Screen {
         }
         self.queue_refreshing = true;
         cx.spawn(async move |view, cx| {
-            for _ in 0..300 {
+            // Until nothing is active (or the view is gone): long transfers need progress too.
+            loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(200))
                     .await;
