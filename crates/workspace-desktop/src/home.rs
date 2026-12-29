@@ -1961,6 +1961,12 @@ impl Screen {
                     false,
                 )
                 .on_click(cx.listener(move |desktop, _, window, cx| {
+                    desktop.files.set_pending_host_identity(
+                        &host.profile.name,
+                        &host.profile.address,
+                        host.profile.port,
+                        host.profile.environment,
+                    );
                     desktop.open_files_for_host(&host, window, cx);
                 }))
             })
@@ -2544,6 +2550,12 @@ fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) ->
                     .px_2()
                     .on_click(cx.listener(move |desktop, _, window, cx| {
                         cx.stop_propagation();
+                        desktop.files.set_pending_host_identity(
+                            &host_for_files.profile.name,
+                            &host_for_files.profile.address,
+                            host_for_files.profile.port,
+                            host_for_files.profile.environment,
+                        );
                         desktop.open_files_for_host(&host_for_files, window, cx)
                     })),
             )

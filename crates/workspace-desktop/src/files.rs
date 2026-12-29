@@ -5,7 +5,7 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use local::{Listing, Request};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use workspace_core::sftp::{
     self, EntryKind, RemoteEntry, SftpClient, TransferQueue, TransferStatus,
 };
@@ -16,9 +16,62 @@ use super::{
         ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, heading,
         key_value_row, modal_overlay, page_header, section_tab, status_pill,
     },
-    home::Input,
+    home::{Environment, Host, Input},
     theme::{self, t},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostTarget {
+    name: String,
+    address: String,
+    port: u16,
+    environment: Option<Environment>,
+}
+
+impl HostTarget {
+    fn from_endpoint(address: &str, port: u16) -> Self {
+        let address = address.trim().to_owned();
+        Self {
+            name: format!("{address}:{port}"),
+            address,
+            port,
+            environment: None,
+        }
+    }
+
+    fn from_host(host: &Host) -> Self {
+        Self {
+            name: host.profile.name.clone(),
+            address: host.profile.address.clone(),
+            port: host.profile.port,
+            environment: Some(host.profile.environment),
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}:{}", self.address, self.port)
+    }
+
+    fn same_endpoint(&self, other: &Self) -> bool {
+        self.port == other.port && self.address.eq_ignore_ascii_case(&other.address)
+    }
+
+    fn is_production(&self) -> bool {
+        self.environment == Some(Environment::Production)
+    }
+
+    fn display_label(&self) -> String {
+        let endpoint = self.endpoint();
+        if self.name.is_empty()
+            || self.name.eq_ignore_ascii_case(&endpoint)
+            || self.name.eq_ignore_ascii_case(&self.address)
+        {
+            endpoint
+        } else {
+            format!("{} ({endpoint})", self.name)
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum Pane {
@@ -38,6 +91,12 @@ enum QueueFilter {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum SafetyDialog {
+    SwitchHostConfirm {
+        current: HostTarget,
+        next: HostTarget,
+        username: Option<String>,
+        active_count: usize,
+    },
     #[allow(dead_code)]
     Conflict {
         source: String,
@@ -72,6 +131,10 @@ pub(super) struct Screen {
     sftp_path: Option<gpui::Entity<Input>>,
     sftp_name: Option<gpui::Entity<Input>>,
     sftp: Option<Arc<SftpClient>>,
+    host_generation: u64,
+    active_host: Option<HostTarget>,
+    pending_host_hint: Option<HostTarget>,
+    transfer_hosts: HashMap<u64, HostTarget>,
     remote_entries: Option<Vec<RemoteEntry>>,
     remote_path: String,
     remote_loading: bool,
@@ -86,6 +149,166 @@ pub(super) struct Screen {
 }
 
 impl Screen {
+    pub(super) fn set_pending_host_identity(
+        &mut self,
+        name: &str,
+        address: &str,
+        port: u16,
+        environment: Environment,
+    ) {
+        self.pending_host_hint = Some(HostTarget {
+            name: name.to_owned(),
+            address: address.trim().to_owned(),
+            port,
+            environment: Some(environment),
+        });
+    }
+
+    fn accept_generation(&self, generation: u64) -> bool {
+        self.host_generation == generation
+    }
+
+    fn active_transfer_count(&self) -> usize {
+        self.transfer_queue
+            .snapshot()
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Queued | TransferStatus::Running))
+            .count()
+    }
+
+    fn needs_host_switch(&self, next: &HostTarget) -> bool {
+        match &self.active_host {
+            Some(current) => !current.same_endpoint(next),
+            None => self.sftp.is_some() || self.remote_entries.is_some() || self.remote_loading,
+        }
+    }
+
+    fn request_host_switch_state(
+        &mut self,
+        target: HostTarget,
+        username: Option<String>,
+        active_transfers: usize,
+    ) -> bool {
+        if self.needs_host_switch(&target) {
+            if active_transfers > 0 {
+                let current = self
+                    .active_host
+                    .clone()
+                    .unwrap_or_else(|| HostTarget::from_endpoint("unknown", 22));
+                self.safety_dialog = Some(SafetyDialog::SwitchHostConfirm {
+                    current,
+                    next: target,
+                    username,
+                    active_count: active_transfers,
+                });
+                self.transfers = false;
+                return false;
+            }
+            self.reset_remote_session_for_host(target);
+            return true;
+        }
+        if self.sftp.is_none() && self.remote_entries.is_none() && !self.remote_loading {
+            self.reset_remote_session_for_host(target);
+            return true;
+        }
+        // Same connected host: preserve browsing state, enrich display metadata if known.
+        if let Some(current) = &mut self.active_host {
+            if current.environment.is_none() && target.environment.is_some() {
+                current.environment = target.environment;
+            }
+            if current.name == current.endpoint() && target.name != target.endpoint() {
+                current.name = target.name;
+            }
+        }
+        self.transfers = false;
+        false
+    }
+
+    fn reset_remote_session_for_host(&mut self, target: HostTarget) {
+        self.host_generation = self.host_generation.wrapping_add(1);
+        // Drop the browser's SftpClient handle without cancelling it so already-queued
+        // transfers for the previous host keep running cleanly against that host.
+        self.sftp = None;
+        self.remote_entries = None;
+        self.remote_path = "/".into();
+        self.remote_loading = false;
+        self.remote_error = None;
+        self.remote_notice = None;
+        self.remote_selected = None;
+        self.safety_dialog = None;
+        self.active_host = Some(target);
+        self.transfers = false;
+    }
+
+    fn apply_host_switch(
+        &mut self,
+        target: HostTarget,
+        username: Option<&str>,
+        cx: &mut Context<Desktop>,
+    ) {
+        let endpoint = target.endpoint();
+        self.reset_remote_session_for_host(target);
+        self.sync_inputs_for_host(&endpoint, username, cx);
+        cx.notify();
+    }
+
+    fn sync_inputs_for_host(
+        &mut self,
+        endpoint: &str,
+        username: Option<&str>,
+        cx: &mut Context<Desktop>,
+    ) {
+        if let Some(input) = &self.sftp_host {
+            input.update(cx, |input, cx| {
+                input.value = endpoint.to_owned();
+                cx.notify();
+            });
+        }
+        if let Some(input) = &self.sftp_user {
+            input.update(cx, |input, cx| {
+                input.value = username.unwrap_or("").to_owned();
+                cx.notify();
+            });
+        }
+        if let Some(input) = &self.sftp_path {
+            input.update(cx, |input, cx| {
+                input.value = "/".into();
+                cx.notify();
+            });
+        }
+        if let Some(input) = &self.sftp_name {
+            input.update(cx, |input, cx| {
+                input.value.clear();
+                cx.notify();
+            });
+        }
+        if let Some(input) = &self.remote_filter {
+            input.update(cx, |input, cx| {
+                input.value.clear();
+                cx.notify();
+            });
+        }
+    }
+
+    fn disconnect_sftp(&mut self, cx: &mut Context<Desktop>) {
+        self.host_generation = self.host_generation.wrapping_add(1);
+        self.sftp = None;
+        self.remote_entries = None;
+        self.remote_path = "/".into();
+        self.remote_loading = false;
+        self.remote_error = None;
+        self.remote_notice = None;
+        self.remote_selected = None;
+        self.safety_dialog = None;
+        if let Some(input) = &self.sftp_path {
+            input.update(cx, |input, cx| {
+                input.value = "/".into();
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     pub(super) fn prefill_host(
         &mut self,
         address: &str,
@@ -93,13 +316,17 @@ impl Screen {
         username: Option<&str>,
         cx: &mut Context<Desktop>,
     ) {
-        if let Some(input) = &self.sftp_host {
-            input.update(cx, |input, cx| {
-                input.value = format!("{address}:{port}");
-                cx.notify();
-            });
-        }
-        if let Some(username) = username
+        let fallback = HostTarget::from_endpoint(address, port);
+        let target = match self.pending_host_hint.take() {
+            Some(hint) if hint.same_endpoint(&fallback) => hint,
+            _ => fallback,
+        };
+        let endpoint = target.endpoint();
+        let active_transfers = self.active_transfer_count();
+        if self.request_host_switch_state(target, username.map(str::to_owned), active_transfers) {
+            self.sync_inputs_for_host(&endpoint, username, cx);
+        } else if let Some(username) = username
+            && self.safety_dialog.is_none()
             && let Some(input) = &self.sftp_user
         {
             input.update(cx, |input, cx| {
@@ -107,8 +334,7 @@ impl Screen {
                 cx.notify();
             });
         }
-        self.remote_error = None;
-        self.remote_notice = None;
+        cx.notify();
     }
 
     pub(super) fn has_safety_dialog(&self) -> bool {
@@ -158,6 +384,10 @@ impl Screen {
                 Input::new("name", String::new(), 255, cx).with_placeholder_vi("tên mới")
             })),
             sftp: None,
+            host_generation: 0,
+            active_host: None,
+            pending_host_hint: None,
+            transfer_hosts: HashMap::new(),
             remote_entries: None,
             remote_path: "/".into(),
             remote_loading: false,
@@ -186,7 +416,7 @@ impl Screen {
         }
     }
 
-    fn connect_sftp(&mut self, cx: &mut Context<Desktop>) {
+    fn connect_sftp(&mut self, inventory: &[Host], cx: &mut Context<Desktop>) {
         if self.remote_loading {
             return;
         }
@@ -202,6 +432,7 @@ impl Screen {
         let host = sftp_host.read(cx).value.trim().to_owned();
         let user = sftp_user.read(cx).value.trim().to_owned();
         let path = sftp_path.read(cx).value.trim().to_owned();
+        let path = if path.is_empty() { "/".into() } else { path };
         let (address, port) = match host.rsplit_once(':') {
             Some((address, port)) if !address.is_empty() => {
                 (address.to_owned(), port.parse::<u16>().unwrap_or(0))
@@ -211,7 +442,13 @@ impl Screen {
         let endpoint = match sftp::Endpoint::new(&address, port) {
             Ok(endpoint) => endpoint,
             Err(_) => {
-                self.remote_error = Some("Enter a valid host and port.".into());
+                self.remote_error = Some(
+                    t(
+                        "Enter a valid host and port.",
+                        "Nhập máy chủ và cổng hợp lệ.",
+                    )
+                    .into(),
+                );
                 return;
             }
         };
@@ -226,20 +463,52 @@ impl Screen {
             .join(endpoint.port.to_string())
             .join(&endpoint.address);
         if !known_hosts.is_file() {
-            self.remote_error = Some("Verify this host key in SSH before opening SFTP.".into());
+            self.remote_error = Some(
+                t(
+                    "Verify this host key in SSH before opening SFTP.",
+                    "Xác minh khóa máy chủ này trong SSH trước khi mở SFTP.",
+                )
+                .into(),
+            );
             return;
         }
+        let target = inventory
+            .iter()
+            .find(|item| {
+                item.profile.port == endpoint.port
+                    && item.profile.address.eq_ignore_ascii_case(&endpoint.address)
+            })
+            .map(HostTarget::from_host)
+            .or_else(|| {
+                self.active_host.clone().filter(|cur| {
+                    cur.same_endpoint(&HostTarget::from_endpoint(&endpoint.address, endpoint.port))
+                })
+            })
+            .unwrap_or_else(|| HostTarget::from_endpoint(&endpoint.address, endpoint.port));
         let client = match SftpClient::new(endpoint, &user, known_hosts) {
             Ok(client) => Arc::new(client),
             Err(_) => {
-                self.remote_error = Some("Enter a valid SSH username.".into());
+                self.remote_error = Some(
+                    t(
+                        "Enter a valid SSH username.",
+                        "Nhập tên đăng nhập SSH hợp lệ.",
+                    )
+                    .into(),
+                );
                 return;
             }
         };
+        self.host_generation = self.host_generation.wrapping_add(1);
+        let generation = self.host_generation;
+        self.active_host = Some(target);
+        self.sftp = None;
+        self.remote_entries = None;
+        self.remote_selected = None;
         self.remote_loading = true;
         self.remote_error = None;
         self.remote_notice = None;
         let request_client = client.clone();
+        let requested_path = path.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
@@ -247,13 +516,13 @@ impl Screen {
                 .await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
+                if !files.accept_generation(generation) {
+                    return;
+                }
                 files.remote_loading = false;
                 match result {
                     Ok(entries) => {
-                        files.remote_path = files
-                            .sftp_path
-                            .as_ref()
-                            .map_or_else(String::new, |path| path.read(cx).value.trim().to_owned());
+                        files.remote_path = requested_path;
                         files.remote_entries = Some(entries);
                         files.sftp = Some(client);
                         files.remote_error = None;
@@ -271,6 +540,7 @@ impl Screen {
         let Some(client) = self.sftp.clone() else {
             return;
         };
+        let generation = self.host_generation;
         let path = self.remote_path.clone();
         self.remote_loading = true;
         let task = cx
@@ -280,6 +550,9 @@ impl Screen {
             let result = task.await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
+                if !files.accept_generation(generation) {
+                    return;
+                }
                 files.remote_loading = false;
                 match result {
                     Ok(entries) => files.remote_entries = Some(entries),
@@ -298,10 +571,12 @@ impl Screen {
         let path = match sftp::sanitize_remote_path(&path) {
             Ok(path) => path,
             Err(_) => {
-                self.remote_error = Some("Enter a valid remote path.".into());
+                self.remote_error =
+                    Some(t("Enter a valid remote path.", "Nhập đường dẫn từ xa hợp lệ.").into());
                 return;
             }
         };
+        let generation = self.host_generation;
         self.remote_path = path.clone();
         if let Some(input) = &self.sftp_path {
             input.update(cx, |input, cx| {
@@ -318,6 +593,9 @@ impl Screen {
             let result = task.await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
+                if !files.accept_generation(generation) {
+                    return;
+                }
                 files.remote_loading = false;
                 match result {
                     Ok(entries) => {
@@ -403,32 +681,49 @@ impl Screen {
         if entry.kind == EntryKind::Directory {
             return;
         }
+        let generation = self.host_generation;
+        let host = self.active_host.clone();
         let directory = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
         let response = cx.prompt_for_new_path(&directory, Some(&entry.name));
-        let queue = self.transfer_queue.clone();
         self.remote_loading = true;
         self.remote_error = None;
         self.remote_notice = None;
         cx.spawn(async move |view, cx| {
-            let result = match response.await {
-                Ok(Ok(Some(path))) => queue
-                    .enqueue_download(client, &entry.path, &path, sftp::ConflictPolicy::Reject)
-                    .map(|id| format!("Download queued ({id}).")),
-                Ok(Ok(None)) => Ok(String::new()),
-                _ => Err(sftp::Error::Local),
-            };
+            let picked = response.await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
+                if !files.accept_generation(generation) {
+                    return;
+                }
                 files.remote_loading = false;
-                match result {
-                    Ok(message) if !message.is_empty() => {
-                        files.remote_notice = Some(message);
-                        files.schedule_queue_refresh(cx);
+                match picked {
+                    Ok(Ok(Some(path))) => match files.transfer_queue.enqueue_download(
+                        client,
+                        &entry.path,
+                        &path,
+                        sftp::ConflictPolicy::Reject,
+                    ) {
+                        Ok(id) => {
+                            if let Some(host) = host {
+                                files.transfer_hosts.insert(id, host);
+                            }
+                            files.remote_notice = Some(if theme::is_vi() {
+                                format!("Đã xếp hàng tải xuống ({id}).")
+                            } else {
+                                format!("Download queued ({id}).")
+                            });
+                            files.schedule_queue_refresh(cx);
+                        }
+                        Err(error) => {
+                            files.remote_error = Some(format_sftp_error(error).to_owned());
+                        }
+                    },
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        files.remote_error = Some(format_sftp_error(sftp::Error::Local).to_owned())
                     }
-                    Ok(_) => {}
-                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
                 cx.notify();
             });
@@ -440,6 +735,8 @@ impl Screen {
         let Some(client) = self.sftp.clone() else {
             return;
         };
+        let generation = self.host_generation;
+        let host = self.active_host.clone();
         let response = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -447,39 +744,55 @@ impl Screen {
             prompt: Some("Choose a file to upload".into()),
         });
         let remote_dir = self.remote_path.clone();
-        let queue = self.transfer_queue.clone();
         self.remote_loading = true;
         self.remote_error = None;
         self.remote_notice = None;
         cx.spawn(async move |view, cx| {
-            let result = match response.await {
-                Ok(Ok(Some(paths))) if paths.len() == 1 => {
-                    let local = paths.into_iter().next().unwrap();
-                    let Some(name) = local.file_name().and_then(|name| name.to_str()) else {
-                        return;
-                    };
-                    let remote = if remote_dir == "/" {
-                        format!("/{name}")
-                    } else {
-                        format!("{remote_dir}/{name}")
-                    };
-                    queue
-                        .enqueue_upload(client, &local, &remote, sftp::ConflictPolicy::Reject)
-                        .map(|id| format!("Upload queued ({id})."))
-                }
-                Ok(Ok(None)) => Ok(String::new()),
-                _ => Err(sftp::Error::Local),
-            };
+            let picked = response.await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
+                if !files.accept_generation(generation) {
+                    return;
+                }
                 files.remote_loading = false;
-                match result {
-                    Ok(message) if !message.is_empty() => {
-                        files.remote_notice = Some(message);
-                        files.schedule_queue_refresh(cx);
+                match picked {
+                    Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                        let local = paths.into_iter().next().unwrap();
+                        let Some(name) = local.file_name().and_then(|name| name.to_str()) else {
+                            cx.notify();
+                            return;
+                        };
+                        let remote = if remote_dir == "/" {
+                            format!("/{name}")
+                        } else {
+                            format!("{remote_dir}/{name}")
+                        };
+                        match files.transfer_queue.enqueue_upload(
+                            client,
+                            &local,
+                            &remote,
+                            sftp::ConflictPolicy::Reject,
+                        ) {
+                            Ok(id) => {
+                                if let Some(host) = host {
+                                    files.transfer_hosts.insert(id, host);
+                                }
+                                files.remote_notice = Some(if theme::is_vi() {
+                                    format!("Đã xếp hàng tải lên ({id}).")
+                                } else {
+                                    format!("Upload queued ({id}).")
+                                });
+                                files.schedule_queue_refresh(cx);
+                            }
+                            Err(error) => {
+                                files.remote_error = Some(format_sftp_error(error).to_owned());
+                            }
+                        }
                     }
-                    Ok(_) => {}
-                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        files.remote_error = Some(format_sftp_error(sftp::Error::Local).to_owned())
+                    }
                 }
                 cx.notify();
             });
@@ -517,6 +830,7 @@ impl Screen {
         let Some(client) = self.sftp.clone() else {
             return;
         };
+        let generation = self.host_generation;
         self.safety_dialog = None;
         self.remote_loading = true;
         self.remote_error = None;
@@ -530,6 +844,9 @@ impl Screen {
                 .await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
+                if !files.accept_generation(generation) {
+                    return;
+                }
                 files.remote_loading = false;
                 match result {
                     Ok(()) => {
@@ -551,7 +868,8 @@ impl Screen {
             return;
         };
         let Ok(name) = self.remote_name(cx) else {
-            self.remote_error = Some("Enter a valid remote name.".into());
+            self.remote_error =
+                Some(t("Enter a valid remote name.", "Nhập tên từ xa hợp lệ.").into());
             return;
         };
         let parent =
@@ -564,6 +882,7 @@ impl Screen {
         } else {
             format!("{parent}/{name}")
         };
+        let generation = self.host_generation;
         let current = self.remote_path.clone();
         self.remote_loading = true;
         self.remote_error = None;
@@ -576,6 +895,9 @@ impl Screen {
                     .await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
+                if !files.accept_generation(generation) {
+                    return;
+                }
                 files.remote_loading = false;
                 match result {
                     Ok(()) => {
@@ -596,9 +918,11 @@ impl Screen {
             return;
         };
         let Ok(name) = self.remote_name(cx) else {
-            self.remote_error = Some("Enter a valid folder name.".into());
+            self.remote_error =
+                Some(t("Enter a valid folder name.", "Nhập tên thư mục hợp lệ.").into());
             return;
         };
+        let generation = self.host_generation;
         let current = self.remote_path.clone();
         let path = if current == "/" {
             format!("/{name}")
@@ -614,6 +938,9 @@ impl Screen {
                 .await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
+                if !files.accept_generation(generation) {
+                    return;
+                }
                 files.remote_loading = false;
                 match result {
                     Ok(()) => {
@@ -752,6 +1079,26 @@ impl Screen {
             )
         });
 
+        let host_pill = self.active_host.as_ref().map(|host| {
+            if host.is_production() {
+                status_pill(
+                    Some(ShellIcon::AlertTriangle),
+                    format!("Production · {}", host.display_label()),
+                    theme::prod(),
+                    theme::warning_bg(),
+                    theme::prod(),
+                )
+            } else {
+                status_pill(
+                    Some(ShellIcon::Server),
+                    host.display_label(),
+                    theme::text(),
+                    theme::surface_elevated(),
+                    theme::border(),
+                )
+            }
+        });
+
         div()
             .relative()
             .flex()
@@ -771,8 +1118,10 @@ impl Screen {
                     ),
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
+                        .children(host_pill)
                         .children(queue_pill)
                         .child(sftp_pill),
                 )),
@@ -1006,14 +1355,22 @@ impl Screen {
                             )
                             .flex_shrink_0()
                             .when(!self.remote_loading, |button| {
-                                button.on_click(
-                                    cx.listener(|this, _, _, cx| this.files.connect_sftp(cx)),
-                                )
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    this.files.connect_sftp(this.home.all_hosts_slice(), cx)
+                                }))
                             }),
                         )
                     })
                     .when(self.sftp.is_some(), |bar| {
                         bar.child(
+                            button(
+                                "files-disconnect-sftp",
+                                t("Disconnect", "Ngắt kết nối"),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.files.disconnect_sftp(cx))),
+                        )
+                        .child(
                             button(
                                 "files-refresh-sftp",
                                 t("Refresh remote", "Làm mới từ xa"),
@@ -1157,7 +1514,10 @@ impl Screen {
                         div()
                             .flex_shrink_0()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(t("Remote", "Từ xa")),
+                            .child(match &self.active_host {
+                                Some(host) => format!("{} · {}", t("Remote", "Từ xa"), host.name),
+                                None => t("Remote", "Từ xa").to_owned(),
+                            }),
                     )
                     .child(breadcrumb_bar(&self.remote_path))
                     .child(
@@ -1583,14 +1943,22 @@ impl Screen {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t("Remote", "Từ xa")),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(rgb(theme::muted()))
-                            .child(t("Disconnected", "Chưa kết nối")),
-                    ),
+                    .child(div().flex_1().min_w_0().child(ellipsis_text(
+                        match &self.active_host {
+                            Some(host) => {
+                                if theme::is_vi() {
+                                    format!("{} · Chưa kết nối", host.display_label())
+                                } else {
+                                    format!("{} · Disconnected", host.display_label())
+                                }
+                            }
+                            None => t("Disconnected", "Chưa kết nối").to_owned(),
+                        },
+                        theme::muted(),
+                        12.,
+                        FontWeight::NORMAL,
+                        false,
+                    ))),
             )
             .child(
                 div()
@@ -1757,6 +2125,25 @@ impl Screen {
                 TransferStatus::Failed(_) => t("Failed", "Thất bại"),
                 TransferStatus::Cancelled => t("Cancelled", "Đã hủy"),
             };
+            let host_pill = self.transfer_hosts.get(&id).map(|host| {
+                if host.is_production() {
+                    status_pill(
+                        Some(ShellIcon::AlertTriangle),
+                        format!("Prod · {}", host.name),
+                        theme::prod(),
+                        theme::warning_bg(),
+                        theme::prod(),
+                    )
+                } else {
+                    status_pill(
+                        Some(ShellIcon::Server),
+                        host.name.clone(),
+                        theme::muted(),
+                        theme::muted_pill_bg(),
+                        theme::border(),
+                    )
+                }
+            });
             let mut card = transfer_card()
                 .child(
                     div()
@@ -1781,6 +2168,7 @@ impl Screen {
                                     FontWeight::SEMIBOLD,
                                     false,
                                 )))
+                                .children(host_pill)
                                 .child(status_pill_el),
                         )
                         .child(
@@ -1914,6 +2302,100 @@ impl Screen {
     fn safety_modal(&self, cx: &mut Context<Desktop>) -> Option<Stateful<Div>> {
         let dialog = self.safety_dialog.as_ref()?;
         let card = match dialog {
+            SafetyDialog::SwitchHostConfirm {
+                current,
+                next,
+                username,
+                active_count,
+            } => {
+                let current_label = current.display_label();
+                let next_label = next.display_label();
+                let next_target = next.clone();
+                let next_user = username.clone();
+                let count = *active_count;
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ShellIcon::AlertTriangle.sized(20., theme::prod()))
+                            .child(heading(t(
+                                "Switch SFTP host while transfers are active?",
+                                "Chuyển máy chủ SFTP khi đang có tiến trình truyền?",
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child(if theme::is_vi() {
+                                format!(
+                                    "{current_label} đang có {count} lượt truyền chưa xong. Chuyển sang {next_label} sẽ ngắt ngăn duyệt từ xa của {current_label}; các lượt truyền cũ vẫn tiếp tục gắn với {current_label}."
+                                )
+                            } else {
+                                format!(
+                                    "{current_label} still has {count} active transfer(s). Switching to {next_label} will close {current_label}'s remote browser while existing transfers remain attached to {current_label}."
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme::border()))
+                            .bg(rgb(theme::bg()))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(key_value_row(
+                                t("Current host", "Máy chủ hiện tại"),
+                                current_label.clone(),
+                                true,
+                            ))
+                            .child(key_value_row(
+                                t("New host", "Máy chủ mới"),
+                                next_label.clone(),
+                                true,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "switch-host-cancel",
+                                    t("Stay on current host", "Ở lại máy hiện tại"),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.files.safety_dialog = None;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                button(
+                                    "switch-host-confirm",
+                                    t("Switch host", "Chuyển máy chủ"),
+                                    true,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.files.apply_host_switch(
+                                        next_target.clone(),
+                                        next_user.as_deref(),
+                                        cx,
+                                    );
+                                })),
+                            ),
+                    )
+            }
             SafetyDialog::Conflict {
                 source,
                 destination,
@@ -2108,20 +2590,47 @@ impl Screen {
             }
             SafetyDialog::ConfirmDelete { entry } => {
                 let target = entry.clone();
+                let host_label = self
+                    .active_host
+                    .as_ref()
+                    .map(HostTarget::display_label)
+                    .unwrap_or_else(|| t("remote host", "máy chủ từ xa").to_owned());
+                let is_prod = self
+                    .active_host
+                    .as_ref()
+                    .is_some_and(HostTarget::is_production);
                 div()
                     .p_4()
                     .flex()
                     .flex_col()
                     .gap_3()
                     .child(heading(t("Confirm delete?", "Xác nhận xóa?")))
+                    .when(is_prod, |col| {
+                        col.child(callout_box(
+                            ShellIcon::AlertTriangle,
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                            t("Production host", "Máy chủ Production"),
+                            if theme::is_vi() {
+                                format!(
+                                    "Bạn đang xóa tệp trực tiếp trên máy chủ Production {host_label}."
+                                )
+                            } else {
+                                format!(
+                                    "You are deleting a file directly on Production host {host_label}."
+                                )
+                            },
+                        ))
+                    })
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::muted()))
                             .child(if theme::is_vi() {
-                                format!("Xóa \"{}\" ({})?", entry.name, entry.path)
+                                format!("Xóa \"{}\" ({}) trên {host_label}?", entry.name, entry.path)
                             } else {
-                                format!("Delete \"{}\" ({})?", entry.name, entry.path)
+                                format!("Delete \"{}\" ({}) on {host_label}?", entry.name, entry.path)
                             }),
                     )
                     .child(
@@ -2146,43 +2655,50 @@ impl Screen {
                             ),
                     )
             }
-            SafetyDialog::Rename { entry } => div()
-                .p_4()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(heading(t("Rename file?", "Đổi tên tệp?")))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::muted()))
-                        .child(if theme::is_vi() {
-                            format!("Đổi tên \"{}\" thành:", entry.name)
-                        } else {
-                            format!("Rename \"{}\" to:", entry.name)
-                        }),
-                )
-                .children(self.sftp_name.clone())
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(button("rename-cancel", t("Cancel", "Hủy"), false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.files.safety_dialog = None;
-                                cx.notify();
+            SafetyDialog::Rename { entry } => {
+                let host_label = self
+                    .active_host
+                    .as_ref()
+                    .map(HostTarget::display_label)
+                    .unwrap_or_else(|| t("remote host", "máy chủ từ xa").to_owned());
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(heading(t("Rename file?", "Đổi tên tệp?")))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child(if theme::is_vi() {
+                                format!("Đổi tên \"{}\" trên {host_label} thành:", entry.name)
+                            } else {
+                                format!("Rename \"{}\" on {host_label} to:", entry.name)
                             }),
-                        ))
-                        .child(
-                            button("rename-confirm", t("Rename", "Đổi tên"), true).on_click(
+                    )
+                    .children(self.sftp_name.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(button("rename-cancel", t("Cancel", "Hủy"), false).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.files.safety_dialog = None;
-                                    this.files.remote_rename(cx);
+                                    cx.notify();
                                 }),
+                            ))
+                            .child(
+                                button("rename-confirm", t("Rename", "Đổi tên"), true).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.files.safety_dialog = None;
+                                        this.files.remote_rename(cx);
+                                    }),
+                                ),
                             ),
-                        ),
-                ),
+                    )
+            }
         };
         Some(
             modal_overlay("files-safety-modal", 520., card).on_mouse_down(
@@ -2637,5 +3153,91 @@ mod tests {
         assert_eq!(format_size(3 * 1024 * 1024), "3.0 MB");
         assert!(!format_sftp_error(sftp::Error::Timeout).is_empty());
         assert!(!format_sftp_error(sftp::Error::Collision).is_empty());
+    }
+
+    #[test]
+    fn switching_sftp_host_clears_previous_host_state_and_rejects_stale_generation() {
+        let host_a = HostTarget {
+            name: "prod-api-01".into(),
+            address: "api-01.prod.mrw.test".into(),
+            port: 22,
+            environment: Some(Environment::Production),
+        };
+        let host_b = HostTarget {
+            name: "dev-sandbox-01".into(),
+            address: "sandbox-01.dev.mrw.test".into(),
+            port: 2222,
+            environment: Some(Environment::Development),
+        };
+        let mut screen = Screen::default();
+        let entry_a = RemoteEntry {
+            name: "secrets.env".into(),
+            path: "/srv/prod/secrets.env".into(),
+            kind: EntryKind::File,
+            size: 128,
+        };
+        screen.active_host = Some(host_a.clone());
+        screen.remote_path = "/srv/prod".into();
+        screen.remote_entries = Some(vec![entry_a.clone()]);
+        screen.remote_selected = Some(entry_a);
+        screen.remote_loading = true;
+        screen.remote_error = Some("old error".into());
+        screen.remote_notice = Some("old notice".into());
+        let gen_a = screen.host_generation;
+
+        assert!(screen.request_host_switch_state(host_b.clone(), None, 0));
+        assert_eq!(screen.active_host, Some(host_b));
+        assert!(screen.sftp.is_none());
+        assert!(screen.remote_entries.is_none());
+        assert!(screen.remote_selected.is_none());
+        assert_eq!(screen.remote_path, "/");
+        assert!(!screen.remote_loading);
+        assert!(screen.remote_error.is_none());
+        assert!(screen.remote_notice.is_none());
+        assert!(screen.safety_dialog.is_none());
+        // Stale async callbacks from host A must be discarded.
+        assert!(!screen.accept_generation(gen_a));
+        assert!(screen.accept_generation(screen.host_generation));
+    }
+
+    #[test]
+    fn switching_host_with_active_transfers_prompts_and_keeps_transfer_tagged_to_old_host() {
+        let host_a = HostTarget {
+            name: "prod-api-01".into(),
+            address: "api-01.prod.mrw.test".into(),
+            port: 22,
+            environment: Some(Environment::Production),
+        };
+        let host_b = HostTarget {
+            name: "stg-web-01".into(),
+            address: "web-01.staging.mrw.test".into(),
+            port: 22,
+            environment: Some(Environment::Staging),
+        };
+        let mut screen = Screen::default();
+        screen.active_host = Some(host_a.clone());
+        screen.remote_path = "/srv/releases".into();
+        screen.transfer_hosts.insert(42, host_a.clone());
+        let gen_a = screen.host_generation;
+
+        // While host A has an active transfer, switching prompts instead of silently replacing A.
+        assert!(!screen.request_host_switch_state(host_b.clone(), Some("deploy".into()), 1));
+        assert_eq!(screen.active_host, Some(host_a.clone()));
+        assert_eq!(screen.host_generation, gen_a);
+        assert!(matches!(
+            screen.safety_dialog,
+            Some(SafetyDialog::SwitchHostConfirm {
+                ref current,
+                ref next,
+                active_count: 1,
+                ..
+            }) if current == &host_a && next == &host_b
+        ));
+
+        // After user confirms switch, browser resets to host B while transfer #42 remains tagged to host A.
+        screen.reset_remote_session_for_host(host_b.clone());
+        assert_eq!(screen.active_host, Some(host_b));
+        assert_ne!(screen.host_generation, gen_a);
+        assert_eq!(screen.transfer_hosts.get(&42), Some(&host_a));
     }
 }
