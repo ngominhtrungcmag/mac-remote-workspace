@@ -399,7 +399,6 @@ fn button_input(
     Some(sgr_mouse(code, row, col, released, alt, ctrl))
 }
 
-#[derive(Clone)]
 pub struct Terminal {
     input: SyncSender<Vec<u8>>,
     stop: Arc<AtomicBool>,
