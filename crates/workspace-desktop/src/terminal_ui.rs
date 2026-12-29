@@ -9,19 +9,74 @@ use std::{
 use workspace_core::ai::AiTask;
 use workspace_core::terminal::{Color, Status};
 
+type Position = (usize, u16);
 #[derive(Default)]
 pub(super) struct Viewport {
     wheel: f32,
+    origin: std::cell::Cell<Point<Pixels>>,
+    anchor: Option<Position>,
+    selection: Option<(Position, Position)>,
+    pub(super) pending: Option<String>,
+}
+
+impl Viewport {
+    pub(super) fn clear_selection(&mut self) {
+        self.anchor = None;
+        self.selection = None;
+    }
+    fn highlight(&self, row: usize, cols: u16) -> Option<(u16, u16)> {
+        let (a, b) = self.selection?;
+        let (first, last) = (a.min(b), a.max(b));
+        if !(first.0..=last.0).contains(&row) {
+            return None;
+        }
+        let start = if row == first.0 { first.1 } else { 0 };
+        let end = if row == last.0 { last.1 + 1 } else { cols };
+        Some((start, end.saturating_sub(start)))
+    }
 }
 
 impl Desktop {
+    pub(super) fn copy_selection(&self, cx: &mut Context<Self>) {
+        if let (Some(frame), Some((a, b))) = (&self.snapshot, self.terminal_view.selection) {
+            let text = frame.selected(a, b);
+            if !text.is_empty() {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            }
+        }
+    }
+
+    pub(super) fn paste_clipboard(
+        &mut self,
+        text: String,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_terminal_input() {
+            return;
+        }
+        self.terminal_ai.invalidate_preview();
+        self.terminal_view.pending = None;
+        self.error = None;
+        if let Some(term) = &self.terminal {
+            match term.paste(&text, confirmed) {
+                Ok(false) => self.terminal_view.pending = Some(text),
+                Ok(true) => self.terminal_view.clear_selection(),
+                Err(e) => self.error = Some(e),
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn scroll_terminal(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(term) = &self.terminal {
             term.scroll(delta);
-            if let Some(frame) = term.snapshot(self.snapshot.as_ref().map_or(0, |s| s.revision)) {
-                self.snapshot = Some(frame);
-                cx.notify();
+            self.terminal_view.clear_selection();
+            // Only closed sessions have no frame watcher left.
+            if self.snapshot.as_ref().is_some_and(|s| s.status.closed()) {
+                self.snapshot = term.snapshot(0);
             }
+            cx.notify();
         }
     }
 }
@@ -693,6 +748,32 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             .child(div().text_color(rgb(color)).child(status.clone())),
                         )
                         .children(center_overlay)
+                        .when(desktop.terminal_view.pending.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .bg(rgb(theme::surface()))
+                                    .text_color(rgb(theme::text()))
+                                    .child("Multiple lines may execute commands. Paste?")
+                                    .child(button("paste-confirm", "Paste lines", true).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            if let Some(text) = this.terminal_view.pending.take() {
+                                                this.paste_clipboard(text, true, cx);
+                                            }
+                                            window.focus(&this.terminal_focus);
+                                        }),
+                                    ))
+                                    .child(button("paste-cancel", "Cancel", false).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.terminal_view.pending = None;
+                                            window.focus(&this.terminal_focus);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        })
                         .child(output)
                         .when(state == LifecycleState::Interrupted, |pane| {
                             pane.child(
@@ -878,7 +959,47 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
         let (row, col) = snapshot.cursor.unwrap_or_default();
         let top = line_height * f32::from(row);
         let left = cell_width * f32::from(col);
+        let (rows, cols) = snapshot.size;
+        let hit = move |this: &Desktop, p: Point<Pixels>| {
+            let origin = this.terminal_view.origin.get();
+            (
+                (((p.y - origin.y) / line_height) as usize).min(rows as usize - 1),
+                (((p.x - origin.x) / cell_width) as u16).min(cols - 1),
+            )
+        };
         div()
+            .when(!desktop.terminal_ai.selecting(), |el| {
+                el.on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        window.focus(&this.terminal_focus);
+                        let pos = hit(this, event.position);
+                        this.terminal_view.anchor = Some(pos);
+                        this.terminal_view.selection = if event.click_count == 2 {
+                            this.snapshot
+                                .as_ref()
+                                .and_then(|s| s.word(pos.0, pos.1))
+                                .map(|(a, b)| ((pos.0, a), (pos.0, b)))
+                        } else {
+                            None
+                        };
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(
+                    move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                        if event.dragging()
+                            && let Some(a) = this.terminal_view.anchor
+                        {
+                            let b = hit(this, event.position);
+                            if a != b {
+                                this.terminal_view.selection = Some((a, b));
+                                cx.notify();
+                            }
+                        }
+                    },
+                ))
+            })
             .relative()
             .font_family(MONO)
             .text_size(px(font_size))
@@ -890,6 +1011,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), _, cx| {
+                        view.read(cx).terminal_view.origin.set(bounds.origin);
                         if let Some(term) = &view.read(cx).terminal {
                             term.resize(
                                 (bounds.size.height / line_height) as u16,
@@ -934,6 +1056,19 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .when(s.underline, |el| el.underline())
                             .child(run.text.clone())
                     }))
+                    .when_some(
+                        desktop.terminal_view.highlight(index, cols),
+                        |el, (col, width)| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(cell_width * f32::from(col))
+                                    .w(cell_width * f32::from(width))
+                                    .h(line_height)
+                                    .bg(gpui::rgba(0x528fff66)),
+                            )
+                        },
+                    )
             }))
             .when(
                 snapshot.cursor.is_some() && desktop.preedit.is_none(),

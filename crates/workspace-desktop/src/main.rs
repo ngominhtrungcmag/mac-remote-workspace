@@ -923,6 +923,10 @@ impl Desktop {
                     let revision = this.snapshot.as_ref().map_or(0, |state| state.revision);
                     if let Some(snapshot) = terminal.snapshot(revision) {
                         let active = snapshot.status.active();
+                        this.terminal_view.clear_selection();
+                        if !active {
+                            this.terminal_view.pending = None;
+                        }
                         this.snapshot = Some(snapshot);
                         if !active {
                             this.terminal_ai = Default::default();
@@ -1057,6 +1061,24 @@ impl Desktop {
             return;
         }
         let key = &event.keystroke;
+        let shortcut = key.modifiers.platform
+            || (cfg!(target_os = "linux") && key.modifiers.control && key.modifiers.shift);
+        if shortcut && matches!(key.key.as_str(), "c" | "v") {
+            if key.key == "c" {
+                self.copy_selection(cx);
+            } else if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.paste_clipboard(text, false, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.terminal_view.pending.take().is_some() {
+            cx.notify();
+            if key.key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if key.modifiers.alt || key.modifiers.platform {
             return;
         }
@@ -1104,6 +1126,8 @@ impl Desktop {
     }
 
     fn send_terminal_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.terminal_view.clear_selection();
+        self.terminal_view.pending = None;
         self.terminal_ai.invalidate_preview();
         if let Some(terminal) = &self.terminal {
             self.error = terminal.send(bytes).err();

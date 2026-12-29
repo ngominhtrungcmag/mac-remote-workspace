@@ -117,6 +117,7 @@ fn styled_row(screen: &vt100::Screen, row: u16) -> Vec<Run> {
 }
 
 pub struct Snapshot {
+    wrapped: Vec<bool>,
     pub offset: usize,
     pub runs: Vec<Vec<Run>>,
     pub size: (u16, u16),
@@ -124,6 +125,66 @@ pub struct Snapshot {
     pub status: Status,
     pub lines: Vec<String>,
     pub cursor: Option<(u16, u16)>,
+}
+
+impl Run {
+    /// Inclusive column range and grapheme for each occupied terminal cell.
+    pub fn cells(&self) -> impl Iterator<Item = (u16, u16, &str)> {
+        let ascii = self.text.is_ascii();
+        (0..if ascii { self.width } else { 1 }).map(move |i| {
+            let col = self.col + i;
+            if ascii {
+                (col, col, &self.text[i as usize..i as usize + 1])
+            } else {
+                (col, col + self.width - 1, self.text.as_str())
+            }
+        })
+    }
+}
+
+impl Snapshot {
+    pub fn word(&self, row: usize, col: u16) -> Option<(u16, u16)> {
+        let mut start = None;
+        let mut hit = false;
+        let mut end = 0;
+        for (a, b, text) in self.runs.get(row)?.iter().flat_map(Run::cells) {
+            if text.trim().is_empty() {
+                if hit {
+                    break;
+                }
+                start = None;
+                continue;
+            }
+            start.get_or_insert(a);
+            hit |= (a..=b).contains(&col);
+            end = b;
+        }
+        start.filter(|_| hit).map(|s| (s, end))
+    }
+
+    pub fn selected(&self, from: (usize, u16), to: (usize, u16)) -> String {
+        let (first, last) = (from.min(to), from.max(to));
+        let mut text = String::new();
+        for (row, runs) in self
+            .runs
+            .iter()
+            .enumerate()
+            .take(last.0.saturating_add(1))
+            .skip(first.0)
+        {
+            if row > first.0 && !self.wrapped[row - 1] {
+                text.push('\n');
+            }
+            let mut line = String::new();
+            for (a, b, glyph) in runs.iter().flat_map(Run::cells) {
+                if (row, b) >= first && (row, a) <= last {
+                    line.push_str(glyph);
+                }
+            }
+            text.push_str(line.trim_end_matches(' '));
+        }
+        text
+    }
 }
 
 struct Display {
@@ -231,12 +292,45 @@ impl Terminal {
         if bytes.is_empty() || bytes.len() > MAX_INPUT {
             return Err("Terminal input is too large");
         }
-        self.input
-            .try_send(bytes.to_vec())
-            .map_err(|error| match error {
-                TrySendError::Full(_) => "Terminal input is busy. Try again.",
-                TrySendError::Disconnected(_) => "The terminal has ended.",
-            })?;
+        self.enqueue(bytes.to_vec())
+    }
+
+    /// False means the caller must confirm this exact multiline clipboard value.
+    pub fn paste(&self, text: &str, confirmed: bool) -> Result<bool, &'static str> {
+        if text.len() > 65536 {
+            return Err("Paste exceeds the 64 KiB limit.");
+        }
+        let bracketed = {
+            let d = self.display.lock().unwrap();
+            if !d.status.accepts_input() || self.stop.load(Ordering::Relaxed) {
+                return Err("The terminal has ended.");
+            }
+            d.parser.screen().bracketed_paste()
+        };
+        let mut body = text
+            .replace("\x1b[201~", "")
+            .replace("\u{9b}201~", "")
+            .replace("\r\n", "\r")
+            .replace('\n', "\r");
+        body.retain(|c| !c.is_control() || matches!(c, '\r' | '\t'));
+        if body.is_empty() {
+            return Err("No pasteable text.");
+        }
+        if bracketed {
+            body = format!("\x1b[200~{body}\x1b[201~");
+        } else if !confirmed && body.contains('\r') {
+            return Ok(false);
+        }
+        // One queue slot reserves the complete frame, including the closing marker.
+        self.enqueue(body.into_bytes())?;
+        Ok(true)
+    }
+
+    fn enqueue(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
+        self.input.try_send(bytes).map_err(|error| match error {
+            TrySendError::Full(_) => "Terminal input is busy. Try again.",
+            TrySendError::Disconnected(_) => "The terminal has ended.",
+        })?;
         self.scroll(isize::MIN);
         Ok(())
     }
@@ -278,6 +372,9 @@ impl Terminal {
                 .collect(),
             size: screen.size(),
             lines: screen.rows(0, screen.size().1).collect(),
+            wrapped: (0..screen.size().0)
+                .map(|row| screen.row_wrapped(row))
+                .collect(),
             offset: screen.scrollback(),
             cursor: (display.status == Status::Running
                 && screen.scrollback() == 0
@@ -586,7 +683,7 @@ fn write_input(
         };
         let mut remaining = bytes.as_slice();
         while !remaining.is_empty() && !done.load(Ordering::Relaxed) {
-            match writer.write(remaining) {
+            match writer.write(&remaining[..remaining.len().min(MAX_INPUT)]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(count) => remaining = &remaining[count..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1150,6 +1247,38 @@ mod tests {
         let mut value = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(fd, &mut value) }, 0);
         value
+    }
+
+    #[test]
+    fn paste_is_atomic_bounded_and_needs_consent() {
+        let (input, rx) = mpsc::sync_channel(1);
+        let term = Terminal {
+            input,
+            display: Arc::new(Mutex::new(Display::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        set_status(&term.display, Status::Running);
+        assert!(term.paste(&"x".repeat(65537), true).is_err());
+        assert_eq!(term.paste("a\r\nb", false), Ok(false));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(term.paste("a\r\nb", true), Ok(true));
+        assert_eq!(rx.recv().unwrap(), b"a\rb");
+        term.display.lock().unwrap().parser.process(b"\x1b[?2004h");
+        term.display
+            .lock()
+            .unwrap()
+            .parser
+            .process("ab 界c\r\nxyz".as_bytes());
+        let frame = term.snapshot(0).unwrap();
+        assert_eq!(frame.word(0, 4), Some((3, 5)));
+        assert_eq!(frame.selected((1, 1), (0, 4)), "界c\nxy");
+        let text = "界".repeat(500);
+        assert_eq!(term.paste(&format!("{text}\x1b[201~\n"), false), Ok(true));
+        assert!(term.paste("full", false).is_err());
+        drop(term);
+        let mut result = Vec::new();
+        write_input(&mut result, rx, &AtomicBool::new(false)).unwrap();
+        assert_eq!(result, format!("\x1b[200~{text}\r\x1b[201~").as_bytes());
     }
 
     #[test]
