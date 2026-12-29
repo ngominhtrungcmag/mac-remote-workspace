@@ -96,9 +96,13 @@ impl Desktop {
         } else {
             format!("{}:{}", profile.address, profile.port)
         };
-        let username = cx.new(|cx| Input::new("Username", String::new(), 128, cx));
-        let password =
-            cx.new(|cx| Input::new_secret("Password (one-shot)", String::new(), 64 * 1024, cx));
+        let username = cx.new(|cx| {
+            Input::new("Username", String::new(), 128, cx).with_placeholder_vi("Tên đăng nhập")
+        });
+        let password = cx.new(|cx| {
+            Input::new_secret("Password (one-shot)", String::new(), 64 * 1024, cx)
+                .with_placeholder_vi("Mật khẩu (dùng một lần)")
+        });
         window.focus(&username.read(cx).focus);
         self.ssh = Some(Connection {
             label: profile.name.clone(),
@@ -156,7 +160,13 @@ impl Desktop {
         let mut secret = (setup.auth_mode == AuthMode::Password)
             .then(|| setup.password.read(cx).value.as_bytes().to_vec());
         if setup.auth_mode == AuthMode::Password && secret.as_ref().is_some_and(Vec::is_empty) {
-            setup.message = Some(("Enter a password or choose SSH agent authentication.", true));
+            setup.message = Some((
+                theme::t(
+                    "Enter a password or choose SSH agent authentication.",
+                    "Nhập mật khẩu hoặc chọn xác thực qua tác nhân SSH.",
+                ),
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -330,7 +340,13 @@ impl Desktop {
                     setup.cancelled = None;
                     setup.phase = Phase::Ready;
                     setup.message = Some(match result {
-                        Ok(()) => ("Host key saved. Connect to start SSH.", false),
+                        Ok(()) => (
+                            theme::t(
+                                "Host key saved. Connect to start SSH.",
+                                "Đã lưu khóa máy chủ. Bấm Kết nối để mở SSH.",
+                            ),
+                            false,
+                        ),
                         Err(error) => (error, true),
                     });
                     if this.tab == Tab::Terminal && this.ssh_shown {
@@ -351,7 +367,7 @@ impl Connection {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child("SSH username")
+                .child(theme::t("SSH username", "Tên đăng nhập SSH"))
                 .child(self.username.clone())
                 .child(
                     div()
@@ -360,7 +376,7 @@ impl Connection {
                         .gap_2()
                         .child(button(
                             "ssh-auth-agent",
-                            "SSH agent",
+                            theme::t("SSH agent", "Tác nhân SSH"),
                             self.auth_mode == AuthMode::Agent,
                         ).on_click(cx.listener(|this, _, _, cx| {
                             if let Some(setup) = this.ssh.as_mut() {
@@ -370,7 +386,7 @@ impl Connection {
                         })))
                         .child(button(
                             "ssh-auth-password",
-                            "One-shot password",
+                            theme::t("One-shot password", "Mật khẩu một lần"),
                             self.auth_mode == AuthMode::Password,
                         ).on_click(cx.listener(|this, _, _, cx| {
                             if let Some(setup) = this.ssh.as_mut() {
@@ -380,11 +396,18 @@ impl Connection {
                         }))),
                 )
                 .when(self.auth_mode == AuthMode::Password, |view| {
-                    view.child(self.password.clone())
-                        .child(div().text_color(rgb(theme::muted())).child("Password is used once and is never saved."))
+                    view.child(self.password.clone()).child(
+                        div().text_color(rgb(theme::muted())).child(theme::t(
+                            "Password is used once and is never saved.",
+                            "Mật khẩu chỉ dùng một lần và không bao giờ được lưu.",
+                        )),
+                    )
                 })
                 .when(self.auth_mode == AuthMode::Agent, |view| {
-                    view.child(div().text_color(rgb(theme::muted())).child("Authentication uses identities in your SSH agent."))
+                    view.child(div().text_color(rgb(theme::muted())).child(theme::t(
+                        "Authentication uses identities in your SSH agent.",
+                        "Xác thực bằng các khóa có sẵn trong tác nhân SSH của bạn.",
+                    )))
                 }),
             Phase::Checking => div()
                 .flex()
@@ -396,7 +419,10 @@ impl Connection {
                 .border_color(rgb(theme::border()))
                 .bg(rgb(theme::bg()))
                 .child(ShellIcon::Refresh.sized(16., theme::muted()))
-                .child("Checking the SSH host key…"),
+                .child(theme::t(
+                    "Checking the SSH host key…",
+                    "Đang kiểm tra khóa máy chủ SSH…",
+                )),
             Phase::Review(key, _) => div()
                 .flex()
                 .flex_col()
@@ -417,13 +443,19 @@ impl Connection {
                                         .text_size(px(16.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme::text()))
-                                        .child("Verify SSH host key"),
+                                        .child(theme::t(
+                                            "Verify SSH host key",
+                                            "Xác minh khóa máy chủ SSH",
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(rgb(theme::prod()))
-                                        .child("Unknown host — review fingerprint before connecting"),
+                                        .child(theme::t(
+                                            "Unknown host — review fingerprint before connecting",
+                                            "Máy chủ lạ — kiểm tra dấu vân tay trước khi kết nối",
+                                        )),
                                 ),
                         ),
                 )
@@ -437,10 +469,18 @@ impl Connection {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(key_value_row("Hostname:port", self.address.clone(), true))
-                        .child(key_value_row("Algorithm", "SSH host key", false))
                         .child(key_value_row(
-                            "SHA256 fingerprint",
+                            theme::t("Hostname:port", "Máy chủ:cổng"),
+                            self.address.clone(),
+                            true,
+                        ))
+                        .child(key_value_row(
+                            theme::t("Algorithm", "Thuật toán"),
+                            theme::t("SSH host key", "Khóa máy chủ SSH"),
+                            false,
+                        ))
+                        .child(key_value_row(
+                            theme::t("SHA256 fingerprint", "Dấu vân tay SHA256"),
                             key.fingerprint().to_owned(),
                             true,
                         )),
@@ -450,8 +490,11 @@ impl Connection {
                     theme::prod(),
                     theme::warning_bg(),
                     theme::border(),
-                    "Verify out-of-band",
-                    "Compare this fingerprint with one received from the server administrator through a trusted channel.",
+                    theme::t("Verify out-of-band", "Xác minh qua kênh riêng"),
+                    theme::t(
+                        "Compare this fingerprint with one received from the server administrator through a trusted channel.",
+                        "Đối chiếu dấu vân tay này với giá trị do quản trị viên máy chủ cung cấp qua kênh tin cậy.",
+                    ),
                 )),
             Phase::Changed { expected, observed } => div()
                 .flex()
@@ -473,14 +516,20 @@ impl Connection {
                                         .text_size(px(16.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme::text()))
-                                        .child("Host key mismatch"),
+                                        .child(theme::t(
+                                            "Host key mismatch",
+                                            "Khóa máy chủ không khớp",
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme::status_danger()))
-                                        .child("Authentication blocked"),
+                                        .child(theme::t(
+                                            "Authentication blocked",
+                                            "Đã chặn xác thực",
+                                        )),
                                 ),
                         ),
                 )
@@ -494,17 +543,32 @@ impl Connection {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(key_value_row("Hostname:port", self.address.clone(), true))
-                        .child(key_value_row("Saved fingerprint", expected.clone(), true))
-                        .child(key_value_row("Observed fingerprint", observed.clone(), true)),
+                        .child(key_value_row(
+                            theme::t("Hostname:port", "Máy chủ:cổng"),
+                            self.address.clone(),
+                            true,
+                        ))
+                        .child(key_value_row(
+                            theme::t("Saved fingerprint", "Dấu vân tay đã lưu"),
+                            expected.clone(),
+                            true,
+                        ))
+                        .child(key_value_row(
+                            theme::t("Observed fingerprint", "Dấu vân tay nhận được"),
+                            observed.clone(),
+                            true,
+                        )),
                 )
                 .child(callout_box(
                     ShellIcon::ShieldAlert,
                     theme::status_danger(),
                     theme::danger_bg(),
                     theme::status_danger(),
-                    "Host key mismatch",
-                    "The presented host key does not match the saved key for this host. Authentication is blocked until verified with the server administrator.",
+                    theme::t("Host key mismatch", "Khóa máy chủ không khớp"),
+                    theme::t(
+                        "The presented host key does not match the saved key for this host. Authentication is blocked until verified with the server administrator.",
+                        "Khóa máy chủ nhận được không khớp với khóa đã lưu. Xác thực bị chặn cho tới khi xác minh lại với quản trị viên.",
+                    ),
                 )),
             Phase::Saving => div()
                 .flex()
@@ -516,7 +580,10 @@ impl Connection {
                 .border_color(rgb(theme::border()))
                 .bg(rgb(theme::bg()))
                 .child(ShellIcon::Lock.sized(16., theme::status_success()))
-                .child("Saving the verified host key…"),
+                .child(theme::t(
+                    "Saving the verified host key…",
+                    "Đang lưu khóa máy chủ đã xác minh…",
+                )),
         };
         let controls = div()
             .flex()
@@ -528,7 +595,7 @@ impl Connection {
             .border_color(rgb(theme::border()))
             .when(!matches!(self.phase, Phase::Saving), |controls| {
                 controls.child(
-                    button("cancel-ssh-setup", "Cancel", false)
+                    button("cancel-ssh-setup", theme::t("Cancel", "Hủy"), false)
                         .track_focus(&self.cancel_focus)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.ssh = None;
@@ -542,20 +609,24 @@ impl Connection {
                 button(
                     "check-ssh-key",
                     if matches!(self.phase, Phase::Ready) {
-                        "Connect"
+                        theme::t("Connect", "Kết nối")
                     } else {
-                        "Check again"
+                        theme::t("Check again", "Kiểm tra lại")
                     },
                     true,
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.check_ssh(window, cx))),
             ),
             Phase::Review(_, _) => controls.child(
-                button("trust-ssh-key", "✓ Trust and save", false)
-                    .bg(rgb(theme::success_bg()))
-                    .border_color(rgb(theme::status_success()))
-                    .text_color(rgb(theme::status_success()))
-                    .on_click(cx.listener(|this, _, window, cx| this.trust_ssh_key(window, cx))),
+                button(
+                    "trust-ssh-key",
+                    theme::t("✓ Trust and save", "✓ Tin cậy và lưu"),
+                    false,
+                )
+                .bg(rgb(theme::success_bg()))
+                .border_color(rgb(theme::status_success()))
+                .text_color(rgb(theme::status_success()))
+                .on_click(cx.listener(|this, _, window, cx| this.trust_ssh_key(window, cx))),
             ),
             Phase::Checking | Phase::Saving => controls,
         };
@@ -580,7 +651,7 @@ impl Connection {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(heading("Trust review"))
+                        .child(heading(theme::t("Trust review", "Kiểm tra tin cậy")))
                         .child(status_pill(
                             Some(ShellIcon::Terminal),
                             format!("{} · {}", self.label, self.address),

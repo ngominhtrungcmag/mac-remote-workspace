@@ -1138,17 +1138,6 @@ impl Screen {
             .find(|host| Some(&host.id) == self.selected.as_ref())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(super) fn selected_workspace(
-        &self,
-        username: &str,
-    ) -> Result<workspace_core::context::WorkspaceSelection, &'static str> {
-        let host = self
-            .selected_host()
-            .ok_or("Select a host before opening a workspace.")?;
-        workspace_core::context::WorkspaceSelection::new(host.context_with_username(username)?)
-    }
-
     fn keep_visible_selection(&mut self) {
         if self.selected_host().is_none() {
             self.selected = None;
