@@ -22,6 +22,7 @@ use super::{
         key_value_row, modal_overlay, page_header, section_tab, status_pill, text_tooltip,
     },
     home::{Environment, Host, Input},
+    route,
     theme::{self, t},
 };
 
@@ -76,6 +77,50 @@ impl HostTarget {
             format!("{} ({endpoint})", self.name)
         }
     }
+}
+
+/// Blocking: resolves the saved route, requires every key already trusted, lists.
+fn open_remote(
+    id: Option<String>,
+    endpoint: sftp::Endpoint,
+    user: &str,
+    path: &str,
+) -> Result<(Arc<SftpClient>, Vec<RemoteEntry>), String> {
+    let fail = |error| route::explain(error).to_owned();
+    let store = super::home::ssh_trust_directory().map_err(fail)?;
+    let target =
+        workspace_core::ssh::Endpoint::new(&endpoint.address, endpoint.port).map_err(fail)?;
+    let plan = route::plan(
+        super::home::saved_hosts(),
+        id.as_deref(),
+        false,
+        &target,
+        user,
+    )
+    .map_err(fail)?;
+    let chain = route::trusted(route::verify(
+        &target,
+        user,
+        plan.chain,
+        route::probe(&store, &Default::default()),
+    ))?;
+    let sftp_error = |error| {
+        format!(
+            "{}{}",
+            format_sftp_error(error),
+            route::batch_limits(&plan.options)
+        )
+    };
+    let mut client =
+        SftpClient::new(endpoint, user, target.known_hosts_file(&store)).map_err(sftp_error)?;
+    if let Some(identity) = &plan.identity {
+        client = client.with_identity_file(identity).map_err(sftp_error)?;
+    }
+    if let Some(chain) = &chain {
+        client = client.with_proxy_jumps(&store, chain).map_err(sftp_error)?;
+    }
+    let entries = client.list(path).map_err(sftp_error)?;
+    Ok((Arc::new(client), entries))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -268,6 +313,8 @@ pub(super) struct Screen {
     sftp: Option<Arc<SftpClient>>,
     host_generation: u64,
     active_host: Option<HostTarget>,
+    /// The saved host this screen was last opened for; picks its route.
+    host_id: Option<String>,
     pending_host_hint: Option<HostTarget>,
     transfer_hosts: HashMap<u64, HostTarget>,
     transfer_contexts: HashMap<u64, TransferContext>,
@@ -300,6 +347,22 @@ impl Screen {
             port,
             environment: Some(environment),
         });
+    }
+
+    pub(super) fn set_host_id(&mut self, id: &str, address: &str, port: u16) {
+        let changed = self.host_id.as_deref() != Some(id);
+        self.host_id = Some(id.to_owned());
+        // Another saved host on the same endpoint may route elsewhere: drop the
+        // connected client. Different endpoints go through the switch dialog.
+        let next = HostTarget::from_endpoint(address, port);
+        if changed
+            && self
+                .active_host
+                .clone()
+                .is_some_and(|current| current.same_endpoint(&next))
+        {
+            self.reset_remote_session_for_host(next);
+        }
     }
 
     fn accept_generation(&self, generation: u64) -> bool {
@@ -697,6 +760,7 @@ impl Screen {
             sftp: None,
             host_generation: 0,
             active_host: None,
+            host_id: None,
             pending_host_hint: None,
             transfer_hosts: HashMap::new(),
             transfer_contexts: HashMap::new(),
@@ -766,21 +830,11 @@ impl Screen {
                 return;
             }
         };
-        let store = match super::home::ssh_trust_directory() {
-            Ok(store) => store,
-            Err(error) => {
-                self.remote_error = Some(error.into());
-                return;
-            }
-        };
-        let known_hosts = store
-            .join(endpoint.port.to_string())
-            .join(&endpoint.address);
-        if !known_hosts.is_file() {
+        if workspace_core::ssh::validate_user(&user).is_err() {
             self.remote_error = Some(
                 t(
-                    "Verify this host key in SSH before opening SFTP.",
-                    "Xác minh khóa máy chủ này trong SSH trước khi mở SFTP.",
+                    "Enter a valid SSH username.",
+                    "Nhập tên đăng nhập SSH hợp lệ.",
                 )
                 .into(),
             );
@@ -799,19 +853,6 @@ impl Screen {
                 })
             })
             .unwrap_or_else(|| HostTarget::from_endpoint(&endpoint.address, endpoint.port));
-        let client = match SftpClient::new(endpoint, &user, known_hosts) {
-            Ok(client) => Arc::new(client),
-            Err(_) => {
-                self.remote_error = Some(
-                    t(
-                        "Enter a valid SSH username.",
-                        "Nhập tên đăng nhập SSH hợp lệ.",
-                    )
-                    .into(),
-                );
-                return;
-            }
-        };
         self.host_generation = self.host_generation.wrapping_add(1);
         let generation = self.host_generation;
         self.active_host = Some(target);
@@ -821,12 +862,12 @@ impl Screen {
         self.remote_loading = true;
         self.remote_error = None;
         self.remote_notice = None;
-        let request_client = client.clone();
+        let id = self.host_id.clone();
         let requested_path = path.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { request_client.list(&path) })
+                .spawn(async move { open_remote(id, endpoint, &user, &path) })
                 .await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
@@ -835,14 +876,14 @@ impl Screen {
                 }
                 files.remote_loading = false;
                 match result {
-                    Ok(entries) => {
+                    Ok((client, entries)) => {
                         files.remote_path = requested_path;
                         files.remote_entries = Some(entries);
                         files.sftp = Some(client);
                         files.remote_error = None;
                         files.pane = Pane::Remote;
                     }
-                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
+                    Err(error) => files.remote_error = Some(error),
                 }
                 cx.notify();
             });

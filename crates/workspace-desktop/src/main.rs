@@ -16,6 +16,8 @@ mod network;
 mod network;
 mod rdp_launch;
 mod replay;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod route;
 mod session_persistence;
 mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -850,6 +852,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.files
+            .set_host_id(&host.id, &host.profile.address, host.profile.port);
+        self.files
             .prefill_host(&host.profile.address, host.profile.port, None, cx);
         self.select(Tab::Files, window, cx);
     }
@@ -860,6 +864,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.network.set_tunnel_host(&host.id);
         self.network
             .prefill_tunnel(&host.profile.address, host.profile.port, cx);
         self.select(Tab::Network, window, cx);

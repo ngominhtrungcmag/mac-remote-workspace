@@ -52,6 +52,12 @@ pub(super) fn ssh_trust_directory() -> Result<std::path::PathBuf, &'static str> 
     Ok(inventory.with_file_name("ssh-host-trust"))
 }
 
+/// A fresh read for connection routing; call it off the UI thread.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn saved_hosts() -> Result<Vec<Host>, &'static str> {
+    store::read_snapshot(&store::path().ok_or("The OS did not provide a local storage directory.")?)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Environment {
     Development,
