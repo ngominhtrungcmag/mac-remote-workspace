@@ -359,6 +359,8 @@ struct UserSnippet {
     command: String,
 }
 
+const MAX_SNIPPETS: usize = 100;
+
 fn snippets_path() -> Option<std::path::PathBuf> {
     dirs::data_dir().map(|dir| dir.join("Remote Workspace Rust").join("snippets.json"))
 }
@@ -371,35 +373,81 @@ fn default_snippets() -> Vec<UserSnippet> {
         })
         .collect()
 }
-fn load_snippets() -> Vec<UserSnippet> {
-    snippets_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .filter(|snippets: &Vec<UserSnippet>| {
-            snippets.len() <= 100
-                && snippets.iter().all(|snippet| {
-                    snippet.label.len() <= 120
-                        && snippet.command.len() <= 8192
-                        && !snippet.label.chars().any(char::is_control)
-                        && !snippet.command.chars().any(char::is_control)
-                })
-        })
-        .unwrap_or_else(default_snippets)
-}
-fn save_snippets(snippets: &[UserSnippet]) {
-    if let Some(path) = snippets_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(data) = serde_json::to_vec(snippets) {
-            let _ = std::fs::write(&path, data);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
+fn validate_snippets(snippets: &[UserSnippet]) -> Result<(), &'static str> {
+    if snippets.len() > MAX_SNIPPETS {
+        return Err("Snippet limit reached (100). Delete a snippet before adding another.");
     }
+    if snippets.iter().any(|snippet| {
+        snippet.label.len() > 120
+            || snippet.command.len() > 8192
+            || snippet.label.chars().any(char::is_control)
+            || snippet.command.chars().any(char::is_control)
+    }) {
+        return Err("The snippets file contains invalid snippet text.");
+    }
+    Ok(())
+}
+
+fn load_snippets_from(path: &std::path::Path) -> Result<Vec<UserSnippet>, &'static str> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(default_snippets()),
+        Err(_) => return Err("Could not read snippets. The existing file was kept."),
+    };
+    let snippets: Vec<UserSnippet> = serde_json::from_str(&text)
+        .map_err(|_| "The snippets file is invalid JSON. The existing file was kept.")?;
+    validate_snippets(&snippets)?;
+    Ok(snippets)
+}
+
+fn load_snippets() -> Result<Vec<UserSnippet>, &'static str> {
+    snippets_path().map_or_else(|| Ok(default_snippets()), |path| load_snippets_from(&path))
+}
+
+fn save_snippets_to(path: &std::path::Path, snippets: &[UserSnippet]) -> Result<(), &'static str> {
+    validate_snippets(snippets)?;
+    let parent = path
+        .parent()
+        .ok_or("Could not determine the snippets directory.")?;
+    std::fs::create_dir_all(parent).map_err(|_| "Could not create the snippets directory.")?;
+    let suffix = format!(
+        ".snippets.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let temporary = parent.join(suffix);
+    let data = serde_json::to_vec(snippets).map_err(|_| "Could not encode snippets.")?;
+    let result = (|| {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|_| "Could not create the snippets temporary file.")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| "Could not secure the snippets temporary file.")?;
+        }
+        file.write_all(&data)
+            .map_err(|_| "Could not write snippets.")?;
+        file.sync_all().map_err(|_| "Could not flush snippets.")?;
+        std::fs::rename(&temporary, path).map_err(|_| "Could not replace snippets atomically.")
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn save_snippets(snippets: &[UserSnippet]) -> Result<(), &'static str> {
+    snippets_path().map_or(Err("Could not determine the snippets location."), |path| {
+        save_snippets_to(&path, snippets)
+    })
 }
 
 struct TerminalTab {
@@ -597,6 +645,10 @@ impl Desktop {
             cx.notify();
         })
         .detach();
+        let (snippets, snippets_error) = match load_snippets() {
+            Ok(snippets) => (snippets, None),
+            Err(error) => (default_snippets(), Some(error)),
+        };
 
         let mut desktop = Self {
             tab: Tab::initial(smoke_replay),
@@ -619,7 +671,7 @@ impl Desktop {
             palette_snippet_params: Vec::new(),
             palette_run_after_confirm: false,
             palette_notice: None,
-            snippets: load_snippets(),
+            snippets,
             toast: None,
             toast_generation: 0,
             restored_open: false,
@@ -647,7 +699,7 @@ impl Desktop {
             preedit: None,
             stopping: false,
             closing: false,
-            error: None,
+            error: snippets_error,
             frames: None,
             smoke_paint: smoke_replay.then_some(painted_frame),
             frame_index: 0,
@@ -2342,33 +2394,60 @@ impl Desktop {
             self.show_toast("Enter a snippet label and valid {{param}} template.", cx);
             return;
         }
-        if let Some(snippet) = self.snippets.get_mut(index) {
-            snippet.label = label;
-            snippet.command = command.clone();
-            save_snippets(&self.snippets);
-            self.sync_snippet_params(&command, cx);
-            self.show_toast("Snippet saved", cx);
+        if self.snippets.get(index).is_none() {
+            return;
+        }
+        let mut updated = self.snippets.clone();
+        updated[index] = UserSnippet {
+            label,
+            command: command.clone(),
+        };
+        match save_snippets(&updated) {
+            Ok(()) => {
+                self.snippets = updated;
+                self.sync_snippet_params(&command, cx);
+                self.show_toast("Snippet saved", cx);
+            }
+            Err(error) => self.show_toast(error, cx),
         }
     }
 
     fn add_snippet(&mut self, cx: &mut Context<Self>) {
-        self.snippets.push(UserSnippet {
+        if self.snippets.len() >= MAX_SNIPPETS {
+            self.show_toast(
+                "Snippet limit reached (100). Delete a snippet before adding another.",
+                cx,
+            );
+            return;
+        }
+        let mut updated = self.snippets.clone();
+        updated.push(UserSnippet {
             label: "New snippet".into(),
             command: "echo {{value}}".into(),
         });
-        save_snippets(&self.snippets);
-        let idx = self.snippets.len() - 1;
-        self.select_snippet(idx, cx);
+        match save_snippets(&updated) {
+            Ok(()) => {
+                self.snippets = updated;
+                self.select_snippet(self.snippets.len() - 1, cx);
+            }
+            Err(error) => self.show_toast(error, cx),
+        }
     }
 
     fn delete_snippet(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.snippets.len() <= 1 || index >= self.snippets.len() {
             return;
         }
-        self.snippets.remove(index);
-        save_snippets(&self.snippets);
-        self.clear_snippet_selection();
-        cx.notify();
+        let mut updated = self.snippets.clone();
+        updated.remove(index);
+        match save_snippets(&updated) {
+            Ok(()) => {
+                self.snippets = updated;
+                self.clear_snippet_selection();
+                cx.notify();
+            }
+            Err(error) => self.show_toast(error, cx),
+        }
     }
 
     fn palette_commands() -> [(
@@ -3571,8 +3650,49 @@ mod tests {
 
     use super::{
         FOCUS_TRAVERSAL_CONTEXT, ListKeyAction, PaletteItem, Tab, UserSnippet, build_palette_items,
-        home, is_explicit_quick_connect, list_key_action, palette_step, px, sidebar_collapsed,
+        home, is_explicit_quick_connect, list_key_action, load_snippets_from, palette_step, px,
+        save_snippets_to, sidebar_collapsed,
     };
+
+    #[test]
+    fn snippets_reject_item_101_without_replacing_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippets.json");
+        let original = br#"[{"label":"keep","command":"echo keep"}]"#;
+        std::fs::write(&path, original).unwrap();
+        let too_many = (0..101)
+            .map(|i| UserSnippet {
+                label: format!("s{i}"),
+                command: "echo x".into(),
+            })
+            .collect::<Vec<_>>();
+        assert!(save_snippets_to(&path, &too_many).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(load_snippets_from(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snippets_invalid_json_is_reported_and_preserves_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippets.json");
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load_snippets_from(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn snippets_write_failure_is_returned_without_mutating_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_file = dir.path().join("not-a-directory");
+        std::fs::write(&parent_file, b"sentinel").unwrap();
+        let path = parent_file.join("snippets.json");
+        let snippets = vec![UserSnippet {
+            label: "draft".into(),
+            command: "echo draft".into(),
+        }];
+        assert!(save_snippets_to(&path, &snippets).is_err());
+        assert_eq!(std::fs::read(&parent_file).unwrap(), b"sentinel");
+    }
 
     fn sample_hosts() -> Vec<home::Host> {
         vec![
