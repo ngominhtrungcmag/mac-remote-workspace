@@ -629,7 +629,6 @@ impl Screen {
             .iter()
             .filter(|selected| **selected)
             .count();
-        let has_proxy_jump = ssh_import_has_proxy_jump(entries);
         let saving = self.saving;
         let body = div()
             .max_h(px(540.))
@@ -676,25 +675,9 @@ impl Screen {
                     .flex_col()
                     .gap_3()
                     .child(note(t(
-                        "Only Host, HostName, Port, User, and ProxyJump metadata is read. Private keys are never opened. Existing matching hosts are skipped automatically.",
-                        "Chỉ đọc siêu dữ liệu Host, HostName, Port, User và ProxyJump. Không bao giờ mở khóa riêng tư. Máy chủ đã có sẵn sẽ tự động được bỏ qua.",
+                        "Supported ProxyJump routes and key paths are saved. Unsupported rows cannot be imported. Existing hosts are skipped.",
+                        "Lưu tuyến ProxyJump và đường dẫn khóa được hỗ trợ. Không thể nhập hàng không được hỗ trợ. Bỏ qua máy chủ đã có sẵn.",
                     )))
-                    .when(has_proxy_jump, |col| {
-                        col.child(callout_box(
-                            ShellIcon::AlertTriangle,
-                            theme::prod(),
-                            theme::warning_bg(),
-                            theme::prod(),
-                            t(
-                                "ProxyJump is not saved as connection config yet",
-                                "ProxyJump chưa được lưu thành cấu hình kết nối",
-                            ),
-                            t(
-                                "Host profiles do not store active ProxyJump chains yet. Entries with ProxyJump are tagged for reference only; configure jump hops separately in Network → ProxyJump.",
-                                "Hồ sơ máy chủ hiện chưa lưu chuỗi ProxyJump đang hoạt động. Các mục có ProxyJump chỉ được gắn thẻ tham chiếu; hãy cấu hình chặng trung gian riêng trong Mạng → ProxyJump.",
-                            ),
-                        ))
-                    })
                     .children(self.ssh_import_modal_error.as_ref().map(|error| {
                         callout_box(
                             ShellIcon::AlertTriangle,
@@ -725,7 +708,7 @@ impl Screen {
                                     .unwrap_or(false);
                                 let already_exists =
                                     find_existing_ssh_host(&self.hosts, entry).is_some();
-                                let has_jump = entry.proxy_jump.is_some();
+                                let warning = entry.warning.map(import_warning);
                                 div()
                                     .id(("ssh-import-entry", index))
                                     .flex()
@@ -755,8 +738,8 @@ impl Screen {
                                         .w(px(28.))
                                         .px_0()
                                         .py_0()
-                                        .when(saving, |btn| btn.opacity(0.45).cursor_default())
-                                        .when(!saving, |btn| {
+                                        .when(saving || warning.is_some(), |btn| btn.opacity(0.45).cursor_default())
+                                        .when(!saving && warning.is_none(), |btn| {
                                             btn.on_click(cx.listener(
                                                 move |desktop, _, _, cx| {
                                                     if let Some(value) = desktop
@@ -788,15 +771,7 @@ impl Screen {
                                             true,
                                         )),
                                     )
-                                    .when(has_jump, |row| {
-                                        row.child(status_pill(
-                                            Some(ShellIcon::AlertTriangle),
-                                            t("Jump tag only", "Chỉ gắn thẻ Jump"),
-                                            theme::prod(),
-                                            theme::warning_bg(),
-                                            theme::prod(),
-                                        ))
-                                    })
+                                    .children(warning.map(|warning| note(warning).text_color(rgb(theme::prod()))))
                                     .when(already_exists, |row| {
                                         row.child(status_pill(
                                             None,
@@ -3440,30 +3415,66 @@ fn find_existing_ssh_host<'a>(
     })
 }
 
-fn ssh_import_has_proxy_jump(entries: &[workspace_core::ssh_config::SshConfigEntry]) -> bool {
-    entries.iter().any(|entry| entry.proxy_jump.is_some())
+fn import_warning(warning: workspace_core::ssh_config::ImportWarning) -> &'static str {
+    use workspace_core::ssh_config::ImportWarning::*;
+    match warning {
+        MultipleIdentityFiles => t(
+            "Multiple IdentityFile entries are not supported.",
+            "Không hỗ trợ nhiều mục IdentityFile.",
+        ),
+        IdentityPath => t(
+            "Unsupported IdentityFile path or token (for example %h).",
+            "Không hỗ trợ đường dẫn hoặc token IdentityFile (ví dụ %h).",
+        ),
+        ProxySyntax => t(
+            "Unsupported ProxyJump syntax.",
+            "Cú pháp ProxyJump không được hỗ trợ.",
+        ),
+        ProxyAlias => t(
+            "ProxyJump Host aliases are not supported; use the actual address and port.",
+            "Không hỗ trợ bí danh Host trong ProxyJump; hãy dùng địa chỉ và cổng thật.",
+        ),
+        Context => t(
+            "Include, Match, ProxyCommand or shared connection rules are not supported.",
+            "Không hỗ trợ Include, Match, ProxyCommand hoặc quy tắc kết nối dùng chung.",
+        ),
+    }
 }
 
 fn ssh_import_profile(entry: &workspace_core::ssh_config::SshConfigEntry) -> Profile {
-    let tags = entry
-        .proxy_jump
-        .as_deref()
-        .map(|jump| {
-            let mut value = format!("ProxyJump {jump}");
-            if value.len() > 240 {
-                value.truncate(value.floor_char_boundary(240));
-            }
-            value
-        })
-        .unwrap_or_default();
     Profile {
         name: entry.host.clone(),
         address: entry.hostname.clone(),
         port: entry.port,
         protocol: Protocol::Ssh,
         environment: Environment::Development,
-        tags,
+        tags: String::new(),
     }
+}
+
+fn ssh_import_options(
+    entry: &workspace_core::ssh_config::SshConfigEntry,
+) -> Result<ConnectionOptions, &'static str> {
+    if let Some(warning) = entry.warning {
+        return Err(import_warning(warning));
+    }
+    let identity_path = entry
+        .identity_file
+        .as_deref()
+        .map(|path| -> Result<std::path::PathBuf, &'static str> {
+            if let Some(relative) = path.strip_prefix("~/") {
+                Ok(dirs::home_dir()
+                    .ok_or("Could not locate the home directory for IdentityFile.")?
+                    .join(relative))
+            } else {
+                Ok(path.into())
+            }
+        })
+        .transpose()?;
+    Ok(ConnectionOptions {
+        identity_path,
+        proxy_jump: entry.proxy_jump.clone(),
+    })
 }
 
 fn execute_ssh_config_import(
@@ -3492,7 +3503,7 @@ fn execute_ssh_config_import(
         }
         let favorite = existing.as_ref().is_some_and(|host| host.favorite);
         rows.push(store::ImportRow {
-            options: None,
+            options: Some(ssh_import_options(entry)?),
             id,
             profile,
             favorite,
@@ -3847,6 +3858,26 @@ mod tests {
     }
 
     #[test]
+    fn ssh_config_persists_route_and_key_path_without_opening_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/inventory.sqlite3");
+        let mut entries = workspace_core::ssh_config::parse_config(
+            "Host target\n HostName target.example.test\n ProxyJump ops@jump.example.test:2200\n IdentityFile ~/unread-key\n",
+        ).unwrap();
+        // Supply a deterministic absolute path on every platform; no key is created.
+        let key = dir.path().join("missing-key");
+        entries[0].identity_file = Some(key.to_str().unwrap().to_owned());
+        let (hosts, _) = execute_ssh_config_import(&path, &entries, &[true], &[]).unwrap();
+        assert_eq!(hosts[0].options.identity_path.as_ref(), Some(&key));
+        assert_eq!(
+            hosts[0].options.proxy_jump.as_deref(),
+            Some("ops@jump.example.test:2200")
+        );
+        assert!(hosts[0].profile.tags.is_empty());
+        assert!(!key.exists());
+    }
+
+    #[test]
     fn ssh_config_reimport_skips_duplicates_and_reports_added_and_skipped_counts() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("private/inventory.sqlite3");
@@ -3870,7 +3901,7 @@ mod tests {
              Host beta\n HostName beta.example.test\n",
         )
         .unwrap();
-        assert!(ssh_import_has_proxy_jump(&entries));
+        assert!(entries.iter().any(|entry| entry.proxy_jump.is_some()));
 
         // First import: manual-web is skipped, alpha & beta are added in one transaction.
         let (hosts_after_first, first_summary) =
