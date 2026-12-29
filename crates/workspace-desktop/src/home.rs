@@ -714,6 +714,7 @@ impl Screen {
                                     .unwrap_or(false);
                                 let already_exists =
                                     find_existing_ssh_host(&self.hosts, entry).is_some();
+                                let blocked = entry.warning.is_some_and(blocks_import);
                                 let warning = entry.warning.map(import_warning);
                                 div()
                                     .id(("ssh-import-entry", index))
@@ -744,8 +745,8 @@ impl Screen {
                                         .w(px(28.))
                                         .px_0()
                                         .py_0()
-                                        .when(saving || warning.is_some(), |btn| btn.opacity(0.45).cursor_default())
-                                        .when(!saving && warning.is_none(), |btn| {
+                                        .when(saving || blocked, |btn| btn.opacity(0.45).cursor_default())
+                                        .when(!saving && !blocked, |btn| {
                                             btn.on_click(cx.listener(
                                                 move |desktop, _, _, cx| {
                                                     if let Some(value) = desktop
@@ -775,9 +776,9 @@ impl Screen {
                                             12.,
                                             FontWeight::NORMAL,
                                             true,
-                                        )),
+                                        ))
+                                        .children(warning.map(|warning| note(warning).text_color(rgb(theme::prod())))),
                                     )
-                                    .children(warning.map(|warning| note(warning).text_color(rgb(theme::prod()))))
                                     .when(already_exists, |row| {
                                         row.child(status_pill(
                                             None,
@@ -3429,11 +3430,19 @@ fn import_warning(warning: workspace_core::ssh_config::ImportWarning) -> &'stati
             "ProxyJump Host aliases are not supported; use the actual address and port.",
             "Không hỗ trợ bí danh Host trong ProxyJump; hãy dùng địa chỉ và cổng thật.",
         ),
+        ProxyCommand => t(
+            "ProxyCommand is not supported.",
+            "Không hỗ trợ ProxyCommand.",
+        ),
         Context => t(
-            "Include, Match, ProxyCommand or shared connection rules are not supported.",
-            "Không hỗ trợ Include, Match, ProxyCommand hoặc quy tắc kết nối dùng chung.",
+            "Shared rules (Include, Match, Host *), which may add a bastion or key, are NOT imported. Check this host after importing.",
+            "Quy tắc dùng chung (Include, Match, Host *), có thể gồm bastion hoặc khóa, KHÔNG được nhập. Hãy kiểm tra lại máy chủ sau khi nhập.",
         ),
     }
+}
+
+fn blocks_import(warning: workspace_core::ssh_config::ImportWarning) -> bool {
+    warning != workspace_core::ssh_config::ImportWarning::Context
 }
 
 fn ssh_import_profile(entry: &workspace_core::ssh_config::SshConfigEntry) -> Profile {
@@ -3450,7 +3459,7 @@ fn ssh_import_profile(entry: &workspace_core::ssh_config::SshConfigEntry) -> Pro
 fn ssh_import_options(
     entry: &workspace_core::ssh_config::SshConfigEntry,
 ) -> Result<ConnectionOptions, &'static str> {
-    if let Some(warning) = entry.warning {
+    if let Some(warning) = entry.warning.filter(|warning| blocks_import(*warning)) {
         return Err(import_warning(warning));
     }
     let identity_path = entry
@@ -3870,6 +3879,22 @@ mod tests {
         );
         assert!(hosts[0].profile.tags.is_empty());
         assert!(!key.exists());
+    }
+
+    #[test]
+    fn ssh_config_with_include_is_still_importable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/inventory.sqlite3");
+        let entries = workspace_core::ssh_config::parse_config(
+            "Include ~/.orbstack/ssh/config\nHost target\n HostName target.example.test\n ProxyJump jump.example.test\nHost cmd\n ProxyCommand nc %h %p\n",
+        )
+        .unwrap();
+        let (hosts, _) = execute_ssh_config_import(&path, &entries, &[true, false], &[]).unwrap();
+        assert_eq!(
+            hosts[0].options.proxy_jump.as_deref(),
+            Some("jump.example.test")
+        );
+        assert!(execute_ssh_config_import(&path, &entries, &[false, true], &[]).is_err());
     }
 
     #[test]
