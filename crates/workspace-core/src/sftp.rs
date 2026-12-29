@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::IpAddr,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -18,6 +19,7 @@ use std::{
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 enum BatchLimit<'a> {
     Fixed(Duration),
@@ -162,6 +164,8 @@ pub enum Error {
     Process,
     Remote,
     Local,
+    /// Remote staging could not be confirmed clean; the final path was not removed.
+    Cleanup,
 }
 
 pub struct SftpClient {
@@ -174,6 +178,8 @@ pub struct SftpClient {
     timeout: Duration,
     download_idle_timeout: Duration,
     progress: Option<ProgressTarget>,
+    #[cfg(test)]
+    bandwidth_limit_kbit: Option<u32>,
 }
 
 impl SftpClient {
@@ -201,6 +207,8 @@ impl SftpClient {
             timeout: DEFAULT_TIMEOUT,
             download_idle_timeout: DOWNLOAD_IDLE_TIMEOUT,
             progress: None,
+            #[cfg(test)]
+            bandwidth_limit_kbit: None,
         })
     }
 
@@ -231,8 +239,12 @@ impl SftpClient {
 
     pub fn list(&self, path: &str) -> Result<Vec<RemoteEntry>, Error> {
         let path = sanitize_remote_path(path)?;
-        let output = self.batch(&format!("ls -lna {}", quote(&path)))?;
-        parse_listing(&output, &path)
+        self.list_directory(&path)
+    }
+
+    fn list_directory(&self, path: &str) -> Result<Vec<RemoteEntry>, Error> {
+        let output = self.batch(&format!("ls -lna {}", quote(path)))?;
+        parse_listing(&output, path)
     }
 
     pub fn download(
@@ -245,32 +257,33 @@ impl SftpClient {
         if local.as_os_str().is_empty() || local.file_name().is_none() {
             return Err(Error::Local);
         }
+        let local = std::path::absolute(local).map_err(|_| Error::Local)?;
         if local.exists() && policy == ConflictPolicy::Reject {
             return Err(Error::Collision);
         }
         let parent = local.parent().ok_or(Error::Local)?;
         fs::create_dir_all(parent).map_err(|_| Error::Local)?;
-        let stage = unique_path(parent, ".mrw-download");
+        let staging = tempfile::Builder::new()
+            .prefix(".mrw-download-")
+            .tempdir_in(parent)
+            .map_err(|_| Error::Local)?;
+        let stage = staging.path().join("payload");
         let result = self.run_batch(
-            &format!(
-                "get {} {}",
-                quote(&remote),
-                quote(stage.to_str().ok_or(Error::Local)?)
-            ),
+            &format!("get {} {}", quote(&remote), quote_local(&stage)?),
             BatchLimit::Download(&stage, self.download_idle_timeout),
         );
-        if result.is_err() {
-            let _ = fs::remove_file(&stage);
-            return result.map(|_| ());
+        result?;
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
         }
         if let Ok(meta) = fs::metadata(&stage) {
             self.report_progress(Some(meta.len()), Some(meta.len()));
         }
-        commit_download_stage(&stage, local, policy)
+        commit_download_stage(&stage, &local, policy)
     }
 
     pub fn upload(&self, local: &Path, remote: &str, policy: ConflictPolicy) -> Result<(), Error> {
-        let remote = sanitize_remote_path(remote)?;
+        let remote = mutable_remote_path(remote)?;
         let metadata = fs::metadata(local).map_err(|_| Error::Local)?;
         if !metadata.is_file() {
             return Err(Error::Local);
@@ -279,13 +292,28 @@ impl SftpClient {
         if policy == ConflictPolicy::Reject && remote_exists(self, &remote)? {
             return Err(Error::Collision);
         }
-        let stage = format!("{}.mrw-upload-{}", remote, unique_suffix());
-        let script = upload_script(local, &stage, &remote, policy)?;
-        let result = self.run_batch(&script, BatchLimit::Upload);
-        if result.is_err() {
-            let _ = self.batch(&format!("rm {}", quote(&stage)));
+        let stage = match remote.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/.mrw-upload-{}", unique_suffix()),
+            None => format!(".mrw-upload-{}", unique_suffix()),
+        };
+        let put = format!("put {} {}", quote_local(local)?, quote(&stage));
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
         }
-        result.map(|_| ())
+        let result = self.run_batch(&put, BatchLimit::Upload).and_then(|_| {
+            if self.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            // Publication is a short commit step. Do not interrupt it midway and
+            // then claim a cancellation even though the destination was published.
+            self.independent(self.timeout)
+                .batch(&upload_commit(&stage, &remote, policy))
+                .map(|_| ())
+        });
+        if result.is_err() || policy == ConflictPolicy::Reject {
+            self.cleanup_upload_stage(&stage)?;
+        }
+        result
     }
 
     /// Remove one remote file or directory after the caller has selected its kind.
@@ -340,6 +368,32 @@ impl SftpClient {
             timeout: self.timeout,
             download_idle_timeout: self.download_idle_timeout,
             progress: None,
+            #[cfg(test)]
+            bandwidth_limit_kbit: self.bandwidth_limit_kbit,
+        }
+    }
+
+    fn independent(&self, timeout: Duration) -> Self {
+        let mut client = self.with_cancellation(Arc::default());
+        client.inherited_cancellation = None;
+        client.timeout = timeout;
+        client
+    }
+
+    fn cleanup_upload_stage(&self, stage: &str) -> Result<(), Error> {
+        let mut client = self.independent(CLEANUP_TIMEOUT);
+        let started = Instant::now();
+        if client.batch(&format!("rm {}", quote(stage))).is_ok() {
+            return Ok(());
+        }
+        // Cancellation may have happened before the server created the stage.
+        client.timeout = CLEANUP_TIMEOUT.saturating_sub(started.elapsed());
+        if client.timeout.is_zero() {
+            return Err(Error::Cleanup);
+        }
+        match remote_exists(&client, stage) {
+            Ok(false) => Ok(()),
+            _ => Err(Error::Cleanup),
         }
     }
 
@@ -370,6 +424,10 @@ impl SftpClient {
             "-P",
             &self.endpoint.port.to_string(),
         ]);
+        #[cfg(test)]
+        if let Some(limit) = self.bandwidth_limit_kbit {
+            command.args(["-l", &limit.to_string()]);
+        }
         for option in [
             "BatchMode=yes",
             "ConnectTimeout=30",
@@ -397,30 +455,30 @@ impl SftpClient {
             .env("HOME", "/dev/null")
             .env("LC_ALL", "C")
             .env("SSH_AUTH_SOCK", agent_socket);
+        // sftp starts ssh as a child; interrupt the whole group before joining
+        // pipe readers or performing any cleanup on a fresh connection.
         command
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|_| Error::Process)?;
-        let mut stdin = child.stdin.take().ok_or(Error::Process)?;
-        stdin
-            .write_all(format!("{}\nquit\n", script).as_bytes())
-            .map_err(|_| Error::Process)?;
-        drop(stdin);
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let input = format!("{script}\nquit\n");
+        let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
         let stdout = child.stdout.take().ok_or(Error::Process)?;
         let stderr = child.stderr.take().ok_or(Error::Process)?;
         let out = thread::spawn(|| read_bounded(stdout));
         let err = thread::spawn(|| read_bounded(stderr));
         let mut deadline = BatchDeadline::new(limit, Instant::now());
-        let mut interrupted = None;
-        loop {
+        let result = loop {
             if self.is_cancelled() {
-                let _ = child.kill();
-                interrupted = Some(Error::Cancelled);
-                break;
+                break Err(Error::Cancelled);
             }
-            if child.try_wait().map_err(|_| Error::Process)?.is_some() {
-                break;
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(_) => break Err(Error::Process),
             }
             let previous_bytes = deadline.bytes;
             let expired = deadline.expired(Instant::now());
@@ -428,23 +486,27 @@ impl SftpClient {
                 self.report_progress(Some(deadline.bytes), None);
             }
             if expired {
-                let _ = child.kill();
-                interrupted = Some(Error::Timeout);
-                break;
+                break Err(Error::Timeout);
             }
             thread::sleep(Duration::from_millis(10));
+        };
+        if result.is_err() {
+            // SAFETY: this still-owned child was started in a new group with PGID = PID.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = child.wait();
         }
-        let status = child.wait().map_err(|_| Error::Process)?;
-        let stdout = out.join().map_err(|_| Error::Process)??;
-        let stderr = err.join().map_err(|_| Error::Process)??;
-        if let Some(error) = interrupted {
-            let _ = (stdout, stderr);
-            return Err(error);
-        }
+        let written = writer.join();
+        let stdout = out.join();
+        let stderr = err.join();
+        let status = result?;
+        let stdout = stdout.map_err(|_| Error::Process)??;
+        let _ = stderr.map_err(|_| Error::Process)??;
         if !status.success() {
-            let _ = stderr;
             return Err(Error::Remote);
         }
+        written
+            .map_err(|_| Error::Process)?
+            .map_err(|_| Error::Process)?;
         String::from_utf8(stdout).map_err(|_| Error::Remote)
     }
 }
@@ -673,7 +735,7 @@ fn remote_exists(client: &SftpClient, remote: &str) -> Result<bool, Error> {
         None => (".", remote),
     };
     Ok(client
-        .list(parent)?
+        .list_directory(parent)?
         .into_iter()
         .any(|entry| entry.name == name || entry.name.ends_with(&format!("/{name}"))))
 }
@@ -707,29 +769,23 @@ fn commit_download_stage(
     result
 }
 
-fn upload_script(
-    local: &Path,
-    stage: &str,
-    destination: &str,
-    policy: ConflictPolicy,
-) -> Result<String, Error> {
-    let local = local.to_str().ok_or(Error::Local)?;
-    let commit = match policy {
-        ConflictPolicy::Reject => {
-            // OpenSSH sftp has no rename-no-replace primitive. Linking the
-            // staged file publishes it atomically without clobbering an
-            // existing destination. Servers/filesystems that do not support
-            // hard links fail safely and leave the destination untouched.
-            format!(
-                "ln {} {}\nrm {}",
-                quote(stage),
-                quote(destination),
-                quote(stage)
-            )
-        }
-        ConflictPolicy::Replace => format!("rename {} {}", quote(stage), quote(destination)),
+fn upload_commit(stage: &str, destination: &str, policy: ConflictPolicy) -> String {
+    // Linking the staged file publishes it without clobbering an existing
+    // destination. Servers/filesystems without hard-link support fail safely.
+    let verb = match policy {
+        ConflictPolicy::Reject => "ln",
+        ConflictPolicy::Replace => "rename",
     };
-    Ok(format!("put {} {}\n{commit}", quote(local), quote(stage)))
+    format!("{verb} {} {}", quote(stage), quote(destination))
+}
+
+fn quote_local(path: &Path) -> Result<String, Error> {
+    let path = std::path::absolute(path).map_err(|_| Error::Local)?;
+    let path = path.to_str().ok_or(Error::Local)?;
+    if path.chars().any(char::is_control) || path.contains(['*', '?', '[', ']', '\\']) {
+        return Err(Error::Local);
+    }
+    Ok(quote(path))
 }
 
 fn read_bounded<R: Read>(reader: R) -> Result<Vec<u8>, Error> {
@@ -748,9 +804,11 @@ fn read_bounded<R: Read>(reader: R) -> Result<Vec<u8>, Error> {
 pub fn sanitize_remote_path(path: &str) -> Result<String, Error> {
     if path.is_empty()
         || path.len() > MAX_REMOTE_PATH_BYTES
-        || path
-            .bytes()
-            .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
+        || path.starts_with('-')
+        // OpenSSH applies globbing to some quoted path operands. Reject
+        // ambiguous operands rather than acting on a different file.
+        || path.chars().any(char::is_control)
+        || path.contains(['*', '?', '[', ']', '\\'])
     {
         return Err(Error::InvalidPath);
     }
@@ -775,18 +833,24 @@ fn quote(path: &str) -> String {
 }
 
 fn unique_suffix() -> String {
-    SystemTime::now()
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos()
-        .to_string()
-}
-fn unique_path(parent: &Path, prefix: &str) -> PathBuf {
-    parent.join(format!("{}-{}", prefix, unique_suffix()))
+        .as_nanos();
+    format!(
+        "{}-{now}-{}",
+        std::process::id(),
+        NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub fn parse_listing(output: &str, directory: &str) -> Result<Vec<RemoteEntry>, Error> {
-    let directory = sanitize_remote_path(directory)?;
+    let directory = if directory == "." {
+        ".".to_owned()
+    } else {
+        sanitize_remote_path(directory)?
+    };
     if output
         .chars()
         .any(|character| character == '\r' || character == '\0')
@@ -1006,25 +1070,153 @@ mod tests {
 
     #[test]
     fn upload_commit_policy_is_explicit_and_safe() {
-        let reject = upload_script(
-            Path::new("/tmp/local file"),
-            "/tmp/.mrw-upload-stage",
-            "/tmp/remote file",
-            ConflictPolicy::Reject,
-        )
-        .unwrap();
-        assert!(reject.contains("put \"/tmp/local file\" \"/tmp/.mrw-upload-stage\""));
-        assert!(reject.contains("ln \"/tmp/.mrw-upload-stage\" \"/tmp/remote file\""));
-        assert!(!reject.contains("rename \"/tmp/.mrw-upload-stage\""));
+        assert_eq!(
+            upload_commit(
+                "/tmp/.mrw-upload-stage",
+                "/tmp/remote file",
+                ConflictPolicy::Reject
+            ),
+            "ln \"/tmp/.mrw-upload-stage\" \"/tmp/remote file\""
+        );
+        assert_eq!(
+            upload_commit("/tmp/stage", "/tmp/remote", ConflictPolicy::Replace),
+            "rename \"/tmp/stage\" \"/tmp/remote\""
+        );
+        assert_eq!(quote_local(Path::new("bad\nname")), Err(Error::Local));
+        assert_eq!(
+            sanitize_remote_path("/folder/name*"),
+            Err(Error::InvalidPath)
+        );
+    }
 
-        let replace = upload_script(
-            Path::new("/tmp/local"),
-            "/tmp/stage",
-            "/tmp/remote",
-            ConflictPolicy::Replace,
+    #[test]
+    #[ignore = "requires run-ssh-fixture.sh's disposable sshd and agent"]
+    fn loopback_sftp_transfer_lifecycle() {
+        let socket = PathBuf::from(std::env::var_os("SSH_AUTH_SOCK").unwrap());
+        let sandbox = socket.parent().unwrap();
+        assert!(
+            sandbox
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mrw-native-ssh-fixture.")
+        );
+        let temp = tempfile::tempdir_in(sandbox).unwrap();
+        let port = std::env::var("MRW_RUST_TEST_SSH_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let user = std::env::var("MRW_RUST_TEST_SSH_USER").unwrap();
+        let mut client = SftpClient::new(
+            Endpoint::new("127.0.0.1", port).unwrap(),
+            &user,
+            sandbox.join("known_hosts"),
+        )
+        .unwrap()
+        .with_timeout(Duration::from_secs(1))
+        .with_download_idle_timeout(Duration::from_secs(12));
+        client.bandwidth_limit_kbit = Some(512);
+        let client = Arc::new(client);
+        let payload = vec![0x5a; 256 * 1024];
+        let remote = temp.path().join("remote");
+        let local = temp.path().join("download");
+        fs::write(&remote, &payload).unwrap();
+
+        let started = Instant::now();
+        client
+            .download(remote.to_str().unwrap(), &local, ConflictPolicy::Reject)
+            .unwrap();
+        assert!(started.elapsed() > client.timeout);
+        assert_eq!(fs::read(local).unwrap(), payload);
+        let target = temp.path().join("uploaded");
+        let started = Instant::now();
+        client
+            .upload(&remote, target.to_str().unwrap(), ConflictPolicy::Replace)
+            .unwrap();
+        assert!(started.elapsed() > client.timeout);
+        assert_eq!(fs::read(target).unwrap(), payload);
+
+        let large = temp.path().join("large");
+        fs::write(&large, vec![0x3b; 2 * 1024 * 1024]).unwrap();
+        let queue = TransferQueue::new();
+        let destination = temp.path().join("cancelled");
+        let id = queue
+            .enqueue_upload(
+                client.clone(),
+                &large,
+                destination.to_str().unwrap(),
+                ConflictPolicy::Replace,
+            )
+            .unwrap();
+        wait_for(|| {
+            fs::read_dir(temp.path()).unwrap().flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".mrw-upload-")
+                    && entry.metadata().is_ok_and(|m| m.len() > 0)
+            })
+        });
+        assert!(queue.cancel(id));
+        assert!(queue.cancel_all_and_wait(Duration::from_secs(8)));
+        assert_eq!(queue.snapshot()[0].status, TransferStatus::Cancelled);
+        assert_eq!(queue.snapshot()[0].total_bytes, Some(2 * 1024 * 1024));
+        assert!(!destination.exists());
+        assert_no_staging(temp.path());
+
+        let id = queue
+            .enqueue_download(
+                client,
+                large.to_str().unwrap(),
+                &destination,
+                ConflictPolicy::Reject,
+            )
+            .unwrap();
+        wait_for(|| {
+            queue.snapshot()[1]
+                .bytes_transferred
+                .is_some_and(|bytes| bytes > 0)
+        });
+        assert!(queue.cancel(id));
+        assert!(queue.cancel_all_and_wait(Duration::from_secs(8)));
+        assert_eq!(queue.snapshot()[1].status, TransferStatus::Cancelled);
+        assert!(!destination.exists());
+        assert_no_staging(temp.path());
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(8);
+        while !condition() {
+            assert!(Instant::now() < limit, "fixture did not make progress");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn assert_no_staging(path: &Path) {
+        assert!(
+            fs::read_dir(path)
+                .unwrap()
+                .flatten()
+                .all(|entry| !entry.file_name().to_string_lossy().starts_with(".mrw-"))
+        );
+    }
+
+    #[test]
+    fn cleanup_uses_a_fresh_bounded_cancellation_scope() {
+        let parent = SftpClient::new(
+            Endpoint::new("127.0.0.1", 22).unwrap(),
+            "qa",
+            "/tmp/known_hosts",
         )
         .unwrap();
-        assert!(replace.contains("rename \"/tmp/stage\" \"/tmp/remote\""));
+        let child = parent.with_cancellation(Arc::default());
+        child.cancel();
+        parent.cancel();
+        let cleanup = child.independent(CLEANUP_TIMEOUT);
+        assert!(child.is_cancelled());
+        assert!(!cleanup.is_cancelled());
+        assert_eq!(cleanup.timeout, CLEANUP_TIMEOUT);
+        assert_eq!(cleanup.known_hosts, child.known_hosts);
     }
 
     #[test]
