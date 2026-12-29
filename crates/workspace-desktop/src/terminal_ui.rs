@@ -1,9 +1,10 @@
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, ElementInputHandler, InputHandler, Pixels, Point,
-    SharedString, UTF16Selection, Window, canvas, div, font, prelude::*, px, rgb,
+    AnyElement, App, Bounds, Context, Div, ElementInputHandler, FontWeight, InputHandler, Pixels,
+    Point, ScrollHandle, SharedString, UTF16Selection, Window, canvas, div, font, prelude::*, px,
+    rgb,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ops::Range,
     rc::{Rc, Weak},
 };
@@ -219,15 +220,19 @@ impl Session {
             .unwrap_or_else(|| theme::t("Local", "Cục bộ").into())
     }
 
-    fn label(&self) -> String {
-        let state = match self.status {
+    fn state_label(&self) -> &'static str {
+        match self.status {
             status if self.stopping && status.active() => theme::t("Stopping", "Đang dừng"),
             Status::Starting => theme::t("Starting", "Đang mở"),
             Status::Running => theme::t("Running", "Đang chạy"),
             Status::Stopped => theme::t("Stopped", "Đã dừng"),
             Status::Exited(_) => theme::t("Exited", "Đã thoát"),
             Status::Failed(_) => theme::t("Failed", "Lỗi"),
-        };
+        }
+    }
+
+    fn label(&self) -> String {
+        let state = self.state_label();
         let production = if self.production() { "PROD · " } else { "" };
         let output = if self.new_output { "● " } else { "" };
         format!("{output}{production}{} · {state}", self.name())
@@ -595,61 +600,313 @@ impl Desktop {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTabKey {
+    Session(u64),
+    PendingSsh,
+}
+
+struct TabStripScroll {
+    handle: ScrollHandle,
+    last_active: Option<ActiveTabKey>,
+    last_count: usize,
+}
+
+impl Default for TabStripScroll {
+    fn default() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            last_active: None,
+            last_count: 0,
+        }
+    }
+}
+
+thread_local! {
+    static TAB_STRIP_SCROLL: RefCell<TabStripScroll> = RefCell::new(TabStripScroll::default());
+}
+
+fn active_tab_scroll_index(
+    ids: &[u64],
+    selected: Option<u64>,
+    setup_visible: bool,
+    has_pending_ssh: bool,
+) -> Option<usize> {
+    if setup_visible && has_pending_ssh {
+        Some(ids.len())
+    } else {
+        let sel = selected?;
+        ids.iter().position(|&id| id == sel)
+    }
+}
+
+fn tab_strip_scroll_handle(
+    ids: &[u64],
+    selected: Option<u64>,
+    setup_visible: bool,
+    has_pending_ssh: bool,
+) -> ScrollHandle {
+    let active_key = if setup_visible && has_pending_ssh {
+        Some(ActiveTabKey::PendingSsh)
+    } else {
+        selected.map(ActiveTabKey::Session)
+    };
+    let count = ids.len() + usize::from(has_pending_ssh);
+    TAB_STRIP_SCROLL.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.last_active != active_key || state.last_count != count {
+            state.last_active = active_key;
+            state.last_count = count;
+            if let Some(ix) = active_tab_scroll_index(ids, selected, setup_visible, has_pending_ssh)
+            {
+                state.handle.scroll_to_item(ix);
+            }
+        }
+        state.handle.clone()
+    })
+}
+
 pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl IntoElement {
     let setup = desktop.ssh_visible();
     let selected = desktop.sessions.selected();
+    let pending_label = desktop.pending_ssh_label();
+    let ids: Vec<u64> = desktop.sessions.iter().map(|(id, _)| id).collect();
+    let scroll_handle = tab_strip_scroll_handle(&ids, selected, setup, pending_label.is_some());
+    let ring = focus_ring();
+
     let tabs =
         desktop.sessions.iter().map(|(id, session)| {
-            let border = if session.production() {
-                theme::prod()
+            let is_selected = !setup && selected == Some(id);
+            let is_prod = session.production();
+            let full_label = session.label();
+            let state_text = session.state_label();
+            let (slot_bg, slot_border, name_fg, state_fg, close_fg, close_hover) = if is_selected {
+                (
+                    theme::selected(),
+                    if is_prod {
+                        theme::prod()
+                    } else {
+                        theme::accent()
+                    },
+                    theme::text(),
+                    theme::muted(),
+                    theme::text(),
+                    theme::surface_elevated(),
+                )
             } else {
-                theme::border()
+                (
+                    theme::surface(),
+                    if is_prod {
+                        theme::prod()
+                    } else {
+                        theme::border()
+                    },
+                    theme::text(),
+                    theme::muted(),
+                    theme::muted(),
+                    theme::surface_elevated(),
+                )
             };
+            let state_color = match session.status {
+                Status::Failed(_) => theme::status_danger(),
+                Status::Exited(code) if code != 0 && session.host.is_some() => theme::prod(),
+                _ => state_fg,
+            };
+            let ring_tab = ring.clone();
+            let ring_close = ring.clone();
+
             div()
                 .id(("session-tab-slot", id))
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .border_b_2()
-                .border_color(rgb(border))
+                .min_h(px(32.))
+                .max_w(px(248.))
+                .rounded(px(theme::RADIUS_MD))
+                .border_1()
+                .border_color(rgb(slot_border))
+                .when(is_prod, |el| el.border_l(px(3.)))
+                .bg(rgb(slot_bg))
+                .overflow_hidden()
                 .child(
-                    button("session-tab", "", !setup && selected == Some(id))
-                        .child(div().max_w(px(220.)).truncate().child(session.label()))
+                    div()
+                        .id(("session-tab", id))
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(10.))
+                        .pr(px(4.))
+                        .py(px(5.))
+                        .focus(move |style| style.shadow(ring_tab.clone()))
+                        .tooltip(move |_, cx| text_tooltip(full_label.clone(), cx))
+                        .when(session.new_output, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded_full()
+                                    .bg(rgb(theme::accent())),
+                            )
+                        })
+                        .when(is_prod, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme::warning_bg()))
+                                    .border_1()
+                                    .border_color(rgb(theme::prod()))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::prod()))
+                                    .child("PROD"),
+                            )
+                        })
+                        .child(div().flex_1().min_w_0().child(ellipsis_text(
+                            session.name(),
+                            name_fg,
+                            12.5,
+                            if is_selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            },
+                            false,
+                        )))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(rgb(state_color))
+                                .child(state_text),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.switch_terminal(id, window, cx)
                         })),
                 )
-                .child(button("session-tab-close", "×", false).on_click(
-                    cx.listener(move |this, _, window, cx| this.request_close(id, window, cx)),
-                ))
+                .child(
+                    div()
+                        .id(("session-tab-close", id))
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(24.))
+                        .h(px(24.))
+                        .mr(px(4.))
+                        .rounded(px(4.))
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(close_fg))
+                        .hover(move |style| style.bg(rgb(close_hover)))
+                        .focus(move |style| style.shadow(ring_close.clone()))
+                        .tooltip(|_, cx| text_tooltip(theme::t("Close tab", "Đóng tab"), cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.request_close(id, window, cx)
+                        }))
+                        .child("×"),
+                )
         });
-    div()
+
+    let strip = div()
         .id("terminal-tabs")
         .flex()
-        .flex_shrink_0()
+        .flex_1()
         .min_w_0()
         .items_center()
         .gap_1()
         .overflow_x_scroll()
+        .track_scroll(&scroll_handle)
         .children(tabs)
-        .children(desktop.pending_ssh_label().map(|label| {
-            button("pending-ssh-tab", "", setup)
+        .children(pending_label.map(|label| {
+            let full_pending = label.clone();
+            let ring_pending = ring.clone();
+            div()
+                .id("pending-ssh-tab")
+                .tab_index(0)
+                .cursor_pointer()
                 .flex_shrink_0()
-                .child(div().max_w(px(220.)).truncate().child(label))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_h(px(32.))
+                .max_w(px(240.))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(theme::RADIUS_MD))
+                .border_1()
+                .border_color(rgb(if setup {
+                    theme::accent()
+                } else {
+                    theme::border()
+                }))
+                .bg(rgb(if setup {
+                    theme::selected()
+                } else {
+                    theme::surface()
+                }))
+                .focus(move |style| style.shadow(ring_pending.clone()))
+                .tooltip(move |_, cx| text_tooltip(full_pending.clone(), cx))
+                .child(ShellIcon::Lock.sized(12., theme::accent()))
+                .child(div().flex_1().min_w_0().child(ellipsis_text(
+                    label,
+                    theme::text(),
+                    12.5,
+                    if setup {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    },
+                    false,
+                )))
                 .on_click(cx.listener(|this, _, window, cx| this.show_ssh_setup(window, cx)))
-        }))
+        }));
+
+    let actions = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .pl_1()
+        .border_l_1()
+        .border_color(rgb(theme::border()))
         .child(
             button("new-local-tab", theme::t("+ Local", "+ Cục bộ"), false)
+                .min_h(px(32.))
+                .py(px(5.))
+                .px(px(10.))
                 .flex_shrink_0()
                 .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
         )
         .child(
             button("new-ssh-tab", "+ SSH", false)
+                .min_h(px(32.))
+                .py(px(5.))
+                .px(px(10.))
                 .flex_shrink_0()
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.select(super::Tab::Home, window, cx);
                 })),
-        )
+        );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_shrink_0()
+        .min_w_0()
+        .items_center()
+        .gap_1()
+        .child(strip)
+        .child(actions)
 }
 
 fn terminal_bg() -> u32 {
@@ -683,7 +940,10 @@ fn palette(color: Color, default: u32, light_text: bool) -> u32 {
 
 use super::{
     Desktop, MONO, TERMINAL_BG,
-    components::{ShellIcon, button, callout_box, key_value_row, status_pill},
+    components::{
+        ShellIcon, button, callout_box, ellipsis_text, focus_ring, key_value_row, status_pill,
+        text_tooltip,
+    },
     theme,
 };
 
@@ -720,6 +980,7 @@ fn lifecycle_state(
             }
         }
         Some(Status::Running) => LifecycleState::Connected,
+        Some(Status::Exited(code)) if is_remote && code != 0 => LifecycleState::Interrupted,
         Some(Status::Stopped) | Some(Status::Exited(_)) => LifecycleState::Closed,
         Some(Status::Failed(_)) => {
             if is_remote {
@@ -1041,26 +1302,40 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         )),
                 )
                 .child(
-                    div().flex().justify_end().child(
-                        button(
-                            "closed-session-action",
-                            if remote.is_some() {
-                                "Close"
-                            } else {
-                                "Start local shell"
-                            },
-                            remote.is_none(),
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if this.sessions.get(id).is_some_and(|s| s.host.is_some()) {
-                                    this.request_close(id, window, cx);
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .when(remote.is_some(), |row| {
+                            row.child(
+                                button("retry-ssh-session", theme::t("Retry", "Thử lại"), false)
+                                    .border_color(rgb(theme::cyan_accent()))
+                                    .text_color(rgb(theme::cyan_accent()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.retry_session(id, window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            button(
+                                "closed-session-action",
+                                if remote.is_some() {
+                                    theme::t("Close", "Đóng")
                                 } else {
-                                    this.start(window, cx);
-                                }
-                            },
-                        )),
-                    ),
+                                    theme::t("Start local shell", "Mở shell cục bộ")
+                                },
+                                remote.is_none(),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if this.sessions.get(id).is_some_and(|s| s.host.is_some()) {
+                                        this.request_close(id, window, cx);
+                                    } else {
+                                        this.start(window, cx);
+                                    }
+                                },
+                            )),
+                        ),
                 ),
         ),
         _ => None,
@@ -1114,16 +1389,31 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         ),
                 )
                 .child(lifecycle_pill(state))
-                .child(
+                .child({
+                    let subtitle = remote.map_or_else(
+                        || {
+                            theme::t(
+                                "Disposable home and working directory",
+                                "Thư mục làm việc cục bộ tạm",
+                            )
+                            .to_owned()
+                        },
+                        |host| format!("{host} · PTY"),
+                    );
+                    let tip = subtitle.clone();
                     div()
+                        .id("terminal-session-subtitle")
                         .flex_1()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::muted()))
-                        .child(remote.map_or_else(
-                            || "Disposable home and working directory".into(),
-                            |host| format!("{host} · PTY"),
-                        )),
-                )
+                        .min_w_0()
+                        .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+                        .child(ellipsis_text(
+                            subtitle,
+                            theme::muted(),
+                            12.,
+                            FontWeight::NORMAL,
+                            false,
+                        ))
+                })
                 .when(
                     desktop.ai_eligible() && !desktop.terminal_ai.open(),
                     |bar| {
@@ -1254,7 +1544,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         .border_color(rgb(theme::border()))
                         .rounded_md()
                         .overflow_hidden()
-                        .bg(rgb(TERMINAL_BG))
+                        .bg(rgb(terminal_bg()))
                         .child(
                             pane_header(if remote.is_some() {
                                 "Remote SSH · PTY"
@@ -1318,7 +1608,8 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         }),
                 )
                 .when_some(remote, |layout, host| {
-                    layout.child(host_inspector(host, state, status.clone(), color))
+                    let narrow = f32::from(window.viewport_size().width) < 1100.;
+                    layout.child(host_inspector(host, state, status.clone(), color, narrow))
                 }),
         )
         .when(desktop.accepts_terminal_input(), |panel| {
@@ -1336,17 +1627,20 @@ fn host_inspector(
     state: LifecycleState,
     status: SharedString,
     status_color: u32,
+    narrow: bool,
 ) -> Div {
+    let full_host = host.to_owned();
     div()
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .w(px(268.))
+        .w(px(if narrow { 220. } else { 264. }))
         .min_h_0()
         .rounded_md()
         .border_1()
         .border_color(rgb(theme::border()))
         .bg(rgb(theme::surface()))
+        .overflow_hidden()
         .child(
             div()
                 .flex()
@@ -1357,8 +1651,14 @@ fn host_inspector(
                 .border_b_1()
                 .border_color(rgb(theme::border()))
                 .child(ShellIcon::Info.sized(14., theme::muted()))
-                .child("Host inspector")
-                .child(div().ml_auto().child(lifecycle_pill(state))),
+                .child(div().flex_1().min_w_0().child(ellipsis_text(
+                    theme::t("Host inspector", "Chi tiết máy chủ"),
+                    theme::text(),
+                    12.5,
+                    FontWeight::MEDIUM,
+                    false,
+                )))
+                .child(div().flex_shrink_0().child(lifecycle_pill(state))),
         )
         .child(
             div()
@@ -1369,17 +1669,20 @@ fn host_inspector(
                 .text_size(px(12.))
                 .child(
                     div()
+                        .id("terminal-inspector-host")
                         .flex()
                         .items_center()
                         .gap_2()
+                        .min_w_0()
+                        .tooltip(move |_, cx| text_tooltip(full_host.clone(), cx))
                         .child(ShellIcon::Server.sized(16., theme::accent()))
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::text()))
-                                .child(host.to_owned()),
-                        ),
+                        .child(div().flex_1().min_w_0().child(ellipsis_text(
+                            host.to_owned(),
+                            theme::text(),
+                            14.,
+                            FontWeight::SEMIBOLD,
+                            false,
+                        ))),
                 )
                 .child(inspector_row("Protocol", "SSH"))
                 .child(
@@ -2301,5 +2604,50 @@ mod tests {
             state.focused
         ));
         assert_eq!(marked_range(state.preedit.as_deref().unwrap()), 0..2);
+    }
+
+    #[test]
+    fn active_tab_scroll_index_tracks_selected_and_pending_ssh_tabs() {
+        let ids: Vec<u64> = (1..=8).collect();
+        assert_eq!(
+            super::active_tab_scroll_index(&ids, Some(1), false, false),
+            Some(0)
+        );
+        assert_eq!(
+            super::active_tab_scroll_index(&ids, Some(8), false, false),
+            Some(7)
+        );
+        assert_eq!(
+            super::active_tab_scroll_index(&ids, Some(3), true, true),
+            Some(8)
+        );
+        assert_eq!(
+            super::active_tab_scroll_index(&ids, Some(3), false, true),
+            Some(2)
+        );
+        assert_eq!(
+            super::active_tab_scroll_index(&[], None, true, true),
+            Some(0)
+        );
+        assert_eq!(
+            super::active_tab_scroll_index(&[], None, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_nonzero_exit_maps_to_interrupted_with_retry_path() {
+        assert!(matches!(
+            super::lifecycle_state(Some(super::Status::Exited(255)), false, true, true),
+            super::LifecycleState::Interrupted
+        ));
+        assert!(matches!(
+            super::lifecycle_state(Some(super::Status::Exited(0)), false, true, true),
+            super::LifecycleState::Closed
+        ));
+        assert!(matches!(
+            super::lifecycle_state(Some(super::Status::Exited(1)), false, false, true),
+            super::LifecycleState::Closed
+        ));
     }
 }
