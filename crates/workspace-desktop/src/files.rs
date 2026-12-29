@@ -5,7 +5,12 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use local::{Listing, Request};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use workspace_core::sftp::{
     self, EntryKind, RemoteEntry, SftpClient, TransferQueue, TransferStatus,
 };
@@ -89,6 +94,27 @@ enum QueueFilter {
     Failed,
 }
 
+#[derive(Clone)]
+struct TransferContext {
+    client: Arc<SftpClient>,
+    host: HostTarget,
+    kind: sftp::TransferKind,
+    source: String,
+    destination: String,
+}
+
+#[derive(Clone)]
+enum OverwriteAction {
+    Transfer(TransferContext),
+    Rename {
+        client: Arc<SftpClient>,
+        from: String,
+        to: String,
+        current_dir: String,
+        generation: u64,
+    },
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum SafetyDialog {
     SwitchHostConfirm {
@@ -97,16 +123,11 @@ enum SafetyDialog {
         username: Option<String>,
         active_count: usize,
     },
-    #[allow(dead_code)]
-    Conflict {
-        source: String,
-        destination: String,
-        name: String,
-    },
     OverwriteConfirm {
         source: String,
         destination: String,
         name: String,
+        host: HostTarget,
         acknowledged: bool,
     },
     ConfirmDelete {
@@ -135,6 +156,9 @@ pub(super) struct Screen {
     active_host: Option<HostTarget>,
     pending_host_hint: Option<HostTarget>,
     transfer_hosts: HashMap<u64, HostTarget>,
+    transfer_contexts: HashMap<u64, TransferContext>,
+    prompted_collisions: HashSet<u64>,
+    pending_overwrite: Option<OverwriteAction>,
     remote_entries: Option<Vec<RemoteEntry>>,
     remote_path: String,
     remote_loading: bool,
@@ -236,6 +260,7 @@ impl Screen {
         self.remote_notice = None;
         self.remote_selected = None;
         self.safety_dialog = None;
+        self.pending_overwrite = None;
         self.active_host = Some(target);
         self.transfers = false;
     }
@@ -300,6 +325,7 @@ impl Screen {
         self.remote_notice = None;
         self.remote_selected = None;
         self.safety_dialog = None;
+        self.pending_overwrite = None;
         if let Some(input) = &self.sftp_path {
             input.update(cx, |input, cx| {
                 input.value = "/".into();
@@ -343,11 +369,178 @@ impl Screen {
 
     pub(super) fn dismiss_safety_dialog(&mut self, cx: &mut Context<Desktop>) -> bool {
         if self.safety_dialog.take().is_some() {
+            self.pending_overwrite = None;
             cx.notify();
             true
         } else {
             false
         }
+    }
+
+    fn open_overwrite_confirm(
+        &mut self,
+        source: String,
+        destination: String,
+        host: HostTarget,
+        action: Option<OverwriteAction>,
+    ) {
+        let name = file_basename(&destination).to_owned();
+        self.safety_dialog = Some(SafetyDialog::OverwriteConfirm {
+            source,
+            destination,
+            name,
+            host,
+            acknowledged: false,
+        });
+        self.pending_overwrite = action;
+    }
+
+    fn detect_collision_for_prompt(&mut self, snapshots: &[sftp::TransferSnapshot]) -> bool {
+        if self.safety_dialog.is_some() {
+            return false;
+        }
+        for transfer in snapshots {
+            if matches!(
+                transfer.status,
+                TransferStatus::Failed(sftp::Error::Collision)
+            ) && !self.prompted_collisions.contains(&transfer.id)
+            {
+                self.prompted_collisions.insert(transfer.id);
+                let context = self.transfer_contexts.get(&transfer.id).cloned();
+                let host = context
+                    .as_ref()
+                    .map(|ctx| ctx.host.clone())
+                    .or_else(|| self.transfer_hosts.get(&transfer.id).cloned())
+                    .or_else(|| self.active_host.clone())
+                    .unwrap_or_else(|| HostTarget::from_endpoint("unknown", 22));
+                self.open_overwrite_confirm(
+                    transfer.source.clone(),
+                    transfer.destination.clone(),
+                    host,
+                    context.map(OverwriteAction::Transfer),
+                );
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reopen_collision_prompt(&mut self, transfer_id: u64, cx: &mut Context<Desktop>) {
+        let Some(context) = self.transfer_contexts.get(&transfer_id).cloned() else {
+            return;
+        };
+        self.open_overwrite_confirm(
+            context.source.clone(),
+            context.destination.clone(),
+            context.host.clone(),
+            Some(OverwriteAction::Transfer(context)),
+        );
+        cx.notify();
+    }
+
+    fn execute_confirmed_overwrite(&mut self, cx: &mut Context<Desktop>) {
+        let confirmed = matches!(
+            self.safety_dialog,
+            Some(SafetyDialog::OverwriteConfirm {
+                acknowledged: true,
+                ..
+            })
+        );
+        if !confirmed {
+            return;
+        }
+        self.safety_dialog = None;
+        let Some(action) = self.pending_overwrite.take() else {
+            cx.notify();
+            return;
+        };
+        match action {
+            OverwriteAction::Transfer(ctx) => {
+                let result = match ctx.kind {
+                    sftp::TransferKind::Download => self.transfer_queue.enqueue_download(
+                        ctx.client.clone(),
+                        &ctx.source,
+                        std::path::Path::new(&ctx.destination),
+                        sftp::ConflictPolicy::Replace,
+                    ),
+                    sftp::TransferKind::Upload => self.transfer_queue.enqueue_upload(
+                        ctx.client.clone(),
+                        std::path::Path::new(&ctx.source),
+                        &ctx.destination,
+                        sftp::ConflictPolicy::Replace,
+                    ),
+                };
+                match result {
+                    Ok(id) => {
+                        self.transfer_hosts.insert(id, ctx.host.clone());
+                        self.transfer_contexts.insert(id, ctx.clone());
+                        self.remote_error = None;
+                        self.remote_notice = Some(if theme::is_vi() {
+                            format!(
+                                "Đang chạy lại với chế độ ghi đè trên {} ({id}).",
+                                ctx.host.display_label()
+                            )
+                        } else {
+                            format!(
+                                "Retrying with overwrite on {} ({id}).",
+                                ctx.host.display_label()
+                            )
+                        });
+                        self.schedule_queue_refresh(cx);
+                    }
+                    Err(error) => {
+                        self.remote_error = Some(format_sftp_error(error).to_owned());
+                    }
+                }
+            }
+            OverwriteAction::Rename {
+                client,
+                from,
+                to,
+                current_dir,
+                generation,
+            } => {
+                if !self.accept_generation(generation) {
+                    cx.notify();
+                    return;
+                }
+                self.remote_loading = true;
+                self.remote_error = None;
+                cx.spawn(async move |view, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(
+                            async move { client.rename(&from, &to, sftp::ConflictPolicy::Replace) },
+                        )
+                        .await;
+                    let _ = view.update(cx, |desktop, cx| {
+                        let files = &mut desktop.files;
+                        if !files.accept_generation(generation) {
+                            return;
+                        }
+                        files.remote_loading = false;
+                        match result {
+                            Ok(()) => {
+                                files.remote_notice = Some(
+                                    t(
+                                        "Remote item renamed (existing target replaced).",
+                                        "Đã đổi tên mục từ xa (đã thay thế tệp đích).",
+                                    )
+                                    .into(),
+                                );
+                                files.load_remote_path(current_dir, cx);
+                            }
+                            Err(error) => {
+                                files.remote_error = Some(format_sftp_error(error).to_owned());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn has_marked_text(&self, cx: &Context<Desktop>) -> bool {
@@ -388,6 +581,9 @@ impl Screen {
             active_host: None,
             pending_host_hint: None,
             transfer_hosts: HashMap::new(),
+            transfer_contexts: HashMap::new(),
+            prompted_collisions: HashSet::new(),
+            pending_overwrite: None,
             remote_entries: None,
             remote_path: "/".into(),
             remote_loading: false,
@@ -629,18 +825,14 @@ impl Screen {
                     .await;
                 let active = view
                     .update(cx, |desktop, cx| {
-                        let active =
-                            desktop
-                                .files
-                                .transfer_queue
-                                .snapshot()
-                                .iter()
-                                .any(|transfer| {
-                                    matches!(
-                                        transfer.status,
-                                        TransferStatus::Queued | TransferStatus::Running
-                                    )
-                                });
+                        let snapshots = desktop.files.transfer_queue.snapshot();
+                        desktop.files.detect_collision_for_prompt(&snapshots);
+                        let active = snapshots.iter().any(|transfer| {
+                            matches!(
+                                transfer.status,
+                                TransferStatus::Queued | TransferStatus::Running
+                            )
+                        });
                         cx.notify();
                         active
                     })
@@ -700,14 +892,24 @@ impl Screen {
                 files.remote_loading = false;
                 match picked {
                     Ok(Ok(Some(path))) => match files.transfer_queue.enqueue_download(
-                        client,
+                        client.clone(),
                         &entry.path,
                         &path,
                         sftp::ConflictPolicy::Reject,
                     ) {
                         Ok(id) => {
                             if let Some(host) = host {
-                                files.transfer_hosts.insert(id, host);
+                                files.transfer_hosts.insert(id, host.clone());
+                                files.transfer_contexts.insert(
+                                    id,
+                                    TransferContext {
+                                        client,
+                                        host,
+                                        kind: sftp::TransferKind::Download,
+                                        source: entry.path.clone(),
+                                        destination: path.to_string_lossy().into_owned(),
+                                    },
+                                );
                             }
                             files.remote_notice = Some(if theme::is_vi() {
                                 format!("Đã xếp hàng tải xuống ({id}).")
@@ -768,14 +970,24 @@ impl Screen {
                             format!("{remote_dir}/{name}")
                         };
                         match files.transfer_queue.enqueue_upload(
-                            client,
+                            client.clone(),
                             &local,
                             &remote,
                             sftp::ConflictPolicy::Reject,
                         ) {
                             Ok(id) => {
                                 if let Some(host) = host {
-                                    files.transfer_hosts.insert(id, host);
+                                    files.transfer_hosts.insert(id, host.clone());
+                                    files.transfer_contexts.insert(
+                                        id,
+                                        TransferContext {
+                                            client,
+                                            host,
+                                            kind: sftp::TransferKind::Upload,
+                                            source: local.to_string_lossy().into_owned(),
+                                            destination: remote,
+                                        },
+                                    );
                                 }
                                 files.remote_notice = Some(if theme::is_vi() {
                                     format!("Đã xếp hàng tải lên ({id}).")
@@ -884,6 +1096,13 @@ impl Screen {
         };
         let generation = self.host_generation;
         let current = self.remote_path.clone();
+        let host = self
+            .active_host
+            .clone()
+            .unwrap_or_else(|| HostTarget::from_endpoint("unknown", 22));
+        let retry_client = client.clone();
+        let from_path = entry.path.clone();
+        let to_path = target.clone();
         self.remote_loading = true;
         self.remote_error = None;
         cx.spawn(async move |view, cx| {
@@ -904,6 +1123,20 @@ impl Screen {
                         files.remote_notice =
                             Some(t("Remote item renamed.", "Đã đổi tên mục từ xa.").into());
                         files.load_remote_path(current, cx);
+                    }
+                    Err(sftp::Error::Collision) => {
+                        files.open_overwrite_confirm(
+                            from_path.clone(),
+                            to_path.clone(),
+                            host,
+                            Some(OverwriteAction::Rename {
+                                client: retry_client,
+                                from: from_path,
+                                to: to_path,
+                                current_dir: current,
+                                generation,
+                            }),
+                        );
                     }
                     Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
@@ -2237,11 +2470,40 @@ impl Screen {
                         ))),
                 );
             if let TransferStatus::Failed(error) = transfer.status {
+                let can_retry_overwrite =
+                    error == sftp::Error::Collision && self.transfer_contexts.contains_key(&id);
                 card = card.child(
                     div()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::prod()))
-                        .child(format_sftp_error(error)),
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::prod()))
+                                .child(format_sftp_error(error)),
+                        )
+                        .when(can_retry_overwrite, |row| {
+                            row.child(
+                                button(
+                                    "files-collision-overwrite",
+                                    t("Overwrite…", "Ghi đè…"),
+                                    false,
+                                )
+                                .id(("files-collision-overwrite", id))
+                                .min_h(px(26.))
+                                .py_0()
+                                .border_color(rgb(theme::prod()))
+                                .text_color(rgb(theme::prod()))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.files.reopen_collision_prompt(id, cx);
+                                    },
+                                )),
+                            )
+                        }),
                 );
             }
             queue = queue.child(card);
@@ -2410,14 +2672,17 @@ impl Screen {
                             ),
                     )
             }
-            SafetyDialog::Conflict {
+            SafetyDialog::OverwriteConfirm {
                 source,
                 destination,
                 name,
+                host,
+                acknowledged,
             } => {
-                let src = source.clone();
-                let dst = destination.clone();
-                let file_name = name.clone();
+                let ack = *acknowledged;
+                let is_prod = host.is_production();
+                let host_label = host.display_label();
+                let ring = focus_ring();
                 div()
                     .p_4()
                     .flex()
@@ -2428,96 +2693,87 @@ impl Screen {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(ShellIcon::AlertTriangle.sized(22., theme::prod()))
-                            .child(heading(t("Conflict detected", "Phát hiện xung đột tệp"))),
+                            .child(ShellIcon::AlertTriangle.sized(
+                                20.,
+                                if is_prod {
+                                    theme::prod()
+                                } else {
+                                    theme::accent()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(17.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::text()))
+                                    .child(if theme::is_vi() {
+                                        format!("Ghi đè \"{name}\"?")
+                                    } else {
+                                        format!("Overwrite \"{name}\"?")
+                                    }),
+                            ),
                     )
+                    .when(is_prod, |col| {
+                        col.child(callout_box(
+                            ShellIcon::AlertTriangle,
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                            t(
+                                "Production host — overwrite cannot be undone",
+                                "Máy chủ Production — ghi đè không thể hoàn tác",
+                            ),
+                            if theme::is_vi() {
+                                format!(
+                                    "Bạn sắp ghi đè tệp \"{name}\" trên máy chủ Production {host_label}. Mặc định là giữ nguyên tệp hiện có."
+                                )
+                            } else {
+                                format!(
+                                    "You are about to overwrite \"{name}\" on Production host {host_label}. The default is to keep the existing file."
+                                )
+                            },
+                        ))
+                    })
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::muted()))
-                            .child(t(
-                                "A file with the same name already exists at the destination.",
-                                "Một tệp cùng tên đã tồn tại ở đích đến.",
-                            )),
+                            .child(if theme::is_vi() {
+                                format!(
+                                    "Tệp \"{name}\" đã tồn tại. Xác nhận bên dưới nếu bạn muốn thay thế tệp hiện có trên {host_label}."
+                                )
+                            } else {
+                                format!(
+                                    "\"{name}\" already exists. Confirm below if you want to replace the existing file on {host_label}."
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .p_3()
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(theme::border()))
+                            .border_color(rgb(if is_prod {
+                                theme::prod()
+                            } else {
+                                theme::border()
+                            }))
                             .bg(rgb(theme::bg()))
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .child(key_value_row(
+                                t("Host", "Máy chủ"),
+                                host_label.clone(),
+                                true,
+                            ))
+                            .child(key_value_row(t("File", "Tệp"), name.clone(), true))
                             .child(key_value_row(t("Source", "Nguồn"), source.clone(), true))
                             .child(key_value_row(
                                 t("Destination", "Đích"),
                                 destination.clone(),
                                 true,
                             )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                button("conflict-skip", t("Skip", "Bỏ qua"), false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.files.safety_dialog = None;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                button("conflict-overwrite", t("Overwrite…", "Ghi đè…"), true)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.files.safety_dialog =
-                                            Some(SafetyDialog::OverwriteConfirm {
-                                                source: src.clone(),
-                                                destination: dst.clone(),
-                                                name: file_name.clone(),
-                                                acknowledged: false,
-                                            });
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-            }
-            SafetyDialog::OverwriteConfirm {
-                destination,
-                name,
-                acknowledged,
-                ..
-            } => {
-                let ack = *acknowledged;
-                let ring = focus_ring();
-                div()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::text()))
-                            .child(if theme::is_vi() {
-                                format!("Ghi đè \"{name}\"?")
-                            } else {
-                                format!("Overwrite \"{name}\"?")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child(if theme::is_vi() {
-                                format!("Thao tác này sẽ thay thế tệp hiện có tại {destination}.")
-                            } else {
-                                format!("This will replace the existing file at {destination}.")
-                            }),
                     )
                     .child(
                         div()
@@ -2531,7 +2787,11 @@ impl Screen {
                             .rounded_md()
                             .border_1()
                             .border_color(rgb(if ack {
-                                theme::accent()
+                                if is_prod {
+                                    theme::prod()
+                                } else {
+                                    theme::accent()
+                                }
                             } else {
                                 theme::border()
                             }))
@@ -2552,12 +2812,20 @@ impl Screen {
                                     .rounded(px(4.))
                                     .border_1()
                                     .border_color(rgb(if ack {
-                                        theme::accent()
+                                        if is_prod {
+                                            theme::prod()
+                                        } else {
+                                            theme::accent()
+                                        }
                                     } else {
                                         theme::muted()
                                     }))
                                     .bg(rgb(if ack {
-                                        theme::accent()
+                                        if is_prod {
+                                            theme::prod()
+                                        } else {
+                                            theme::accent()
+                                        }
                                     } else {
                                         theme::surface()
                                     }))
@@ -2568,10 +2836,23 @@ impl Screen {
                                     .text_color(rgb(theme::button_selected_fg()))
                                     .child(if ack { "✓" } else { "" }),
                             )
-                            .child(t(
-                                "I understand this will permanently replace the file.",
-                                "Tôi hiểu thao tác này sẽ thay thế vĩnh viễn tệp hiện có.",
-                            )),
+                            .child(if is_prod {
+                                if theme::is_vi() {
+                                    format!(
+                                        "Tôi hiểu thao tác này sẽ ghi đè vĩnh viễn \"{name}\" trên Production ({host_label})."
+                                    )
+                                } else {
+                                    format!(
+                                        "I understand this will permanently overwrite \"{name}\" on Production ({host_label})."
+                                    )
+                                }
+                            } else {
+                                t(
+                                    "I understand this will permanently replace the existing file.",
+                                    "Tôi hiểu thao tác này sẽ thay thế vĩnh viễn tệp hiện có.",
+                                )
+                                .to_owned()
+                            }),
                     )
                     .child(
                         div()
@@ -2579,26 +2860,38 @@ impl Screen {
                             .justify_end()
                             .gap_2()
                             .child(
-                                button("overwrite-cancel", t("Cancel", "Hủy"), false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.files.safety_dialog = None;
-                                        cx.notify();
-                                    }),
-                                ),
+                                button(
+                                    "overwrite-cancel",
+                                    t("Keep existing", "Giữ tệp hiện có"),
+                                    true,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.files.safety_dialog = None;
+                                    this.files.pending_overwrite = None;
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                button("overwrite-confirm", t("Overwrite", "Ghi đè"), ack)
-                                    .when(!ack, |btn| btn.opacity(0.45))
-                                    .when(ack, |btn| {
-                                        btn.on_click(cx.listener(|this, _, _, cx| {
-                                            this.files.safety_dialog = None;
-                                            this.files.remote_notice = Some(
-                                                t("Overwrite confirmed.", "Đã xác nhận ghi đè.")
-                                                    .into(),
-                                            );
-                                            cx.notify();
-                                        }))
-                                    }),
+                                button(
+                                    "overwrite-confirm",
+                                    t("Overwrite", "Ghi đè"),
+                                    false,
+                                )
+                                .when(is_prod && ack, |btn| {
+                                    btn.bg(rgb(theme::warning_bg()))
+                                        .border_color(rgb(theme::prod()))
+                                        .text_color(rgb(theme::prod()))
+                                })
+                                .when(!is_prod && ack, |btn| {
+                                    btn.border_color(rgb(theme::accent()))
+                                        .text_color(rgb(theme::accent()))
+                                })
+                                .when(!ack, |btn| btn.opacity(0.45).cursor_default())
+                                .when(ack, |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.files.execute_confirmed_overwrite(cx);
+                                    }))
+                                }),
                             ),
                     )
             }
@@ -2719,6 +3012,7 @@ impl Screen {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.files.safety_dialog = None;
+                    this.files.pending_overwrite = None;
                     cx.notify();
                 }),
             ),
@@ -3159,20 +3453,44 @@ mod tests {
 
     #[test]
     fn overwrite_confirm_requires_explicit_acknowledgment_and_cancel_clears_dialog() {
+        let prod_host = HostTarget {
+            name: "prod-api-01".into(),
+            address: "api-01.prod.mrw.test".into(),
+            port: 22,
+            environment: Some(Environment::Production),
+        };
         let mut screen = Screen::default();
-        screen.safety_dialog = Some(SafetyDialog::OverwriteConfirm {
+        screen.transfer_hosts.insert(7, prod_host.clone());
+        let snapshots = vec![sftp::TransferSnapshot {
+            id: 7,
+            kind: sftp::TransferKind::Upload,
             source: "/local/app.tar.gz".into(),
             destination: "/srv/releases/app.tar.gz".into(),
-            name: "app.tar.gz".into(),
-            acknowledged: false,
-        });
+            status: TransferStatus::Failed(sftp::Error::Collision),
+            bytes_transferred: None,
+            total_bytes: Some(2048),
+        }];
+        assert!(screen.detect_collision_for_prompt(&snapshots));
         assert!(matches!(
             screen.safety_dialog,
             Some(SafetyDialog::OverwriteConfirm {
+                ref name,
+                ref host,
                 acknowledged: false,
                 ..
-            })
+            }) if name == "app.tar.gz" && host == &prod_host && host.is_production()
         ));
+        // Second poll of the same failed transfer ID must not re-open automatically.
+        screen.safety_dialog = None;
+        assert!(!screen.detect_collision_for_prompt(&snapshots));
+
+        // Explicit acknowledgment flips acknowledged from false -> true; cancel clears dialog.
+        screen.open_overwrite_confirm(
+            "/local/app.tar.gz".into(),
+            "/srv/releases/app.tar.gz".into(),
+            prod_host,
+            None,
+        );
         if let Some(SafetyDialog::OverwriteConfirm { acknowledged, .. }) = &mut screen.safety_dialog
         {
             *acknowledged = true;
