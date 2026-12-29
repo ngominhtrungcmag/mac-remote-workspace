@@ -1057,10 +1057,16 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if self.preedit.is_some() || !self.accepts_terminal_input() {
+        if self.preedit.is_some() {
             return;
         }
         let key = &event.keystroke;
+        if terminal_ui::find_shortcut(key) && self.snapshot.is_some() {
+            self.open_terminal_find(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let shortcut = key.modifiers.platform
             || (cfg!(target_os = "linux") && key.modifiers.control && key.modifiers.shift);
         if shortcut && matches!(key.key.as_str(), "c" | "v") {
@@ -1069,23 +1075,31 @@ impl Desktop {
             } else if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.paste_clipboard(text, false, cx);
             }
+            window.prevent_default();
             cx.stop_propagation();
             return;
         }
-        if self.terminal_view.pending.take().is_some() {
-            cx.notify();
+        if self.terminal_view.pending.is_some() {
             if key.key == "escape" {
+                self.terminal_view.pending = None;
+                cx.notify();
                 cx.stop_propagation();
-                return;
             }
+            return;
         }
         if key.modifiers.platform {
             return;
         }
         if key.modifiers.shift && matches!(key.key.as_str(), "pageup" | "pagedown") {
-            let page = isize::try_from(self.snapshot.as_ref().unwrap().size.0).unwrap();
+            let Some(snapshot) = &self.snapshot else {
+                return;
+            };
+            let page = isize::from(snapshot.size.0 as i16);
             self.scroll_terminal(if key.key == "pageup" { page } else { -page }, cx);
             cx.stop_propagation();
+            return;
+        }
+        if !self.accepts_terminal_input() {
             return;
         }
         let Some(bytes) = workspace_core::terminal::encode_key(
@@ -1100,6 +1114,7 @@ impl Desktop {
             return;
         };
         self.send_terminal_input(&bytes, cx);
+        window.prevent_default();
         cx.stop_propagation();
     }
 
@@ -1530,6 +1545,7 @@ impl EntityInputHandler for Desktop {
     ) {
         if !self.terminal_focus.is_focused(window)
             || !self.accepts_terminal_input()
+            || self.terminal_view.pending.is_some()
             || text.is_empty()
             || text.chars().any(char::is_control)
         {

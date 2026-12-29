@@ -312,7 +312,97 @@ pub struct Terminal {
     display: Arc<Mutex<Display>>,
 }
 
+pub struct SearchResult {
+    pub count: usize,
+    pub index: usize,
+    revision: u64,
+    hit: Option<(usize, u16, std::ops::Range<usize>)>,
+}
+
 impl Terminal {
+    /// Run on the background executor. Restore the visible page before unlocking
+    /// and discard stale results rather than blocking output for the entire scan.
+    pub fn search(
+        &self,
+        query: String,
+        index: usize,
+    ) -> impl FnOnce() -> Option<SearchResult> + Send + 'static {
+        let display = self.display.clone();
+        move || {
+            if query.is_empty() || query.len() > 256 {
+                return None;
+            }
+            let (revision, depth, rows, cols) = {
+                let mut d = display.lock().unwrap();
+                let screen = d.parser.screen_mut();
+                let saved = screen.scrollback();
+                screen.set_scrollback(usize::MAX);
+                let depth = screen.scrollback();
+                screen.set_scrollback(saved);
+                let (rows, cols) = screen.size();
+                (d.revision, depth, usize::from(rows), cols)
+            };
+            let mut result = SearchResult {
+                revision,
+                count: 0,
+                index: 0,
+                hit: None,
+            };
+            for start in (0..depth + rows).step_by(rows) {
+                let offset = depth.saturating_sub(start);
+                let skip = start.saturating_sub(depth);
+                let lines = {
+                    let mut d = display.lock().unwrap();
+                    if d.revision != revision {
+                        return None;
+                    }
+                    let screen = d.parser.screen_mut();
+                    let saved = screen.scrollback();
+                    screen.set_scrollback(offset);
+                    let lines = screen.rows(0, cols).skip(skip).collect::<Vec<_>>();
+                    screen.set_scrollback(saved);
+                    lines
+                };
+                for (row, line) in lines.iter().enumerate() {
+                    for (byte, _) in line.match_indices(&query) {
+                        if result.count == 0 || result.count == index {
+                            result.index = result.count;
+                            result.hit =
+                                Some((offset, (skip + row) as u16, byte..byte + query.len()));
+                        }
+                        result.count += 1;
+                    }
+                }
+            }
+            Some(result)
+        }
+    }
+
+    pub fn reveal(&self, result: &SearchResult) -> Option<(usize, u16, u16)> {
+        let (offset, row, range) = result.hit.as_ref()?;
+        let mut d = self.display.lock().unwrap();
+        if d.revision != result.revision {
+            return None;
+        }
+        d.parser.screen_mut().set_scrollback(*offset);
+        d.revision += 1;
+        let mut byte = 0;
+        let mut first = None;
+        for (a, b, text) in styled_row(d.parser.screen(), *row)
+            .iter()
+            .flat_map(Run::cells)
+        {
+            byte += text.len();
+            if byte > range.start {
+                first.get_or_insert(a);
+            }
+            if byte >= range.end {
+                return Some((usize::from(*row), first?, b));
+            }
+        }
+        None
+    }
+
     pub fn start() -> io::Result<Self> {
         Self::start_worker(Arc::new(AtomicBool::new(false)), run_local)
     }
@@ -1348,6 +1438,30 @@ mod tests {
         let mut value = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(fd, &mut value) }, 0);
         value
+    }
+
+    #[test]
+    fn search_counts_deep_matches_and_maps_utf8_to_cells() {
+        let (input, _rx) = mpsc::sync_channel(1);
+        let mut d = Display::new();
+        d.parser.process("界find find\r\n".as_bytes());
+        d.parser.process(&b"miss\r\n".repeat(100));
+        d.parser.process(b"find");
+        let term = Terminal {
+            input,
+            display: Arc::new(Mutex::new(d)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let result = term.search("find".into(), 1)().unwrap();
+        assert_eq!(result.count, 3);
+        assert_eq!(term.snapshot(0).unwrap().offset, 0);
+        assert_eq!(term.reveal(&result), Some((0, 7, 10)));
+        assert_eq!(term.snapshot(0).unwrap().lines[0], "界find find");
+        let last = term.search("find".into(), 2)().unwrap();
+        assert_eq!(term.reveal(&last), Some((23, 0, 3)));
+        assert_eq!(term.search("find".into(), 999)().unwrap().index, 0);
+        assert_eq!(term.search("absent".into(), 0)().unwrap().count, 0);
+        assert!(term.reveal(&result).is_none());
     }
 
     #[test]

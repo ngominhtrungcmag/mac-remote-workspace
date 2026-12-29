@@ -17,6 +17,29 @@ pub(super) struct Viewport {
     anchor: Option<Position>,
     selection: Option<(Position, Position)>,
     pub(super) pending: Option<String>,
+    find: Option<Find>,
+}
+
+struct Find {
+    input: gpui::Entity<super::home::Input>,
+    _subscription: gpui::Subscription,
+    task: Option<gpui::Task<()>>,
+    query: String,
+    index: usize,
+    count: usize,
+    message: String,
+}
+
+pub(super) fn find_shortcut(key: &gpui::Keystroke) -> bool {
+    let mods = key.modifiers;
+    key.key == "f"
+        && !mods.alt
+        && !mods.shift
+        && if cfg!(target_os = "macos") {
+            mods.platform && !mods.control
+        } else {
+            mods.control && !mods.platform
+        }
 }
 
 impl Viewport {
@@ -37,6 +60,109 @@ impl Viewport {
 }
 
 impl Desktop {
+    pub(super) fn open_terminal_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_view.find.is_none() {
+            self.terminal_view.pending = None;
+            self.terminal_view.clear_selection();
+            let input =
+                cx.new(|cx| super::home::Input::new("Find in terminal", String::new(), 256, cx));
+            let subscription = cx.observe(&input, |this, _, cx| {
+                this.search_terminal(None, cx);
+            });
+            self.terminal_view.find = Some(Find {
+                input,
+                _subscription: subscription,
+                task: None,
+                query: String::new(),
+                index: 0,
+                count: 0,
+                message: "Find in scrollback".into(),
+            });
+        }
+        if let Some(find) = &self.terminal_view.find {
+            window.focus(&find.input.read(cx).focus);
+        }
+        cx.notify();
+    }
+
+    fn close_terminal_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_view.find = None;
+        self.terminal_view.clear_selection();
+        window.focus(&self.terminal_focus);
+        cx.notify();
+    }
+
+    fn search_terminal(&mut self, next: Option<bool>, cx: &mut Context<Self>) {
+        let (Some(term), Some(find)) = (&self.terminal, &mut self.terminal_view.find) else {
+            return;
+        };
+        let query = find.input.read(cx).value.clone();
+        if next.is_none() && query == find.query {
+            return;
+        }
+        if query != find.query {
+            find.count = 0;
+        }
+        find.query.clone_from(&query);
+        find.index = match next {
+            Some(true) if find.count > 0 => (find.index + 1) % find.count,
+            Some(false) if find.count > 0 => (find.index + find.count - 1) % find.count,
+            _ => 0,
+        };
+        find.task = None;
+        self.terminal_view.selection = None;
+        if query.is_empty() {
+            find.count = 0;
+            find.message = "Find in scrollback".into();
+            cx.notify();
+            return;
+        }
+        let index = find.index;
+        let jobs = [term.search(query.clone(), index), term.search(query, index)];
+        let executor = cx.background_executor().clone();
+        let background = executor.clone();
+        find.message = "Searching…".into();
+        find.task = Some(cx.spawn(async move |view, cx| {
+            if next.is_none() {
+                executor.timer(std::time::Duration::from_millis(90)).await;
+            }
+            for job in jobs {
+                let result = background.spawn(async move { job() }).await;
+                let done = view.update(cx, |this, cx| {
+                    let (Some(term), Some(find)) = (&this.terminal, &mut this.terminal_view.find)
+                    else {
+                        return true;
+                    };
+                    let Some(result) = result else { return false };
+                    if result.count == 0 {
+                        find.count = 0;
+                        find.message = "No matches".into();
+                    } else if let Some((row, first, last)) = term.reveal(&result) {
+                        find.count = result.count;
+                        find.index = result.index;
+                        find.message = format!("{} / {}", result.index + 1, result.count);
+                        this.snapshot = term.snapshot(0);
+                        this.terminal_view.selection = Some(((row, first), (row, last)));
+                    } else {
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(done, Ok(false)) {
+                    return;
+                }
+            }
+            let _ = view.update(cx, |this, cx| {
+                if let Some(find) = &mut this.terminal_view.find {
+                    find.message = "Output changed. Press Enter to retry.".into();
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     pub(super) fn copy_selection(&self, cx: &mut Context<Self>) {
         if let (Some(frame), Some((a, b))) = (&self.snapshot, self.terminal_view.selection) {
             let text = frame.selected(a, b);
@@ -774,6 +900,9 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                     )),
                             )
                         })
+                        .when_some(desktop.terminal_view.find.as_ref(), |el, find| {
+                            el.child(find_bar(find, cx))
+                        })
                         .child(output)
                         .when(state == LifecycleState::Interrupted, |pane| {
                             pane.child(
@@ -945,6 +1074,41 @@ fn inspector_row(label: &'static str, value: &'static str) -> Div {
                 .text_color(rgb(theme::text()))
                 .text_right()
                 .child(value),
+        )
+}
+
+fn find_bar(find: &Find, cx: &mut Context<Desktop>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .p_2()
+        .bg(rgb(theme::surface()))
+        .text_color(rgb(theme::text()))
+        .text_sm()
+        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            match event.keystroke.key.as_str() {
+                "escape" => this.close_terminal_find(window, cx),
+                "enter" => this.search_terminal(Some(!event.keystroke.modifiers.shift), cx),
+                _ => return,
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        }))
+        .child(div().w(px(170.)).child(find.input.clone()))
+        .child(div().child(find.message.clone()))
+        .child(
+            button("find-terminal-previous", "Previous", false)
+                .on_click(cx.listener(|this, _, _, cx| this.search_terminal(Some(false), cx))),
+        )
+        .child(
+            button("find-terminal-next", "Next", false)
+                .on_click(cx.listener(|this, _, _, cx| this.search_terminal(Some(true), cx))),
+        )
+        .child(
+            button("find-terminal-close", "Close", false)
+                .on_click(cx.listener(|this, _, window, cx| this.close_terminal_find(window, cx))),
         )
 }
 
