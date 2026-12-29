@@ -98,14 +98,14 @@ impl Request {
                 name.push_str(" (link)");
             }
             let size = if kind.is_file() {
-                format!("{} B", metadata.len())
+                super::format_size(metadata.len())
             } else {
                 "—".into()
             };
-            let modified = metadata
-                .modified()
-                .ok()
-                .map_or_else(|| "—".into(), |time| modified(now, time));
+            let modified = metadata.modified().ok().map_or_else(
+                || "—".into(),
+                |time| modified(now, time, crate::theme::is_vi()),
+            );
             entries.push(Entry {
                 name,
                 directory,
@@ -141,15 +141,18 @@ pub(super) fn display(value: &str) -> String {
     escaped
 }
 
-fn modified(now: SystemTime, time: SystemTime) -> String {
+fn modified(now: SystemTime, time: SystemTime, vi: bool) -> String {
     let Ok(elapsed) = now.duration_since(time) else {
-        return "Future".into();
+        return if vi { "Tương lai" } else { "Future" }.into();
     };
     let minutes = elapsed.as_secs() / 60;
     match minutes {
-        0 => "Just now".into(),
+        0 => if vi { "Vừa xong" } else { "Just now" }.into(),
+        1..=59 if vi => format!("{minutes} phút trước"),
         1..=59 => format!("{minutes}m ago"),
+        60..=1439 if vi => format!("{} giờ trước", minutes / 60),
         60..=1439 => format!("{}h ago", minutes / 60),
+        _ if vi => format!("{} ngày trước", minutes / 1440),
         _ => format!("{}d ago", minutes / 1440),
     }
 }
@@ -179,6 +182,15 @@ mod tests {
         assert_eq!(child.parent().unwrap().load().unwrap().path, listing.root);
         assert!(listing.request(listing.root.join("..")).load().is_err());
         assert!(listing.request(listing.root.join("absent")).load().is_err());
+    }
+
+    #[test]
+    fn modified_is_the_real_age_in_both_languages() {
+        let now = SystemTime::now();
+        let old = now - std::time::Duration::from_secs(3 * 86_400);
+        assert_eq!(modified(now, old, false), "3d ago");
+        assert_eq!(modified(now, old, true), "3 ngày trước");
+        assert_eq!(modified(now, now, true), "Vừa xong");
     }
 
     #[test]

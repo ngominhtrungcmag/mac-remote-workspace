@@ -265,7 +265,13 @@ impl SftpClient {
     }
 
     fn list_directory(&self, path: &str) -> Result<Vec<RemoteEntry>, Error> {
-        let output = self.batch(&format!("ls -lna {}", quote(path)))?;
+        // `cd` first so names print bare, including relative and home directories.
+        let script = if path == "." {
+            "ls -lna".to_owned()
+        } else {
+            format!("cd {}\nls -lna", quote(path))
+        };
+        let output = self.batch(&script)?;
         parse_listing(&output, path)
     }
 
@@ -520,7 +526,15 @@ impl SftpClient {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/dev/null")
-            .env("LC_ALL", "C");
+            // UTF-8 names print as-is; every other category (messages, dates) stays C.
+            .env(
+                "LC_CTYPE",
+                if cfg!(target_os = "macos") {
+                    "en_US.UTF-8"
+                } else {
+                    "C.UTF-8"
+                },
+            );
         if let Some(agent) = &self.agent_socket {
             command.env("SSH_AUTH_SOCK", agent);
         } else if self.identity_file.is_none() || route.is_some() {
@@ -812,7 +826,7 @@ fn remote_entry(client: &SftpClient, remote: &str) -> Result<Option<RemoteEntry>
     Ok(client
         .list_directory(parent)?
         .into_iter()
-        .find(|entry| entry.name.rsplit('/').next() == Some(name)))
+        .find(|entry| entry.name == name))
 }
 
 fn commit_download_stage(
@@ -920,11 +934,19 @@ fn unique_suffix() -> String {
     )
 }
 
+/// Parses `sftp ls -lna` output. `name` is the bare file name. An entry whose
+/// name cannot be represented safely has an empty `path`, so every operation on
+/// it fails with `InvalidPath` instead of touching a different file.
 pub fn parse_listing(output: &str, directory: &str) -> Result<Vec<RemoteEntry>, Error> {
     let directory = if directory == "." {
         ".".to_owned()
     } else {
         sanitize_remote_path(directory)?
+    };
+    let prefix = if directory == "/" {
+        "/".to_owned()
+    } else {
+        format!("{directory}/")
     };
     if output
         .chars()
@@ -941,45 +963,58 @@ pub fn parse_listing(output: &str, directory: &str) -> Result<Vec<RemoteEntry>, 
         {
             continue;
         }
-        if line.chars().any(char::is_control) {
-            return Err(Error::InvalidListing);
+        // Eight columns, then exactly one space; the rest is the name, verbatim.
+        let mut rest = line;
+        let mut fields = [""; 8];
+        for field in &mut fields {
+            rest = rest.trim_start_matches(' ');
+            let end = rest.find(' ').ok_or(Error::InvalidListing)?;
+            (*field, rest) = rest.split_at(end);
         }
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        if fields.len() < 9 {
-            return Err(Error::InvalidListing);
-        }
-        let permissions = fields[0];
-        if permissions.is_empty()
-            || !matches!(
-                permissions.as_bytes()[0],
-                b'-' | b'd' | b'l' | b'b' | b'c' | b'p' | b's'
-            )
-        {
-            return Err(Error::InvalidListing);
-        }
+        let printed = rest
+            .strip_prefix(' ')
+            .filter(|name| !name.is_empty())
+            .ok_or(Error::InvalidListing)?;
+        let kind = match fields[0].as_bytes().first() {
+            Some(b'-') => EntryKind::File,
+            Some(b'd') => EntryKind::Directory,
+            Some(b'l') => EntryKind::Symlink,
+            Some(b'b' | b'c' | b'p' | b's') => EntryKind::Other,
+            _ => return Err(Error::InvalidListing),
+        };
         let size = fields[4].parse().map_err(|_| Error::InvalidListing)?;
-        let raw_name = fields[8..].join(" ");
-        let kind = match permissions.as_bytes()[0] {
-            b'-' => EntryKind::File,
-            b'd' => EntryKind::Directory,
-            b'l' => EntryKind::Symlink,
-            _ => EntryKind::Other,
-        };
-        let name = if kind == EntryKind::Symlink {
-            raw_name
-                .split_once(" -> ")
-                .map(|(name, _)| name.to_owned())
-                .unwrap_or(raw_name)
-        } else {
-            raw_name
-        };
-        if matches!(name.rsplit('/').next(), Some("." | "..")) {
+
+        let bytes = decode_octal(printed);
+        let bytes = bytes.strip_prefix(prefix.as_bytes()).unwrap_or(&bytes);
+        if matches!(bytes, b"." | b"..") {
             continue;
         }
-        let path = if directory == "/" {
-            format!("/{name}")
-        } else {
-            format!("{directory}/{name}")
+        // The server is untrusted: a name is one path component.
+        if bytes.is_empty() || bytes.contains(&b'/') {
+            return Err(Error::InvalidListing);
+        }
+        let (name, path) = match std::str::from_utf8(bytes) {
+            Ok(name) if !name.chars().any(char::is_control) => {
+                let path = match directory.as_str() {
+                    "." => name.to_owned(),
+                    _ => format!("{prefix}{name}"),
+                };
+                (name.to_owned(), path)
+            }
+            _ => {
+                let printed = printed.strip_prefix(&prefix).unwrap_or(printed);
+                let shown = printed
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_control() {
+                            ch.escape_default().to_string()
+                        } else {
+                            ch.to_string()
+                        }
+                    })
+                    .collect();
+                (shown, String::new())
+            }
         };
         entries.push(RemoteEntry {
             name,
@@ -988,7 +1023,45 @@ pub fn parse_listing(output: &str, directory: &str) -> Result<Vec<RemoteEntry>, 
             size,
         });
     }
+    // sftp does not escape a literal backslash, so a file named "\303\251" and
+    // one named "é" can decode alike. Neither is safe to act on then.
+    let mut seen = std::collections::HashSet::new();
+    let repeated: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|entry| !seen.insert(entry.name.as_str()))
+        .map(|entry| entry.name.clone())
+        .collect();
+    for entry in &mut entries {
+        if repeated.contains(&entry.name) {
+            entry.path.clear();
+        }
+    }
     Ok(entries)
+}
+
+/// Turns the `\ooo` escapes sftp prints for unprintable bytes back into bytes.
+fn decode_octal(printed: &str) -> Vec<u8> {
+    let mut rest = printed.as_bytes();
+    let mut bytes = Vec::with_capacity(rest.len());
+    while let Some((&first, tail)) = rest.split_first() {
+        match rest {
+            [
+                b'\\',
+                a @ b'0'..=b'3',
+                b @ b'0'..=b'7',
+                c @ b'0'..=b'7',
+                tail @ ..,
+            ] => {
+                bytes.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+                rest = tail;
+            }
+            _ => {
+                bytes.push(first);
+                rest = tail;
+            }
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -1036,16 +1109,95 @@ mod tests {
         assert_eq!(rows[1].name, "report final.txt");
     }
 
+    // Lines captured from macOS OpenSSH `sftp -b` against its own sftp-server.
+    const UTF8_OUTPUT: &str = concat!(
+        "sftp> ls -lna \"/srv/thư mục  a\"\n",
+        "-rw-r--r--    ? 502      0               1 Dec 29 23:42 /srv/thư mục  a/ lead trail \n",
+        "drwxr-xr-x    ? 502      0             352 Dec 29 23:42 /srv/thư mục  a/.\n",
+        "drwx------    ? 502      0              96 Dec 29 23:42 /srv/thư mục  a/..\n",
+        "-rw-r--r--    ? 502      0               1 Dec 29 23:42 /srv/thư mục  a/Tệp  nhiều   cách.txt\n",
+        "-rw-r--r--    ? 502      0               1 Dec 29 23:42 /srv/thư mục  a/a -> b\n",
+        "lrwxr-xr-x    ? 502      0               6 Dec 29 23:42 /srv/thư mục  a/liên kết\n",
+        "-rw-r--r--    ? 502      0               0 Jan  1  2020 /srv/thư mục  a/old\n",
+    );
+
+    fn names_and_paths(rows: &[RemoteEntry]) -> Vec<(&str, &str)> {
+        rows.iter()
+            .map(|row| (row.name.as_str(), row.path.as_str()))
+            .collect()
+    }
+
     #[test]
-    fn listing_normalizes_symlink_name_without_target() {
-        let rows = parse_listing(
-            "lrwxr-xr-x 1 user staff 7 Jan 01 00:00 shortcut -> /tmp/target\n",
-            "/home",
-        )
-        .unwrap();
-        assert_eq!(rows[0].kind, EntryKind::Symlink);
-        assert_eq!(rows[0].name, "shortcut");
-        assert_eq!(rows[0].path, "/home/shortcut");
+    fn listing_of_a_subfolder_keeps_bare_names_exactly() {
+        let rows = parse_listing(UTF8_OUTPUT, "/srv/thư mục  a").unwrap();
+        assert_eq!(
+            names_and_paths(&rows),
+            [
+                (" lead trail ", "/srv/thư mục  a/ lead trail "),
+                (
+                    "Tệp  nhiều   cách.txt",
+                    "/srv/thư mục  a/Tệp  nhiều   cách.txt"
+                ),
+                ("a -> b", "/srv/thư mục  a/a -> b"),
+                ("liên kết", "/srv/thư mục  a/liên kết"),
+                ("old", "/srv/thư mục  a/old"),
+            ]
+        );
+        assert_eq!(rows[3].kind, EntryKind::Symlink);
+    }
+
+    #[test]
+    fn listing_accepts_bare_names_at_any_directory() {
+        let output = "-rw-r--r--    ? 502      0               1 Dec 29 23:42  lead\n";
+        for (directory, path) in [("/", "/ lead"), (".", " lead"), ("/a b", "/a b/ lead")] {
+            let rows = parse_listing(output, directory).unwrap();
+            assert_eq!(names_and_paths(&rows), [(" lead", path)]);
+        }
+    }
+
+    #[test]
+    fn listing_decodes_octal_names_and_prefix() {
+        let line = |name: &str| format!("-rw-r--r--    ? 502      0  1 Dec 29 23:42 {name}\n");
+        let escaped =
+            line("/srv/th\\306\\260 m\\341\\273\\245c/T\\341\\273\\207p  nhi\\341\\273\\201u.txt");
+        let rows = parse_listing(&escaped, "/srv/thư mục").unwrap();
+        assert_eq!(
+            names_and_paths(&rows),
+            [("Tệp  nhiều.txt", "/srv/thư mục/Tệp  nhiều.txt")]
+        );
+    }
+
+    #[test]
+    fn listing_shows_unrepresentable_names_without_making_them_operable() {
+        let line = |name: &str| format!("-rw-r--r-- 1 u g 1 Jan 1 00:00 {name}\n");
+        // Invalid UTF-8, a control character, and two rows that decode alike.
+        let output = [
+            line("caf\\351"),
+            line("tab\there"),
+            line("é"),
+            line("\\303\\251"),
+        ]
+        .concat();
+        let rows = parse_listing(&output, "/d").unwrap();
+        assert_eq!(
+            names_and_paths(&rows),
+            [("caf\\351", ""), ("tab\\there", ""), ("é", ""), ("é", "")]
+        );
+        for row in rows {
+            assert_eq!(sanitize_remote_path(&row.path), Err(Error::InvalidPath));
+        }
+    }
+
+    #[test]
+    fn listing_rejects_names_that_leave_the_directory() {
+        for name in ["/etc/passwd", "sub/file", "/d/sub/file", "x\\057y"] {
+            let output = format!("-rw-r--r-- 1 u g 1 Jan 1 00:00 {name}\n");
+            assert_eq!(
+                parse_listing(&output, "/d"),
+                Err(Error::InvalidListing),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1310,6 +1462,84 @@ mod tests {
         assert_eq!(
             client.rename(temp.path().to_str().unwrap(), from, ConflictPolicy::Reject),
             Err(Error::UnsupportedRename)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires run-ssh-fixture.sh's disposable sshd and agent"]
+    fn loopback_sftp_operates_on_listed_paths_with_spaces_and_unicode() {
+        let socket = PathBuf::from(std::env::var_os("SSH_AUTH_SOCK").unwrap());
+        let sandbox = socket.parent().unwrap();
+        assert!(
+            sandbox
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mrw-native-ssh-fixture.")
+        );
+        let temp = tempfile::tempdir_in(sandbox).unwrap();
+        let client = SftpClient::new(
+            Endpoint::new(
+                "127.0.0.1",
+                std::env::var("MRW_RUST_TEST_SSH_PORT")
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
+            .unwrap(),
+            &std::env::var("MRW_RUST_TEST_SSH_USER").unwrap(),
+            sandbox.join("known_hosts"),
+        )
+        .unwrap();
+        let folder = temp.path().join("Thư mục  có dấu ");
+        fs::create_dir(&folder).unwrap();
+        let file = " Báo cáo  tổng hợp ";
+        fs::write(folder.join(file), b"payload").unwrap();
+        fs::write(folder.join("Báo cáo tổng hợp"), b"neighbor").unwrap();
+        fs::create_dir(folder.join("con")).unwrap();
+        std::os::unix::fs::symlink(folder.join("con"), folder.join("lối tắt -> x")).unwrap();
+
+        let find = |directory: &str, name: &str| {
+            client
+                .list(directory)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("{name:?} missing from {directory:?}"))
+        };
+        let parent = find(temp.path().to_str().unwrap(), "Thư mục  có dấu ");
+        assert_eq!(parent.kind, EntryKind::Directory);
+        let entry = find(&parent.path, file);
+        assert_eq!(entry.path, folder.join(file).to_str().unwrap());
+
+        let local = temp.path().join("tải về");
+        client
+            .download(&entry.path, &local, ConflictPolicy::Reject)
+            .unwrap();
+        assert_eq!(fs::read(&local).unwrap(), b"payload");
+
+        let renamed = format!("{}/ đổi  tên ", parent.path);
+        client
+            .rename(&entry.path, &renamed, ConflictPolicy::Reject)
+            .unwrap();
+        let entry = find(&parent.path, " đổi  tên ");
+        assert_eq!(fs::read(&entry.path).unwrap(), b"payload");
+        client.delete(&entry.path, entry.kind).unwrap();
+        assert!(!folder.join(" đổi  tên ").exists());
+
+        // Removing a link to a directory removes the link, never its target.
+        let link = find(&parent.path, "lối tắt -> x");
+        assert_eq!(link.kind, EntryKind::Symlink);
+        client.delete(&link.path, link.kind).unwrap();
+        assert!(fs::symlink_metadata(&link.path).is_err());
+
+        let child = find(&parent.path, "con");
+        assert!(client.list(&child.path).unwrap().is_empty());
+        client.delete(&child.path, child.kind).unwrap();
+        assert!(!folder.join("con").exists());
+        assert_eq!(
+            fs::read(folder.join("Báo cáo tổng hợp")).unwrap(),
+            b"neighbor"
         );
     }
 
