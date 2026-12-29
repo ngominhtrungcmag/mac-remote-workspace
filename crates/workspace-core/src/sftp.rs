@@ -17,6 +17,48 @@ use std::{
 
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+enum BatchLimit<'a> {
+    Fixed(Duration),
+    Download(&'a Path, Duration),
+    Upload,
+}
+
+struct BatchDeadline<'a> {
+    limit: BatchLimit<'a>,
+    last_progress: Instant,
+    bytes: u64,
+}
+
+impl<'a> BatchDeadline<'a> {
+    fn new(limit: BatchLimit<'a>, now: Instant) -> Self {
+        Self {
+            limit,
+            last_progress: now,
+            bytes: 0,
+        }
+    }
+
+    fn expired(&mut self, now: Instant) -> bool {
+        let timeout = match self.limit {
+            BatchLimit::Fixed(timeout) => timeout,
+            BatchLimit::Download(stage, timeout) => {
+                if let Some(bytes) = fs::metadata(stage)
+                    .ok()
+                    .map(|meta| meta.len())
+                    .filter(|bytes| *bytes > self.bytes)
+                {
+                    self.bytes = bytes;
+                    self.last_progress = now;
+                }
+                timeout
+            }
+            BatchLimit::Upload => return false,
+        };
+        now.duration_since(self.last_progress) >= timeout
+    }
+}
 const MAX_REMOTE_PATH_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,6 +163,7 @@ pub struct SftpClient {
     cancelled: Arc<AtomicBool>,
     inherited_cancellation: Option<Arc<AtomicBool>>,
     timeout: Duration,
+    download_idle_timeout: Duration,
 }
 
 impl SftpClient {
@@ -146,6 +189,7 @@ impl SftpClient {
             cancelled: Arc::new(AtomicBool::new(false)),
             inherited_cancellation: None,
             timeout: DEFAULT_TIMEOUT,
+            download_idle_timeout: DOWNLOAD_IDLE_TIMEOUT,
         })
     }
 
@@ -153,6 +197,12 @@ impl SftpClient {
         self.timeout = timeout.max(Duration::from_millis(50));
         self
     }
+    /// Configure the download idle limit separately from the short-command limit.
+    pub fn with_download_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.download_idle_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
     pub fn cancellation(&self) -> Arc<AtomicBool> {
         self.cancelled.clone()
     }
@@ -190,11 +240,14 @@ impl SftpClient {
         let parent = local.parent().ok_or(Error::Local)?;
         fs::create_dir_all(parent).map_err(|_| Error::Local)?;
         let stage = unique_path(parent, ".mrw-download");
-        let result = self.batch(&format!(
-            "get {} {}",
-            quote(&remote),
-            quote(stage.to_str().ok_or(Error::Local)?)
-        ));
+        let result = self.run_batch(
+            &format!(
+                "get {} {}",
+                quote(&remote),
+                quote(stage.to_str().ok_or(Error::Local)?)
+            ),
+            BatchLimit::Download(&stage, self.download_idle_timeout),
+        );
         if result.is_err() {
             let _ = fs::remove_file(&stage);
             return result.map(|_| ());
@@ -213,7 +266,7 @@ impl SftpClient {
         }
         let stage = format!("{}.mrw-upload-{}", remote, unique_suffix());
         let script = upload_script(local, &stage, &remote, policy)?;
-        let result = self.batch(&script);
+        let result = self.run_batch(&script, BatchLimit::Upload);
         if result.is_err() {
             let _ = self.batch(&format!("rm {}", quote(&stage)));
         }
@@ -270,10 +323,15 @@ impl SftpClient {
             cancelled: cancellation,
             inherited_cancellation: Some(self.cancelled.clone()),
             timeout: self.timeout,
+            download_idle_timeout: self.download_idle_timeout,
         }
     }
 
     fn batch(&self, script: &str) -> Result<String, Error> {
+        self.run_batch(script, BatchLimit::Fixed(self.timeout))
+    }
+
+    fn run_batch(&self, script: &str, limit: BatchLimit<'_>) -> Result<String, Error> {
         if self.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -289,6 +347,7 @@ impl SftpClient {
         ]);
         for option in [
             "BatchMode=yes",
+            "ConnectTimeout=30",
             "PasswordAuthentication=no",
             "KbdInteractiveAuthentication=no",
             "IdentityAgent=SSH_AUTH_SOCK",
@@ -327,7 +386,7 @@ impl SftpClient {
         let stderr = child.stderr.take().ok_or(Error::Process)?;
         let out = thread::spawn(|| read_bounded(stdout));
         let err = thread::spawn(|| read_bounded(stderr));
-        let deadline = Instant::now() + self.timeout;
+        let mut deadline = BatchDeadline::new(limit, Instant::now());
         let mut interrupted = None;
         loop {
             if self.is_cancelled() {
@@ -338,7 +397,7 @@ impl SftpClient {
             if child.try_wait().map_err(|_| Error::Process)?.is_some() {
                 break;
             }
-            if Instant::now() >= deadline {
+            if deadline.expired(Instant::now()) {
                 let _ = child.kill();
                 interrupted = Some(Error::Timeout);
                 break;
@@ -752,6 +811,22 @@ pub fn parse_listing(output: &str, directory: &str) -> Result<Vec<RemoteEntry>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_deadline_moves_only_when_staging_grows() {
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("payload");
+        let start = Instant::now();
+        let idle = Duration::from_secs(2);
+        let mut deadline = BatchDeadline::new(BatchLimit::Download(&stage, idle), start);
+        for second in 1..=5 {
+            fs::write(&stage, vec![0; second]).unwrap();
+            assert!(!deadline.expired(start + Duration::from_secs(second as u64)));
+        }
+        assert!(deadline.expired(start + Duration::from_secs(7)));
+        assert!(BatchDeadline::new(BatchLimit::Fixed(idle), start).expired(start + idle));
+        assert!(!BatchDeadline::new(BatchLimit::Upload, start).expired(start + idle * 100));
+    }
 
     #[test]
     fn paths_reject_batch_injection_and_trim_slashes() {
