@@ -1365,6 +1365,22 @@ mod tests {
             before + 2,
             "approval did not rescan through the bastion"
         );
+        let mut two_hops = ProxyJumpChain::new(vec![
+            chain.hops()[0].clone(),
+            ProxyJumpHop::new(destination.address(), destination.port(), &user).unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            probe_via_proxy(&store, &destination, &chain, Arc::default()),
+            Ok(HostTrust::Trusted)
+        ));
+        two_hops.mark_trusted(1).unwrap();
+        // Both servers are disposable. The second hop opens -W back to the
+        // first fixture port, exercising a real nested -J without a third daemon.
+        assert!(matches!(
+            probe_via_proxy(&store, &jump, &two_hops, Arc::default()),
+            Ok(HostTrust::Trusted)
+        ));
         let terminal = route_attempt(&chain).unwrap();
         terminal
             .send(b"printf '%s\\n' mrw-jump-ready; exit\r")
@@ -1402,17 +1418,20 @@ mod tests {
             ForwardTarget::new("127.0.0.1", port("MRW_RUST_TEST_ECHO_PORT")).unwrap(),
         )
         .unwrap();
-        let tunnel = SshTunnel::start_with_options(
-            &store,
-            destination.address(),
-            destination.port(),
-            &user,
-            &forward,
-            None,
-            Some(&chain),
-            Arc::default(),
-        )
-        .unwrap();
+        let open_tunnel = || {
+            SshTunnel::start_with_options(
+                &store,
+                destination.address(),
+                destination.port(),
+                &user,
+                &forward,
+                None,
+                Some(&chain),
+                Arc::default(),
+            )
+            .unwrap()
+        };
+        let tunnel = open_tunnel();
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut stream = loop {
             if let Ok(stream) = TcpStream::connect(local) {
@@ -1463,6 +1482,83 @@ mod tests {
                 .unwrap();
             io::copy(&mut &connection, &mut io::sink()).expect("cancelled forward did not close");
         });
+
+        // The listener accepts TCP but never speaks SSH. This is a route/scan
+        // failure rather than either a hop or a destination key mismatch.
+        assert_eq!(
+            probe_via_proxy(&store, &silent_endpoint, &chain, Arc::default()).err(),
+            Some(ROUTE_UNREACHABLE)
+        );
+
+        // Both wrong pins are real Ed25519 keys with the right host field.
+        // Validate them before testing so a parser rejection cannot pass the case.
+        let jump_pin = read_entry(&store, &jump).unwrap().unwrap();
+        let target_pin = read_entry(&store, &destination).unwrap().unwrap();
+        let public_key = |pin: &str| pin.split_ascii_whitespace().nth(2).unwrap().to_owned();
+        assert_ne!(public_key(&jump_pin), public_key(&target_pin));
+        for (endpoint, correct, other, is_hop) in [
+            (&jump, &jump_pin, &target_pin, true),
+            (&destination, &target_pin, &jump_pin, false),
+        ] {
+            let wrong = format!(
+                "{} {KEY_TYPE} {}\n",
+                endpoint.known_host(),
+                public_key(other)
+            );
+            assert!(fingerprint(&wrong).is_ok());
+            fs::write(endpoint.known_hosts_file(&store), &wrong).unwrap();
+            assert_eq!(
+                read_entry(&store, endpoint).unwrap().as_deref(),
+                Some(wrong.as_str())
+            );
+            let trust = probe_via_proxy(&store, &destination, &chain, Arc::default());
+            if is_hop {
+                assert_eq!(trust.err(), Some(HOP_CHANGED));
+            } else {
+                assert!(matches!(trust, Ok(HostTrust::Changed { .. })));
+                assert_eq!(
+                    accept_via_proxy(&store, &destination_candidate, &chain, Arc::default()),
+                    Err(CHANGED)
+                );
+            }
+
+            let terminal = route_attempt(&chain).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while terminal.is_active() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            let snapshot = terminal.snapshot(0).unwrap();
+            assert!(matches!(
+                snapshot.status,
+                Status::Exited(255) | Status::Failed(_)
+            ));
+            assert!(
+                snapshot
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("Host key verification failed"))
+            );
+            assert_eq!(
+                client().list(parent.path().to_str().unwrap()),
+                Err(sftp::Error::Remote)
+            );
+            let tunnel = open_tunnel();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                match tunnel.status() {
+                    SshTunnelStatus::Failed(detail) => {
+                        assert!(detail.contains("Host key verification failed"));
+                        break;
+                    }
+                    SshTunnelStatus::Running if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20))
+                    }
+                    _ => panic!("wrong pin did not fail the tunnel"),
+                }
+            }
+            assert!(TcpStream::connect(local).is_err());
+            fs::write(endpoint.known_hosts_file(&store), correct).unwrap();
+        }
 
         let direct = || {
             sftp::SftpClient::new(
