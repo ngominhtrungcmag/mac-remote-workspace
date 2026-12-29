@@ -1,17 +1,17 @@
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, Image, ImageFormat, ScrollHandle, SharedString, Stateful,
-    Window, div, img, point, prelude::*, px, relative, rgb,
+    BoxShadow, ClickEvent, Context, Div, FontWeight, Image, ImageFormat, ScrollHandle,
+    SharedString, Stateful, Window, div, img, point, prelude::*, px, rgb,
 };
 use std::sync::{Arc, LazyLock};
 
 use super::{
-    Desktop,
+    Desktop, MONO,
     components::{
-        ShellIcon, button, empty_state, heading, page_header, sidebar_group, sidebar_item,
-        sidebar_section_label,
+        ShellIcon, button, empty_state, focus_ring, heading, page_header, sidebar_group,
+        sidebar_item, sidebar_section_label, status_pill,
     },
     home::{self, Environment, Host, Load},
-    theme,
+    theme::{self, t},
 };
 
 const PAGE_SIZE: usize = 48;
@@ -37,6 +37,35 @@ impl Screen {
 
     pub(super) fn select(&mut self, id: &str) {
         self.selected = Some(id.to_owned());
+    }
+
+    pub(super) fn selected_host_id(&self, home: &home::Screen) -> Option<String> {
+        self.selected(home.rdp_hosts().filter(|pc| self.shows(pc)))
+            .map(|pc| pc.id.clone())
+    }
+
+    pub(super) fn move_selection(&mut self, home: &home::Screen, delta: isize) -> Option<String> {
+        let ids: Vec<String> = home
+            .rdp_hosts()
+            .filter(|pc| self.shows(pc))
+            .map(|pc| pc.id.clone())
+            .collect();
+        if ids.is_empty() {
+            self.selected = None;
+            return None;
+        }
+        let next_idx = match self
+            .selected
+            .as_deref()
+            .and_then(|id| ids.iter().position(|item| item == id))
+        {
+            Some(current) => ((current as isize + delta).rem_euclid(ids.len() as isize)) as usize,
+            None if delta >= 0 => 0,
+            None => ids.len() - 1,
+        };
+        let next = ids[next_idx].clone();
+        self.selected = Some(next.clone());
+        Some(next)
     }
 
     fn selected<'a>(&self, mut visible: impl Iterator<Item = &'a Host>) -> Option<&'a Host> {
@@ -65,13 +94,13 @@ impl Screen {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .child(sidebar_section_label("Filters"))
+            .child(sidebar_section_label(t("Filters", "Bộ lọc")))
             .child(
                 sidebar_item(
                     "library-starred",
                     sidebar_group(
                         div().child(ShellIcon::Star.sized(14., theme::prod())),
-                        "Starred",
+                        t("Starred", "Yêu thích"),
                         favorite_count.to_string(),
                         self.favorites_only,
                     ),
@@ -83,8 +112,9 @@ impl Screen {
                     cx.notify();
                 })),
             )
-            .child(sidebar_section_label("Environments"))
+            .child(sidebar_section_label(t("Environments", "Môi trường")))
             .children(environments().map(|environment| {
+                let id = environment_id(environment);
                 let label = environment_label(environment);
                 let count = home
                     .rdp_hosts()
@@ -105,7 +135,7 @@ impl Screen {
                     }
                 };
                 sidebar_item(
-                    label,
+                    id,
                     sidebar_group(icon, label, count.to_string(), active),
                     active,
                 )
@@ -126,16 +156,44 @@ impl Screen {
         let total = home.rdp_hosts().count();
         let visible: Vec<_> = home.rdp_hosts().filter(|pc| self.shows(pc)).collect();
         let count = visible.len();
+        let prod_count = visible
+            .iter()
+            .filter(|pc| pc.profile.environment == Environment::Production)
+            .count();
         let pages = count.div_ceil(PAGE_SIZE).max(1);
         let page = self.page.min(pages - 1);
         let ready = home.load_state() == Load::Ready;
         let selected = self.selected(visible.iter().copied());
 
         let subtitle = match home.load_state() {
-            Load::Loading => "Loading remote desktops…".to_owned(),
-            Load::Failed if total > 0 => "Showing the last successful load.".to_owned(),
-            Load::Failed => "Remote desktops unavailable".to_owned(),
-            Load::Ready => format!("{count} {}", if count == 1 { "PC" } else { "PCs" }),
+            Load::Loading => t("Loading remote desktops…", "Đang tải máy tính từ xa…").to_owned(),
+            Load::Failed if total > 0 => t(
+                "Showing the last successful load.",
+                "Đang hiển thị lần tải thành công gần nhất.",
+            )
+            .to_owned(),
+            Load::Failed => t(
+                "Remote desktops unavailable",
+                "Không thể tải danh sách máy tính từ xa",
+            )
+            .to_owned(),
+            Load::Ready if theme::is_vi() => {
+                if prod_count > 0 {
+                    format!("{count} máy tính · {prod_count} Sản xuất")
+                } else {
+                    format!("{count} máy tính")
+                }
+            }
+            Load::Ready => {
+                if prod_count > 0 {
+                    format!(
+                        "{count} {} · {prod_count} Production",
+                        if count == 1 { "PC" } else { "PCs" }
+                    )
+                } else {
+                    format!("{count} {}", if count == 1 { "PC" } else { "PCs" })
+                }
+            }
         };
 
         let view_toggle = div()
@@ -196,7 +254,7 @@ impl Screen {
             .child(view_toggle)
             .when(ready, |actions| {
                 actions.child(
-                    button("library-add", "+ Add PC", true)
+                    button("library-add", t("+ Add PC", "+ Thêm máy tính"), true)
                         .on_click(cx.listener(|this, _, window, cx| this.add_pc(window, cx))),
                 )
             });
@@ -208,12 +266,16 @@ impl Screen {
                 .min_w_0()
                 .p_5()
                 .gap_4()
-                .child(page_header("Remote desktops", subtitle, actions))
+                .child(page_header(
+                    t("Remote desktops", "Máy tính từ xa"),
+                    subtitle,
+                    actions,
+                ))
                 .when(ready && home.inventory_busy(), |view| {
                     view.child(
                         div()
                             .text_color(rgb(theme::muted()))
-                            .child("Saving inventory…"),
+                            .child(t("Saving inventory…", "Đang lưu danh sách…")),
                     )
                 })
                 .when_some(home.load_error(), |view, error| {
@@ -221,7 +283,7 @@ impl Screen {
                 })
                 .when(home.load_state() == Load::Failed, |view| {
                     view.child(div().child(
-                        button("library-retry", "Reload", false).on_click(
+                        button("library-retry", t("Reload", "Tải lại"), false).on_click(
                             cx.listener(|this, _, window, cx| this.reload_pcs(window, cx)),
                         ),
                     ))
@@ -237,12 +299,13 @@ impl Screen {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(theme::muted()))
-                                    .child("Environment"),
+                                    .child(t("Environment", "Môi trường")),
                             )
                             .children(environments().map(|environment| {
+                                let id = environment_id(environment);
                                 let label = environment_label(environment);
                                 control(
-                                    label,
+                                    id,
                                     label,
                                     environment == self.environment,
                                     cx,
@@ -253,7 +316,7 @@ impl Screen {
                             }))
                             .child(control(
                                 "library-favorites",
-                                "Favorites",
+                                t("Starred", "Yêu thích"),
                                 self.favorites_only,
                                 cx,
                                 |screen, _, _| {
@@ -262,24 +325,51 @@ impl Screen {
                             )),
                     )
                 })
+                .when(home.load_state() == Load::Loading, |view| {
+                    view.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .p_4()
+                            .rounded(px(theme::RADIUS_LG))
+                            .border_1()
+                            .border_color(rgb(theme::border()))
+                            .bg(rgb(theme::surface()))
+                            .child(ShellIcon::Refresh.sized(16., theme::accent()))
+                            .child(div().text_color(rgb(theme::muted())).child(t(
+                                "Loading remote desktops…",
+                                "Đang tải danh sách máy tính từ xa…",
+                            ))),
+                    )
+                })
                 .when(ready && count == 0, |view| {
                     view.child(if total == 0 {
                         empty_state(
                             ShellIcon::Pc,
-                            "No remote desktops",
-                            "Add a PC to launch RDP sessions from your workspace.",
-                            Some(button("library-empty-add", "+ Add PC", true).on_click(
-                                cx.listener(|this, _, window, cx| this.add_pc(window, cx)),
-                            )),
+                            t("No remote desktops", "Chưa có máy tính từ xa"),
+                            t(
+                                "Add a PC to launch RDP sessions from your workspace.",
+                                "Thêm máy tính để khởi chạy phiên RDP từ không gian làm việc.",
+                            ),
+                            Some(
+                                button("library-empty-add", t("+ Add PC", "+ Thêm máy tính"), true)
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.add_pc(window, cx)),
+                                    ),
+                            ),
                         )
                     } else {
                         empty_state(
                             ShellIcon::Pc,
-                            "No matching PCs",
-                            "No remote desktops match the current filters.",
+                            t("No matching PCs", "Không có máy tính phù hợp"),
+                            t(
+                                "No remote desktops match the current filters.",
+                                "Không có máy tính từ xa nào khớp với bộ lọc hiện tại.",
+                            ),
                             Some(control(
                                 "clear-library-filters",
-                                "Clear filters",
+                                t("Clear filters", "Xóa bộ lọc"),
                                 false,
                                 cx,
                                 |screen, window, _| {
@@ -299,7 +389,7 @@ impl Screen {
                             .when(page > 0, |controls| {
                                 controls.child(control(
                                     "library-previous",
-                                    "Previous",
+                                    t("Previous", "Trước"),
                                     false,
                                     cx,
                                     move |screen, window, _| {
@@ -310,11 +400,15 @@ impl Screen {
                                     },
                                 ))
                             })
-                            .child(format!("Page {} of {pages}", page + 1))
+                            .child(if theme::is_vi() {
+                                format!("Trang {} / {pages}", page + 1)
+                            } else {
+                                format!("Page {} of {pages}", page + 1)
+                            })
                             .when(page + 1 < pages, |controls| {
                                 controls.child(control(
                                     "library-next",
-                                    "Next",
+                                    t("Next", "Tiếp"),
                                     false,
                                     cx,
                                     move |screen, window, _| {
@@ -327,15 +421,17 @@ impl Screen {
                             }),
                     )
                 })
-                .child(
-                    div().flex().flex_wrap().gap_x_4().gap_y(px(19.)).children(
-                        visible
-                            .into_iter()
-                            .skip(page * PAGE_SIZE)
-                            .take(PAGE_SIZE)
-                            .map(|pc| self.card(pc, ready, home.rdp_pending(), cx)),
-                    ),
-                );
+                .when(count > 0, |view| {
+                    view.child(
+                        div().flex().flex_wrap().gap_4().children(
+                            visible
+                                .into_iter()
+                                .skip(page * PAGE_SIZE)
+                                .take(PAGE_SIZE)
+                                .map(|pc| self.card(pc, ready, home.rdp_pending(), cx)),
+                        ),
+                    )
+                });
 
         div()
             .flex()
@@ -360,9 +456,9 @@ impl Screen {
                             button(
                                 "library-details",
                                 if self.details_open {
-                                    "Hide details"
+                                    t("Hide details", "Ẩn chi tiết")
                                 } else {
-                                    "Show details"
+                                    t("Show details", "Hiện chi tiết")
                                 },
                                 self.details_open,
                             )
@@ -385,97 +481,181 @@ impl Screen {
         let selected = self.selected.as_deref() == Some(&pc.id);
         let favorite = pc.favorite;
         let environment = pc.profile.environment;
+        let is_prod = environment == Environment::Production;
         let selection_id = pc.id.clone();
+        let launch_id = pc.id.clone();
         let favorite_id = pc.id.clone();
-        let focus_text = theme::text();
+        let ring = focus_ring();
+        let surface_bg = if selected {
+            theme::selected()
+        } else if is_prod {
+            theme::prod_row_bg()
+        } else {
+            theme::surface()
+        };
         let tile = div()
             .id("library-tile")
             .flex()
-            .items_center()
             .min_w_0()
             .rounded(px(8.))
             .overflow_hidden()
-            .bg(rgb(if self.list && selected {
-                theme::selected()
-            } else {
-                theme::surface()
-            }))
+            .bg(rgb(surface_bg))
             .shadow(vec![outline(
                 if selected {
                     theme::accent()
+                } else if is_prod {
+                    theme::prod()
                 } else {
                     theme::border()
                 },
-                if selected { 2. } else { 1. },
+                if selected || is_prod { 1.5 } else { 1. },
             )])
-            .focus(move |style| style.shadow(vec![outline(focus_text, 2.)]))
+            .focus({
+                let ring = ring.clone();
+                move |style| style.shadow(ring.clone())
+            })
             .tab_index(0)
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.library.select(&selection_id);
-                cx.notify();
+                if event.click_count() >= 2
+                    && !this.home.inventory_busy()
+                    && !this.home.rdp_pending()
+                {
+                    if cfg!(target_os = "macos") {
+                        this.launch_pc(&launch_id, cx);
+                    } else {
+                        this.copy_pc_endpoint(&launch_id, cx);
+                    }
+                } else {
+                    cx.notify();
+                }
             }))
-            .when(self.list, |tile| tile.flex_1())
+            .when(self.list, |tile| tile.flex_1().items_center())
             .when(!self.list, |tile| {
                 tile.flex_col().w_full().child(wallpaper(environment))
             })
-            .child(
+            .child(if self.list {
                 div()
                     .flex()
-                    .flex_wrap()
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
-                    .gap_2()
-                    .px_2()
-                    .min_h(px(43.))
-                    .when(!self.list, |row| row.w_full().pr_10())
+                    .gap_3()
+                    .px_3()
+                    .min_h(px(46.))
+                    .when(is_prod, |row| {
+                        row.border_l(px(3.)).border_color(rgb(theme::prod()))
+                    })
                     .child(monitor(16.))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(px(14.))
-                            .font_weight(FontWeight::NORMAL)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(pc.profile.name.clone()),
                     )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child(endpoint(pc)),
+                    )
                     .child(badge(environment))
-                    .when(self.list, |row| {
+                    .when(ready, |row| {
                         row.child(
+                            connect_button(
+                                "library-list-connect",
+                                t("Connect", "Kết nối"),
+                                &pc.id,
+                                launching,
+                                cx,
+                            )
+                            .min_h(px(26.))
+                            .h(px(26.))
+                            .py_0()
+                            .px(px(10.))
+                            .text_size(px(12.)),
+                        )
+                    })
+            } else {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(if is_prod {
+                        theme::prod()
+                    } else {
+                        theme::border()
+                    }))
+                    .bg(rgb(surface_bg))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .pr(px(28.))
+                            .child(monitor(15.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::text()))
+                                    .child(pc.profile.name.clone()),
+                            )
+                            .child(badge(environment)),
+                    )
+                    .child(
+                        div().flex().w_full().min_w_0().pr(px(28.)).child(
                             div()
+                                .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .truncate()
-                                .text_sm()
+                                .font_family(MONO)
+                                .text_size(px(11.))
                                 .text_color(rgb(theme::muted()))
                                 .child(endpoint(pc)),
-                        )
-                    }),
-            );
+                        ),
+                    )
+            });
 
         div()
             .id(SharedString::from(pc.id.clone()))
+            .relative()
             .flex()
-            .when(self.list, |card| card.w_full().items_center())
-            .when(!self.list, |card| {
-                card.flex_col()
-                    // Three columns with two 16 px gaps in the 724 px reference grid.
-                    .w(relative(692. / (3. * 724.)))
-                    .min_w(px(192.))
-                    .max_w_full()
-            })
+            .when(self.list, |card| card.w_full().items_center().gap_2())
+            .when(!self.list, |card| card.flex_col().w(px(278.)).max_w_full())
             .rounded_md()
-            .bg(rgb(theme::surface()))
             .child(tile)
             .when(!self.list && selected && ready, |card| {
                 card.child(
                     div()
                         .absolute()
-                        .top(px(65.))
+                        .top(px(56.))
                         .w_full()
                         .flex()
                         .justify_center()
                         .child(
                             connect_button(
                                 "library-tile-connect",
-                                "Connect",
+                                t("Connect", "Kết nối"),
                                 &pc.id,
                                 launching,
                                 cx,
@@ -486,14 +666,26 @@ impl Screen {
             })
             .child(
                 div()
-                    .when(!self.list, |star| star.absolute().right_1().bottom_1())
+                    .when(!self.list, |star| star.absolute().right_2().bottom_2())
                     .child(if ready {
-                        button("star", if favorite { "★" } else { "☆" }, favorite)
+                        div()
+                            .id(SharedString::from(format!("library-star-{}", pc.id)))
+                            .tab_index(0)
+                            .cursor_pointer()
                             .block_mouse_except_scroll()
-                            .size_8()
-                            .p_0()
-                            .text_lg()
-                            .border_color(rgb(theme::surface()))
+                            .size(px(26.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(15.))
+                            .text_color(rgb(if favorite {
+                                theme::prod()
+                            } else {
+                                theme::muted()
+                            }))
+                            .hover(|style| style.bg(rgb(theme::surface_elevated())))
+                            .focus(move |style| style.shadow(ring.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 if this.home.inventory_busy() {
@@ -504,12 +696,15 @@ impl Screen {
                                 }
                                 this.set_pc_favorite(&favorite_id, !favorite, window, cx);
                             }))
+                            .child(if favorite { "★" } else { "☆" })
                             .into_any_element()
                     } else {
                         div()
-                            .size_8()
-                            .text_center()
-                            .text_lg()
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(15.))
                             .text_color(rgb(theme::muted()))
                             .child(if favorite { "★" } else { "☆" })
                             .into_any_element()
@@ -547,8 +742,15 @@ fn environments() -> impl Iterator<Item = Option<Environment>> {
     std::iter::once(None).chain(Environment::ALL.map(Some))
 }
 
-fn environment_label(environment: Option<Environment>) -> &'static str {
+fn environment_id(environment: Option<Environment>) -> &'static str {
     environment.map_or("All environments", Environment::label)
+}
+
+fn environment_label(environment: Option<Environment>) -> &'static str {
+    environment.map_or(
+        t("All environments", "Tất cả môi trường"),
+        Environment::display_label,
+    )
 }
 
 fn outline(color: u32, spread: f32) -> BoxShadow {
@@ -572,7 +774,7 @@ fn wallpaper(environment: Environment) -> Div {
         Environment::Staging => &STAGING,
         Environment::Production => &PRODUCTION,
     };
-    div().w_full().h(px(172.)).child(
+    div().w_full().h(px(140.)).overflow_hidden().child(
         img(Arc::clone(image))
             .size_full()
             .object_fit(gpui::ObjectFit::Cover),
@@ -619,19 +821,30 @@ fn monitor(width: f32) -> Div {
 }
 
 fn badge(environment: Environment) -> Div {
-    let (label, background, foreground) = match environment {
-        Environment::Production => ("Prod", theme::warning_bg(), theme::prod()),
-        Environment::Development => ("Dev", theme::muted_pill_bg(), theme::muted()),
-        Environment::Staging => ("Staging", theme::info_bg(), theme::accent()),
+    let (icon, label, background, foreground, border) = match environment {
+        Environment::Production => (
+            Some(ShellIcon::AlertTriangle),
+            t("Prod", "Sản xuất"),
+            theme::warning_bg(),
+            theme::prod(),
+            theme::prod(),
+        ),
+        Environment::Development => (
+            None,
+            t("Dev", "Phát triển"),
+            theme::muted_pill_bg(),
+            theme::muted(),
+            theme::border(),
+        ),
+        Environment::Staging => (
+            None,
+            t("Staging", "Tiền SX"),
+            theme::info_bg(),
+            theme::accent(),
+            theme::border(),
+        ),
     };
-    div()
-        .rounded_md()
-        .bg(rgb(background))
-        .px_2()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(foreground))
-        .child(label)
+    status_pill(icon, label, foreground, background, border).flex_shrink_0()
 }
 
 fn endpoint(pc: &Host) -> String {
@@ -650,15 +863,16 @@ fn connect_button(
     button(
         id,
         if launching {
-            "Opening…"
+            t("Opening…", "Đang mở…")
         } else if cfg!(target_os = "macos") {
             label
         } else {
-            "Copy endpoint"
+            t("Copy endpoint", "Sao chép địa chỉ")
         },
         true,
     )
     .on_click(cx.listener(move |this, _, window, cx| {
+        cx.stop_propagation();
         if this.home.inventory_busy() || this.home.rdp_pending() {
             return;
         }
@@ -696,7 +910,7 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(heading("PC details"))
+                .child(heading(t("PC details", "Chi tiết máy tính")))
                 .child(
                     button("library-inspector-close", "", false)
                         .min_h(px(24.))
@@ -738,14 +952,20 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
         )
         .children(
             [
-                ("Endpoint", endpoint(pc)),
-                ("Environment", environment.label().into()),
+                (t("Endpoint", "Địa chỉ"), endpoint(pc)),
                 (
-                    "Client",
+                    t("Environment", "Môi trường"),
+                    environment.display_label().into(),
+                ),
+                (
+                    t("Client", "Ứng dụng"),
                     if cfg!(target_os = "macos") {
                         "Windows App"
                     } else {
-                        "Enter the endpoint in your RDP client."
+                        t(
+                            "Enter the endpoint in your RDP client.",
+                            "Nhập địa chỉ này vào ứng dụng RDP của bạn.",
+                        )
                     }
                     .into(),
                 ),
@@ -766,20 +986,27 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(button("library-edit", "Edit", false).on_click(
+                    .child(button("library-edit", t("Edit", "Sửa"), false).on_click(
                         cx.listener(move |this, _, window, cx| this.edit_pc(&id, window, cx)),
                     ))
                     .child(connect_button(
                         "library-connect",
-                        "Open in Windows App",
+                        t("Open in Windows App", "Mở trong Windows App"),
                         &pc.id,
                         home.rdp_pending(),
                         cx,
                     ))
                     .when(cfg!(target_os = "macos"), |actions| {
-                        actions.child(button("library-copy", "Copy endpoint", false).on_click(
-                            cx.listener(move |this, _, _, cx| this.copy_pc_endpoint(&copy_id, cx)),
-                        ))
+                        actions.child(
+                            button(
+                                "library-copy",
+                                t("Copy endpoint", "Sao chép địa chỉ"),
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.copy_pc_endpoint(&copy_id, cx),
+                            )),
+                        )
                     }),
             )
         })

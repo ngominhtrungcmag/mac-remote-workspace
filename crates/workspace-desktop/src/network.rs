@@ -12,9 +12,13 @@ use workspace_core::{
 use super::{
     Desktop, MONO,
     ai_ui::{Job, availability_message},
-    components::{ShellIcon, button, callout_box, heading, page_header, section_tab, status_pill},
+    components::{
+        ShellIcon, button, callout_box, empty_state, focus_ring, page_header, section_card,
+        section_tab, status_pill,
+    },
     home::Input,
-    rdp_launch, theme,
+    rdp_launch,
+    theme::{self, t},
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -150,9 +154,13 @@ impl Screen {
             rdp_notice: None,
             rdp_task: None,
             tunnel_local_port: Some(cx.new(|cx| Input::new("15432", "15432".into(), 5, cx))),
-            tunnel_ssh_host: Some(cx.new(|cx| Input::new("SSH host", String::new(), 253, cx))),
+            tunnel_ssh_host: Some(cx.new(|cx| {
+                Input::new("SSH host", String::new(), 253, cx).with_placeholder_vi("máy-chủ-ssh")
+            })),
             tunnel_ssh_port: Some(cx.new(|cx| Input::new("22", "22".into(), 5, cx))),
-            tunnel_ssh_user: Some(cx.new(|cx| Input::new("SSH user", "operator".into(), 64, cx))),
+            tunnel_ssh_user: Some(cx.new(|cx| {
+                Input::new("SSH user", "operator".into(), 64, cx).with_placeholder_vi("tài-khoản")
+            })),
             tunnel_target_host: Some(
                 cx.new(|cx| Input::new("db.internal", String::new(), 253, cx)),
             ),
@@ -513,6 +521,13 @@ impl Screen {
             Section::Diagnostics => self.diagnostics(cx),
             Section::Serial => self.serial_console(cx),
         };
+        let tab_label = |section: Section| match section {
+            Section::RdpLauncher => t("RDP launcher", "Mở RDP"),
+            Section::Tunnels => t("SSH tunnels", "Đường hầm SSH"),
+            Section::ProxyJump => "ProxyJump",
+            Section::Diagnostics => t("Diagnostics", "Chẩn đoán"),
+            Section::Serial => t("Serial console", "Cổng nối tiếp"),
+        };
         div()
             .flex()
             .flex_col()
@@ -524,8 +539,11 @@ impl Screen {
             .line_height(px(20.))
             .text_color(rgb(theme::text()))
             .child(div().px_5().pt_5().bg(rgb(theme::bg())).child(page_header(
-                "Network",
-                "RDP launcher, local tunnels, ProxyJump, and diagnostics",
+                t("Network", "Mạng"),
+                t(
+                    "RDP launcher, loopback SSH tunnels, ProxyJump, and diagnostics",
+                    "Khởi chạy RDP, đường hầm SSH loopback, ProxyJump và chẩn đoán",
+                ),
                 div(),
             )))
             .child(
@@ -537,16 +555,16 @@ impl Screen {
                     .bg(rgb(theme::surface()))
                     .border_b_1()
                     .border_color(rgb(theme::border()))
-                    .children(TABS.map(|(section, id, label, icon)| {
-                        section_tab(id, icon, label, self.section == section).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                    .children(TABS.map(|(section, id, _, icon)| {
+                        section_tab(id, icon, tab_label(section), self.section == section).on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 if section != Section::Diagnostics {
                                     this.network.reset_ai();
                                 }
                                 this.network.section = section;
                                 cx.notify();
-                            },
-                        ))
+                            }),
+                        )
                     })),
             )
             .child(
@@ -567,62 +585,117 @@ impl Screen {
     }
 
     fn rdp_launcher(&self, cx: &mut Context<Desktop>) -> Div {
-        let mut root = header(
-            ShellIcon::Pc,
-            "RDP launcher",
-            "Open a remote desktop in your installed RDP client",
-        );
-        root = root.child(
+        let mut root = div().flex().flex_col().gap_4();
+        let form = section_card(
+            t("External RDP handoff", "Mở kết nối RDP bên ngoài"),
+            Some(t(
+                "Pass only the validated endpoint to your installed RDP client.",
+                "Chỉ chuyển địa chỉ đã xác thực sang ứng dụng RDP trên máy.",
+            )),
             div()
                 .flex()
-                .flex_wrap()
+                .flex_col()
                 .gap_3()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .bg(rgb(theme::surface()))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(220.))
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .flex_wrap()
+                        .gap_3()
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::muted()))
-                                .child("Host"),
+                                .flex_1()
+                                .min_w(px(220.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(t("Host", "Máy chủ")),
+                                )
+                                .children(self.rdp_host.clone()),
                         )
-                        .children(self.rdp_host.clone()),
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(t("Port", "Cổng")),
+                                )
+                                .children(self.rdp_port.clone()),
+                        ),
                 )
                 .child(
                     div()
-                        .w(px(110.))
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(theme::border()))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(240.))
+                                .flex()
+                                .items_center()
+                                .gap_2()
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::muted()))
-                                .child("Port"),
+                                .child(ShellIcon::Info.sized(14., theme::muted()))
+                                .child(t(
+                                    "This only launches the RDP client. Sign-in happens in the client; no password is stored or passed here.",
+                                    "Chỉ mở ứng dụng RDP. Việc đăng nhập diễn ra trong ứng dụng đó; mật khẩu không được lưu hoặc truyền đi.",
+                                )),
                         )
-                        .children(self.rdp_port.clone()),
+                        .child(
+                            button(
+                                "launch-rdp-client",
+                                if self.rdp_launching {
+                                    t("Opening…", "Đang mở…")
+                                } else {
+                                    t("Open in RDP Client", "Mở trong ứng dụng RDP")
+                                },
+                                true,
+                            )
+                            .when(!self.rdp_launching, |btn| {
+                                btn.on_click(
+                                    cx.listener(|this, _, _, cx| this.network.launch_rdp(cx)),
+                                )
+                            }),
+                        ),
                 ),
         );
+        root = root.child(form);
         if let Some(err) = self.rdp_error {
             let title = match err {
-                rdp_launch::LaunchError::InvalidEndpoint => "Invalid endpoint",
+                rdp_launch::LaunchError::InvalidEndpoint => {
+                    t("Invalid endpoint", "Địa chỉ không hợp lệ")
+                }
                 #[cfg(target_os = "macos")]
-                rdp_launch::LaunchError::ClientNotFound => "Client missing",
+                rdp_launch::LaunchError::ClientNotFound => {
+                    t("Client missing", "Không tìm thấy ứng dụng RDP")
+                }
                 #[cfg(target_os = "macos")]
-                rdp_launch::LaunchError::HandoffFailed => "Handoff failed",
+                rdp_launch::LaunchError::HandoffFailed => {
+                    t("Handoff failed", "Chuyển tiếp thất bại")
+                }
                 #[cfg(target_os = "macos")]
-                rdp_launch::LaunchError::TimedOut => "Handoff timed out",
+                rdp_launch::LaunchError::TimedOut => {
+                    t("Handoff timed out", "Hết thời gian chuyển tiếp")
+                }
                 #[cfg(not(target_os = "macos"))]
-                rdp_launch::LaunchError::UnsupportedPlatform => "Manual RDP handoff",
+                rdp_launch::LaunchError::UnsupportedPlatform => {
+                    t("Manual RDP handoff", "Mở RDP thủ công")
+                }
             };
             root = root.child(callout_box(
                 ShellIcon::AlertTriangle,
@@ -639,197 +712,196 @@ impl Screen {
                 theme::status_success(),
                 theme::success_bg(),
                 theme::border(),
-                "Handoff requested",
+                t("Handoff requested", "Đã gửi yêu cầu mở RDP"),
                 notice.clone(),
             ));
         }
-        root.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .pt_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(240.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::muted()))
-                        .child(ShellIcon::Info.sized(14., theme::muted()))
-                        .child("Note: this only opens the client. You'll be prompted to sign in by the RDP client. No password is stored or passed here."),
-                )
-                .child(
-                    button(
-                        "launch-rdp-client",
-                        if self.rdp_launching {
-                            "Opening…"
-                        } else {
-                            "Open in RDP Client"
-                        },
-                        true,
-                    )
-                    .when(!self.rdp_launching, |btn| {
-                        btn.on_click(cx.listener(|this, _, _, cx| this.network.launch_rdp(cx)))
-                    }),
-                ),
-        )
+        root
     }
 
     fn local_tunnels(&self, cx: &mut Context<Desktop>) -> Div {
-        let mut root = header(
-            ShellIcon::Network,
-            "SSH tunnels",
-            "Local, loopback-only tunnels for safe port forwarding",
-        );
-        let ssh_fields = div()
+        let mut root = div().flex().flex_col().gap_4();
+        let form_body = div()
             .flex()
-            .flex_wrap()
-            .gap_2()
-            .items_end()
+            .flex_col()
+            .gap_3()
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(160.))
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_2()
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child("SSH host"),
+                            .flex_1()
+                            .min_w(px(170.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(t("SSH gateway host", "Máy chủ SSH trung gian")),
+                            )
+                            .children(self.tunnel_ssh_host.clone()),
                     )
-                    .children(self.tunnel_ssh_host.clone()),
+                    .child(
+                        div()
+                            .w(px(86.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(t("SSH port", "Cổng SSH")),
+                            )
+                            .children(self.tunnel_ssh_port.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(130.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(t("SSH user", "Tài khoản SSH")),
+                            )
+                            .children(self.tunnel_ssh_user.clone()),
+                    ),
             )
+            .child(div().h(px(1.)).bg(rgb(theme::border())))
             .child(
                 div()
-                    .w(px(80.))
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_2()
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child("SSH port"),
+                            .w(px(116.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(t("Local port", "Cổng cục bộ")),
+                            )
+                            .children(self.tunnel_local_port.clone()),
                     )
-                    .children(self.tunnel_ssh_port.clone()),
-            )
-            .child(
-                div()
-                    .w(px(110.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child("SSH user"),
+                            .flex_1()
+                            .min_w(px(170.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(t("Remote host", "Máy chủ đích")),
+                            )
+                            .children(self.tunnel_target_host.clone()),
                     )
-                    .children(self.tunnel_ssh_user.clone()),
-            );
-        root = root.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_end()
-                .gap_2()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .bg(rgb(theme::surface()))
-                .child(
-                    div()
-                        .w(px(110.))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::muted()))
-                                .child("Local port"),
+                    .child(
+                        div()
+                            .w(px(106.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(t("Remote port", "Cổng đích")),
+                            )
+                            .children(self.tunnel_target_port.clone()),
+                    )
+                    .child(
+                        button(
+                            "add-ssh-tunnel",
+                            t("+ Add tunnel", "+ Thêm đường hầm"),
+                            true,
                         )
-                        .children(self.tunnel_local_port.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(160.))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::muted()))
-                                .child("Remote host"),
-                        )
-                        .children(self.tunnel_target_host.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(100.))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::muted()))
-                                .child("Remote port"),
-                        )
-                        .children(self.tunnel_target_port.clone()),
-                )
-                .child(
-                    button("add-ssh-tunnel", "+ Add tunnel", true)
                         .on_click(cx.listener(|this, _, _, cx| this.network.add_tunnel(cx))),
-                ),
-        );
-        root = root.child(ssh_fields);
-        if let Some(err) = &self.tunnel_error {
-            root = root.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::prod()))
-                    .child(err.clone()),
+                    ),
             );
+        root = root.child(section_card(
+            t("New loopback forward", "Tạo chuyển tiếp cổng loopback"),
+            Some(t(
+                "Tunnels bind strictly to 127.0.0.1 and require a verified SSH host key.",
+                "Đường hầm chỉ lắng nghe trên 127.0.0.1 và yêu cầu khóa máy chủ SSH đã xác minh.",
+            )),
+            form_body,
+        ));
+        if let Some(err) = &self.tunnel_error {
+            root = root.child(callout_box(
+                ShellIcon::AlertTriangle,
+                theme::prod(),
+                theme::warning_bg(),
+                theme::prod(),
+                t("Tunnel error", "Lỗi đường hầm"),
+                err.clone(),
+            ));
         }
 
-        let mut table = panel().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .bg(rgb(theme::surface_elevated()))
-                .border_b_1()
-                .border_color(rgb(theme::border()))
-                .text_size(px(12.))
-                .text_color(rgb(theme::muted()))
-                .child(div().flex_1().child("Local listen (loopback)"))
-                .child(div().flex_1().child("Remote target"))
-                .child(div().w(px(140.)).child("Status"))
-                .child(div().w(px(204.)).text_right().child("Actions")),
-        );
         if self.tunnels.is_empty() {
-            table = table.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_size(px(13.))
-                    .text_color(rgb(theme::muted()))
-                    .child("No tunnels configured. Add a loopback forward above."),
-            );
+            root = root.child(empty_state(
+                ShellIcon::Network,
+                t("No SSH tunnels configured", "Chưa có đường hầm SSH nào"),
+                t(
+                    "Configure an SSH gateway and loopback forward above to securely reach internal ports.",
+                    "Cấu hình máy chủ SSH và cổng chuyển tiếp ở trên để truy cập an toàn các cổng nội bộ.",
+                ),
+                None,
+            ));
         } else {
+            let mut table = panel().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(theme::surface_elevated()))
+                    .border_b_1()
+                    .border_color(rgb(theme::border()))
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::muted()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .child(t("Local listen (loopback)", "Lắng nghe cục bộ")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .child(t("Remote target", "Đích từ xa")),
+                    )
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .flex_shrink_0()
+                            .child(t("Status", "Trạng thái")),
+                    )
+                    .child(
+                        div()
+                            .w(px(208.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(t("Actions", "Hành động")),
+                    ),
+            );
             for (index, tunnel) in self.tunnels.iter().enumerate() {
                 table = table.child(
                     div()
@@ -843,6 +915,8 @@ impl Screen {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(MONO)
                                 .text_size(px(12.))
                                 .child(format!("127.0.0.1:{}", tunnel.local_port)),
@@ -850,11 +924,13 @@ impl Screen {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(MONO)
                                 .text_size(px(12.))
                                 .child(format!("{}:{}", tunnel.target.host, tunnel.target.port)),
                         )
-                        .child(div().w(px(140.)).child({
+                        .child(div().w(px(120.)).flex_shrink_0().child({
                             let process_status = self
                                 .tunnel_processes
                                 .get(index)
@@ -872,14 +948,14 @@ impl Screen {
                             status_pill(
                                 None,
                                 if failed {
-                                    "Failed"
+                                    t("Failed", "Thất bại")
                                 } else if running {
-                                    "Running"
+                                    t("Running", "Đang chạy")
                                 } else if self.tunnel_starting.get(index).copied().unwrap_or(false)
                                 {
-                                    "Starting…"
+                                    t("Starting…", "Đang bật…")
                                 } else {
-                                    "Stopped"
+                                    t("Stopped", "Đã dừng")
                                 },
                                 if failed {
                                     theme::prod()
@@ -900,7 +976,7 @@ impl Screen {
                         }))
                         .child(
                             div()
-                                .w(px(204.))
+                                .w(px(208.))
                                 .flex_shrink_0()
                                 .flex()
                                 .justify_end()
@@ -910,20 +986,22 @@ impl Screen {
                                         "toggle-tunnel",
                                         if self.tunnel_running.get(index).copied().unwrap_or(false)
                                         {
-                                            "Stop"
+                                            t("Stop", "Dừng")
                                         } else if self
                                             .tunnel_starting
                                             .get(index)
                                             .copied()
                                             .unwrap_or(false)
                                         {
-                                            "Starting…"
+                                            t("Starting…", "Đang bật…")
                                         } else {
-                                            "Start"
+                                            t("Start", "Bật")
                                         },
                                         false,
                                     )
                                     .id(("toggle-tunnel", index))
+                                    .min_h(px(26.))
+                                    .py_0()
                                     .when(
                                         !self.tunnel_starting.get(index).copied().unwrap_or(false),
                                         |button| {
@@ -934,8 +1012,10 @@ impl Screen {
                                     ),
                                 )
                                 .child(
-                                    button("copy-tunnel-endpoint", "Copy", false)
+                                    button("copy-tunnel-endpoint", t("Copy", "Chép"), false)
                                         .id(("copy-tunnel-endpoint", index))
+                                        .min_h(px(26.))
+                                        .py_0()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(tunnel) = this.network.tunnels.get(index) {
                                                 cx.write_to_clipboard(
@@ -944,13 +1024,21 @@ impl Screen {
                                                         tunnel.local_port
                                                     )),
                                                 );
+                                                this.show_toast(
+                                                    t(
+                                                        "Tunnel endpoint copied",
+                                                        "Đã sao chép địa chỉ đường hầm",
+                                                    ),
+                                                    cx,
+                                                );
                                             }
-                                            cx.notify();
                                         })),
                                 )
                                 .child(
-                                    button("remove-tunnel", "Remove", false)
+                                    button("remove-tunnel", t("Remove", "Xóa"), false)
                                         .id(("remove-tunnel", index))
+                                        .min_h(px(26.))
+                                        .py_0()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.network.remove_tunnel(index, cx);
                                         })),
@@ -958,44 +1046,35 @@ impl Screen {
                         ),
                 );
             }
+            root = root.child(table);
         }
-        root.child(table).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_size(px(12.))
-                .text_color(rgb(theme::muted()))
-                .child(ShellIcon::Info.sized(13., theme::muted()))
-                .child("Tunnels listen on 127.0.0.1 only (loopback) and are not exposed to your network."),
-        )
+        root
     }
 
     fn proxy_jump(&self, cx: &mut Context<Desktop>) -> Div {
-        let mut root = header(
-            ShellIcon::Layers,
-            "ProxyJump",
-            "Build a multi-hop SSH chain (ProxyJump) for secure access",
-        );
+        let mut root = div().flex().flex_col().gap_4();
         root = root.child(callout_box(
             ShellIcon::CheckCircle,
             theme::status_success(),
             theme::success_bg(),
             theme::status_success(),
-            "Trust each hop",
-            "Each hop has an independent trust decision. Unverified hops fail closed.",
+            t("Trust each hop independently", "Tin cậy độc lập từng chặng"),
+            t(
+                "Each hop has an independent host-key trust decision. Unverified hops fail closed.",
+                "Mỗi chặng ProxyJump được xác minh khóa máy chủ độc lập. Chặng chưa xác minh sẽ bị từ chối.",
+            ),
         ));
-        root = root.child(
+        root = root.child(section_card(
+            t("Multi-hop SSH chain", "Chuỗi nhảy SSH nhiều chặng"),
+            Some(t(
+                "Add bastion hops in order, then validate the ProxyJump argument.",
+                "Thêm các máy chủ trung gian theo thứ tự, sau đó kiểm tra chuỗi ProxyJump.",
+            )),
             div()
                 .flex()
                 .flex_wrap()
                 .items_end()
                 .gap_2()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .bg(rgb(theme::surface()))
                 .child(
                     div()
                         .flex_1()
@@ -1007,7 +1086,7 @@ impl Screen {
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::muted()))
-                                .child("Jump host"),
+                                .child(t("Jump host", "Máy chủ trung gian")),
                         )
                         .children(self.jump_host.clone()),
                 )
@@ -1021,7 +1100,7 @@ impl Screen {
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::muted()))
-                                .child("User"),
+                                .child(t("User", "Tài khoản")),
                         )
                         .children(self.jump_user.clone()),
                 )
@@ -1035,32 +1114,36 @@ impl Screen {
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::muted()))
-                                .child("Port"),
+                                .child(t("Port", "Cổng")),
                         )
                         .children(self.jump_port.clone()),
                 )
                 .child(
-                    button("add-jump-hop", "+ Add hop", false)
+                    button("add-jump-hop", t("+ Add hop", "+ Thêm chặng"), false)
                         .on_click(cx.listener(|this, _, _, cx| this.network.add_jump_hop(cx))),
                 )
                 .child(
-                    button("validate-jump-chain", "Validate chain", true).on_click(
-                        cx.listener(|this, _, _, cx| this.network.validate_jump_chain(cx)),
-                    ),
+                    button(
+                        "validate-jump-chain",
+                        t("Validate chain", "Kiểm tra chuỗi"),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.network.validate_jump_chain(cx))),
                 ),
-        );
+        ));
 
-        let mut list = panel();
         if self.jump_hops.is_empty() {
-            list = list.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_size(px(13.))
-                    .text_color(rgb(theme::muted()))
-                    .child("No jump hops added yet."),
-            );
+            root = root.child(empty_state(
+                ShellIcon::Layers,
+                t("No jump hops configured", "Chưa có chặng ProxyJump nào"),
+                t(
+                    "Add one or more bastion hops above to assemble a validated ProxyJump chain.",
+                    "Thêm một hoặc nhiều máy chủ trung gian ở trên để tạo chuỗi ProxyJump hợp lệ.",
+                ),
+                None,
+            ));
         } else {
+            let mut list = panel();
             for (index, hop) in self.jump_hops.iter().enumerate() {
                 let trusted = hop.is_trusted();
                 list = list.child(
@@ -1083,6 +1166,8 @@ impl Screen {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(MONO)
                                 .text_size(px(12.))
                                 .child(format!("{}@{}:{}", hop.user, hop.host, hop.port)),
@@ -1090,7 +1175,7 @@ impl Screen {
                         .child(if trusted {
                             status_pill(
                                 Some(ShellIcon::CheckCircle),
-                                "Trusted",
+                                t("Trusted", "Đã tin cậy"),
                                 theme::status_success(),
                                 theme::success_bg(),
                                 theme::border(),
@@ -1098,7 +1183,7 @@ impl Screen {
                         } else {
                             status_pill(
                                 Some(ShellIcon::AlertTriangle),
-                                "Untrusted",
+                                t("Untrusted", "Chưa tin cậy"),
                                 theme::prod(),
                                 theme::warning_bg(),
                                 theme::border(),
@@ -1113,7 +1198,7 @@ impl Screen {
                             ))
                         })
                         .child(
-                            button("hop-remove", "Remove", false)
+                            button("hop-remove", t("Remove", "Xóa"), false)
                                 .id(("hop-remove", index))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.network.jump_hops.remove(index);
@@ -1122,40 +1207,50 @@ impl Screen {
                         ),
                 );
             }
+            root = root.child(list);
         }
-        root = root.child(list);
         if let Some((msg, is_error)) = &self.jump_status {
-            root = root.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(if *is_error {
-                        theme::prod()
-                    } else {
-                        theme::status_success()
-                    }))
-                    .child(msg.clone()),
-            );
+            root = root.child(callout_box(
+                if *is_error {
+                    ShellIcon::AlertTriangle
+                } else {
+                    ShellIcon::CheckCircle
+                },
+                if *is_error {
+                    theme::prod()
+                } else {
+                    theme::status_success()
+                },
+                if *is_error {
+                    theme::warning_bg()
+                } else {
+                    theme::success_bg()
+                },
+                theme::border(),
+                if *is_error {
+                    t("Validation failed", "Kiểm tra thất bại")
+                } else {
+                    t("Chain validated", "Chuỗi hợp lệ")
+                },
+                msg.clone(),
+            ));
         }
         root
     }
 
     fn diagnostics(&self, cx: &mut Context<Desktop>) -> Div {
-        let mut root = header(
-            ShellIcon::Activity,
-            "Diagnostics",
-            "Check name resolution, connectivity, and SSH reachability with redacted endpoints",
-        );
-        root = root.child(
+        let mut root = div().flex().flex_col().gap_4();
+        root = root.child(section_card(
+            t("Connectivity probe", "Kiểm tra kết nối"),
+            Some(t(
+                "Checks DNS resolution, TCP reachability, and SSH handshake with redacted endpoints.",
+                "Kiểm tra phân giải DNS, kết nối TCP và bắt tay SSH với địa chỉ được ẩn bớt.",
+            )),
             div()
                 .flex()
                 .flex_wrap()
                 .items_end()
                 .gap_2()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .bg(rgb(theme::surface()))
                 .child(
                     div()
                         .flex_1()
@@ -1167,7 +1262,7 @@ impl Screen {
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::muted()))
-                                .child("Host"),
+                                .child(t("Host", "Máy chủ")),
                         )
                         .children(self.diag_host.clone()),
                 )
@@ -1181,7 +1276,7 @@ impl Screen {
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::muted()))
-                                .child("Port"),
+                                .child(t("Port", "Cổng")),
                         )
                         .children(self.diag_port.clone()),
                 )
@@ -1189,36 +1284,42 @@ impl Screen {
                     button(
                         "diag-prepare",
                         if self.diag_loading {
-                            "Running…"
+                            t("Running…", "Đang chạy…")
                         } else {
-                            "Run diagnostics"
+                            t("Run diagnostics", "Chạy chẩn đoán")
                         },
                         !self.diag_loading,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.network.prepare_diagnostics(cx))),
                 )
                 .when(self.diag_report.is_some(), |bar| {
-                    bar.child(button("diag-clear", "Clear", false).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.network.diag_report = None;
-                            this.network.diag_error = None;
-                            this.network.reset_ai();
-                            cx.notify();
-                        },
-                    )))
+                    bar.child(
+                        button("diag-clear", t("Clear", "Xóa"), false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.network.diag_report = None;
+                                this.network.diag_error = None;
+                                this.network.reset_ai();
+                                cx.notify();
+                            },
+                        )),
+                    )
                 }),
-        );
+        ));
         if self.diag_report.is_some() {
             root = root.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .py_2()
+                    .py_1()
                     .child(
                         button(
                             "diag-explain-ai",
-                            if self.diag_job.is_some() { "Cancel AI" } else { "Explain with AI" },
+                            if self.diag_job.is_some() {
+                                t("Cancel AI", "Hủy AI")
+                            } else {
+                                t("Explain with AI", "Giải thích bằng AI")
+                            },
                             false,
                         )
                         .on_click(
@@ -1229,15 +1330,18 @@ impl Screen {
                         DiagnosticsAiState::Unavailable => div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::muted()))
-                            .child("On-device only. Share this redacted report with Apple Intelligence."),
+                            .child(t(
+                                "On-device only. Share this redacted report with Apple Intelligence.",
+                                "Chỉ xử lý trên thiết bị. Chia sẻ báo cáo đã ẩn thông tin này với Apple Intelligence.",
+                            )),
                         DiagnosticsAiState::Loading => div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::muted()))
-                            .child("Preparing explanation…"),
+                            .child(t("Preparing explanation…", "Đang chuẩn bị giải thích…")),
                         DiagnosticsAiState::Cancelled => div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::muted()))
-                            .child("AI explanation cancelled."),
+                            .child(t("AI explanation cancelled.", "Đã hủy giải thích AI.")),
                         DiagnosticsAiState::Error(error) => div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::prod()))
@@ -1245,24 +1349,29 @@ impl Screen {
                         DiagnosticsAiState::Ready(AiResponse::Explanation(text)) => div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::text()))
-                            .child(format!("AI explanation · {text}")),
-                        DiagnosticsAiState::Ready(_) => div().child("Unexpected AI reply."),
+                            .child(format!("AI · {text}")),
+                        DiagnosticsAiState::Ready(_) => div().child(t(
+                            "Unexpected AI reply.",
+                            "Phản hồi AI không hợp lệ.",
+                        )),
                     })),
             );
         }
         if let Some(err) = &self.diag_error {
-            root = root.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::prod()))
-                    .child(err.clone()),
-            );
+            root = root.child(callout_box(
+                ShellIcon::AlertTriangle,
+                theme::prod(),
+                theme::warning_bg(),
+                theme::prod(),
+                t("Diagnostics error", "Lỗi chẩn đoán"),
+                err.clone(),
+            ));
         }
 
         let endpoint_label = self
             .diag_report
             .as_ref()
-            .map_or("No report prepared", Report::endpoint);
+            .map_or(t("No report prepared", "Chưa có báo cáo"), Report::endpoint);
         let stage_row = |stage: Stage, title: &'static str| {
             let result = self
                 .diag_report
@@ -1274,7 +1383,7 @@ impl Screen {
                         ShellIcon::CheckCircle,
                         theme::status_success(),
                         theme::success_bg(),
-                        "Succeeded",
+                        t("Succeeded", "Thành công"),
                         format!("{} ms", res.duration_ms),
                     ),
                     StageStatus::Failed(code) => (
@@ -1282,13 +1391,21 @@ impl Screen {
                         theme::prod(),
                         theme::warning_bg(),
                         match code {
-                            FailureCode::ResolutionFailed => "Resolution failed",
-                            FailureCode::TcpTimeout => "TCP timeout",
-                            FailureCode::TcpRefused => "TCP refused",
-                            FailureCode::SshHandshakeFailed => "SSH handshake failed",
-                            FailureCode::HostKeyRejected => "Host key rejected",
-                            FailureCode::AuthenticationRejected => "Authentication rejected",
-                            FailureCode::Cancelled => "Cancelled",
+                            FailureCode::ResolutionFailed => {
+                                t("Resolution failed", "Phân giải DNS thất bại")
+                            }
+                            FailureCode::TcpTimeout => t("TCP timeout", "Hết thời gian TCP"),
+                            FailureCode::TcpRefused => t("TCP refused", "TCP bị từ chối"),
+                            FailureCode::SshHandshakeFailed => {
+                                t("SSH handshake failed", "Bắt tay SSH thất bại")
+                            }
+                            FailureCode::HostKeyRejected => {
+                                t("Host key rejected", "Khóa máy chủ bị từ chối")
+                            }
+                            FailureCode::AuthenticationRejected => {
+                                t("Authentication rejected", "Xác thực bị từ chối")
+                            }
+                            FailureCode::Cancelled => t("Cancelled", "Đã hủy"),
                         },
                         format!("{} ms", res.duration_ms),
                     ),
@@ -1297,7 +1414,7 @@ impl Screen {
                     ShellIcon::Info,
                     theme::muted(),
                     theme::surface(),
-                    "Not run",
+                    t("Not run", "Chưa chạy"),
                     "—".to_owned(),
                 ),
             };
@@ -1351,6 +1468,7 @@ impl Screen {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .px_3()
                         .py_2()
                         .bg(rgb(theme::surface_elevated()))
@@ -1358,10 +1476,12 @@ impl Screen {
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::muted()))
-                                .child("Redacted endpoint"),
+                                .child(t("Redacted endpoint", "Địa chỉ đã ẩn bớt")),
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(MONO)
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::text()))
@@ -1377,166 +1497,211 @@ impl Screen {
             theme::cyan_accent(),
             theme::info_bg(),
             theme::cyan_accent(),
-            "Suggested next step",
-            "Prepare a redacted report above, then verify the target service and port from your network (e.g., via an SSH tunnel or ProxyJump chain).",
+            t("Suggested next step", "Bước tiếp theo gợi ý"),
+            t(
+                "Run diagnostics above, then verify target reachability through your network, SSH tunnel, or ProxyJump chain.",
+                "Chạy chẩn đoán ở trên, sau đó kiểm tra khả năng kết nối qua mạng, đường hầm SSH hoặc chuỗi ProxyJump.",
+            ),
         ))
     }
 }
 
-fn header(icon: ShellIcon, title: &'static str, description: &'static str) -> Div {
-    div().flex().flex_col().gap_3().pb_3().child(
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(icon.sized(24., theme::accent()))
-            .child(
-                div().flex().flex_col().child(heading(title)).child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::muted()))
-                        .child(description),
-                ),
-            ),
-    )
-}
-
 impl Screen {
     fn serial_console(&self, cx: &mut Context<Desktop>) -> Div {
-        header(
-            ShellIcon::Terminal,
-            "Serial ports",
-            "Discovered macOS /dev/cu.* serial devices on this machine",
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(div().text_sm().text_color(rgb(theme::muted())).child(
-                    match self.serial_ports.len() {
-                        0 => "No USB serial devices detected in /dev.".to_owned(),
-                        1 => "1 device detected".to_owned(),
-                        count => format!("{count} devices detected"),
-                    },
-                ))
-                .child(
-                    button("serial-refresh", "Refresh ports", false).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.network.serial_ports = scan_serial_ports();
-                            if !this
-                                .network
-                                .selected_serial_port
-                                .as_ref()
-                                .is_some_and(|p| this.network.serial_ports.contains(p))
-                            {
-                                this.network.selected_serial_port =
-                                    this.network.serial_ports.first().cloned();
-                            }
-                            cx.notify();
-                        },
-                    )),
-                ),
-        )
-        .child(
-            panel()
-                .p_3()
-                .bg(rgb(theme::surface()))
-                .border_color(rgb(theme::border()))
-                .child(if self.serial_ports.is_empty() {
-                    div()
-                        .py_4()
-                        .text_center()
-                        .text_color(rgb(theme::muted()))
-                        .child("Connect a USB-to-Serial adapter and click Refresh ports.")
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(self.serial_ports.iter().enumerate().map(|(idx, port)| {
-                            let selected =
-                                self.selected_serial_port.as_deref() == Some(port.as_str());
-                            let port_value = port.clone();
-                            div()
-                                .id(("serial-port", idx))
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(if selected {
-                                    theme::selected()
-                                } else {
-                                    theme::bg()
-                                }))
-                                .border_1()
-                                .border_color(rgb(if selected {
-                                    theme::accent()
-                                } else {
-                                    theme::border()
-                                }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.network.selected_serial_port = Some(port_value.clone());
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_size(px(13.))
-                                        .child(port.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(theme::muted()))
-                                        .child(if selected { "Selected" } else { "Available" }),
-                                )
-                        }))
-                        .into_any_element()
-                }),
-        )
-        .when_some(self.selected_serial_port.as_ref(), |root, port| {
-            let cmd = format!("screen {port} 115200");
-            root.child(
+        let count_text = match self.serial_ports.len() {
+            0 => t(
+                "No USB serial devices detected in /dev.",
+                "Không phát hiện thiết bị USB serial nào trong /dev.",
+            )
+            .to_owned(),
+            1 => t("1 device detected", "Phát hiện 1 thiết bị").to_owned(),
+            count if theme::is_vi() => format!("Phát hiện {count} thiết bị"),
+            count => format!("{count} devices detected"),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(section_card(
+                t("Serial devices", "Thiết bị cổng nối tiếp"),
+                Some(t(
+                    "Discovered macOS /dev/cu.* serial devices on this machine.",
+                    "Danh sách thiết bị /dev/cu.* được phát hiện trên máy macOS này.",
+                )),
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap_3()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .bg(rgb(theme::surface()))
                     .child(
                         div()
-                            .font_family(MONO)
-                            .text_size(px(12.))
-                            .child(format!("$ {cmd}")),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme::muted()))
+                                    .child(count_text),
+                            )
+                            .child(
+                                button(
+                                    "serial-refresh",
+                                    t("Refresh ports", "Quét lại cổng"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.network.serial_ports = scan_serial_ports();
+                                        if !this
+                                            .network
+                                            .selected_serial_port
+                                            .as_ref()
+                                            .is_some_and(|p| this.network.serial_ports.contains(p))
+                                        {
+                                            this.network.selected_serial_port =
+                                                this.network.serial_ports.first().cloned();
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     )
-                    .child(
-                        button("serial-open", "Open serial in terminal", true).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                #[cfg(target_os = "macos")]
-                                this.open_serial_terminal(window, cx);
+                    .child(if self.serial_ports.is_empty() {
+                        empty_state(
+                            ShellIcon::Terminal,
+                            t("No serial devices", "Không có thiết bị serial"),
+                            t(
+                                "Connect a USB-to-Serial adapter and click Refresh ports.",
+                                "Cắm bộ chuyển đổi USB-to-Serial rồi nhấn Quét lại cổng.",
+                            ),
+                            None,
+                        )
+                    } else {
+                        div().flex().flex_col().gap_1().children(
+                            self.serial_ports.iter().enumerate().map(|(idx, port)| {
+                                let selected =
+                                    self.selected_serial_port.as_deref() == Some(port.as_str());
+                                let port_value = port.clone();
+                                let ring = focus_ring();
+                                div()
+                                    .id(("serial-port", idx))
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(if selected {
+                                        theme::selected()
+                                    } else {
+                                        theme::bg()
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::border()
+                                    }))
+                                    .focus(move |style| style.shadow(ring.clone()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.network.selected_serial_port =
+                                            Some(port_value.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(MONO)
+                                            .text_size(px(13.))
+                                            .child(port.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::muted()))
+                                            .child(if selected {
+                                                t("Selected", "Đã chọn")
+                                            } else {
+                                                t("Available", "Sẵn sàng")
+                                            }),
+                                    )
                             }),
+                        )
+                    }),
+            ))
+            .when_some(self.selected_serial_port.as_ref(), |root, port| {
+                let cmd = format!("screen {port} 115200");
+                root.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::surface()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .child(format!("$ {cmd}")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    button(
+                                        "serial-open",
+                                        t("Open in terminal", "Mở trong terminal"),
+                                        true,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            #[cfg(target_os = "macos")]
+                                            this.open_serial_terminal(window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    button(
+                                        "serial-copy-cmd",
+                                        t("Copy command", "Sao chép lệnh"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                cmd.clone(),
+                                            ));
+                                            this.show_toast(
+                                                t(
+                                                    "Serial command copied",
+                                                    "Đã sao chép lệnh serial",
+                                                ),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
                         ),
-                    )
-                    .child(
-                        button("serial-copy-cmd", "Copy screen command", false).on_click(
-                            cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(cmd.clone()));
-                            }),
-                        ),
-                    ),
-            )
-        })
+                )
+            })
     }
 }
 

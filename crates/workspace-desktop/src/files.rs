@@ -13,11 +13,11 @@ use workspace_core::sftp::{
 use super::{
     Desktop, MONO,
     components::{
-        ShellIcon, button, heading, key_value_row, modal_overlay, page_header, section_tab,
-        status_pill,
+        ShellIcon, button, callout_box, empty_state, focus_ring, heading, key_value_row,
+        modal_overlay, page_header, section_tab, status_pill,
     },
     home::Input,
-    theme,
+    theme::{self, t},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -99,16 +99,29 @@ impl Screen {
                 cx.notify();
             });
         }
-        if let Some(username) = username {
-            if let Some(input) = &self.sftp_user {
-                input.update(cx, |input, cx| {
-                    input.value = username.to_owned();
-                    cx.notify();
-                });
-            }
+        if let Some(username) = username
+            && let Some(input) = &self.sftp_user
+        {
+            input.update(cx, |input, cx| {
+                input.value = username.to_owned();
+                cx.notify();
+            });
         }
         self.remote_error = None;
         self.remote_notice = None;
+    }
+
+    pub(super) fn has_safety_dialog(&self) -> bool {
+        self.safety_dialog.is_some()
+    }
+
+    pub(super) fn dismiss_safety_dialog(&mut self, cx: &mut Context<Desktop>) -> bool {
+        if self.safety_dialog.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
@@ -120,10 +133,16 @@ impl Screen {
             loading: false,
             error: None,
             retry: None,
-            sftp_host: Some(cx.new(|cx| Input::new("host:port", String::new(), 253, cx))),
-            sftp_user: Some(cx.new(|cx| Input::new("username", String::new(), 64, cx))),
+            sftp_host: Some(cx.new(|cx| {
+                Input::new("host:port", String::new(), 253, cx).with_placeholder_vi("máy-chủ:cổng")
+            })),
+            sftp_user: Some(cx.new(|cx| {
+                Input::new("username", String::new(), 64, cx).with_placeholder_vi("tên đăng nhập")
+            })),
             sftp_path: Some(cx.new(|cx| Input::new("/", "/".into(), 2048, cx))),
-            sftp_name: Some(cx.new(|cx| Input::new("name", String::new(), 255, cx))),
+            sftp_name: Some(cx.new(|cx| {
+                Input::new("name", String::new(), 255, cx).with_placeholder_vi("tên mới")
+            })),
             sftp: None,
             remote_entries: None,
             remote_path: "/".into(),
@@ -135,12 +154,18 @@ impl Screen {
             transfer_queue: Arc::new(TransferQueue::new()),
             queue_refreshing: false,
             local_filter: {
-                let input = cx.new(|cx| Input::new("Filter local files", String::new(), 120, cx));
+                let input = cx.new(|cx| {
+                    Input::new("Filter local files", String::new(), 120, cx)
+                        .with_placeholder_vi("Lọc tệp cục bộ")
+                });
                 cx.observe(&input, |_, _, cx| cx.notify()).detach();
                 Some(input)
             },
             remote_filter: {
-                let input = cx.new(|cx| Input::new("Filter remote files", String::new(), 120, cx));
+                let input = cx.new(|cx| {
+                    Input::new("Filter remote files", String::new(), 120, cx)
+                        .with_placeholder_vi("Lọc tệp từ xa")
+                });
                 cx.observe(&input, |_, _, cx| cx.notify()).detach();
                 Some(input)
             },
@@ -220,7 +245,7 @@ impl Screen {
                         files.remote_error = None;
                         files.pane = Pane::Remote;
                     }
-                    Err(error) => files.remote_error = Some(format!("SFTP failed: {error:?}")),
+                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
                 cx.notify();
             });
@@ -244,7 +269,7 @@ impl Screen {
                 files.remote_loading = false;
                 match result {
                     Ok(entries) => files.remote_entries = Some(entries),
-                    Err(error) => files.remote_error = Some(format!("SFTP failed: {error:?}")),
+                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
                 cx.notify();
             });
@@ -285,7 +310,7 @@ impl Screen {
                         files.remote_entries = Some(entries);
                         files.remote_selected = None;
                     }
-                    Err(error) => files.remote_error = Some(format!("SFTP failed: {error:?}")),
+                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
                 cx.notify();
             });
@@ -389,7 +414,7 @@ impl Screen {
                         files.schedule_queue_refresh(cx);
                     }
                     Ok(_) => {}
-                    Err(error) => files.remote_error = Some(format!("Download failed: {error:?}")),
+                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
                 cx.notify();
             });
@@ -440,7 +465,7 @@ impl Screen {
                         files.schedule_queue_refresh(cx);
                     }
                     Ok(_) => {}
-                    Err(error) => files.remote_error = Some(format!("Upload failed: {error:?}")),
+                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
                 cx.notify();
             });
@@ -495,10 +520,11 @@ impl Screen {
                 match result {
                     Ok(()) => {
                         files.remote_selected = None;
-                        files.remote_notice = Some("Remote item deleted.".into());
+                        files.remote_notice =
+                            Some(t("Remote item deleted.", "Đã xóa mục từ xa.").into());
                         files.load_remote_path(current, cx);
                     }
-                    Err(error) => files.remote_error = Some(format!("Delete failed: {error:?}")),
+                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
                 cx.notify();
             });
@@ -539,10 +565,11 @@ impl Screen {
                 files.remote_loading = false;
                 match result {
                     Ok(()) => {
-                        files.remote_notice = Some("Remote item renamed.".into());
+                        files.remote_notice =
+                            Some(t("Remote item renamed.", "Đã đổi tên mục từ xa.").into());
                         files.load_remote_path(current, cx);
                     }
-                    Err(error) => files.remote_error = Some(format!("Rename failed: {error:?}")),
+                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
                 cx.notify();
             });
@@ -576,12 +603,11 @@ impl Screen {
                 files.remote_loading = false;
                 match result {
                     Ok(()) => {
-                        files.remote_notice = Some("Remote folder created.".into());
+                        files.remote_notice =
+                            Some(t("Remote folder created.", "Đã tạo thư mục từ xa.").into());
                         files.load_remote_path(current, cx);
                     }
-                    Err(error) => {
-                        files.remote_error = Some(format!("Create folder failed: {error:?}"))
-                    }
+                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
                 }
                 cx.notify();
             });
@@ -684,7 +710,7 @@ impl Screen {
         let sftp_pill = if self.sftp.is_some() {
             status_pill(
                 Some(ShellIcon::Lock),
-                "SFTP (Secure)",
+                t("SFTP connected", "Đã kết nối SFTP"),
                 theme::status_success(),
                 theme::success_bg(),
                 theme::status_success(),
@@ -692,12 +718,25 @@ impl Screen {
         } else {
             status_pill(
                 Some(ShellIcon::Lock),
-                "SFTP (Disconnected)",
+                t("SFTP disconnected", "Chưa kết nối SFTP"),
                 theme::muted(),
                 theme::muted_pill_bg(),
                 theme::border(),
             )
         };
+        let queue_pill = (active_count > 0).then(|| {
+            status_pill(
+                Some(ShellIcon::Transfer),
+                if theme::is_vi() {
+                    format!("{active_count} đang truyền")
+                } else {
+                    format!("{active_count} active")
+                },
+                theme::accent(),
+                theme::info_bg(),
+                theme::accent(),
+            )
+        });
 
         div()
             .relative()
@@ -709,11 +748,21 @@ impl Screen {
             .bg(rgb(theme::bg()))
             .text_color(rgb(theme::text()))
             .text_sm()
-            .child(div().px_5().pt_5().child(page_header(
-                "Files",
-                "Local and SFTP dual-pane file manager.",
-                div().flex().items_center().gap_2().child(sftp_pill),
-            )))
+            .child(
+                div().px_5().pt_5().child(page_header(
+                    t("Files", "Tệp"),
+                    t(
+                        "Local and SFTP dual-pane file manager",
+                        "Trình quản lý tệp hai ngăn cục bộ và SFTP",
+                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .children(queue_pill)
+                        .child(sftp_pill),
+                )),
+            )
             .child(
                 div()
                     .flex()
@@ -726,7 +775,7 @@ impl Screen {
                         section_tab(
                             "files-browser",
                             ShellIcon::Folder,
-                            "Browser",
+                            t("Browser", "Duyệt tệp"),
                             !self.transfers,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -738,18 +787,19 @@ impl Screen {
                         section_tab(
                             "files-transfers",
                             ShellIcon::Transfer,
-                            if snapshots.is_empty() {
-                                "Transfers"
-                            } else {
-                                "Transfers queue"
-                            },
+                            t("Transfer queue", "Hàng đợi truyền"),
                             self.transfers,
                         )
                         .child(
                             div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgb(theme::muted_pill_bg()))
+                                .font_family(MONO)
                                 .text_size(px(11.))
                                 .text_color(rgb(theme::muted()))
-                                .child(format!("({})", snapshots.len())),
+                                .child(snapshots.len().to_string()),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.files.transfers = true;
@@ -776,68 +826,6 @@ impl Screen {
                         self.browser(cx)
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(theme::border()))
-                    .bg(rgb(theme::surface()))
-                    .text_size(px(12.))
-                    .child(if self.sftp.is_some() {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(ShellIcon::CheckCircle.sized(14., theme::status_success()))
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::status_success()))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Secure transfer (SFTP)"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::muted()))
-                                    .child("Encrypted · Authenticated · Integrity-checked"),
-                            )
-                    } else {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(ShellIcon::Lock.sized(14., theme::muted()))
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::muted()))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("SFTP disconnected"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::muted()))
-                                    .child("Connect to an SSH host to transfer files"),
-                            )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_color(rgb(theme::muted()))
-                            .child(ShellIcon::Info.sized(13., theme::muted()))
-                            .child(if active_count == 0 {
-                                SharedString::from("No active transfers")
-                            } else {
-                                SharedString::from(format!("{active_count} active transfers"))
-                            }),
-                    ),
-            )
             .children(self.safety_modal(cx))
     }
 
@@ -846,27 +834,59 @@ impl Screen {
         let can_download =
             self.sftp.is_some() && self.remote_selected.is_some() && !self.remote_loading;
         let transfer_actions = div()
-            .w(px(120.))
-            .flex_shrink_0()
             .flex()
-            .flex_col()
+            .flex_wrap()
             .items_center()
-            .justify_center()
+            .justify_between()
             .gap_2()
             .child(
-                button("files-center-upload", "Upload →", can_upload)
-                    .w_full()
-                    .when(!can_upload, |btn| btn.opacity(0.45).cursor_default())
-                    .when(can_upload, |btn| {
-                        btn.on_click(cx.listener(|this, _, _, cx| this.files.upload_local(cx)))
-                    }),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button(
+                            "files-center-upload",
+                            t("Upload →", "Tải lên →"),
+                            can_upload,
+                        )
+                        .min_h(px(28.))
+                        .py_1()
+                        .when(!can_upload, |btn| btn.opacity(0.45).cursor_default())
+                        .when(can_upload, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| this.files.upload_local(cx)))
+                        }),
+                    )
+                    .child(
+                        button(
+                            "files-center-download",
+                            t("← Download", "← Tải xuống"),
+                            false,
+                        )
+                        .min_h(px(28.))
+                        .py_1()
+                        .when(!can_download, |btn| btn.opacity(0.45).cursor_default())
+                        .when(can_download, |btn| {
+                            btn.on_click(
+                                cx.listener(|this, _, _, cx| this.files.download_remote(cx)),
+                            )
+                        }),
+                    ),
             )
             .child(
-                button("files-center-download", "← Download", false)
-                    .w_full()
-                    .when(!can_download, |btn| btn.opacity(0.45).cursor_default())
-                    .when(can_download, |btn| {
-                        btn.on_click(cx.listener(|this, _, _, cx| this.files.download_remote(cx)))
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::muted()))
+                    .child(if self.sftp.is_some() {
+                        t(
+                            "Encrypted SFTP · Conflicts require confirmation",
+                            "SFTP mã hóa · Xung đột luôn yêu cầu xác nhận",
+                        )
+                    } else {
+                        t(
+                            "Verify host key via SSH before connecting SFTP",
+                            "Xác minh khóa máy chủ qua SSH trước khi kết nối SFTP",
+                        )
                     }),
             );
 
@@ -883,6 +903,7 @@ impl Screen {
             .when(show_local_controls, |container| {
                 container.child(self.local_controls(cx))
             })
+            .child(transfer_actions)
             .child(BrowserPanes {
                 active: self.pane,
                 switch: div()
@@ -891,18 +912,17 @@ impl Screen {
                     .gap_2()
                     .child(control(
                         "files-local",
-                        "Local",
+                        t("Local", "Cục bộ"),
                         self.pane == Pane::Local,
                         cx,
                     ))
                     .child(control(
                         "files-remote",
-                        "Remote",
+                        t("Remote", "Từ xa"),
                         self.pane == Pane::Remote,
                         cx,
                     )),
                 local: self.local_pane(cx),
-                actions: transfer_actions,
                 remote: self.remote_pane(cx),
             })
     }
@@ -910,134 +930,189 @@ impl Screen {
     fn remote_controls(&self, cx: &mut Context<Desktop>) -> Div {
         div()
             .flex()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
             .gap_2()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .bg(rgb(theme::surface()))
-            .when(self.sftp.is_none(), |bar| {
-                bar.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::muted()))
-                        .child("Host"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(180.))
-                        .children(self.sftp_host.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::muted()))
-                        .child("User"),
-                )
-                .child(
-                    div()
-                        .w(px(140.))
-                        .min_w(px(110.))
-                        .children(self.sftp_user.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::muted()))
-                        .child("Path"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(140.))
-                        .children(self.sftp_path.clone()),
-                )
-                .child(
-                    button(
-                        "files-connect-sftp",
-                        if self.remote_loading {
-                            "Connecting…"
-                        } else {
-                            "Connect SFTP"
-                        },
-                        true,
-                    )
-                    .flex_shrink_0()
-                    .when(!self.remote_loading, |button| {
-                        button.on_click(cx.listener(|this, _, _, cx| this.files.connect_sftp(cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::surface()))
+                    .when(self.sftp.is_none(), |bar| {
+                        bar.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::muted()))
+                                .child(t("Host", "Máy chủ")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(160.))
+                                .children(self.sftp_host.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::muted()))
+                                .child(t("User", "Tài khoản")),
+                        )
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .min_w(px(100.))
+                                .children(self.sftp_user.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::muted()))
+                                .child(t("Path", "Đường dẫn")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(110.))
+                                .children(self.sftp_path.clone()),
+                        )
+                        .child(
+                            button(
+                                "files-connect-sftp",
+                                if self.remote_loading {
+                                    t("Connecting…", "Đang kết nối…")
+                                } else {
+                                    t("Connect SFTP", "Kết nối SFTP")
+                                },
+                                true,
+                            )
+                            .flex_shrink_0()
+                            .when(!self.remote_loading, |button| {
+                                button.on_click(
+                                    cx.listener(|this, _, _, cx| this.files.connect_sftp(cx)),
+                                )
+                            }),
+                        )
+                    })
+                    .when(self.sftp.is_some(), |bar| {
+                        bar.child(
+                            button(
+                                "files-refresh-sftp",
+                                t("Refresh remote", "Làm mới từ xa"),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.files.refresh_sftp(cx))),
+                        )
+                        .when(remote_parent_path(&self.remote_path).is_some(), |bar| {
+                            bar.child(button("files-parent-sftp", t("Up", "Lên"), false).on_click(
+                                cx.listener(|this, _, _, cx| this.files.remote_parent(cx)),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .w(px(160.))
+                                .min_w(px(110.))
+                                .children(self.sftp_name.clone()),
+                        )
+                        .child(
+                            button("files-new-folder", t("New folder", "Thư mục mới"), false)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.files.remote_mkdir(cx)),
+                                ),
+                        )
+                        .when(self.remote_selected.is_some(), |bar| {
+                            bar.child(
+                                button("files-download", t("Download", "Tải xuống"), false)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.files.download_remote(cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                button("files-rename", t("Rename…", "Đổi tên…"), false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(entry) = this.files.remote_selected.clone() {
+                                            this.files.safety_dialog =
+                                                Some(SafetyDialog::Rename { entry });
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            )
+                            .child(
+                                button("files-delete", t("Delete…", "Xóa…"), false)
+                                    .border_color(rgb(theme::status_danger()))
+                                    .text_color(rgb(theme::status_danger()))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.files.remote_delete(cx)),
+                                    ),
+                            )
+                        })
+                        .child(
+                            button("files-upload", t("Upload…", "Tải lên…"), false).on_click(
+                                cx.listener(|this, _, _, cx| this.files.upload_local(cx)),
+                            ),
+                        )
                     }),
-                )
-            })
-            .when(self.sftp.is_some(), |bar| {
-                bar.child(
-                    button("files-refresh-sftp", "Refresh remote", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.files.refresh_sftp(cx))),
-                )
-                .when(remote_parent_path(&self.remote_path).is_some(), |bar| {
-                    bar.child(
-                        button("files-parent-sftp", "Up", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.files.remote_parent(cx))),
-                    )
-                })
-                .child(
+            )
+            .when(self.remote_loading, |col| {
+                col.child(
                     div()
-                        .w(px(180.))
-                        .min_w(px(120.))
-                        .children(self.sftp_name.clone()),
-                )
-                .child(
-                    button("files-new-folder", "New folder", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.files.remote_mkdir(cx))),
-                )
-                .when(self.remote_selected.is_some(), |bar| {
-                    bar.child(
-                        button("files-download", "Download", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.files.download_remote(cx))),
-                    )
-                    .child(
-                        button("files-rename", "Rename…", false).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if let Some(entry) = this.files.remote_selected.clone() {
-                                    this.files.safety_dialog = Some(SafetyDialog::Rename { entry });
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    )
-                    .child(
-                        button("files-delete", "Delete…", false)
-                            .border_color(rgb(theme::status_danger()))
-                            .text_color(rgb(theme::status_danger()))
-                            .on_click(cx.listener(|this, _, _, cx| this.files.remote_delete(cx))),
-                    )
-                })
-                .child(
-                    button("files-upload", "Upload…", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.files.upload_local(cx))),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::surface()))
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
+                        .child(ShellIcon::Refresh.sized(13., theme::accent()))
+                        .child(t("Loading remote folder…", "Đang tải thư mục từ xa…")),
                 )
             })
-            .when(self.remote_loading, |bar| {
-                bar.child("Loading remote folder…")
-            })
-            .children(
-                self.remote_error
-                    .clone()
-                    .map(|error| div().text_color(rgb(theme::prod())).child(error)),
-            )
-            .children(
-                self.remote_notice
-                    .clone()
-                    .map(|notice| div().text_color(rgb(theme::accent())).child(notice)),
-            )
+            .children(self.remote_error.clone().map(|error| {
+                callout_box(
+                    ShellIcon::AlertTriangle,
+                    theme::prod(),
+                    theme::warning_bg(),
+                    theme::prod(),
+                    t("Remote SFTP error", "Lỗi SFTP từ xa"),
+                    error,
+                )
+            }))
+            .children(self.remote_notice.clone().map(|notice| {
+                callout_box(
+                    ShellIcon::Info,
+                    theme::accent(),
+                    theme::info_bg(),
+                    theme::border(),
+                    t("Transfer update", "Cập nhật truyền tệp"),
+                    notice,
+                )
+            }))
     }
 
     fn remote_pane(&self, cx: &mut Context<Desktop>) -> Div {
         let Some(entries) = &self.remote_entries else {
             return self.listing(Pane::Remote, cx);
         };
+        let filtered_count = entries
+            .iter()
+            .filter(|entry| {
+                self.remote_filter.as_ref().is_none_or(|filter| {
+                    let query = filter.read(cx).value.trim().to_lowercase();
+                    query.is_empty() || entry.name.to_lowercase().contains(&query)
+                })
+            })
+            .count();
         div()
             .flex()
             .flex_col()
@@ -1059,34 +1134,53 @@ impl Screen {
                     .gap_2()
                     .px_3()
                     .py_2()
+                    .min_w_0()
                     .bg(rgb(theme::surface_elevated()))
                     .border_b_1()
                     .border_color(rgb(theme::border()))
                     .child(ShellIcon::Server.sized(15., theme::text()))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Remote"))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Remote", "Từ xa")),
+                    )
                     .child(breadcrumb_bar(&self.remote_path))
                     .child(
                         div()
-                            .w(px(150.))
+                            .w(px(136.))
                             .flex_shrink_0()
                             .children(self.remote_filter.clone()),
                     ),
             )
-            .child(columns("Name ↑", "Size", "Type").text_color(rgb(theme::muted())))
+            .child(
+                columns(
+                    t("Name ↑", "Tên ↑"),
+                    t("Size", "Kích thước"),
+                    t("Type", "Loại"),
+                )
+                .text_color(rgb(theme::muted())),
+            )
             .when(entries.is_empty(), |pane| {
                 pane.child(
                     div()
                         .px_3()
-                        .py_2()
+                        .py_4()
                         .text_color(rgb(theme::muted()))
-                        .child("This folder is empty."),
+                        .child(t("This folder is empty.", "Thư mục này trống.")),
                 )
+            })
+            .when(!entries.is_empty() && filtered_count == 0, |pane| {
+                pane.child(div().px_3().py_4().text_color(rgb(theme::muted())).child(t(
+                    "No remote files match the filter.",
+                    "Không có tệp từ xa nào khớp bộ lọc.",
+                )))
             })
             .children(
                 entries
                     .iter()
                     .filter(|entry| {
-                        self.remote_filter.as_ref().map_or(true, |filter| {
+                        self.remote_filter.as_ref().is_none_or(|filter| {
                             let query = filter.read(cx).value.trim().to_lowercase();
                             query.is_empty() || entry.name.to_lowercase().contains(&query)
                         })
@@ -1106,19 +1200,24 @@ impl Screen {
                         let hover_bg = if is_selected {
                             theme::selected()
                         } else {
-                            theme::bg()
+                            theme::surface_elevated()
                         };
-                        let focus_text = theme::text();
-                        let focus_bg = theme::bg();
+                        let ring = focus_ring();
+                        let kind_label = match entry.kind {
+                            EntryKind::Directory => t("Folder", "Thư mục"),
+                            EntryKind::File => t("File", "Tệp"),
+                            EntryKind::Symlink => t("Link", "Liên kết"),
+                            EntryKind::Other => t("Other", "Khác"),
+                        };
                         columns_with_icon(
                             icon,
                             entry.name.clone(),
                             if entry.kind == EntryKind::Directory {
                                 "—".into()
                             } else {
-                                format!("{} B", entry.size)
+                                format_size(entry.size)
                             },
-                            format!("{:?}", entry.kind),
+                            kind_label,
                         )
                         .id(("sftp-remote-entry", index))
                         .tab_index(0)
@@ -1135,7 +1234,7 @@ impl Screen {
                             theme::surface()
                         }))
                         .hover(move |style| style.bg(rgb(hover_bg)))
-                        .focus(move |style| style.border_color(rgb(focus_text)).bg(rgb(focus_bg)))
+                        .focus(move |style| style.shadow(ring.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if entry.kind == EntryKind::Directory {
                                 this.files.load_remote_path(entry.path.clone(), cx);
@@ -1155,9 +1254,22 @@ impl Screen {
                     .border_color(rgb(theme::border()))
                     .text_size(px(12.))
                     .text_color(rgb(theme::muted()))
+                    .truncate()
                     .child(self.remote_selected.as_ref().map_or_else(
-                        || format!("{} items", entries.len()),
-                        |e| format!("Selected: {} ({} B)", e.name, e.size),
+                        || {
+                            if theme::is_vi() {
+                                format!("{} mục", entries.len())
+                            } else {
+                                format!("{} items", entries.len())
+                            }
+                        },
+                        |e| {
+                            if theme::is_vi() {
+                                format!("Đã chọn: {} ({})", e.name, format_size(e.size))
+                            } else {
+                                format!("Selected: {} ({})", e.name, format_size(e.size))
+                            }
+                        },
                     )),
             )
     }
@@ -1170,33 +1282,46 @@ impl Screen {
             .items_center()
             .when(!self.loading, |header| {
                 header.child(
-                    button("files-choose-folder", "Choose folder…", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.files.choose_folder(cx))),
+                    button(
+                        "files-choose-folder",
+                        t("Choose folder…", "Chọn thư mục…"),
+                        false,
+                    )
+                    .min_h(px(28.))
+                    .py_1()
+                    .on_click(cx.listener(|this, _, _, cx| this.files.choose_folder(cx))),
                 )
             })
-            .when(self.loading, |header| header.child("Loading local folder…"))
+            .when(self.loading, |header| {
+                header.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
+                        .child(ShellIcon::Refresh.sized(13., theme::accent()))
+                        .child(t("Loading local folder…", "Đang tải thư mục cục bộ…")),
+                )
+            })
             .when_some(self.error, |header, error| {
                 header.child(div().text_color(rgb(theme::prod())).child(error))
             })
             .when(!self.loading, |header| {
-                header.children(
-                    self.retry
-                        .clone()
-                        .map(|request| folder_button("files-retry-folder", "Retry", request, cx)),
-                )
+                header.children(self.retry.clone().map(|request| {
+                    folder_button("files-retry-folder", t("Retry", "Thử lại"), request, cx)
+                }))
             })
             .when_some(
                 self.local.as_ref().filter(|_| !self.loading),
                 |header, listing| {
                     header
-                        .children(
-                            listing.parent().map(|parent| {
-                                folder_button("files-parent-folder", "Up", parent, cx)
-                            }),
-                        )
+                        .children(listing.parent().map(|parent| {
+                            folder_button("files-parent-folder", t("Up", "Lên"), parent, cx)
+                        }))
                         .child(folder_button(
                             "files-refresh-folder",
-                            "Refresh local",
+                            t("Refresh local", "Làm mới cục bộ"),
                             listing.request(listing.path.clone()),
                             cx,
                         ))
@@ -1207,108 +1332,136 @@ impl Screen {
     fn local_pane(&self, cx: &mut Context<Desktop>) -> Div {
         match &self.local {
             None => self.empty_local_pane(cx),
-            Some(listing) => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .rounded_md()
-                .overflow_hidden()
-                .border_1()
-                .border_color(rgb(if self.pane == Pane::Local {
-                    theme::accent()
-                } else {
-                    theme::border()
-                }))
-                .bg(rgb(theme::surface()))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .bg(rgb(theme::local_pane_header_bg()))
-                        .border_b_1()
-                        .border_color(rgb(theme::border()))
-                        .child(ShellIcon::Pc.sized(15., theme::text()))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Local"))
-                        .child(breadcrumb_bar(&listing.breadcrumb()))
-                        .child(
-                            div()
-                                .w(px(150.))
-                                .flex_shrink_0()
-                                .children(self.local_filter.clone()),
-                        ),
-                )
-                .child(columns("Name ↑", "Size", "Modified").text_color(rgb(theme::muted())))
-                .when(listing.entries.is_empty(), |pane| {
-                    pane.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .text_color(rgb(theme::muted()))
-                            .child("This folder is empty."),
-                    )
-                })
-                .children(
-                    listing
-                        .entries
-                        .iter()
-                        .filter(|entry| {
-                            self.local_filter.as_ref().map_or(true, |filter| {
-                                let query = filter.read(cx).value.trim().to_lowercase();
-                                query.is_empty() || entry.name.to_lowercase().contains(&query)
-                            })
+            Some(listing) => {
+                let filtered_count = listing
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        self.local_filter.as_ref().is_none_or(|filter| {
+                            let query = filter.read(cx).value.trim().to_lowercase();
+                            query.is_empty() || entry.name.to_lowercase().contains(&query)
                         })
-                        .enumerate()
-                        .map(|(index, entry)| {
-                            let icon = if entry.directory.is_some() {
-                                ShellIcon::Folder.sized(14., theme::accent())
-                            } else {
-                                ShellIcon::File.sized(14., theme::muted())
-                            };
-                            let row = columns_with_icon(
-                                icon,
-                                entry.name.clone(),
-                                entry.size.clone(),
-                                entry.modified.clone(),
-                            );
-                            if let Some(path) = &entry.directory
-                                && !self.loading
-                            {
-                                let request = listing.request(path.clone());
-                                let hover_bg = theme::bg();
-                                let focus_text = theme::text();
-                                let focus_bg = theme::bg();
-                                let row = row
-                                    .id(("files-open-subfolder", index))
-                                    .tab_index(0)
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(rgb(theme::surface()))
-                                    .hover(move |style| style.bg(rgb(hover_bg)))
-                                    .focus(move |style| {
-                                        style.border_color(rgb(focus_text)).bg(rgb(focus_bg))
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.files.load_folder(request.clone(), cx);
-                                    }));
-                                div().child(row)
-                            } else {
-                                row
-                            }
-                        }),
-                )
-                .when(listing.truncated, |pane| {
-                    pane.child(
+                    })
+                    .count();
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(if self.pane == Pane::Local {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    }))
+                    .bg(rgb(theme::surface()))
+                    .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
                             .px_3()
                             .py_2()
-                            .text_color(rgb(theme::muted()))
-                            .child("Showing up to 512 entries."),
+                            .min_w_0()
+                            .bg(rgb(theme::local_pane_header_bg()))
+                            .border_b_1()
+                            .border_color(rgb(theme::border()))
+                            .child(ShellIcon::Pc.sized(15., theme::text()))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(t("Local", "Cục bộ")),
+                            )
+                            .child(breadcrumb_bar(&listing.breadcrumb()))
+                            .child(
+                                div()
+                                    .w(px(136.))
+                                    .flex_shrink_0()
+                                    .children(self.local_filter.clone()),
+                            ),
                     )
-                }),
+                    .child(
+                        columns(
+                            t("Name ↑", "Tên ↑"),
+                            t("Size", "Kích thước"),
+                            t("Modified", "Sửa đổi"),
+                        )
+                        .text_color(rgb(theme::muted())),
+                    )
+                    .when(listing.entries.is_empty(), |pane| {
+                        pane.child(
+                            div()
+                                .px_3()
+                                .py_4()
+                                .text_color(rgb(theme::muted()))
+                                .child(t("This folder is empty.", "Thư mục này trống.")),
+                        )
+                    })
+                    .when(!listing.entries.is_empty() && filtered_count == 0, |pane| {
+                        pane.child(div().px_3().py_4().text_color(rgb(theme::muted())).child(t(
+                            "No local files match the filter.",
+                            "Không có tệp cục bộ nào khớp bộ lọc.",
+                        )))
+                    })
+                    .children(
+                        listing
+                            .entries
+                            .iter()
+                            .filter(|entry| {
+                                self.local_filter.as_ref().is_none_or(|filter| {
+                                    let query = filter.read(cx).value.trim().to_lowercase();
+                                    query.is_empty() || entry.name.to_lowercase().contains(&query)
+                                })
+                            })
+                            .enumerate()
+                            .map(|(index, entry)| {
+                                let icon = if entry.directory.is_some() {
+                                    ShellIcon::Folder.sized(14., theme::accent())
+                                } else {
+                                    ShellIcon::File.sized(14., theme::muted())
+                                };
+                                let row = columns_with_icon(
+                                    icon,
+                                    entry.name.clone(),
+                                    entry.size.clone(),
+                                    entry.modified.clone(),
+                                );
+                                if let Some(path) = &entry.directory
+                                    && !self.loading
+                                {
+                                    let request = listing.request(path.clone());
+                                    let hover_bg = theme::surface_elevated();
+                                    let ring = focus_ring();
+                                    let row = row
+                                        .id(("files-open-subfolder", index))
+                                        .tab_index(0)
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(rgb(theme::surface()))
+                                        .hover(move |style| style.bg(rgb(hover_bg)))
+                                        .focus(move |style| style.shadow(ring.clone()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.files.load_folder(request.clone(), cx);
+                                        }));
+                                    div().child(row)
+                                } else {
+                                    row
+                                }
+                            }),
+                    )
+                    .when(listing.truncated, |pane| {
+                        pane.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .text_color(rgb(theme::muted()))
+                                .child(t("Showing up to 512 entries.", "Hiển thị tối đa 512 mục.")),
+                        )
+                    })
+            }
         }
     }
 
@@ -1334,15 +1487,24 @@ impl Screen {
                     .gap_2()
                     .px_3()
                     .py_2()
+                    .min_w_0()
                     .bg(rgb(theme::local_pane_header_bg()))
                     .border_b_1()
                     .border_color(rgb(theme::border()))
                     .child(ShellIcon::Pc.sized(15., theme::text()))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Local"))
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Local", "Cục bộ")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_color(rgb(theme::muted()))
-                            .child("No folder selected"),
+                            .child(t("No folder selected", "Chưa chọn thư mục")),
                     ),
             )
             .child(
@@ -1352,20 +1514,26 @@ impl Screen {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_2()
+                    .gap_3()
                     .p_6()
                     .text_color(rgb(theme::muted()))
-                    .child("Choose a local folder to browse its files.")
+                    .child(ShellIcon::Folder.sized(24., theme::muted()))
+                    .child(div().text_center().child(t(
+                        "Choose a local folder to browse its files.",
+                        "Chọn thư mục cục bộ để duyệt tệp.",
+                    )))
                     .child(
-                        button("files-choose-folder-empty", "Choose folder…", true)
-                            .on_click(cx.listener(|this, _, _, cx| this.files.choose_folder(cx))),
+                        button(
+                            "files-choose-folder-empty",
+                            t("Choose folder…", "Chọn thư mục…"),
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.files.choose_folder(cx))),
                     ),
             )
     }
 
     fn listing(&self, pane: Pane, _cx: &mut Context<Desktop>) -> Div {
-        let (label, path) = ("Remote", "Connect SFTP to browse a folder");
-
         div()
             .flex()
             .flex_col()
@@ -1387,12 +1555,25 @@ impl Screen {
                     .gap_2()
                     .px_3()
                     .py_2()
+                    .min_w_0()
                     .bg(rgb(theme::surface_elevated()))
                     .border_b_1()
                     .border_color(rgb(theme::border()))
                     .child(ShellIcon::Server.sized(15., theme::text()))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
-                    .child(div().text_color(rgb(theme::muted())).child(path)),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Remote", "Từ xa")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme::muted()))
+                            .child(t("Disconnected", "Chưa kết nối")),
+                    ),
             )
             .child(
                 div()
@@ -1401,9 +1582,26 @@ impl Screen {
                     .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap_2()
                     .p_6()
                     .text_color(rgb(theme::muted()))
-                    .child("No remote folder is connected."),
+                    .child(ShellIcon::Server.sized(24., theme::muted()))
+                    .child(
+                        div()
+                            .text_center()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::text()))
+                            .child(t(
+                                "No remote folder connected",
+                                "Chưa kết nối thư mục từ xa",
+                            )),
+                    )
+                    .child(
+                        div().text_center().text_size(px(12.)).child(t(
+                            "Enter a verified SSH host and username above, then click Connect SFTP.",
+                            "Nhập máy chủ SSH đã xác minh và tên đăng nhập ở trên rồi nhấn Kết nối SFTP.",
+                        )),
+                    ),
             )
     }
 
@@ -1430,7 +1628,7 @@ impl Screen {
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(heading("Transfer queue"))
+                .child(heading(t("Transfer queue", "Hàng đợi truyền tệp")))
                 .child(
                     div()
                         .flex()
@@ -1438,25 +1636,25 @@ impl Screen {
                         .gap_2()
                         .child(control(
                             "files-all-transfers",
-                            format!("All ({total_count})"),
+                            format!("{} ({total_count})", t("All", "Tất cả")),
                             self.queue_filter == QueueFilter::All,
                             cx,
                         ))
                         .child(control(
                             "files-active-transfers",
-                            format!("Active ({active_count})"),
+                            format!("{} ({active_count})", t("Active", "Đang chạy")),
                             self.queue_filter == QueueFilter::Active,
                             cx,
                         ))
                         .child(control(
                             "files-completed-transfers",
-                            format!("Completed ({completed_count})"),
+                            format!("{} ({completed_count})", t("Completed", "Hoàn tất")),
                             self.queue_filter == QueueFilter::Completed,
                             cx,
                         ))
                         .child(control(
                             "files-failed-transfers",
-                            format!("Failed ({failed_count})"),
+                            format!("{} ({failed_count})", t("Failed", "Thất bại")),
                             self.queue_filter == QueueFilter::Failed,
                             cx,
                         )),
@@ -1481,7 +1679,7 @@ impl Screen {
             let status_pill_el = match transfer.status {
                 TransferStatus::Queued => status_pill(
                     Some(ShellIcon::Refresh),
-                    "Queued",
+                    t("Queued", "Đang chờ"),
                     theme::muted(),
                     theme::muted_pill_bg(),
                     theme::border(),
@@ -1492,8 +1690,8 @@ impl Screen {
                         sftp::TransferKind::Download => ShellIcon::Download,
                     }),
                     match transfer.kind {
-                        sftp::TransferKind::Upload => "Uploading",
-                        sftp::TransferKind::Download => "Downloading",
+                        sftp::TransferKind::Upload => t("Uploading", "Đang tải lên"),
+                        sftp::TransferKind::Download => t("Downloading", "Đang tải xuống"),
                     },
                     theme::accent(),
                     theme::info_bg(),
@@ -1501,43 +1699,48 @@ impl Screen {
                 ),
                 TransferStatus::Succeeded => status_pill(
                     Some(ShellIcon::CheckCircle),
-                    "Completed",
+                    t("Completed", "Hoàn tất"),
                     theme::status_success(),
                     theme::success_bg(),
                     theme::border(),
                 ),
                 TransferStatus::Cancelled => status_pill(
                     Some(ShellIcon::Close),
-                    "Cancelled",
+                    t("Cancelled", "Đã hủy"),
                     theme::muted(),
                     theme::muted_pill_bg(),
                     theme::border(),
                 ),
                 TransferStatus::Failed(_) => status_pill(
                     Some(ShellIcon::ShieldAlert),
-                    "Failed",
+                    t("Failed", "Thất bại"),
                     theme::status_danger(),
                     theme::danger_bg(),
                     theme::status_danger(),
                 ),
             };
+            let dir_icon = match transfer.kind {
+                sftp::TransferKind::Download => ShellIcon::Download,
+                sftp::TransferKind::Upload => ShellIcon::Upload,
+            };
             let title = match transfer.kind {
-                sftp::TransferKind::Download => "Download",
-                sftp::TransferKind::Upload => "Upload",
+                sftp::TransferKind::Download => t("Download", "Tải xuống"),
+                sftp::TransferKind::Upload => t("Upload", "Tải lên"),
             };
             let id = transfer.id;
             let active = matches!(
                 transfer.status,
                 TransferStatus::Queued | TransferStatus::Running
             );
+            let filename = file_basename(&transfer.source);
             let progress_pct = match transfer.status {
                 TransferStatus::Succeeded => "100%",
-                TransferStatus::Running => "In progress",
-                TransferStatus::Queued => "Queued",
-                TransferStatus::Failed(_) => "Failed",
-                TransferStatus::Cancelled => "Cancelled",
+                TransferStatus::Running => t("In progress", "Đang truyền"),
+                TransferStatus::Queued => t("Queued", "Đang chờ"),
+                TransferStatus::Failed(_) => t("Failed", "Thất bại"),
+                TransferStatus::Cancelled => t("Cancelled", "Đã hủy"),
             };
-            let mut card = transfer_card(format!("{title}"))
+            let mut card = transfer_card()
                 .child(
                     div()
                         .flex()
@@ -1545,52 +1748,119 @@ impl Screen {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(status_pill_el)
+                        .min_w_0()
                         .child(
                             div()
-                                .font_family(MONO)
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::muted()))
-                                .child(progress_pct),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .flex_1()
+                                .child(dir_icon.sized(15., theme::accent()))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .child(format!("{title} · {filename}")),
+                                )
+                                .child(status_pill_el),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::muted()))
+                                        .child(progress_pct),
+                                )
+                                .when(active, |right| {
+                                    right.child(
+                                        button("files-cancel-transfer", t("Cancel", "Hủy"), false)
+                                            .id(("files-cancel-transfer", id))
+                                            .min_h(px(26.))
+                                            .py_0()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.files.cancel_transfer(id, cx);
+                                            })),
+                                    )
+                                }),
                         ),
                 )
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
                         .font_family(MONO)
-                        .text_size(px(12.))
-                        .child(transfer.source),
-                )
-                .child(
-                    div()
-                        .font_family(MONO)
-                        .text_size(px(12.))
+                        .text_size(px(11.))
                         .text_color(rgb(theme::muted()))
-                        .child(format!("→ {}", transfer.destination)),
+                        .child(div().min_w_0().truncate().child(transfer.source))
+                        .child("→")
+                        .child(div().min_w_0().truncate().child(transfer.destination)),
                 );
             if let TransferStatus::Failed(error) = transfer.status {
                 card = card.child(
                     div()
+                        .text_size(px(12.))
                         .text_color(rgb(theme::prod()))
-                        .child(format!("Error: {error:?}")),
+                        .child(format_sftp_error(error)),
                 );
-            }
-            if active {
-                let cancel = button("files-cancel-transfer", "Cancel", false)
-                    .id(("files-cancel-transfer", id))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.files.cancel_transfer(id, cx);
-                    }));
-                card = card.child(cancel);
             }
             queue = queue.child(card);
         }
         if count == 0 {
-            queue = queue.child(transfer_card(match self.queue_filter {
-                QueueFilter::Active => "No active transfers",
-                QueueFilter::Completed => "No completed transfers",
-                QueueFilter::Failed => "No failed transfers",
-                QueueFilter::All => "No transfers yet",
-            }));
+            let (empty_title, empty_desc) = match self.queue_filter {
+                QueueFilter::Active => (
+                    t("No active transfers", "Không có tiến trình đang truyền"),
+                    t(
+                        "Uploads and downloads in progress will appear here.",
+                        "Các tệp đang tải lên hoặc tải xuống sẽ xuất hiện tại đây.",
+                    ),
+                ),
+                QueueFilter::Completed => (
+                    t("No completed transfers", "Chưa có tiến trình hoàn tất"),
+                    t(
+                        "Completed transfers are listed here for quick review.",
+                        "Các tiến trình truyền hoàn tất sẽ được liệt kê tại đây.",
+                    ),
+                ),
+                QueueFilter::Failed => (
+                    t("No failed transfers", "Không có tiến trình thất bại"),
+                    t(
+                        "Any transfer errors will be reported here with details.",
+                        "Mọi lỗi truyền tệp sẽ được báo tại đây kèm chi tiết.",
+                    ),
+                ),
+                QueueFilter::All => (
+                    t("No transfers yet", "Chưa có tiến trình truyền nào"),
+                    t(
+                        "Connect SFTP in the Browser tab to upload or download files.",
+                        "Kết nối SFTP ở tab Duyệt tệp để tải lên hoặc tải xuống tệp.",
+                    ),
+                ),
+            };
+            queue = queue.child(empty_state(
+                ShellIcon::Transfer,
+                empty_title,
+                empty_desc,
+                Some(
+                    button(
+                        "queue-back-to-browser",
+                        t("Open Browser", "Mở trình duyệt tệp"),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.files.transfers = false;
+                        cx.notify();
+                    })),
+                ),
+            ));
         }
         queue.child(
             div()
@@ -1599,9 +1869,15 @@ impl Screen {
                 .border_color(rgb(theme::border()))
                 .text_size(px(12.))
                 .text_color(rgb(theme::muted()))
-                .child(format!(
-                    "{total_count} transfers · {completed_count} completed · {active_count} active · {failed_count} failed"
-                )),
+                .child(if theme::is_vi() {
+                    format!(
+                        "{total_count} tiến trình · {completed_count} hoàn tất · {active_count} đang chạy · {failed_count} thất bại"
+                    )
+                } else {
+                    format!(
+                        "{total_count} transfers · {completed_count} completed · {active_count} active · {failed_count} failed"
+                    )
+                }),
         )
     }
 
@@ -1627,13 +1903,16 @@ impl Screen {
                             .items_center()
                             .gap_2()
                             .child(ShellIcon::AlertTriangle.sized(22., theme::prod()))
-                            .child(heading("Conflict detected")),
+                            .child(heading(t("Conflict detected", "Phát hiện xung đột tệp"))),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::muted()))
-                            .child("A file with the same name already exists at the destination."),
+                            .child(t(
+                                "A file with the same name already exists at the destination.",
+                                "Một tệp cùng tên đã tồn tại ở đích đến.",
+                            )),
                     )
                     .child(
                         div()
@@ -1645,32 +1924,39 @@ impl Screen {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(key_value_row("Source", source.clone(), true))
-                            .child(key_value_row("Destination", destination.clone(), true)),
+                            .child(key_value_row(t("Source", "Nguồn"), source.clone(), true))
+                            .child(key_value_row(
+                                t("Destination", "Đích"),
+                                destination.clone(),
+                                true,
+                            )),
                     )
                     .child(
                         div()
                             .flex()
                             .justify_end()
                             .gap_2()
-                            .child(button("conflict-skip", "Skip", false).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.files.safety_dialog = None;
-                                    cx.notify();
-                                },
-                            )))
-                            .child(button("conflict-overwrite", "Overwrite…", true).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.files.safety_dialog =
-                                        Some(SafetyDialog::OverwriteConfirm {
-                                            source: src.clone(),
-                                            destination: dst.clone(),
-                                            name: file_name.clone(),
-                                            acknowledged: false,
-                                        });
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                button("conflict-skip", t("Skip", "Bỏ qua"), false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.files.safety_dialog = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                button("conflict-overwrite", t("Overwrite…", "Ghi đè…"), true)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.files.safety_dialog =
+                                            Some(SafetyDialog::OverwriteConfirm {
+                                                source: src.clone(),
+                                                destination: dst.clone(),
+                                                name: file_name.clone(),
+                                                acknowledged: false,
+                                            });
+                                        cx.notify();
+                                    })),
+                            ),
                     )
             }
             SafetyDialog::OverwriteConfirm {
@@ -1680,6 +1966,7 @@ impl Screen {
                 ..
             } => {
                 let ack = *acknowledged;
+                let ring = focus_ring();
                 div()
                     .p_4()
                     .flex()
@@ -1690,15 +1977,21 @@ impl Screen {
                             .text_size(px(17.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::text()))
-                            .child(format!("Overwrite \"{name}\"?")),
+                            .child(if theme::is_vi() {
+                                format!("Ghi đè \"{name}\"?")
+                            } else {
+                                format!("Overwrite \"{name}\"?")
+                            }),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::muted()))
-                            .child(format!(
-                                "This will replace the existing file at {destination}."
-                            )),
+                            .child(if theme::is_vi() {
+                                format!("Thao tác này sẽ thay thế tệp hiện có tại {destination}.")
+                            } else {
+                                format!("This will replace the existing file at {destination}.")
+                            }),
                     )
                     .child(
                         div()
@@ -1717,6 +2010,7 @@ impl Screen {
                                 theme::border()
                             }))
                             .bg(rgb(theme::bg()))
+                            .focus(move |style| style.shadow(ring.clone()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(SafetyDialog::OverwriteConfirm {
                                     acknowledged, ..
@@ -1745,30 +2039,37 @@ impl Screen {
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(11.))
-                                    .text_color(rgb(theme::bg()))
+                                    .text_color(rgb(theme::button_selected_fg()))
                                     .child(if ack { "✓" } else { "" }),
                             )
-                            .child("I understand this will permanently replace the file."),
+                            .child(t(
+                                "I understand this will permanently replace the file.",
+                                "Tôi hiểu thao tác này sẽ thay thế vĩnh viễn tệp hiện có.",
+                            )),
                     )
                     .child(
                         div()
                             .flex()
                             .justify_end()
                             .gap_2()
-                            .child(button("overwrite-cancel", "Cancel", false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.files.safety_dialog = None;
-                                    cx.notify();
-                                }),
-                            ))
                             .child(
-                                button("overwrite-confirm", "Overwrite", ack)
+                                button("overwrite-cancel", t("Cancel", "Hủy"), false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.files.safety_dialog = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                button("overwrite-confirm", t("Overwrite", "Ghi đè"), ack)
                                     .when(!ack, |btn| btn.opacity(0.45))
                                     .when(ack, |btn| {
                                         btn.on_click(cx.listener(|this, _, _, cx| {
                                             this.files.safety_dialog = None;
-                                            this.files.remote_notice =
-                                                Some("Overwrite confirmed.".into());
+                                            this.files.remote_notice = Some(
+                                                t("Overwrite confirmed.", "Đã xác nhận ghi đè.")
+                                                    .into(),
+                                            );
                                             cx.notify();
                                         }))
                                     }),
@@ -1782,28 +2083,30 @@ impl Screen {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(heading("Confirm delete?"))
+                    .child(heading(t("Confirm delete?", "Xác nhận xóa?")))
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(theme::muted()))
-                            .child(format!("Delete \"{}\" ({})?", entry.name, entry.path)),
+                            .child(if theme::is_vi() {
+                                format!("Xóa \"{}\" ({})?", entry.name, entry.path)
+                            } else {
+                                format!("Delete \"{}\" ({})?", entry.name, entry.path)
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .justify_end()
                             .gap_2()
+                            .child(button("delete-cancel", t("Cancel", "Hủy"), false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.files.safety_dialog = None;
+                                    cx.notify();
+                                }),
+                            ))
                             .child(
-                                button("delete-cancel", "Cancel", false).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.files.safety_dialog = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                button("delete-confirm", "Delete", false)
+                                button("delete-confirm", t("Delete", "Xóa"), false)
                                     .bg(rgb(theme::danger_bg()))
                                     .border_color(rgb(theme::status_danger()))
                                     .text_color(rgb(theme::status_danger()))
@@ -1818,12 +2121,16 @@ impl Screen {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(heading("Rename file?"))
+                .child(heading(t("Rename file?", "Đổi tên tệp?")))
                 .child(
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(theme::muted()))
-                        .child(format!("Rename \"{}\" to:", entry.name)),
+                        .child(if theme::is_vi() {
+                            format!("Đổi tên \"{}\" thành:", entry.name)
+                        } else {
+                            format!("Rename \"{}\" to:", entry.name)
+                        }),
                 )
                 .children(self.sftp_name.clone())
                 .child(
@@ -1831,21 +2138,19 @@ impl Screen {
                         .flex()
                         .justify_end()
                         .gap_2()
+                        .child(button("rename-cancel", t("Cancel", "Hủy"), false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.files.safety_dialog = None;
+                                cx.notify();
+                            }),
+                        ))
                         .child(
-                            button("rename-cancel", "Cancel", false).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.files.safety_dialog = None;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            button("rename-confirm", "Rename", true).on_click(cx.listener(
-                                |this, _, _, cx| {
+                            button("rename-confirm", t("Rename", "Đổi tên"), true).on_click(
+                                cx.listener(|this, _, _, cx| {
                                     this.files.safety_dialog = None;
                                     this.files.remote_rename(cx);
-                                },
-                            )),
+                                }),
+                            ),
                         ),
                 ),
         };
@@ -1872,34 +2177,29 @@ struct BrowserPanes {
     switch: Div,
     active: Pane,
     local: Div,
-    actions: Div,
     remote: Div,
 }
 
 impl RenderOnce for BrowserPanes {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let row = div().flex().gap_3();
-        if window.viewport_size().width >= px(960.) {
+        let row = div().flex().gap_3().min_w_0();
+        if window.viewport_size().width >= px(820.) {
             row.flex_1()
-                .min_h(px(320.))
+                .min_h(px(300.))
                 .child(self.local)
-                .child(self.actions)
                 .child(self.remote)
         } else {
-            row.flex_1()
-                .flex_col()
-                .child(self.switch)
-                .child(self.actions.w_full().flex_row().justify_start())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(280.))
-                        .flex()
-                        .child(match self.active {
-                            Pane::Local => self.local,
-                            Pane::Remote => self.remote,
-                        }),
-                )
+            row.flex_1().flex_col().child(self.switch).child(
+                div()
+                    .flex_1()
+                    .min_h(px(260.))
+                    .flex()
+                    .min_w_0()
+                    .child(match self.active {
+                        Pane::Local => self.local,
+                        Pane::Remote => self.remote,
+                    }),
+            )
         }
     }
 }
@@ -1912,6 +2212,7 @@ fn control(
 ) -> Stateful<Div> {
     let label = label.into();
     let hover_bg = theme::border();
+    let ring = focus_ring();
     div()
         .id(id)
         .tab_index(0)
@@ -1922,7 +2223,7 @@ fn control(
         .min_h_8()
         .rounded_md()
         .px_3()
-        .py_2()
+        .py_1()
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
         .border_1()
@@ -1938,6 +2239,7 @@ fn control(
         }))
         .text_color(rgb(theme::text()))
         .hover(move |style| style.bg(rgb(hover_bg)))
+        .focus(move |style| style.shadow(ring.clone()))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.files.activate(id);
             cx.notify();
@@ -2087,17 +2389,76 @@ fn columns(
         )
 }
 
-fn transfer_card(title: impl Into<SharedString>) -> Div {
+fn transfer_card() -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap_2()
         .p_3()
         .rounded_md()
         .border_1()
         .border_color(rgb(theme::border()))
         .bg(rgb(theme::surface()))
-        .child(title.into())
+}
+
+fn file_basename(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_sftp_error(error: sftp::Error) -> &'static str {
+    match error {
+        sftp::Error::InvalidEndpoint => t(
+            "Invalid SFTP host or port.",
+            "Máy chủ hoặc cổng SFTP không hợp lệ.",
+        ),
+        sftp::Error::InvalidUser => t("Invalid SSH username.", "Tên đăng nhập SSH không hợp lệ."),
+        sftp::Error::InvalidPath => t("Invalid file path.", "Đường dẫn tệp không hợp lệ."),
+        sftp::Error::InvalidListing => t(
+            "Could not parse remote folder listing.",
+            "Không thể đọc danh sách thư mục từ xa.",
+        ),
+        sftp::Error::Collision => t("Destination already exists.", "Tệp đích đã tồn tại."),
+        sftp::Error::Cancelled => t("Transfer was cancelled.", "Tiến trình truyền đã bị hủy."),
+        sftp::Error::Timeout => t(
+            "SFTP operation timed out.",
+            "Thao tác SFTP đã quá thời gian chờ.",
+        ),
+        sftp::Error::OutputLimit => t(
+            "Remote response exceeded size limit.",
+            "Phản hồi từ máy chủ vượt giới hạn cho phép.",
+        ),
+        sftp::Error::Process => t(
+            "Could not run the system sftp client.",
+            "Không thể khởi chạy tiến trình sftp hệ thống.",
+        ),
+        sftp::Error::Remote => t(
+            "Remote server rejected the SFTP request.",
+            "Máy chủ từ xa đã từ chối yêu cầu SFTP.",
+        ),
+        sftp::Error::Local => t(
+            "Could not access the local file or folder.",
+            "Không thể truy cập tệp hoặc thư mục cục bộ.",
+        ),
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2219,5 +2580,17 @@ mod tests {
         assert_eq!(remote_parent_path("/srv"), Some("/".into()));
         assert_eq!(remote_parent_path("/srv/www/site"), Some("/srv/www".into()));
         assert_eq!(remote_parent_path(""), None);
+    }
+
+    #[test]
+    fn file_basename_and_size_formatting_handle_edge_cases() {
+        assert_eq!(file_basename("/srv/releases/app.tar.gz"), "app.tar.gz");
+        assert_eq!(file_basename("/srv/releases/"), "releases");
+        assert_eq!(file_basename("/"), "/");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(2048), "2.0 KB");
+        assert_eq!(format_size(3 * 1024 * 1024), "3.0 MB");
+        assert!(!format_sftp_error(sftp::Error::Timeout).is_empty());
+        assert!(!format_sftp_error(sftp::Error::Collision).is_empty());
     }
 }

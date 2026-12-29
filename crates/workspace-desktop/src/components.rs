@@ -7,7 +7,32 @@ use std::borrow::Cow;
 
 use super::theme::{self, RADIUS_LG, RADIUS_MD, ROW_HEIGHT};
 
-pub(super) fn button(id: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
+pub(super) fn focus_ring() -> Vec<BoxShadow> {
+    if !theme::focus_ring_enabled() {
+        return Vec::new();
+    }
+    vec![
+        BoxShadow {
+            color: rgb(theme::accent()).into(),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(2.),
+        },
+        BoxShadow {
+            color: rgb(theme::bg()).into(),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.5),
+        },
+    ]
+}
+
+pub(super) fn button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    let label = label.into();
     let selected_fg = theme::button_selected_fg();
     let (foreground, background, hover, active) = if selected {
         (
@@ -25,7 +50,7 @@ pub(super) fn button(id: &'static str, label: &'static str, selected: bool) -> S
         )
     };
     let focus_border = theme::bg();
-    let focus_ring = theme::accent();
+    let ring = focus_ring();
 
     let mut control = div()
         .id(id)
@@ -34,6 +59,7 @@ pub(super) fn button(id: &'static str, label: &'static str, selected: bool) -> S
         .flex()
         .items_center()
         .justify_center()
+        .flex_shrink_0()
         .min_h_8()
         .rounded(px(RADIUS_MD))
         .px_3()
@@ -58,28 +84,59 @@ pub(super) fn button(id: &'static str, label: &'static str, selected: bool) -> S
             }
         })
         .active(move |style| style.bg(rgb(active)))
-        .focus(move |style| {
-            style
-                .border_color(rgb(focus_border))
-                .shadow(vec![BoxShadow {
-                    color: rgb(focus_ring).into(),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(2.),
-                }])
-        });
+        .focus(move |style| style.border_color(rgb(focus_border)).shadow(ring.clone()));
     if !label.is_empty() {
         control = control.child(label);
     }
     control
 }
 
-pub(super) fn heading(label: &'static str) -> Div {
+pub(super) fn heading(label: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(17.))
+        .text_size(px(16.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(theme::text()))
-        .child(label)
+        .child(label.into())
+}
+
+pub(super) fn section_card(
+    title: impl Into<SharedString>,
+    subtitle: Option<impl Into<SharedString>>,
+    body: impl IntoElement,
+) -> Div {
+    let title = title.into();
+    let subtitle = subtitle.map(Into::into);
+    div()
+        .p_4()
+        .rounded(px(RADIUS_LG))
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::surface()))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::text()))
+                        .child(title),
+                )
+                .when_some(subtitle, |header, text| {
+                    header.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child(text),
+                    )
+                }),
+        )
+        .child(body)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -282,19 +339,22 @@ impl ShellIcon {
 
 pub(super) const ROW_GAP: f32 = 2.;
 
-pub(super) fn sidebar_section_label(label: &'static str) -> Div {
+pub(super) fn sidebar_section_label(label: impl Into<SharedString>) -> Div {
     div()
         .px(px(12.))
-        .pt(px(16.))
+        .pt(px(14.))
         .pb(px(4.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(theme::muted()))
-        .child(label)
+        .child(label.into())
 }
 
 pub(super) fn count_badge(count: impl Into<SharedString>, active: bool) -> Div {
     let count = count.into();
+    if count.is_empty() {
+        return div();
+    }
     div()
         .flex_shrink_0()
         .px(px(6.))
@@ -376,10 +436,11 @@ pub(super) fn sidebar_item(
 }
 
 pub(super) fn page_header(
-    title: &'static str,
+    title: impl Into<SharedString>,
     subtitle: impl Into<SharedString>,
     actions: Div,
 ) -> Div {
+    let title = title.into();
     let subtitle = subtitle.into();
     div()
         .flex()
@@ -416,24 +477,25 @@ pub(super) fn page_header(
 pub(super) fn section_tab(
     id: &'static str,
     icon: ShellIcon,
-    label: &'static str,
+    label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
+    let label = label.into();
     let text_hover = theme::text();
     let bg_hover = if selected {
         theme::bg()
     } else {
         theme::tab_surface()
     };
-    let focus_ring = theme::accent();
+    let ring = focus_ring();
     div()
         .id(id)
         .tab_index(0)
         .cursor_pointer()
         .flex()
         .items_center()
-        .gap(px(7.))
-        .px(px(12.))
+        .gap(px(6.))
+        .px(px(11.))
         .py(px(8.))
         .rounded_t(px(RADIUS_MD))
         .border_b_2()
@@ -459,14 +521,7 @@ pub(super) fn section_tab(
             theme::muted()
         }))
         .hover(move |style| style.text_color(rgb(text_hover)).bg(rgb(bg_hover)))
-        .focus(move |style| {
-            style.shadow(vec![BoxShadow {
-                color: rgb(focus_ring).into(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(1.5),
-            }])
-        })
+        .focus(move |style| style.shadow(ring.clone()))
         .child(icon.sized(
             14.,
             if selected {
@@ -480,17 +535,19 @@ pub(super) fn section_tab(
 
 pub(super) fn empty_state(
     icon: ShellIcon,
-    title: &'static str,
-    description: &'static str,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
     action: Option<Stateful<Div>>,
 ) -> Div {
+    let title = title.into();
+    let description = description.into();
     div()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .gap_3()
-        .p(px(32.))
+        .p(px(28.))
         .rounded(px(RADIUS_LG))
         .border_1()
         .border_color(rgb(theme::border()))
@@ -532,8 +589,7 @@ pub(super) fn empty_state(
 }
 
 fn control(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
-    let focus_ring = theme::accent();
-    let focus_bg = theme::bg();
+    let ring = focus_ring();
     div()
         .id(id)
         .tab_index(0)
@@ -546,16 +602,7 @@ fn control(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
         .text_size(px(13.))
         .line_height(px(20.))
         .font_weight(FontWeight::NORMAL)
-        .focus(move |style| {
-            // Separate the outer focus ring from the selected edge without changing layout.
-            let ring = |color, spread| BoxShadow {
-                color: rgb(color).into(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(spread),
-            };
-            style.shadow(vec![ring(focus_ring, 1.5), ring(focus_bg, 0.5)])
-        })
+        .focus(move |style| style.shadow(ring.clone()))
         .child(label)
 }
 
