@@ -62,7 +62,7 @@ impl Drop for Connection {
 impl Desktop {
     pub(super) fn open_ssh(&mut self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
         self.select(Tab::Terminal, window, cx);
-        if self.ssh.is_some() || self.terminal.as_ref().is_some_and(Terminal::is_active) {
+        if self.ssh.is_some() {
             return;
         }
         let profile = &host.profile;
@@ -82,7 +82,6 @@ impl Desktop {
         let password =
             cx.new(|cx| Input::new_secret("Password (one-shot)", String::new(), 64 * 1024, cx));
         window.focus(&username.read(cx).focus);
-        self.clear_terminal();
         self.ssh = Some(Connection {
             label: profile.name.clone(),
             // Quick Connect has no verified inventory environment. Keep AI

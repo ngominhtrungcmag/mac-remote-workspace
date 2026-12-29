@@ -402,6 +402,14 @@ fn save_snippets(snippets: &[UserSnippet]) {
     }
 }
 
+struct TerminalTab {
+    id: u64,
+    terminal: Terminal,
+    snapshot: Option<Snapshot>,
+    host: Option<String>,
+    environment: Option<home::Environment>,
+}
+
 struct Desktop {
     tab: Tab,
     home: home::Screen,
@@ -410,7 +418,6 @@ struct Desktop {
     settings: settings::Screen,
     library: library::Screen,
     sidebar_preference: Option<bool>,
-    split_preview: bool,
     palette_open: bool,
     palette_selected: usize,
     palette_query: gpui::Entity<home::Input>,
@@ -430,6 +437,9 @@ struct Desktop {
     terminal_view: terminal_ui::Viewport,
     terminal_focus: FocusHandle,
     terminal: Option<Terminal>,
+    terminal_tabs: Vec<TerminalTab>,
+    active_terminal_id: u64,
+    next_terminal_id: u64,
     terminal_watch: Option<Task<()>>,
     terminal_host: Option<String>,
     ssh_environment: Option<home::Environment>,
@@ -600,7 +610,6 @@ impl Desktop {
             },
             library: library::Screen::new(cx),
             sidebar_preference: None,
-            split_preview: false,
             palette_open: false,
             palette_selected: 0,
             palette_query,
@@ -624,6 +633,9 @@ impl Desktop {
             terminal_focus,
             input_generation,
             terminal: None,
+            terminal_tabs: Vec::new(),
+            active_terminal_id: 0,
+            next_terminal_id: 1,
             terminal_watch: None,
             terminal_host: None,
             ssh_environment: None,
@@ -904,72 +916,33 @@ impl Desktop {
         self.home.reload(window, cx);
     }
 
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.is_active())
-        {
-            return;
-        }
-        match Terminal::start() {
-            Ok(terminal) => {
-                self.settings
-                    .record_activity("Local terminal", "Shell started", "Running");
-                self.attach_terminal(terminal, None, window, cx)
-            }
-            Err(_) => {
-                self.settings
-                    .record_activity("Local terminal", "Shell start", "Failed");
-                self.error = Some("Could not start the local terminal worker.");
-                cx.notify();
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn open_serial_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.network.selected_serial_path() else {
-            self.show_toast("Select a serial device first", cx);
+    fn stash_active_terminal(&mut self) {
+        let Some(terminal) = self.terminal.take() else {
             return;
         };
-        if self.terminal.as_ref().is_some_and(Terminal::is_active) || self.ssh.is_some() {
-            self.show_toast("Stop the current terminal before opening serial", cx);
-            return;
-        }
-        match Terminal::start_serial(&path) {
-            Ok(terminal) => {
-                self.attach_terminal(terminal, Some(format!("Serial · {path}")), window, cx)
-            }
-            Err(error) => self.show_toast(format!("Could not open serial port: {error}"), cx),
-        }
+        self.terminal_watch = None;
+        self.terminal_tabs
+            .retain(|tab| tab.id != self.active_terminal_id);
+        self.terminal_tabs.push(TerminalTab {
+            id: self.active_terminal_id,
+            terminal,
+            snapshot: self.snapshot.take(),
+            host: self.terminal_host.take(),
+            environment: self.ssh_environment.take(),
+        });
     }
 
-    fn attach_terminal(
-        &mut self,
-        terminal: Terminal,
-        host: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.error = None;
-        self.invalidate_terminal_input();
-        self.terminal_view = Default::default();
-        self.terminal = Some(terminal);
-        self.terminal_ai = Default::default();
-        self.ssh_environment = None;
-        self.terminal_host = host;
-        self.snapshot = None;
-        self.preedit = None;
-        self.stopping = false;
-        if self.tab == Tab::Terminal {
-            window.focus(&self.terminal_focus);
-        }
+    fn watch_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_watch = None;
+        let expected_id = self.active_terminal_id;
         let executor = cx.background_executor().clone();
         self.terminal_watch = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 executor.timer(Duration::from_millis(33)).await;
                 let any_active = view.update_in(cx, |this, window, cx| {
+                    if this.active_terminal_id != expected_id {
+                        return false;
+                    }
                     let Some(terminal) = &this.terminal else {
                         return false;
                     };
@@ -1000,6 +973,116 @@ impl Desktop {
                 }
             }
         }));
+    }
+
+    fn switch_terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if id == self.active_terminal_id {
+            return;
+        }
+        let Some(index) = self.terminal_tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        self.stash_active_terminal();
+        let tab = self.terminal_tabs.remove(index);
+        self.active_terminal_id = tab.id;
+        self.terminal = Some(tab.terminal);
+        self.snapshot = tab
+            .snapshot
+            .or_else(|| self.terminal.as_ref().and_then(|t| t.snapshot(0)));
+        self.terminal_host = tab.host;
+        self.ssh_environment = tab.environment;
+        self.terminal_view = Default::default();
+        self.terminal_ai = Default::default();
+        self.preedit = None;
+        self.error = None;
+        window.focus(&self.terminal_focus);
+        self.watch_active_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn close_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.active_terminal_id;
+        if let Some(terminal) = self.terminal.take() {
+            terminal.stop();
+        }
+        self.terminal_watch = None;
+        self.terminal_tabs.retain(|tab| tab.id != id);
+        self.snapshot = None;
+        self.terminal_host = None;
+        self.ssh_environment = None;
+        self.terminal_view = Default::default();
+        self.terminal_ai = Default::default();
+        self.preedit = None;
+        if let Some(next) = self.terminal_tabs.last().map(|tab| tab.id) {
+            self.active_terminal_id = 0;
+            self.switch_terminal(next, window, cx);
+        } else {
+            self.active_terminal_id = 0;
+            self.invalidate_terminal_input();
+            cx.notify();
+        }
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match Terminal::start() {
+            Ok(terminal) => {
+                self.settings
+                    .record_activity("Local terminal", "Shell started", "Running");
+                self.attach_terminal(terminal, None, window, cx)
+            }
+            Err(_) => {
+                self.settings
+                    .record_activity("Local terminal", "Shell start", "Failed");
+                self.error = Some("Could not start the local terminal worker.");
+                cx.notify();
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_serial_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.network.selected_serial_path() else {
+            self.show_toast("Select a serial device first", cx);
+            return;
+        };
+        if self.ssh.is_some() {
+            self.show_toast("Finish the SSH connection before opening serial", cx);
+            return;
+        }
+        match Terminal::start_serial(&path) {
+            Ok(terminal) => {
+                self.attach_terminal(terminal, Some(format!("Serial · {path}")), window, cx)
+            }
+            Err(error) => self.show_toast(format!("Could not open serial port: {error}"), cx),
+        }
+    }
+
+    fn attach_terminal(
+        &mut self,
+        terminal: Terminal,
+        host: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal.is_some() {
+            self.stash_active_terminal();
+        }
+        self.error = None;
+        self.invalidate_terminal_input();
+        self.terminal_view = Default::default();
+        self.active_terminal_id = self.next_terminal_id;
+        self.next_terminal_id = self.next_terminal_id.wrapping_add(1).max(1);
+        self.terminal = Some(terminal);
+        self.terminal_ai = Default::default();
+        self.ssh_environment = None;
+        self.terminal_host = host;
+        self.snapshot = None;
+        self.preedit = None;
+        self.stopping = false;
+        if self.tab == Tab::Terminal {
+            window.focus(&self.terminal_focus);
+        }
+        self.watch_active_terminal(window, cx);
         cx.notify();
     }
 
@@ -1020,11 +1103,18 @@ impl Desktop {
     }
 
     fn clear_terminal(&mut self) {
+        if let Some(terminal) = self.terminal.take() {
+            terminal.stop();
+        }
+        for tab in self.terminal_tabs.drain(..) {
+            tab.terminal.stop();
+        }
+        self.terminal_watch = None;
+        self.active_terminal_id = 0;
         self.terminal_ai = Default::default();
         self.ssh_environment = None;
         self.invalidate_terminal_input();
         self.terminal_view = Default::default();
-        self.terminal_watch = None;
         self.terminal = None;
         self.terminal_host = None;
         self.snapshot = None;
@@ -1115,6 +1205,53 @@ impl Desktop {
             return;
         }
         let key = &event.keystroke;
+        if key.modifiers.platform && key.key == "t" {
+            self.start(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if key.modifiers.platform && key.key == "w" {
+            if self.terminal.as_ref().is_some_and(Terminal::is_active) {
+                self.stop(cx);
+            } else {
+                self.close_active_terminal(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if key.modifiers.platform
+            && matches!(
+                key.key.as_str(),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+            )
+        {
+            let n = key.key.parse::<usize>().unwrap_or(1).saturating_sub(1);
+            let id = if n == 0 {
+                self.active_terminal_id
+            } else {
+                self.terminal_tabs
+                    .get(n - 1)
+                    .map(|tab| tab.id)
+                    .unwrap_or(self.active_terminal_id)
+            };
+            self.switch_terminal(id, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if key.modifiers.platform && key.key == "tab" {
+            let id = self
+                .terminal_tabs
+                .first()
+                .map(|tab| tab.id)
+                .unwrap_or(self.active_terminal_id);
+            self.switch_terminal(id, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if terminal_ui::find_shortcut(key) && self.snapshot.is_some() {
             self.open_terminal_find(window, cx);
             window.prevent_default();

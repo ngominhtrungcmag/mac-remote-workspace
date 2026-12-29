@@ -264,6 +264,35 @@ impl Desktop {
     }
 }
 
+fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl IntoElement {
+    let mut ids = vec![(
+        desktop.active_terminal_id,
+        desktop
+            .terminal_host
+            .clone()
+            .unwrap_or_else(|| "Local".into()),
+        true,
+    )];
+    ids.extend(desktop.terminal_tabs.iter().map(|tab| {
+        (
+            tab.id,
+            tab.host.clone().unwrap_or_else(|| "Local".into()),
+            false,
+        )
+    }));
+    div()
+        .id("terminal-tabs")
+        .flex()
+        .items_center()
+        .gap_1()
+        .overflow_x_scroll()
+        .children(ids.into_iter().map(|(id, label, active)| {
+            button("terminal-session-tab", label, active).on_click(
+                cx.listener(move |this, _, window, cx| this.switch_terminal(id, window, cx)),
+            )
+        }))
+}
+
 fn terminal_bg() -> u32 {
     if theme::is_dark() {
         TERMINAL_BG
@@ -686,6 +715,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .min_h_0()
         .gap_2()
         .p_2()
+        .child(terminal_tabs(desktop, cx))
         .child(
             div()
                 .flex()
@@ -759,26 +789,6 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             |host| format!("{host} · PTY"),
                         )),
                 )
-                .when(remote.is_none(), |toolbar| {
-                    toolbar.child(
-                        button(
-                            "terminal-split",
-                            if desktop.split_preview {
-                                "Close preview split"
-                            } else {
-                                "Preview split"
-                            },
-                            desktop.split_preview,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.split_preview = !this.split_preview;
-                            if this.accepts_terminal_input() {
-                                window.focus(&this.terminal_focus);
-                            }
-                            cx.notify();
-                        })),
-                    )
-                })
                 .when(
                     desktop.ai_eligible() && !desktop.terminal_ai.open(),
                     |bar| {
@@ -977,7 +987,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 .when_some(remote, |layout, host| {
                     layout.child(host_inspector(host, state, status.clone(), color))
                 })
-                .when(remote.is_none() && desktop.split_preview, |panes| {
+                .when(false, |panes| {
                     panes.child(
                         div()
                             .flex()
