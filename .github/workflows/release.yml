@@ -1,4 +1,4 @@
-name: Release candidate
+name: Publish preview release
 
 on:
   push:
@@ -39,7 +39,7 @@ jobs:
     with:
       release-version: ${{ needs.validate-tag.outputs.version }}
 
-  draft:
+  publish:
     needs: [validate-tag, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -55,8 +55,9 @@ jobs:
           pattern: Remote-Workspace-*
           merge-multiple: true
           path: release-assets
-      - name: Upload verified assets to a draft only
+      - name: Publish verified archives as a pre-release
         working-directory: release-assets
+        shell: bash
         run: |
           archives=(
             "Remote-Workspace-$VERSION-linux-x86_64.tar.gz"
@@ -66,13 +67,15 @@ jobs:
           )
           sha256sum "${archives[@]}" > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
-          if ! gh release view "$GITHUB_REF_NAME" --json isDraft >/dev/null; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
-              --title "Remote Workspace $VERSION" --generate-notes \
-              --notes 'macOS builds are ad-hoc signed and have not been notarized. Windows and Linux x86_64 builds are portable previews; feature support varies by platform.'
-          fi
-          if [[ $(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft') != true ]]; then
-            echo 'Refusing to change an already published release.' >&2
-            exit 1
+          if is_draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft'); then
+            if [[ "$is_draft" != true ]]; then
+              echo 'Refusing to change an already published release.' >&2
+              exit 1
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease --latest=false \
+              --title "Remote Workspace $VERSION (Preview)" --generate-notes \
+              --notes '**macOS (Apple Silicon and Intel):** No Apple Developer ID certificate is used. The apps are ad-hoc signed and have not been notarized by Apple. Gatekeeper may block them on first launch. Windows and Linux x86_64 are portable previews. Verify your download with SHA256SUMS.txt.'
           fi
           gh release upload "$GITHUB_REF_NAME" "${archives[@]}" SHA256SUMS.txt --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease --latest=false

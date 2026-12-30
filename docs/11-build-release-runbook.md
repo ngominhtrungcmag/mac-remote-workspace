@@ -4,7 +4,8 @@
 
 - `development`: developer signing ad hoc only; debug data entirely synthetic.
 - `integration`: CI artifacts with ephemeral SSH/SFTP test containers; no production secrets.
-- `release-candidate`: Developer ID-signed and notarized binary installed on clean test Macs.
+- `preview`: public GitHub pre-release with ad-hoc-signed macOS builds and portable Windows/Linux builds.
+- `stable release candidate`: Developer ID-signed and notarized binary installed on clean test Macs.
 - `stable`: public signed DMG/ZIP, checksums, release manifest and notes.
 
 ## 2. Proposed repo CI/CD
@@ -87,16 +88,16 @@ Stable release requires CHANGELOG, known limitations, license inventory, privacy
 
 The [CI workflow](../.github/workflows/ci.yml) runs on pull requests to `main`, pushes to `main`, and manual dispatch. It checks formatting, compilation, strict Clippy, tests, and release builds on Ubuntu, Windows x64, macOS Apple Silicon, and macOS Intel. Linux exercises offline replay from the extracted archive on both X11 and Wayland. Windows checks the extracted desktop executable and runs the replay helper. macOS CI checks both app bundles and runs the disposable SSH/SFTP fixture on Apple Silicon. Successful runs on `main` provide downloadable artifacts for all four targets for 14 days.
 
-The [release workflow](../.github/workflows/release.yml) accepts `vMAJOR.MINOR.PATCH` tags whose commits are in `main`. It reruns CI at the tagged commit, verifies macOS bundle metadata and architecture, then uploads these archives and `SHA256SUMS.txt` to a draft release:
+The [release workflow](../.github/workflows/release.yml) accepts `vMAJOR.MINOR.PATCH` tags whose commits are in `main`. Push a new annotated version tag after updating `CHANGELOG.md`. The workflow reruns CI at the tagged commit, verifies macOS bundle metadata and architecture, and uploads these archives and `SHA256SUMS.txt` to a draft before making it public as a pre-release:
 
 - `Remote-Workspace-<version>-macos-arm64.zip`
 - `Remote-Workspace-<version>-macos-x86_64.zip`
 - `Remote-Workspace-<version>-windows-x86_64.zip`
 - `Remote-Workspace-<version>-linux-x86_64.tar.gz`
 
-Windows and Linux archives are portable previews with a colocated replay helper and license notices. The workflow refuses to replace a published release. CI applies ad-hoc signatures to macOS bundles; it does not publish releases or submit builds to Apple.
+Windows and Linux archives are portable previews with a colocated replay helper and license notices. macOS preview bundles are signed ad hoc, without a Developer ID certificate or Apple notarization. The release notes disclose this, and GitHub keeps the pre-release separate from its **Latest** stable release. The workflow refuses to replace a published release.
 
-Before publishing, review the draft notes and dependency inventory. Build on each macOS architecture (with `MRW_VERSION` set to the tag version without `v`), sign the bundle with Developer ID and notarize using `./scripts/release-macos.sh`, then verify Gatekeeper and a clean Finder launch on both architectures. Replace the draft macOS ZIPs with the signed, stapled bundles and regenerate `SHA256SUMS.txt` from all four final archives before publishing. If the gate fails, leave the draft unpublished and keep the previous public release available.
+Stable distribution remains a separate manual process. Review the release notes and dependency inventory. Build on each macOS architecture (with `MRW_VERSION` set to the version without `v`), sign with Developer ID and notarize using `./scripts/release-macos.sh`, then verify Gatekeeper and a clean Finder launch on both architectures (TC-020). Generate `SHA256SUMS.txt` from the final distribution archives, including the signed and stapled macOS bundles, before publishing a stable release.
 
 ## Update policy
 

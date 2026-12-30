@@ -19,7 +19,7 @@ A native, local-first workspace for SSH, SFTP, and remote desktop handoff, built
 
 ## Get the current build
 
-The earlier macOS implementation is available as [v1.0.1](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.1). For the Rust app shown here, download the artifact for your platform from a successful [CI run on `main`](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml?query=branch%3Amain) while it is available, or build from source.
+Download the Rust app from the newest **Pre-release** on [GitHub Releases](https://github.com/ngominhtrungcmag/remote-workspace/releases), or build from source. The older [v1.0.1](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.1) is from the earlier macOS implementation.
 
 | Platform | Package | Run after extracting |
 |---|---|---|
@@ -27,7 +27,9 @@ The earlier macOS implementation is available as [v1.0.1](https://github.com/ngo
 | Linux x86_64, tested on Ubuntu 24.04 | `Remote-Workspace-<version>-linux-x86_64.tar.gz` | `./remote-workspace` from the extracted directory |
 | Windows x64 | `Remote-Workspace-<version>-windows-x86_64.zip` | `Remote-Workspace.exe` from the extracted directory |
 
-Linux and Windows builds are portable previews. Leave `rdp-helper` (or `rdp-helper.exe`) next to the app. Linux needs an X11 or Wayland desktop, a Vulkan driver, and the runtime libraries for FreeType, XCB, and XKB (on Ubuntu: `libfreetype6 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1`; Mesa drivers are available as `mesa-vulkan-drivers`). Install `openssh-client` to use SSH and SFTP on Linux. macOS CI builds are ad-hoc signed and have not been notarized. Updates are manual.
+Linux and Windows builds are portable previews. Leave `rdp-helper` (or `rdp-helper.exe`) next to the app. Linux needs an X11 or Wayland desktop, a Vulkan driver, and the runtime libraries for FreeType, XCB, and XKB (on Ubuntu: `libfreetype6 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1`; Mesa drivers are available as `mesa-vulkan-drivers`). Install `openssh-client` to use SSH and SFTP on Linux.
+
+macOS previews are ad-hoc signed, with no Apple Developer ID certificate or Apple notarization. Gatekeeper may block them on first launch. Updates are manual.
 
 To build the macOS bundle, install stable Rust and the macOS Xcode command-line tools, then run:
 
@@ -56,6 +58,6 @@ open '.build/NativeApp/Remote Workspace.app'
 
 ## CI and releases
 
-GitHub Actions checks Linux (including replay from the extracted archive on X11 and Wayland), Windows x64, and both macOS architectures. macOS CI also runs the disposable loopback SSH/SFTP fixture and verifies app bundles. A version tag on `main` runs the same checks before uploading four platform archives and `SHA256SUMS.txt` to a draft release. See the [release runbook](docs/11-build-release-runbook.md#native-release-artifacts) for signing, notarization, and publication gates.
+GitHub Actions checks Linux (including replay from the extracted archive on X11 and Wayland), Windows x64, and both macOS architectures. macOS CI also runs the disposable loopback SSH/SFTP fixture and verifies app bundles. A version tag on `main` runs the same checks before publishing all four platform archives and `SHA256SUMS.txt` as a public pre-release. See the [release runbook](docs/11-build-release-runbook.md#native-release-artifacts) for details.
 
 Report bugs in [GitHub Issues](https://github.com/ngominhtrungcmag/remote-workspace/issues) and vulnerabilities privately via [SECURITY.md](SECURITY.md). Licensed under the [MIT License](LICENSE).

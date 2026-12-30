@@ -4,6 +4,11 @@
 
 - FreeRDP 3.33.1: upstream security and macOS audio/clipboard fixes. The build now includes VideoToolbox H.264 and macOS audio support, not yet enabled at runtime.
 
+## 1.0.4 — 2026-12-30
+
+- Verified builds for macOS Apple Silicon, macOS Intel, Windows x64, and Linux x86_64 are now published on GitHub as a public pre-release with SHA-256 checksums.
+- Release notes identify the macOS builds as ad-hoc signed, without an Apple Developer ID certificate or notarization.
+
 ## 1.0.3 — 2026-12-30
 
 - The macOS app and release archives now use the **Remote Workspace** name. Existing local inventory and credential references remain compatible.
