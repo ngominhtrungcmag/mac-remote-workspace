@@ -6,7 +6,7 @@ XDG_RUNTIME_DIR=$(mktemp -d)
 export WAYLAND_DISPLAY=workspace-ci
 unset WAYLAND_SOCKET
 # The nested X11 backend supplies the input seat GPUI needs on Wayland.
-weston --backend=x11-backend.so --use-pixman --socket="$WAYLAND_DISPLAY" &
+weston --backend=x11-backend.so --use-pixman --shell=desktop-shell.so --socket="$WAYLAND_DISPLAY" &
 compositor=$!
 cleanup() {
     kill "$compositor" 2>/dev/null || true
