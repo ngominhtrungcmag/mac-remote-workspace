@@ -11,7 +11,7 @@ sh -n "$script"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-app="$tmp/Mac Remote Workspace.app"
+app="$tmp/Remote Workspace.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 touch "$app/Contents/MacOS/workspace-desktop" "$app/Contents/MacOS/rdp-helper"
 

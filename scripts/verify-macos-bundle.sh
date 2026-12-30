@@ -9,6 +9,9 @@ plist_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist"; }
 
 plutil -lint "$plist"
 test "$(plist_value CFBundleDevelopmentRegion)" = en
+test "$(plist_value CFBundleDisplayName)" = "Remote Workspace"
+test "$(plist_value CFBundleName)" = "Remote Workspace"
+test "$(plist_value CFBundleIdentifier)" = "org.macremoteworkspace.desktop"
 test "$(plist_value CFBundleLocalizations:0)" = en
 test "$(plist_value CFBundleLocalizations:1)" = vi
 version=$(plist_value CFBundleShortVersionString)

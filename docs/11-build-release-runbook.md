@@ -39,7 +39,7 @@ The repository's active app is the Rust Cargo workspace at the repository root. 
 
 - Register Apple Developer ID Application signing cert; store credentials in secure CI secrets, not repository.
 - Hardened Runtime on executable+sidecars; no broad entitlements by default.
-- `codesign --verify --deep --strict --verbose=2 "/path/Mac Remote Workspace.app"` (verification starting point).
+- `codesign --verify --deep --strict --verbose=2 "/path/Remote Workspace.app"` (verification starting point).
 - Submit through Apple notary service using Xcode or `xcrun notarytool submit ... --wait` with secret profile, then staple using `xcrun stapler staple ...` where applicable.
 - Verify on clean Mac with Gatekeeper enabled (`spctl`, actual Finder launch, app network functions). For sidecar/bundles, inspect code signatures individually.
 - Tooling: `./scripts/release-macos.sh [App.app]` (env `DEVELOPER_ID`, `NOTARY_PROFILE`; dry-run when unset) signs `workspace-desktop`, `rdp-helper`, then the bundle, with Hardened Runtime and `scripts/MacRemoteWorkspace.entitlements`, and notarizes/staples. Build the bundle first with `./bundle-app.sh`. Status: tooling only, never executed against Apple (no credentials); TC-020 evidence still outstanding.
@@ -85,11 +85,18 @@ Stable release requires CHANGELOG, known limitations, license inventory, privacy
 
 ## Native release artifacts
 
-The [CI workflow](../.github/workflows/ci.yml) runs on pull requests to `main`, pushes to `main`, and manual dispatch. It checks formatting, compilation, strict Clippy, tests, and release builds on Ubuntu, Windows x64, macOS Apple Silicon, and macOS Intel. Linux exercises offline replay on both X11 and Wayland. macOS CI checks both app bundles and runs the disposable SSH/SFTP fixture on Apple Silicon. Successful runs on `main` provide downloadable macOS ZIP artifacts for 14 days.
+The [CI workflow](../.github/workflows/ci.yml) runs on pull requests to `main`, pushes to `main`, and manual dispatch. It checks formatting, compilation, strict Clippy, tests, and release builds on Ubuntu, Windows x64, macOS Apple Silicon, and macOS Intel. Linux exercises offline replay from the extracted archive on both X11 and Wayland. Windows checks the extracted desktop executable and runs the replay helper. macOS CI checks both app bundles and runs the disposable SSH/SFTP fixture on Apple Silicon. Successful runs on `main` provide downloadable artifacts for all four targets for 14 days.
 
-The [release workflow](../.github/workflows/release.yml) accepts `vMAJOR.MINOR.PATCH` tags whose commits are in `main`. It reruns CI at the tagged commit, verifies the app version and architecture, then uploads `Mac-Remote-Workspace-<version>-arm64.zip`, `Mac-Remote-Workspace-<version>-x86_64.zip`, and `SHA256SUMS.txt` to a draft release. It refuses to replace a published release. CI signs candidates ad hoc; it does not publish them or submit them to Apple.
+The [release workflow](../.github/workflows/release.yml) accepts `vMAJOR.MINOR.PATCH` tags whose commits are in `main`. It reruns CI at the tagged commit, verifies macOS bundle metadata and architecture, then uploads these archives and `SHA256SUMS.txt` to a draft release:
 
-Before publishing, review the draft notes and dependency inventory. Build on each architecture (with `MRW_VERSION` set to the tag version without `v`), sign the bundle with Developer ID and notarize using `./scripts/release-macos.sh`, then verify Gatekeeper and a clean Finder launch on both architectures. Replace the draft ZIPs with the signed, stapled bundles and regenerate `SHA256SUMS.txt` from those exact ZIPs before publishing. If the gate fails, leave the draft unpublished and keep the previous public release available.
+- `Remote-Workspace-<version>-macos-arm64.zip`
+- `Remote-Workspace-<version>-macos-x86_64.zip`
+- `Remote-Workspace-<version>-windows-x86_64.zip`
+- `Remote-Workspace-<version>-linux-x86_64.tar.gz`
+
+Windows and Linux archives are portable previews with a colocated replay helper and license notices. The workflow refuses to replace a published release. CI applies ad-hoc signatures to macOS bundles; it does not publish releases or submit builds to Apple.
+
+Before publishing, review the draft notes and dependency inventory. Build on each macOS architecture (with `MRW_VERSION` set to the tag version without `v`), sign the bundle with Developer ID and notarize using `./scripts/release-macos.sh`, then verify Gatekeeper and a clean Finder launch on both architectures. Replace the draft macOS ZIPs with the signed, stapled bundles and regenerate `SHA256SUMS.txt` from all four final archives before publishing. If the gate fails, leave the draft unpublished and keep the previous public release available.
 
 ## Update policy
 

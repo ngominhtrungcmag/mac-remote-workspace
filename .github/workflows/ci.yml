@@ -30,16 +30,22 @@ jobs:
         include:
           - platform: Linux (X11 and Wayland)
             runner: ubuntu-24.04
+            archive: linux-x86_64
           - platform: Windows x64
             runner: windows-2025
+            archive: windows-x86_64
           - platform: macOS Apple Silicon
             runner: macos-15
             arch: arm64
+            archive: macos-arm64
           - platform: macOS Intel
             runner: macos-15-intel
             arch: x86_64
+            archive: macos-x86_64
     env:
       RUST_BACKTRACE: short
+      ARCHIVE_NAME: Remote-Workspace-${{ inputs.release-version || github.sha }}-${{ matrix.archive }}
+      MRW_VERSION: ${{ inputs.release-version }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -65,41 +71,67 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - name: Build release binaries
-        id: release-binaries
         if: runner.os != 'macOS'
         run: cargo build --locked --workspace --release
+      - name: Package Linux binaries
+        id: package-linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p release-assets "$ARCHIVE_NAME" smoke-install
+          install -m 755 target/release/workspace-desktop "$ARCHIVE_NAME/remote-workspace"
+          install -m 755 target/release/rdp-helper "$ARCHIVE_NAME/rdp-helper"
+          install -m 644 LICENSE THIRD_PARTY_NOTICES.md "$ARCHIVE_NAME/"
+          tar -czf "release-assets/$ARCHIVE_NAME.tar.gz" "$ARCHIVE_NAME"
+          tar -xzf "release-assets/$ARCHIVE_NAME.tar.gz" -C smoke-install
       - name: Smoke test Linux replay on X11
         if: runner.os == 'Linux'
-        run: env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a -s '-screen 0 1600x1000x24' \
-          bash scripts/smoke-x11.sh target/release/workspace-desktop
+        run: |
+          env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a -s '-screen 0 1600x1000x24' \
+            ./scripts/smoke-x11.sh "smoke-install/$ARCHIVE_NAME/remote-workspace"
       - name: Smoke test Linux replay on Wayland
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release-binaries.outcome == 'success' }}
-        run: xvfb-run -a bash scripts/smoke-wayland.sh target/release/workspace-desktop
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.package-linux.outcome == 'success' }}
+        run: xvfb-run -a ./scripts/smoke-wayland.sh "smoke-install/$ARCHIVE_NAME/remote-workspace"
+      - name: Package Windows binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = $env:ARCHIVE_NAME
+          New-Item -ItemType Directory -Path 'release-assets', $archive | Out-Null
+          Copy-Item 'target/release/workspace-desktop.exe' "$archive/Remote-Workspace.exe"
+          Copy-Item 'target/release/rdp-helper.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md' $archive
+          Compress-Archive -LiteralPath $archive -DestinationPath "release-assets/$archive.zip"
+          Expand-Archive -LiteralPath "release-assets/$archive.zip" -DestinationPath 'smoke-install'
+          $installed = "smoke-install/$archive"
+          if (!(Test-Path -LiteralPath "$installed/Remote-Workspace.exe" -PathType Leaf)) {
+            throw 'The Windows archive is missing the desktop executable.'
+          }
+          $helper = Start-Process -FilePath "$installed/rdp-helper.exe" -ArgumentList '--offline-replay' `
+            -RedirectStandardOutput 'smoke-install/replay.bin' -PassThru -Wait
+          $expectedBytes = 4 * (17 + 480 * 270 * 4)
+          if ($helper.ExitCode -ne 0 -or (Get-Item 'smoke-install/replay.bin').Length -ne $expectedBytes) {
+            throw 'The packaged offline replay helper failed.'
+          }
       - name: Run disposable SSH and SFTP fixture
         if: runner.os == 'macOS' && matrix.arch == 'arm64'
         run: ./run-ssh-fixture.sh
       - name: Build and verify macOS bundle
         if: runner.os == 'macOS'
         env:
-          MRW_VERSION: ${{ inputs.release-version }}
           MRW_ARCH: ${{ matrix.arch }}
         run: |
           ./bundle-app.sh
-          sh scripts/verify-macos-bundle.sh '.build/NativeApp/Mac Remote Workspace.app' "$MRW_ARCH" "$MRW_VERSION"
+          sh scripts/verify-macos-bundle.sh '.build/NativeApp/Remote Workspace.app' "$MRW_ARCH" "$MRW_VERSION"
       - name: Archive macOS bundle
         if: runner.os == 'macOS' && github.event_name != 'pull_request'
-        env:
-          MRW_ARCH: ${{ matrix.arch }}
-          MRW_VERSION: ${{ inputs.release-version || github.sha }}
         run: |
           mkdir release-assets
-          ditto -c -k --keepParent '.build/NativeApp/Mac Remote Workspace.app' \
-            "release-assets/Mac-Remote-Workspace-$MRW_VERSION-$MRW_ARCH.zip"
+          ditto -c -k --keepParent '.build/NativeApp/Remote Workspace.app' \
+            "release-assets/$ARCHIVE_NAME.zip"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: runner.os == 'macOS' && github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request'
         with:
-          name: macos-${{ matrix.arch }}
-          path: release-assets/*.zip
+          name: Remote-Workspace-${{ matrix.archive }}
+          path: release-assets/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

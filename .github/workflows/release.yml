@@ -52,30 +52,27 @@ jobs:
     steps:
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
-          name: macos-arm64
+          pattern: Remote-Workspace-*
+          merge-multiple: true
           path: release-assets
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        with:
-          name: macos-x86_64
-          path: release-assets
-      - name: Generate checksums
-        working-directory: release-assets
-        run: |
-          sha256sum "Mac-Remote-Workspace-$VERSION-arm64.zip" \
-            "Mac-Remote-Workspace-$VERSION-x86_64.zip" > SHA256SUMS.txt
-          sha256sum --check SHA256SUMS.txt
       - name: Upload verified assets to a draft only
         working-directory: release-assets
         run: |
+          archives=(
+            "Remote-Workspace-$VERSION-linux-x86_64.tar.gz"
+            "Remote-Workspace-$VERSION-windows-x86_64.zip"
+            "Remote-Workspace-$VERSION-macos-arm64.zip"
+            "Remote-Workspace-$VERSION-macos-x86_64.zip"
+          )
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
           if ! gh release view "$GITHUB_REF_NAME" --json isDraft >/dev/null; then
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
-              --title "Mac Remote Workspace $VERSION" --generate-notes \
-              --notes 'Candidate builds are ad-hoc signed and have not been notarized.'
+              --title "Remote Workspace $VERSION" --generate-notes \
+              --notes 'macOS builds are ad-hoc signed and have not been notarized. Windows and Linux x86_64 builds are portable previews; feature support varies by platform.'
           fi
           if [[ $(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft') != true ]]; then
             echo 'Refusing to change an already published release.' >&2
             exit 1
           fi
-          gh release upload "$GITHUB_REF_NAME" \
-            "Mac-Remote-Workspace-$VERSION-arm64.zip" \
-            "Mac-Remote-Workspace-$VERSION-x86_64.zip" SHA256SUMS.txt --clobber
+          gh release upload "$GITHUB_REF_NAME" "${archives[@]}" SHA256SUMS.txt --clobber

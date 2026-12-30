@@ -7,8 +7,8 @@
 # Dry-run never calls codesign/notarytool/stapler and never contacts Apple.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-app=${1:-"$root/.build/NativeApp/Mac Remote Workspace.app"}
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+app=${1:-"$root/.build/NativeApp/Remote Workspace.app"}
 ent="$root/scripts/MacRemoteWorkspace.entitlements"
 zip="${app%.app}.notarize.zip"
 

@@ -6,10 +6,10 @@ if [ "$(uname -s)" != Darwin ]; then
   exit 1
 fi
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 target_dir="$root/target"
 app_root="$root/.build/NativeApp"
-app="$app_root/Mac Remote Workspace.app"
+app="$app_root/Remote Workspace.app"
 bin="$target_dir/release/workspace-desktop"
 helper="$target_dir/release/rdp-helper"
 
@@ -82,7 +82,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>Mac Remote Workspace</string>
+	<string>Remote Workspace</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
@@ -101,7 +101,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 		<string>vi</string>
 	</array>
 	<key>CFBundleName</key>
-	<string>Mac Remote Workspace</string>
+	<string>Remote Workspace</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -120,7 +120,7 @@ codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 
 if [ "${1:-}" = "--install" ] || [ "${1:-}" = "-i" ]; then
-  destination="/Applications/Mac Remote Workspace.app"
+  destination="/Applications/Remote Workspace.app"
   if [ -d "$destination" ]; then
     backup="$destination.backup-$(date +%Y%m%d%H%M%S)"
     echo "==> Backing up existing $destination to $backup..."

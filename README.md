@@ -3,7 +3,7 @@
 [![CI](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml)
 [Releases](https://github.com/ngominhtrungcmag/remote-workspace/releases) · [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
-A native, local-first workspace for SSH, SFTP, and remote desktop handoff. The current app is built with Rust and GPUI for macOS and appears in Finder as **Mac Remote Workspace**.
+A native, local-first workspace for SSH, SFTP, and remote desktop handoff, built with Rust and GPUI. macOS is the primary platform, with portable previews for Linux and Windows x64.
 
 ![Remote Workspace host inventory with SSH and RDP profiles, favorites, and environment filters](evidence/host-inventory.png)
 
@@ -19,19 +19,27 @@ A native, local-first workspace for SSH, SFTP, and remote desktop handoff. The c
 
 ## Get the current build
 
-The Rust app targets macOS 14 or later on Apple Silicon and Intel. The [latest public release](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.2) (`v1.0.2`) contains separate arm64 and x86_64 candidate archives. They are ad-hoc signed and have not been notarized; stable publication still requires the Developer ID, notarization, stapling, and clean-install gates. Updates are manual.
+The earlier macOS implementation is available as [v1.0.1](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.1). For the Rust app shown here, download the artifact for your platform from a successful [CI run on `main`](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml?query=branch%3Amain) while it is available, or build from source.
 
-Install stable Rust and the macOS Xcode command-line tools, then run:
+| Platform | Package | Run after extracting |
+|---|---|---|
+| macOS 14+, Apple Silicon and Intel | `Remote-Workspace-<version>-macos-{arm64,x86_64}.zip` | `Remote Workspace.app` |
+| Linux x86_64, tested on Ubuntu 24.04 | `Remote-Workspace-<version>-linux-x86_64.tar.gz` | `./remote-workspace` from the extracted directory |
+| Windows x64 | `Remote-Workspace-<version>-windows-x86_64.zip` | `Remote-Workspace.exe` from the extracted directory |
+
+Linux and Windows builds are portable previews. Leave `rdp-helper` (or `rdp-helper.exe`) next to the app. Linux needs an X11 or Wayland desktop, a Vulkan driver, and the runtime libraries for FreeType, XCB, and XKB (on Ubuntu: `libfreetype6 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1`; Mesa drivers are available as `mesa-vulkan-drivers`). Install `openssh-client` to use SSH and SFTP on Linux. macOS CI builds are ad-hoc signed and have not been notarized. Updates are manual.
+
+To build the macOS bundle, install stable Rust and the macOS Xcode command-line tools, then run:
 
 ```sh
 git clone https://github.com/ngominhtrungcmag/remote-workspace.git
 cd remote-workspace
 cargo test --locked --workspace
 ./bundle-app.sh
-open '.build/NativeApp/Mac Remote Workspace.app'
+open '.build/NativeApp/Remote Workspace.app'
 ```
 
-`./bundle-app.sh --install` copies the bundle to `/Applications` and backs up an existing installation. The Cargo workspace is the build and test entry point; a macOS 26 SDK on Apple Silicon enables the optional Foundation Models helper build.
+`./bundle-app.sh --install` copies the bundle to `/Applications/Remote Workspace.app` and backs up an existing installation. The Cargo workspace is the build and test entry point; a macOS 26 SDK on Apple Silicon enables the optional Foundation Models helper build.
 
 ## Offline replay
 
@@ -44,10 +52,10 @@ open '.build/NativeApp/Mac Remote Workspace.app'
 - Terminal sessions open in tabs, with one visible at a time. History contains metadata only; terminal output and credentials are not persisted there.
 - SFTP uses system OpenSSH in batch mode. It supports single-file transfers, with no folder upload, Finder drag-and-drop, or external editor sync. Uploads show activity and file size rather than a percentage. Filenames containing OpenSSH batch metacharacters (`*`, `?`, `[`, `]`, `\`) cannot be operated on; server filenames with newlines may produce misleading listings.
 - ProxyJump hops authenticate through the SSH agent. Load passphrase-protected keys into the agent for SFTP or tunnels. SSH config import does not apply `Include`, `Match`, or `Host *` rules and blocks hosts using `ProxyCommand`.
-- Linux and Windows are CI build and test targets. The release workflow packages macOS only; Windows currently has no SSH, SFTP, or tunnel backend.
+- Linux and Windows do not have the macOS Keychain integration. External RDP handoff and serial connections are macOS-only. Windows x64 has no SSH, SFTP, or tunnel backend yet.
 
 ## CI and releases
 
-GitHub Actions checks Linux (including X11 and Wayland replay), Windows x64, and both macOS architectures. macOS CI also runs the disposable loopback SSH/SFTP fixture and verifies app bundles. A version tag on `main` runs the same checks before uploading both macOS archives and SHA-256 checksums to a draft release. See the [release runbook](docs/11-build-release-runbook.md#native-release-artifacts) for signing, notarization, and publication gates.
+GitHub Actions checks Linux (including replay from the extracted archive on X11 and Wayland), Windows x64, and both macOS architectures. macOS CI also runs the disposable loopback SSH/SFTP fixture and verifies app bundles. A version tag on `main` runs the same checks before uploading four platform archives and `SHA256SUMS.txt` to a draft release. See the [release runbook](docs/11-build-release-runbook.md#native-release-artifacts) for signing, notarization, and publication gates.
 
 Report bugs in [GitHub Issues](https://github.com/ngominhtrungcmag/remote-workspace/issues) and vulnerabilities privately via [SECURITY.md](SECURITY.md). Licensed under the [MIT License](LICENSE).

@@ -1,6 +1,6 @@
 # Third-party notices
 
-Mac Remote Workspace uses the following open-source software. License texts below are copied verbatim from the corresponding source distributions.
+Remote Workspace uses the following open-source software. License texts below are copied verbatim from the corresponding source distributions.
 
 - SwiftTerm 1.5.0 (MIT) — https://github.com/migueldeicaza/SwiftTerm
 - swift-argument-parser 1.8.2 (Apache-2.0; SwiftTerm dependency) — https://github.com/apple/swift-argument-parser

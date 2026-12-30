@@ -13,7 +13,7 @@ pub(crate) use store::{ConflictPolicy, ImportResult};
 const FORMAT: &str = "mac-remote-workspace-rust-inventory";
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
-const INVALID: &str = "Choose a valid Mac Remote Workspace Rust inventory JSON file.";
+const INVALID: &str = "Choose a valid Remote Workspace inventory JSON file.";
 const OVERSIZED: &str = "The inventory JSON exceeds the 32 MiB limit.";
 const READ_ERROR: &str = "Couldn’t read the selected inventory file.";
 const WRITE_ERROR: &str = "Couldn’t save the inventory JSON. Check the destination and retry.";

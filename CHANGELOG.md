@@ -4,11 +4,17 @@
 
 - FreeRDP 3.33.1: upstream security and macOS audio/clipboard fixes. The build now includes VideoToolbox H.264 and macOS audio support, not yet enabled at runtime.
 
-## 1.0.2 — 2026-12-30
+## 1.0.3 — 2026-12-30
+
+- The macOS app and release archives now use the **Remote Workspace** name. Existing local inventory and credential references remain compatible.
+- Release candidates now include portable previews for Windows x64 and Ubuntu 24.04 x86_64 alongside both macOS builds. The checksums cover all four archives.
+- CI now launches the packaged Linux app on both X11 and Wayland; on Windows it verifies the extracted executable is present and runs the packaged replay helper.
+
+## 1.0.2 — 2026-12-30 (unpublished)
 
 - Rust/GPUI release candidate with host inventory, terminal tabs, SFTP browsing/transfers, loopback tunnels, ProxyJump review, diagnostics, snippets, external RDP handoff, and English/Vietnamese localization.
 - CI now verifies Linux X11 and Wayland replay, Windows x64, macOS Apple Silicon and macOS Intel, disposable SSH/SFTP integration, and macOS bundle architecture/signature metadata.
-- macOS candidate artifacts are published as separate arm64 and x86_64 ZIP files with SHA-256 checksums. Candidates are ad-hoc signed and require the separate Developer ID/notarization gate for stable publication.
+- CI built separate arm64 and x86_64 macOS ZIPs, but an X11 workflow error blocked release creation.
 
 ## 1.0.1 — 2026-11-08
 
