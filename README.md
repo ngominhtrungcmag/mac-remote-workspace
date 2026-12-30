@@ -1,7 +1,7 @@
 # Remote Workspace
 
 [![CI](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml)
-[Releases](https://github.com/ngominhtrungcmag/remote-workspace/releases) · [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
+[Download preview](#download-the-preview) · [Releases](https://github.com/ngominhtrungcmag/remote-workspace/releases) · [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
 A native, local-first workspace for SSH, SFTP, and remote desktop handoff, built with Rust and GPUI. macOS is the primary platform, with portable previews for Linux and Windows x64.
 
@@ -17,19 +17,24 @@ A native, local-first workspace for SSH, SFTP, and remote desktop handoff, built
 - **Use network tools.** Set up loopback-only SSH port forwarding, review ProxyJump routes, run connection diagnostics, and open macOS `/dev/cu.*` serial devices. Hand off a validated RDP endpoint to Microsoft Windows App on macOS.
 - **Keep data local.** Unknown SSH host keys require approval before authentication; changed keys block it. SSH supports an agent, a selected key, or one-shot password delivery. macOS Keychain stores saved secrets; inventory exports exclude credentials and trust decisions. The app offers English and Vietnamese, light and dark themes, and optional on-device assistance when the signed helper and Apple Intelligence are available.
 
-## Get the current build
+## Download the preview
 
-Download the Rust app from the newest **Pre-release** on [GitHub Releases](https://github.com/ngominhtrungcmag/remote-workspace/releases), or build from source. The older [v1.0.1](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.1) is from the earlier macOS implementation.
+The current Rust/GPUI preview is [v1.0.4](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.4). Choose the archive for your platform and extract it. The older [v1.0.1](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.1) is from the earlier macOS implementation.
 
-| Platform | Package | Run after extracting |
+| Platform | Download | Run after extracting |
 |---|---|---|
-| macOS 14+, Apple Silicon and Intel | `Remote-Workspace-<version>-macos-{arm64,x86_64}.zip` | `Remote Workspace.app` |
-| Linux x86_64, tested on Ubuntu 24.04 | `Remote-Workspace-<version>-linux-x86_64.tar.gz` | `./remote-workspace` from the extracted directory |
-| Windows x64 | `Remote-Workspace-<version>-windows-x86_64.zip` | `Remote-Workspace.exe` from the extracted directory |
+| macOS 14+, Apple Silicon | [ZIP](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/Remote-Workspace-1.0.4-macos-arm64.zip) | Open `Remote Workspace.app` |
+| macOS 14+, Intel | [ZIP](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/Remote-Workspace-1.0.4-macos-x86_64.zip) | Open `Remote Workspace.app` |
+| Linux x86_64, tested on Ubuntu 24.04 | [TAR.GZ](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/Remote-Workspace-1.0.4-linux-x86_64.tar.gz) | Run `./remote-workspace` from the extracted directory |
+| Windows x64 | [ZIP](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/Remote-Workspace-1.0.4-windows-x86_64.zip) | Open `Remote-Workspace.exe` from the extracted directory |
+
+Compare your archive's SHA-256 hash with its entry in [SHA256SUMS.txt](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/SHA256SUMS.txt). Run `shasum -a 256 <archive>` on macOS, `sha256sum <archive>` on Linux, or `Get-FileHash -Algorithm SHA256 <archive>` in PowerShell, replacing `<archive>` with the downloaded filename.
 
 Linux and Windows builds are portable previews. Leave `rdp-helper` (or `rdp-helper.exe`) next to the app. Linux needs an X11 or Wayland desktop, a Vulkan driver, and the runtime libraries for FreeType, XCB, and XKB (on Ubuntu: `libfreetype6 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1`; Mesa drivers are available as `mesa-vulkan-drivers`). Install `openssh-client` to use SSH and SFTP on Linux.
 
 macOS previews are ad-hoc signed, with no Apple Developer ID certificate or Apple notarization. Gatekeeper may block them on first launch. Updates are manual.
+
+## Build from source
 
 To build the macOS bundle, install stable Rust and the macOS Xcode command-line tools, then run:
 
