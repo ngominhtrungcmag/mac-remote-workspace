@@ -84,6 +84,10 @@ Stable release requires CHANGELOG, known limitations, license inventory, privacy
 
 
 
+## 1.1.0 preview dependency review — 2026-12-31
+
+OSV batch queries covered all 758 crates.io package/version entries in `Cargo.lock`. Updating zbus to 5.19.2 and zvariant to 5.15.2 cleared RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0741. The repeat scan returned 15 flagged entries: 14 maintenance notices and [GHSA-38c5-483c-4qqp](https://github.com/advisories/GHSA-38c5-483c-4qqp) for `grid` 0.18.0 via GPUI → Taffy. Taffy 0.9 requires grid 0.18 and its source has no direct `expand_rows` call. Reachability has not been ruled out. Track a compatible upstream upgrade and repeat the review before stable distribution. See the [locked inventory](implementation/SBOM.md).
+
 ## Native release artifacts
 
 The [CI workflow](../.github/workflows/ci.yml) runs on pull requests to `main`, pushes to `main`, and manual dispatch. It checks formatting, compilation, strict Clippy, tests, and release builds on Ubuntu, Windows x64, macOS Apple Silicon, and macOS Intel. Linux exercises offline replay from the extracted archive on both X11 and Wayland. Windows checks the extracted desktop executable and runs the replay helper. macOS CI checks both app bundles and runs the disposable SSH/SFTP fixture on Apple Silicon. Successful runs on `main` provide downloadable artifacts for all four targets for 14 days.

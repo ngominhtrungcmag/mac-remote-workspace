@@ -1868,13 +1868,9 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                     remote.filter(|_| desktop.terminal_inspector_open),
                     |layout, host| {
                         let narrow = f32::from(window.viewport_size().width) < 1100.;
-                        let retry_host = session.and_then(|s| s.retry_host.as_ref());
-                        let ssh_user = session.and_then(|s| s.ssh_user.as_deref());
                         layout.child(host_inspector(
                             host,
-                            retry_host,
-                            ssh_user,
-                            session.and_then(|s| s.password_input),
+                            session,
                             state,
                             status.clone(),
                             color,
@@ -1898,15 +1894,16 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
 
 fn host_inspector(
     host: &str,
-    retry_host: Option<&super::home::Host>,
-    ssh_user: Option<&str>,
-    password_input: Option<bool>,
+    session: Option<&Session>,
     state: LifecycleState,
     status: SharedString,
     status_color: u32,
     narrow: bool,
 ) -> Div {
     let full_host = host.to_owned();
+    let retry_host = session.and_then(|s| s.retry_host.as_ref());
+    let ssh_user = session.and_then(|s| s.ssh_user.as_deref());
+    let password_input = session.and_then(|s| s.password_input);
     let is_ssh = retry_host.is_some();
     let mut metadata_rows = inspector_metadata_rows(retry_host, ssh_user, theme::is_vi());
     if let Some(password) = password_input {

@@ -1048,7 +1048,7 @@ impl Screen {
         self.selected_tag = None;
         self.query.clear();
         self.search.update(cx, |input, cx| {
-            input.value.clear();
+            input.prefill(String::new());
             cx.notify();
         });
         self.keep_visible_selection();

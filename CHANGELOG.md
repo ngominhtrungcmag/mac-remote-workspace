@@ -4,6 +4,14 @@
 
 - FreeRDP 3.33.1: upstream security and macOS audio/clipboard fixes. The build now includes VideoToolbox H.264 and macOS audio support, not yet enabled at runtime.
 
+## 1.1.0 — 2026-12-31 (Preview)
+
+- Find recent SSH hosts, use contextual actions, and filter the inventory independently of Quick Connect. Offline replay is under Developer Tools.
+- Opt in to quick SSH agent sign-in for a saved host. Trust & Connect rechecks the route before authentication; changed keys still block login.
+- Open Files or configure a tunnel from an SSH tab. Session details collapse and show the selected sign-in mode. Files now offers saved SSH hosts and guards account switches during transfers.
+- Search the command palette with `ssh`, `sftp`, `tunnel` or `rdp` followed by a saved host name.
+- Update Linux D-Bus dependencies to zbus 5.19.2 and zvariant 5.15.2. Live RDP still opens externally on macOS; SFTP transfers remain single-file.
+
 ## 1.0.4 — 2026-12-30
 
 - Verified builds for macOS Apple Silicon, macOS Intel, Windows x64, and Linux x86_64 are now published on GitHub as a public pre-release with SHA-256 checksums.
