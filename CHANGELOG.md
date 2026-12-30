@@ -4,6 +4,12 @@
 
 - FreeRDP 3.33.1: upstream security and macOS audio/clipboard fixes. The build now includes VideoToolbox H.264 and macOS audio support, not yet enabled at runtime.
 
+## 1.0.2 — 2026-12-30
+
+- Rust/GPUI release candidate with host inventory, terminal tabs, SFTP browsing/transfers, loopback tunnels, ProxyJump review, diagnostics, snippets, external RDP handoff, and English/Vietnamese localization.
+- CI now verifies Linux X11 and Wayland replay, Windows x64, macOS Apple Silicon and macOS Intel, disposable SSH/SFTP integration, and macOS bundle architecture/signature metadata.
+- macOS candidate artifacts are published as separate arm64 and x86_64 ZIP files with SHA-256 checksums. Candidates are ad-hoc signed and require the separate Developer ID/notarization gate for stable publication.
+
 ## 1.0.1 — 2026-11-08
 
 - FreeRDP 3.33.0: fixes RDP failing on Macs with long hostnames, plus upstream security fixes.

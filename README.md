@@ -19,7 +19,7 @@ A native, local-first workspace for SSH, SFTP, and remote desktop handoff. The c
 
 ## Get the current build
 
-The Rust app targets macOS 14 or later on Apple Silicon and Intel. The [latest public release](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.1) (`v1.0.1`) is from the earlier macOS implementation. For the app shown here, download `macos-arm64` or `macos-x86_64` from a successful [CI run on `main`](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml?query=branch%3Amain) while the artifact is available, or build from source. CI artifacts are ad-hoc signed and have not been notarized. Updates are manual.
+The Rust app targets macOS 14 or later on Apple Silicon and Intel. The [latest public release](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.2) (`v1.0.2`) contains separate arm64 and x86_64 candidate archives. They are ad-hoc signed and have not been notarized; stable publication still requires the Developer ID, notarization, stapling, and clean-install gates. Updates are manual.
 
 Install stable Rust and the macOS Xcode command-line tools, then run:
 
