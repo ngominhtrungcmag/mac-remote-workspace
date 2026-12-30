@@ -6,9 +6,11 @@ Date: 2026-12-19. Active product target: the Rust/GPUI Cargo workspace in the re
 
 Ship one tested Rust/GPUI vertical slice at a time. Treat `README.md` and the active task document as the implementation baseline. Do not report a feature complete based on the historical Tauri or Swift implementation, a mock, or a plan. Requirements and test IDs remain traceable to D01–D16, while Rust services and macOS behavior define the implementation.
 
-## Current baseline
+## Current baseline — 2026-12-31
 
-The Rust workspace currently contains GPUI navigation and host inventory, SQLite metadata persistence, strict OpenSSH host-key trust handling, a PTY session surface, SFTP browsing/transfers, and an external RDP launcher. This is a partial implementation baseline, not P0 completion. See `README.md` and the current Rust source/tests for exact behavior.
+At `81ab123`, multiple SSH/local sessions run in tabs with one terminal visible. M1 adds Recent SSH, host menus, optional quick sign-in by saved host and endpoint, Trust & Connect, collapsible session details, Files/Tunnel shortcuts, saved SSH selection in Files and scoped palette searches. SFTP transfers are single-file. Live RDP opens in Windows App on macOS.
+
+Start with [M1 verification](TASKS.md), then M2-01 (split terminals). Use the [delivery plan](REFERENCE-ADOPTION-PLAN.md#delivery-plan) for dependencies and the [roadmap](../12-roadmap-backlog.md#4-next-implementation-slices) for priorities. The native delivery table below records historical checkpoints.
 
 ## Native delivery sequence
 

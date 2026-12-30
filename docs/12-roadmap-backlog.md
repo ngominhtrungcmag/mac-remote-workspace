@@ -1,6 +1,6 @@
 # D12 — Roadmap, Epics, User Stories & Work Breakdown
 
-> **Active implementation target:** Native Swift in the repository root (ADR-010). Original estimates and prototype-era decisions are planning inputs only. Use `docs/implementation/IMPLEMENTATION_PLAYBOOK.md` for current delivery order and completion status.
+> **Active implementation target:** Rust/GPUI in the root Cargo workspace (ADR-010). See [current milestones](#4-next-implementation-slices). Earlier estimates are historical planning inputs.
 
 ## 1. Timeline baseline
 
@@ -82,9 +82,18 @@ flowchart TD
 
 ## 4. Next implementation slices
 
-**Next slice:** native Keychain credentials and SSH authentication, preserving the existing strict host-trust gate. Deliverable: supported authentication with canary-redaction and negative trust tests.
+Updated 2026-12-31. M1–M6 describe delivery order. P0–P2 remain product priority and feasibility classifications. No release dates or versions are assigned.
 
-**Following slices:** complete managed session lifecycle, then validate and implement SFTP browse/transfers on a disposable local fixture. Estimates and sequencing are tracked in the implementation playbook.
+| Milestone | Status | Outcome and gate |
+|---|---|---|
+| M1 · UX Foundation | Implemented in `81ab123`; verification open | Confirm quick sign-in, trust, menus and safe SSH → Files/Tunnel handoff on macOS. |
+| M2 · Professional Terminal | Next | Work on two hosts side by side with isolated input, independent reconnect and safe layout restore. |
+| M3 · Professional SFTP | Planned | Transfer selected files and folders between panes; verify conflict, cancel and resume behavior. |
+| M4 · Windows App integration | Planned | Manage PC profiles and launch with client-verified settings and credential-safe fallback. |
+| M5 · DevOps Workspace | Planned | Restore project context; manage tunnels, imports, snippets and diagnostics safely. |
+| M6 · Embedded RDP | P2 · feasibility gate | Require interoperability, security, performance and licensing evidence before product integration. |
+
+[Delivery plan and references](implementation/REFERENCE-ADOPTION-PLAN.md#delivery-plan) · [Task checklist](implementation/TASKS.md) · [Build and validation](implementation/IMPLEMENTATION_PLAYBOOK.md)
 
 ## 5. Go/no-go milestones
 

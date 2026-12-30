@@ -35,6 +35,8 @@ The D01–D16 working documents below preserve the original requirement IDs and 
 ## Project instructions
 
 - [Implementation playbook](implementation/IMPLEMENTATION_PLAYBOOK.md)
+- [M1–M6 delivery plan](implementation/REFERENCE-ADOPTION-PLAN.md#delivery-plan)
+- [Open tasks and acceptance criteria](implementation/TASKS.md)
 - [Reference adoption plan](implementation/REFERENCE-ADOPTION-PLAN.md)
 - [AI implementation specification](implementation/AI-IMPLEMENTATION-SPEC.md)
 
