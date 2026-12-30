@@ -190,6 +190,10 @@ pub(super) struct Session {
     /// The inventory entry (and so the endpoint) this session was opened from.
     pub(super) retry_host: Option<super::home::Host>,
     pub(super) environment: Option<super::home::Environment>,
+    /// The username this session authenticated with, reported by the connect
+    /// worker. `None` until then, and for a local shell: nothing may invent it.
+    pub(super) ssh_user: Option<String>,
+    pub(super) password_input: Option<bool>,
     pub(super) error: Option<&'static str>,
 }
 
@@ -206,6 +210,8 @@ impl Session {
             host,
             retry_host: None,
             environment: None,
+            ssh_user: None,
+            password_input: None,
             error: None,
         }
     }
@@ -317,6 +323,63 @@ pub(super) async fn wait_stopped(running: Vec<Probe>, executor: gpui::Background
 /// Retry goes to the host stored with that session, or nowhere.
 pub(super) fn retry_target(tabs: &Tabs<Session>, id: u64) -> Option<super::home::Host> {
     tabs.get(id)?.retry_host.clone()
+}
+
+pub(super) fn session_handoff_target(
+    tabs: &Tabs<Session>,
+    id: u64,
+) -> Option<(super::home::Host, Option<String>)> {
+    let session = tabs.get(id)?;
+    let host = session
+        .retry_host
+        .as_ref()
+        .filter(|host| host.profile.protocol == super::home::Protocol::Ssh)?
+        .clone();
+    Some((host, session.ssh_user.clone()))
+}
+
+fn inspector_toggle_label(open: bool, vi: bool) -> &'static str {
+    match (open, vi) {
+        (true, false) => "Hide details",
+        (true, true) => "Ẩn chi tiết",
+        (false, false) => "Details",
+        (false, true) => "Chi tiết",
+    }
+}
+
+fn shortcut_labels(vi: bool) -> (&'static str, &'static str) {
+    if vi {
+        ("Tệp", "Đường hầm")
+    } else {
+        ("Files", "Tunnel")
+    }
+}
+
+fn inspector_metadata_rows(
+    host: Option<&super::home::Host>,
+    ssh_user: Option<&str>,
+    vi: bool,
+) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if let Some(host) = host {
+        let endpoint = if host.profile.address.contains(':') {
+            format!("[{}]:{}", host.profile.address, host.profile.port)
+        } else {
+            format!("{}:{}", host.profile.address, host.profile.port)
+        };
+        rows.push((if vi { "Địa chỉ" } else { "Endpoint" }, endpoint));
+    }
+    if let Some(user) = ssh_user.map(str::trim).filter(|user| !user.is_empty()) {
+        rows.push((if vi { "Tài khoản" } else { "User" }, user.to_owned()));
+    }
+    if let Some(jump) = host
+        .and_then(|host| host.options.proxy_jump.as_deref())
+        .map(str::trim)
+        .filter(|jump| !jump.is_empty())
+    {
+        rows.push(("ProxyJump", jump.to_owned()));
+    }
+    rows
 }
 
 /// A paste confirmation is only honoured while its own session is still selected.
@@ -1113,6 +1176,9 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
     // Controls act on the session they were drawn for, never on a later selection.
     let id = desktop.sessions.selected().unwrap_or_default();
     let remote = session.and_then(|session| session.host.as_deref());
+    let ssh_target = session
+        .and_then(|session| session.retry_host.as_ref())
+        .filter(|host| host.profile.protocol == super::home::Protocol::Ssh);
     let production = session.is_some_and(Session::production);
     let stopping = session.is_some_and(|session| session.stopping);
     let state = lifecycle_state(
@@ -1518,6 +1584,92 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         )
                     },
                 )
+                .when(ssh_target.is_some(), |bar| {
+                    let (files_label, tunnel_label) = shortcut_labels(theme::is_vi());
+                    bar.child(button("terminal-open-files", files_label, false).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some((host, ssh_user)) =
+                                session_handoff_target(&this.sessions, id)
+                            {
+                                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                this.files.prefill_from_host(&host, ssh_user.as_deref(), cx);
+                                #[cfg(target_os = "windows")]
+                                {
+                                    if host.revision != 0 {
+                                        this.files.set_pending_host_identity(
+                                            &host.profile.name,
+                                            &host.profile.address,
+                                            host.profile.port,
+                                            host.profile.environment,
+                                        );
+                                        this.files.set_host_id(
+                                            &host.id,
+                                            &host.profile.address,
+                                            host.profile.port,
+                                        );
+                                    }
+                                    this.files.prefill_host(
+                                        &host.profile.address,
+                                        host.profile.port,
+                                        ssh_user.as_deref(),
+                                        cx,
+                                    );
+                                }
+                                this.select(super::Tab::Files, window, cx);
+                            }
+                        }),
+                    ))
+                    .child(
+                        button("terminal-open-tunnel", tunnel_label, false).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if let Some((host, ssh_user)) =
+                                    session_handoff_target(&this.sessions, id)
+                                {
+                                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                    {
+                                        if host.revision != 0 {
+                                            this.network.set_tunnel_host(&host.id);
+                                        } else {
+                                            this.network.clear_tunnel_host();
+                                        }
+                                        this.network.prefill_tunnel_with_user(
+                                            &host.profile.address,
+                                            host.profile.port,
+                                            ssh_user.as_deref(),
+                                            cx,
+                                        );
+                                    }
+                                    #[cfg(target_os = "windows")]
+                                    {
+                                        let _ = ssh_user;
+                                        if host.revision != 0 {
+                                            this.network.set_tunnel_host(&host.id);
+                                        }
+                                        this.network.prefill_tunnel(
+                                            &host.profile.address,
+                                            host.profile.port,
+                                            cx,
+                                        );
+                                    }
+                                    this.select(super::Tab::Network, window, cx);
+                                }
+                            },
+                        )),
+                    )
+                })
+                .when(remote.is_some(), |bar| {
+                    bar.child(
+                        button(
+                            "toggle-terminal-inspector",
+                            inspector_toggle_label(desktop.terminal_inspector_open, theme::is_vi()),
+                            desktop.terminal_inspector_open,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.terminal_inspector_open = !this.terminal_inspector_open;
+                            cx.notify();
+                        })),
+                    )
+                })
                 .child(control),
         )
         .when(desktop.terminal_ai.open(), |panel| {
@@ -1712,10 +1864,24 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             )
                         }),
                 )
-                .when_some(remote, |layout, host| {
-                    let narrow = f32::from(window.viewport_size().width) < 1100.;
-                    layout.child(host_inspector(host, state, status.clone(), color, narrow))
-                }),
+                .when_some(
+                    remote.filter(|_| desktop.terminal_inspector_open),
+                    |layout, host| {
+                        let narrow = f32::from(window.viewport_size().width) < 1100.;
+                        let retry_host = session.and_then(|s| s.retry_host.as_ref());
+                        let ssh_user = session.and_then(|s| s.ssh_user.as_deref());
+                        layout.child(host_inspector(
+                            host,
+                            retry_host,
+                            ssh_user,
+                            session.and_then(|s| s.password_input),
+                            state,
+                            status.clone(),
+                            color,
+                            narrow,
+                        ))
+                    },
+                ),
         )
         .when(desktop.accepts_terminal_input(), |panel| {
             panel.child(
@@ -1732,12 +1898,32 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
 
 fn host_inspector(
     host: &str,
+    retry_host: Option<&super::home::Host>,
+    ssh_user: Option<&str>,
+    password_input: Option<bool>,
     state: LifecycleState,
     status: SharedString,
     status_color: u32,
     narrow: bool,
 ) -> Div {
     let full_host = host.to_owned();
+    let is_ssh = retry_host.is_some();
+    let mut metadata_rows = inspector_metadata_rows(retry_host, ssh_user, theme::is_vi());
+    if let Some(password) = password_input {
+        let method = match (
+            password,
+            retry_host.is_some_and(|h| h.options.identity_path.is_some()),
+        ) {
+            (true, true) => theme::t("Key + passphrase", "Khóa và mật khẩu khóa"),
+            (true, false) => theme::t("One-shot password", "Mật khẩu một lần"),
+            (false, true) => theme::t("Key file", "Tệp khóa"),
+            (false, false) => theme::t("SSH agent", "Tác nhân SSH"),
+        };
+        metadata_rows.push((
+            theme::t("Sign-in mode", "Kiểu đăng nhập"),
+            method.to_owned(),
+        ));
+    }
     div()
         .flex()
         .flex_col()
@@ -1792,7 +1978,10 @@ fn host_inspector(
                             false,
                         ))),
                 )
-                .child(inspector_row(theme::t("Protocol", "Giao thức"), "SSH"))
+                .child(inspector_row(
+                    theme::t("Protocol", "Giao thức"),
+                    if is_ssh { "SSH" } else { "Serial" },
+                ))
                 .child(
                     div()
                         .flex()
@@ -1805,33 +1994,15 @@ fn host_inspector(
                         )
                         .child(div().text_color(rgb(status_color)).child(status)),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_color(rgb(theme::muted()))
-                                .child(theme::t("Trust", "Tin cậy")),
-                        )
-                        .child(status_pill(
-                            Some(ShellIcon::CheckCircle),
-                            theme::t("Trusted", "Đã tin cậy"),
-                            theme::status_success(),
-                            theme::success_bg(),
-                            theme::border(),
-                        )),
-                )
                 .child(inspector_row(
                     theme::t("Transport", "Giao vận"),
-                    "SSH / PTY",
+                    if is_ssh { "SSH / PTY" } else { "Serial / PTY" },
                 ))
-                .child(inspector_row(
-                    theme::t("Secrets", "Thông tin mật"),
-                    theme::t("Keychain / agent", "Keychain / tác nhân"),
-                ))
+                .children(
+                    metadata_rows
+                        .into_iter()
+                        .map(|(label, value)| key_value_row(label, value, true)),
+                )
                 .child(
                     div()
                         .mt_2()
@@ -2823,5 +2994,96 @@ mod tests {
         let long_w = super::tab_name_width("prod-eu-west-1-long-service-gateway-08", 42., 144.);
         assert!((42.0..=64.0).contains(&local_w));
         assert_eq!(long_w, 144.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_initializes_ssh_user_none_and_handoff_preserves_host_and_user() {
+        let (mut tabs, ids) = shells(2);
+        assert!(tabs.get(ids[0]).unwrap().ssh_user.is_none());
+        assert!(super::session_handoff_target(&tabs, ids[0]).is_none());
+
+        let host = super::super::home::Host {
+            options: super::super::home::ConnectionOptions {
+                identity_path: Some("/tmp/id_ed25519".into()),
+                proxy_jump: Some("bastion.internal".into()),
+            },
+            id: "saved-ssh-1".into(),
+            revision: 3,
+            favorite: false,
+            profile: super::super::home::Profile {
+                name: "db-prod".into(),
+                address: "db.internal".into(),
+                port: 2222,
+                protocol: super::super::home::Protocol::Ssh,
+                environment: super::super::home::Environment::Production,
+                tags: String::new(),
+            },
+        };
+        let session = tabs.get_mut(ids[0]).unwrap();
+        session.retry_host = Some(host);
+        session.ssh_user = Some("deploy".into());
+
+        let (handoff_host, handoff_user) =
+            super::session_handoff_target(&tabs, ids[0]).expect("ssh handoff");
+        assert_eq!(handoff_host.id, "saved-ssh-1");
+        assert_eq!(handoff_host.revision, 3);
+        assert_eq!(handoff_host.profile.address, "db.internal");
+        assert_eq!(handoff_host.profile.port, 2222);
+        assert_eq!(handoff_user.as_deref(), Some("deploy"));
+        assert!(super::session_handoff_target(&tabs, ids[1]).is_none());
+    }
+
+    #[test]
+    fn inspector_and_shortcut_labels_localize_en_and_vi() {
+        assert_eq!(super::inspector_toggle_label(false, false), "Details");
+        assert_eq!(super::inspector_toggle_label(true, false), "Hide details");
+        assert_eq!(super::inspector_toggle_label(false, true), "Chi tiết");
+        assert_eq!(super::inspector_toggle_label(true, true), "Ẩn chi tiết");
+        assert_eq!(super::shortcut_labels(false), ("Files", "Tunnel"));
+        assert_eq!(super::shortcut_labels(true), ("Tệp", "Đường hầm"));
+    }
+
+    #[test]
+    fn inspector_metadata_rows_omit_hardcoded_trust_or_secrets_claims() {
+        let host = super::super::home::Host {
+            options: super::super::home::ConnectionOptions {
+                identity_path: None,
+                proxy_jump: Some("ops@jump.internal:22".into()),
+            },
+            id: "h1".into(),
+            revision: 1,
+            favorite: false,
+            profile: super::super::home::Profile {
+                name: "app".into(),
+                address: "app.internal".into(),
+                port: 2200,
+                protocol: super::super::home::Protocol::Ssh,
+                environment: super::super::home::Environment::Staging,
+                tags: String::new(),
+            },
+        };
+        let en = super::inspector_metadata_rows(Some(&host), Some("alice"), false);
+        assert_eq!(
+            en,
+            vec![
+                ("Endpoint", "app.internal:2200".into()),
+                ("User", "alice".into()),
+                ("ProxyJump", "ops@jump.internal:22".into()),
+            ]
+        );
+        let vi = super::inspector_metadata_rows(Some(&host), Some("alice"), true);
+        assert_eq!(
+            vi,
+            vec![
+                ("Địa chỉ", "app.internal:2200".into()),
+                ("Tài khoản", "alice".into()),
+                ("ProxyJump", "ops@jump.internal:22".into()),
+            ]
+        );
+        for (label, value) in en.iter().chain(vi.iter()) {
+            assert!(!label.contains("Trust") && !label.contains("Secrets"));
+            assert!(!value.contains("Trusted") && !value.contains("Keychain"));
+        }
     }
 }

@@ -1,3 +1,5 @@
+mod remembered_user;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -13,7 +15,8 @@ use workspace_core::{
 use super::{
     Desktop, Tab,
     components::{
-        ShellIcon, button, callout_box, ellipsis_text, heading, key_value_row, text_tooltip,
+        ShellIcon, button, callout_box, ellipsis_text, focus_ring, heading, key_value_row,
+        text_tooltip,
     },
     home::{ConnectionOptions, Host, Input, saved_hosts, ssh_trust_directory},
     route,
@@ -45,10 +48,97 @@ enum AuthMode {
     Password,
 }
 
-enum Checked {
+enum Checked<T = Terminal> {
     Stopped(route::Verdict),
     RouteChanged(ConnectionOptions),
-    Started(Terminal),
+    Started(T),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RememberAction {
+    Save,
+    Remove,
+    Noop,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InitialLogin {
+    username: String,
+    remember_username: bool,
+    auto_connect: bool,
+}
+
+fn remember_action_on_success(
+    saved_host: bool,
+    auth_mode: AuthMode,
+    remember_opt_in: bool,
+) -> RememberAction {
+    if !saved_host || auth_mode != AuthMode::Agent {
+        return RememberAction::Noop;
+    }
+    if remember_opt_in {
+        RememberAction::Save
+    } else {
+        RememberAction::Remove
+    }
+}
+
+fn plan_initial_login(
+    allow_auto_connect: bool,
+    saved_host: bool,
+    remembered: Option<String>,
+    has_route_error: bool,
+) -> InitialLogin {
+    let valid_remembered = saved_host
+        .then_some(remembered)
+        .flatten()
+        .map(|user| user.trim().to_owned())
+        .filter(|user| ssh::validate_user(user).is_ok());
+
+    match valid_remembered {
+        Some(username) => InitialLogin {
+            username,
+            remember_username: true,
+            auto_connect: allow_auto_connect && !has_route_error,
+        },
+        None => InitialLogin {
+            username: String::new(),
+            remember_username: false,
+            auto_connect: false,
+        },
+    }
+}
+
+fn can_trust_phase(phase: &Phase) -> bool {
+    matches!(phase, Phase::Review { .. })
+}
+
+fn verify_and_connect<T>(
+    shown: &ConnectionOptions,
+    plan_fn: impl FnOnce() -> Result<route::Plan, String>,
+    verify_fn: impl FnOnce(Option<ProxyJumpChain>) -> Result<route::Verdict, String>,
+    connect_fn: impl FnOnce(Option<std::path::PathBuf>, Option<ProxyJumpChain>) -> Result<T, String>,
+) -> Result<Checked<T>, String> {
+    let plan = plan_fn()?;
+    // Only ever connect on the route the user was shown.
+    if plan.options != *shown {
+        return Ok(Checked::RouteChanged(plan.options));
+    }
+    match verify_fn(plan.chain)? {
+        route::Verdict::Trusted(chain) => connect_fn(plan.identity, chain).map(Checked::Started),
+        stopped => Ok(Checked::Stopped(stopped)),
+    }
+}
+
+fn trust_then_verify_and_connect<T>(
+    accept_fn: impl FnOnce() -> Result<(), String>,
+    shown: &ConnectionOptions,
+    plan_fn: impl FnOnce() -> Result<route::Plan, String>,
+    verify_fn: impl FnOnce(Option<ProxyJumpChain>) -> Result<route::Verdict, String>,
+    connect_fn: impl FnOnce(Option<std::path::PathBuf>, Option<ProxyJumpChain>) -> Result<T, String>,
+) -> Result<Checked<T>, String> {
+    accept_fn()?;
+    verify_and_connect(shown, plan_fn, verify_fn, connect_fn)
 }
 
 pub(super) struct Connection {
@@ -60,6 +150,7 @@ pub(super) struct Connection {
     pub(super) username: Entity<Input>,
     password: Entity<Input>,
     auth_mode: AuthMode,
+    remember_username: bool,
     cancel_focus: FocusHandle,
     phase: Phase,
     message: Option<(String, bool)>,
@@ -75,11 +166,43 @@ impl Drop for Connection {
     }
 }
 
+pub(super) fn preferred_ssh_user(host: &Host) -> Option<String> {
+    if host.revision == 0 {
+        return None;
+    }
+    let endpoint = Endpoint::new(&host.profile.address, host.profile.port).ok()?;
+    remembered_user::lookup(&host.id, &endpoint)
+}
+
 impl Desktop {
     /// False when no new setup was created, so callers must not prefill the pending one.
+    /// Keeps the setup form manual for retry, Quick Connect, and restored sessions.
     pub(super) fn open_ssh(
         &mut self,
         host: &Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ssh_inner(host, false, window, cx)
+    }
+
+    /// Opens SSH for an explicitly selected saved host. If the host has an opted-in
+    /// remembered SSH agent username for this host ID + endpoint, starts connecting
+    /// immediately in one action.
+    #[allow(dead_code)]
+    pub(super) fn open_saved_ssh(
+        &mut self,
+        host: &Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ssh_inner(host, true, window, cx)
+    }
+
+    fn open_ssh_inner(
+        &mut self,
+        host: &Host,
+        allow_auto_connect: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -108,14 +231,6 @@ impl Desktop {
         } else {
             format!("{}:{}", profile.address, profile.port)
         };
-        let username = cx.new(|cx| {
-            Input::new("Username", String::new(), 128, cx).with_placeholder_vi("Tên đăng nhập")
-        });
-        let password = cx.new(|cx| {
-            Input::new_secret("Password (one-shot)", String::new(), 64 * 1024, cx)
-                .with_placeholder_vi("Mật khẩu (dùng một lần)")
-        });
-        window.focus(&username.read(cx).focus);
         // Quick Connect and restored sessions carry no options; borrow the saved
         // ones so the route is shown, and re-checked, before connecting.
         let mut retry_host = host.clone();
@@ -126,17 +241,37 @@ impl Desktop {
                 Err(error) => route_error = Some((error.to_owned(), true)),
             }
         }
+        let saved_host = host.revision != 0;
+        let remembered = saved_host
+            .then(|| remembered_user::lookup(&host.id, &endpoint))
+            .flatten();
+        let initial = plan_initial_login(
+            allow_auto_connect,
+            saved_host,
+            remembered,
+            route_error.is_some(),
+        );
+        let initial_username = initial.username;
+        let username = cx.new(|cx| {
+            Input::new("Username", initial_username, 128, cx).with_placeholder_vi("Tên đăng nhập")
+        });
+        let password = cx.new(|cx| {
+            Input::new_secret("Password (one-shot)", String::new(), 64 * 1024, cx)
+                .with_placeholder_vi("Mật khẩu (dùng một lần)")
+        });
+        window.focus(&username.read(cx).focus);
         self.ssh = Some(Connection {
             label: profile.name.clone(),
             retry_host,
             // Quick Connect has no verified inventory environment. Keep AI
             // draft insertion off instead of assuming a development target.
-            environment: (host.revision != 0).then_some(profile.environment),
+            environment: saved_host.then_some(profile.environment),
             address,
             endpoint,
             username,
             password,
             auth_mode: AuthMode::Agent,
+            remember_username: initial.remember_username,
             cancel_focus: cx.focus_handle().tab_stop(true),
             phase: Phase::Ready,
             message: route_error,
@@ -147,6 +282,9 @@ impl Desktop {
         self.invalidate_terminal_input();
         self.preedit = None;
         cx.notify();
+        if initial.auto_connect {
+            self.check_ssh(window, cx);
+        }
         true
     }
 
@@ -170,15 +308,13 @@ impl Desktop {
         ))
     }
 
-    fn check_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(setup) = self.ssh.as_mut() else {
-            return;
-        };
-        if !matches!(setup.phase, Phase::Ready | Phase::Changed { .. }) {
-            return;
-        }
+    fn validate_pending_credentials(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Option<Vec<u8>>)> {
+        let setup = self.ssh.as_mut()?;
         let user = setup.username.read(cx).value.clone();
-        let mut secret = (setup.auth_mode == AuthMode::Password)
+        let secret = (setup.auth_mode == AuthMode::Password)
             .then(|| setup.password.read(cx).value.as_bytes().to_vec());
         if setup.auth_mode == AuthMode::Password && secret.as_ref().is_some_and(Vec::is_empty) {
             setup.message = Some((
@@ -190,21 +326,172 @@ impl Desktop {
                 true,
             ));
             cx.notify();
-            return;
+            return None;
         }
         setup.message = None;
         if let Err(error) = ssh::validate_user(&user) {
             setup.message = Some((error.into(), true));
             cx.notify();
-            return;
+            return None;
         }
         // Retry and background sessions must validate the host carried by this
         // form, not the current Home selection (which may be empty or changed).
         if let Err(error) = setup.retry_host.context_with_username(&user) {
             setup.message = Some((error.into(), true));
             cx.notify();
+            return None;
+        }
+        Some((user, secret))
+    }
+
+    fn apply_checked_result(
+        &mut self,
+        request: Arc<AtomicBool>,
+        auth_mode: AuthMode,
+        remember_opt_in: bool,
+        result: Result<Checked, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(setup) = &mut self.ssh else {
+            return;
+        };
+        if !setup
+            .cancelled
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &request))
+        {
             return;
         }
+        setup.cancelled = None;
+        match result {
+            Ok(Checked::Started(terminal)) => {
+                let label = setup.label.clone();
+                let environment = setup.environment;
+                let endpoint = setup.endpoint.clone();
+                let address = endpoint.address().to_owned();
+                let port = endpoint.port();
+                let username = setup.username.read(cx).value.trim().to_owned();
+                let retry_host = setup.retry_host.clone();
+                setup.password.update(cx, |input, _| input.value.clear());
+                self.remember_ssh_session(label.clone(), address, port, username.clone(), cx);
+                match remember_action_on_success(
+                    retry_host.revision != 0,
+                    auth_mode,
+                    remember_opt_in,
+                ) {
+                    RememberAction::Save => {
+                        if remembered_user::save_for_host(&retry_host.id, &endpoint, &username)
+                            .is_err()
+                        {
+                            self.show_toast(
+                                self.localized(
+                                    "Connected, but could not save remembered SSH username.",
+                                    "Đã kết nối, nhưng không lưu được tên đăng nhập SSH đã ghi nhớ.",
+                                ),
+                                cx,
+                            );
+                        }
+                    }
+                    RememberAction::Remove => {
+                        if remembered_user::remove_for_host(&retry_host.id).is_err() {
+                            self.show_toast(
+                                theme::t(
+                                    "Could not turn off quick sign-in for this host.",
+                                    "Không thể tắt đăng nhập nhanh cho máy chủ này.",
+                                ),
+                                cx,
+                            );
+                        }
+                    }
+                    RememberAction::Noop => {}
+                }
+                // Take the screen only if the user is still on this setup.
+                let show = self.ssh_shown && !self.palette_open;
+                self.ssh = None;
+                self.ssh_shown = false;
+                let mut session = Session::new(terminal, Some(label.clone()));
+                session.retry_host = Some(retry_host);
+                session.ssh_user = Some(username);
+                session.password_input = Some(auth_mode == AuthMode::Password);
+                session.environment = environment;
+                self.attach_terminal(session, show, window, cx);
+                if !show {
+                    let prefix =
+                        self.localized("Connected in a background tab", "Đã kết nối ở tab nền");
+                    self.show_toast(format!("{prefix}: {label}"), cx);
+                }
+            }
+            Ok(Checked::Stopped(route::Verdict::Review {
+                key,
+                prefix,
+                name,
+                hop,
+            })) => {
+                setup.phase = Phase::Review {
+                    key,
+                    prefix,
+                    name,
+                    hop,
+                };
+                if self.tab == Tab::Terminal && self.ssh_shown {
+                    window.focus(&setup.cancel_focus);
+                }
+            }
+            Ok(Checked::Stopped(route::Verdict::Changed {
+                name,
+                hop,
+                expected,
+                observed,
+            })) => {
+                setup.phase = Phase::Changed {
+                    name,
+                    hop,
+                    expected,
+                    observed,
+                };
+                if self.tab == Tab::Terminal && self.ssh_shown {
+                    window.focus(&setup.cancel_focus);
+                }
+            }
+            // Trusted verdicts connect in the worker and never reach here.
+            Ok(Checked::Stopped(route::Verdict::Trusted(_))) => setup.phase = Phase::Ready,
+            Ok(Checked::RouteChanged(options)) => {
+                setup.retry_host.options = options;
+                setup.phase = Phase::Ready;
+                setup.message = Some((
+                    theme::t(
+                        "The saved route changed. Review it, then connect again.",
+                        "Tuyến đã lưu vừa thay đổi. Hãy xem lại rồi kết nối lại.",
+                    )
+                    .into(),
+                    true,
+                ));
+            }
+            Err(error) => {
+                setup.phase = Phase::Ready;
+                setup.message = Some((error, true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn check_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .ssh
+            .as_ref()
+            .is_some_and(|setup| matches!(setup.phase, Phase::Ready | Phase::Changed { .. }))
+        {
+            return;
+        }
+        let Some((user, mut secret)) = self.validate_pending_credentials(cx) else {
+            return;
+        };
+        let Some(setup) = self.ssh.as_mut() else {
+            return;
+        };
+        let auth_mode = setup.auth_mode;
+        let remember_opt_in = setup.remember_username;
         let cancelled = Arc::new(AtomicBool::new(false));
         setup.cancelled = Some(cancelled.clone());
         let request = cancelled.clone();
@@ -217,33 +504,26 @@ impl Desktop {
             let result = (|| {
                 let fail = |error| route::explain(error).to_owned();
                 let store = ssh_trust_directory().map_err(fail)?;
-                let plan =
-                    route::plan(saved_hosts(), Some(&id), saved, &endpoint, &user).map_err(fail)?;
-                // Only ever connect on the route the user was shown.
-                if plan.options != shown {
-                    return Ok(Checked::RouteChanged(plan.options));
-                }
-                let verdict = route::verify(
-                    &endpoint,
-                    &user,
-                    plan.chain,
-                    route::probe(&store, &cancelled),
+                verify_and_connect(
+                    &shown,
+                    || route::plan(saved_hosts(), Some(&id), saved, &endpoint, &user).map_err(fail),
+                    |chain| {
+                        route::verify(&endpoint, &user, chain, route::probe(&store, &cancelled))
+                            .map_err(|(name, error)| format!("{name}: {}", route::explain(error)))
+                    },
+                    |identity, chain| {
+                        ssh::connect_with_secret_and_options(
+                            &store,
+                            &endpoint,
+                            &user,
+                            secret.as_deref(),
+                            identity.as_deref(),
+                            chain.as_ref(),
+                            cancelled.clone(),
+                        )
+                        .map_err(fail)
+                    },
                 )
-                .map_err(|(name, error)| format!("{name}: {}", route::explain(error)))?;
-                match verdict {
-                    route::Verdict::Trusted(chain) => ssh::connect_with_secret_and_options(
-                        &store,
-                        &endpoint,
-                        &user,
-                        secret.as_deref(),
-                        plan.identity.as_deref(),
-                        chain.as_ref(),
-                        cancelled.clone(),
-                    )
-                    .map(Checked::Started)
-                    .map_err(fail),
-                    stopped => Ok(Checked::Stopped(stopped)),
-                }
             })();
             if let Some(secret) = secret.as_mut() {
                 secret.fill(0);
@@ -253,146 +533,83 @@ impl Desktop {
         setup.task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
-                let Some(setup) = &mut this.ssh else {
-                    return;
-                };
-                if !setup
-                    .cancelled
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
-                {
-                    return;
-                }
-                setup.cancelled = None;
-                match result {
-                    Ok(Checked::Started(terminal)) => {
-                        let label = setup.label.clone();
-                        let environment = setup.environment;
-                        let address = setup.endpoint.address().to_owned();
-                        let port = setup.endpoint.port();
-                        let username = setup.username.read(cx).value.trim().to_owned();
-                        let retry_host = setup.retry_host.clone();
-                        this.remember_ssh_session(label.clone(), address, port, username, cx);
-                        // Take the screen only if the user is still on this setup.
-                        let show = this.ssh_shown && !this.palette_open;
-                        this.ssh = None;
-                        this.ssh_shown = false;
-                        let mut session = Session::new(terminal, Some(label.clone()));
-                        session.retry_host = Some(retry_host);
-                        session.environment = environment;
-                        this.attach_terminal(session, show, window, cx);
-                        if !show {
-                            let prefix = this
-                                .localized("Connected in a background tab", "Đã kết nối ở tab nền");
-                            this.show_toast(format!("{prefix}: {label}"), cx);
-                        }
-                    }
-                    Ok(Checked::Stopped(route::Verdict::Review {
-                        key,
-                        prefix,
-                        name,
-                        hop,
-                    })) => {
-                        setup.phase = Phase::Review {
-                            key,
-                            prefix,
-                            name,
-                            hop,
-                        };
-                        if this.tab == Tab::Terminal && this.ssh_shown {
-                            window.focus(&setup.cancel_focus);
-                        }
-                    }
-                    Ok(Checked::Stopped(route::Verdict::Changed {
-                        name,
-                        hop,
-                        expected,
-                        observed,
-                    })) => {
-                        setup.phase = Phase::Changed {
-                            name,
-                            hop,
-                            expected,
-                            observed,
-                        };
-                        if this.tab == Tab::Terminal && this.ssh_shown {
-                            window.focus(&setup.cancel_focus);
-                        }
-                    }
-                    // Trusted verdicts connect in the worker and never reach here.
-                    Ok(Checked::Stopped(route::Verdict::Trusted(_))) => setup.phase = Phase::Ready,
-                    Ok(Checked::RouteChanged(options)) => {
-                        setup.retry_host.options = options;
-                        setup.phase = Phase::Ready;
-                        setup.message = Some((
-                            theme::t(
-                                "The saved route changed. Review it, then connect again.",
-                                "Tuyến đã lưu vừa thay đổi. Hãy xem lại rồi kết nối lại.",
-                            )
-                            .into(),
-                            true,
-                        ));
-                    }
-                    Err(error) => {
-                        setup.phase = Phase::Ready;
-                        setup.message = Some((error, true));
-                    }
-                }
-                cx.notify();
+                this.apply_checked_result(request, auth_mode, remember_opt_in, result, window, cx);
             });
         }));
         cx.notify();
     }
 
-    fn trust_ssh_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trust_and_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, prefix)) = self.ssh.as_ref().and_then(|setup| {
+            if !can_trust_phase(&setup.phase) {
+                return None;
+            }
+            match &setup.phase {
+                Phase::Review { key, prefix, .. } => Some((key.clone(), prefix.clone())),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        let Some((user, mut secret)) = self.validate_pending_credentials(cx) else {
+            return;
+        };
         let Some(setup) = self.ssh.as_mut() else {
             return;
         };
-        let Phase::Review { key, prefix, .. } = &setup.phase else {
-            return;
-        };
-        let key = key.clone();
-        let prefix = prefix.clone();
+        let auth_mode = setup.auth_mode;
+        let remember_opt_in = setup.remember_username;
         setup.phase = Phase::Saving;
-        // A late save result must not touch a setup opened after this one.
-        let request = Arc::new(AtomicBool::new(false));
-        setup.cancelled = Some(request.clone());
-        let accept_request = request.clone();
+        // A late save/connect result must not touch a setup opened after this one.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        setup.cancelled = Some(cancelled.clone());
+        let request = cancelled.clone();
+        let endpoint = setup.endpoint.clone();
+        let id = setup.retry_host.id.clone();
+        let saved = setup.retry_host.revision != 0;
+        let shown = setup.retry_host.options.clone();
         let task = cx.background_executor().spawn(async move {
-            let store = ssh_trust_directory()?;
-            if let Some(prefix) = prefix.as_ref() {
-                ssh::accept_via_proxy(&store, &key, prefix, accept_request)
-            } else {
-                ssh::accept(&store, &key)
+            let result = (|| {
+                let fail = |error| route::explain(error).to_owned();
+                let store = ssh_trust_directory().map_err(fail)?;
+                trust_then_verify_and_connect(
+                    || {
+                        if let Some(prefix) = prefix.as_ref() {
+                            ssh::accept_via_proxy(&store, &key, prefix, cancelled.clone())
+                                .map_err(fail)
+                        } else {
+                            ssh::accept(&store, &key).map_err(fail)
+                        }
+                    },
+                    &shown,
+                    || route::plan(saved_hosts(), Some(&id), saved, &endpoint, &user).map_err(fail),
+                    |chain| {
+                        route::verify(&endpoint, &user, chain, route::probe(&store, &cancelled))
+                            .map_err(|(name, error)| format!("{name}: {}", route::explain(error)))
+                    },
+                    |identity, chain| {
+                        ssh::connect_with_secret_and_options(
+                            &store,
+                            &endpoint,
+                            &user,
+                            secret.as_deref(),
+                            identity.as_deref(),
+                            chain.as_ref(),
+                            cancelled.clone(),
+                        )
+                        .map_err(fail)
+                    },
+                )
+            })();
+            if let Some(secret) = secret.as_mut() {
+                secret.fill(0);
             }
+            result
         });
         setup.task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
-                if let Some(setup) = &mut this.ssh
-                    && setup
-                        .cancelled
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &request))
-                {
-                    setup.cancelled = None;
-                    setup.phase = Phase::Ready;
-                    setup.message = Some(match result {
-                        Ok(()) => (
-                            theme::t(
-                                "Host key saved. Connect to continue.",
-                                "Đã lưu khóa máy chủ. Bấm Kết nối để tiếp tục.",
-                            )
-                            .into(),
-                            false,
-                        ),
-                        Err(error) => (route::explain(error).into(), true),
-                    });
-                    if this.tab == Tab::Terminal && this.ssh_shown {
-                        window.focus(&setup.username.read(cx).focus);
-                    }
-                }
-                cx.notify();
+                this.apply_checked_result(request, auth_mode, remember_opt_in, result, window, cx);
             });
         }));
         cx.notify();
@@ -495,6 +712,96 @@ impl Connection {
                         "Authentication uses identities in your SSH agent.",
                         "Xác thực bằng các khóa có sẵn trong tác nhân SSH của bạn.",
                     )))
+                    .when(self.retry_host.revision != 0, |view| {
+                        let checked = self.remember_username;
+                        let ring = focus_ring();
+                        view.child(
+                            div()
+                                .id("ssh-remember-username")
+                                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "space" | "enter") && !event.keystroke.modifiers.modified() {
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                        if let Some(setup) = this.ssh.as_mut() {
+                                            setup.remember_username = !setup.remember_username;
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .flex()
+                                .items_start()
+                                .gap_3()
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(if checked {
+                                    theme::accent()
+                                } else {
+                                    theme::border()
+                                }))
+                                .bg(rgb(theme::bg()))
+                                .focus(move |style| style.shadow(ring.clone()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(setup) = this.ssh.as_mut() {
+                                        setup.remember_username = !setup.remember_username;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .mt(px(2.))
+                                        .size(px(16.))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(rgb(if checked {
+                                            theme::accent()
+                                        } else {
+                                            theme::muted()
+                                        }))
+                                        .bg(rgb(if checked {
+                                            theme::accent()
+                                        } else {
+                                            theme::surface()
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::button_selected_fg()))
+                                        .child(if checked { "✓" } else { "" }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::text()))
+                                                .child(theme::t(
+                                                    "Use this username for quick sign-in",
+                                                    "Dùng tên đăng nhập này để kết nối nhanh",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(theme::muted()))
+                                                .child(theme::t(
+                                                    "Applies after a successful connection. To change accounts, choose Sign-in options from the host menu.",
+                                                    "Áp dụng sau khi kết nối thành công. Để đổi tài khoản, chọn Tùy chọn đăng nhập trong menu máy chủ.",
+                                                )),
+                                        ),
+                                ),
+                        )
+                    })
                 }),
             Phase::Checking => div()
                 .flex()
@@ -673,8 +980,8 @@ impl Connection {
                 .bg(rgb(theme::bg()))
                 .child(ShellIcon::Lock.sized(16., theme::status_success()))
                 .child(theme::t(
-                    "Saving the verified host key…",
-                    "Đang lưu khóa máy chủ đã xác minh…",
+                    "Saving the verified host key and rechecking route…",
+                    "Đang lưu khóa máy chủ đã xác minh và kiểm tra lại tuyến…",
                 )),
         };
         let controls = div()
@@ -711,13 +1018,13 @@ impl Connection {
             Phase::Review { .. } => controls.child(
                 button(
                     "trust-ssh-key",
-                    theme::t("✓ Trust and save", "✓ Tin cậy và lưu"),
+                    theme::t("✓ Trust & Connect", "✓ Tin cậy & Kết nối"),
                     false,
                 )
                 .bg(rgb(theme::success_bg()))
                 .border_color(rgb(theme::status_success()))
                 .text_color(rgb(theme::status_success()))
-                .on_click(cx.listener(|this, _, window, cx| this.trust_ssh_key(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.trust_and_connect(window, cx))),
             ),
             Phase::Checking | Phase::Saving => controls,
         };
@@ -744,7 +1051,14 @@ impl Connection {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(heading(theme::t("Trust review", "Kiểm tra tin cậy")).flex_shrink_0())
+                    .child(
+                        heading(if matches!(self.phase, Phase::Ready) {
+                            theme::t("SSH connection", "Kết nối SSH")
+                        } else {
+                            theme::t("Trust review", "Kiểm tra tin cậy")
+                        })
+                        .flex_shrink_0(),
+                    )
                     .child(target_badge(target_label)),
             )
             .child(
@@ -895,5 +1209,201 @@ mod tests {
         let style = badge.style();
         assert_eq!(style.min_size.width, Some(px(0.).into()));
         assert_eq!(style.max_size.width, Some(px(360.).into()));
+    }
+
+    #[test]
+    fn one_action_login_only_runs_for_explicit_saved_host_with_remembered_user() {
+        assert_eq!(
+            plan_initial_login(true, true, Some("deploy".into()), false),
+            InitialLogin {
+                username: "deploy".into(),
+                remember_username: true,
+                auto_connect: true,
+            }
+        );
+
+        // open_ssh (retry, quick connect, restore) must stay manual even when a
+        // saved host has a remembered username.
+        assert_eq!(
+            plan_initial_login(false, true, Some("deploy".into()), false),
+            InitialLogin {
+                username: "deploy".into(),
+                remember_username: true,
+                auto_connect: false,
+            }
+        );
+
+        // Unsaved hosts (Quick Connect / restored) never prefill or auto-connect.
+        assert_eq!(
+            plan_initial_login(true, false, Some("deploy".into()), false),
+            InitialLogin {
+                username: String::new(),
+                remember_username: false,
+                auto_connect: false,
+            }
+        );
+
+        // Route error or invalid remembered username disables auto-connect.
+        assert_eq!(
+            plan_initial_login(true, true, Some("deploy".into()), true),
+            InitialLogin {
+                username: "deploy".into(),
+                remember_username: true,
+                auto_connect: false,
+            }
+        );
+        assert_eq!(
+            plan_initial_login(true, true, Some("bad;user".into()), false),
+            InitialLogin {
+                username: String::new(),
+                remember_username: false,
+                auto_connect: false,
+            }
+        );
+    }
+
+    #[test]
+    fn remember_action_only_persists_opted_in_agent_logins_for_saved_hosts() {
+        assert_eq!(
+            remember_action_on_success(true, AuthMode::Agent, true),
+            RememberAction::Save
+        );
+        assert_eq!(
+            remember_action_on_success(true, AuthMode::Agent, false),
+            RememberAction::Remove
+        );
+        assert_eq!(
+            remember_action_on_success(true, AuthMode::Password, true),
+            RememberAction::Noop
+        );
+        assert_eq!(
+            remember_action_on_success(false, AuthMode::Agent, true),
+            RememberAction::Noop
+        );
+    }
+
+    #[test]
+    fn trust_action_is_only_allowed_in_review_phase_and_never_on_changed_key() {
+        assert!(!can_trust_phase(&Phase::Ready));
+        assert!(!can_trust_phase(&Phase::Checking));
+        assert!(!can_trust_phase(&Phase::Saving));
+        assert!(!can_trust_phase(&Phase::Changed {
+            name: "ops@10.0.0.1:22".into(),
+            hop: None,
+            expected: "SHA256:aaa".into(),
+            observed: "SHA256:bbb".into(),
+        }));
+    }
+
+    #[test]
+    fn trust_and_connect_rechecks_full_route_and_never_connects_on_failure_or_mismatch() {
+        let shown = ConnectionOptions::default();
+
+        // 1. Accept failure (e.g. changed key) must abort before plan/verify/connect.
+        let mut plan_called = false;
+        let mut verify_called = false;
+        let mut connect_called = false;
+        let err = trust_then_verify_and_connect::<()>(
+            || Err("The server host key changed.".into()),
+            &shown,
+            || {
+                plan_called = true;
+                unreachable!()
+            },
+            |_| {
+                verify_called = true;
+                unreachable!()
+            },
+            |_, _| {
+                connect_called = true;
+                unreachable!()
+            },
+        );
+        assert!(err.is_err());
+        assert!(!plan_called && !verify_called && !connect_called);
+
+        // 2. Route changed during recheck must stop before verify/connect.
+        let changed_route = ConnectionOptions {
+            proxy_jump: Some("bastion.example.test".into()),
+            ..ConnectionOptions::default()
+        };
+        let mut verify_called = false;
+        let mut connect_called = false;
+        let outcome = trust_then_verify_and_connect::<()>(
+            || Ok(()),
+            &shown,
+            || {
+                Ok(route::Plan {
+                    options: changed_route.clone(),
+                    chain: None,
+                    identity: None,
+                })
+            },
+            |_| {
+                verify_called = true;
+                unreachable!()
+            },
+            |_, _| {
+                connect_called = true;
+                unreachable!()
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, Checked::RouteChanged(opts) if opts == changed_route));
+        assert!(!verify_called && !connect_called);
+
+        // 3. Full-route recheck returning Changed must block connect.
+        let mut connect_called = false;
+        let outcome = trust_then_verify_and_connect::<()>(
+            || Ok(()),
+            &shown,
+            || {
+                Ok(route::Plan {
+                    options: shown.clone(),
+                    chain: None,
+                    identity: None,
+                })
+            },
+            |_| {
+                Ok(route::Verdict::Changed {
+                    name: "ops@10.0.0.1:22".into(),
+                    hop: None,
+                    expected: "SHA256:old".into(),
+                    observed: "SHA256:new".into(),
+                })
+            },
+            |_, _| {
+                connect_called = true;
+                unreachable!()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            Checked::Stopped(route::Verdict::Changed { .. })
+        ));
+        assert!(!connect_called);
+
+        // 4. Accept + full-route Trusted connects.
+        let mut connect_called = false;
+        let outcome = trust_then_verify_and_connect::<&'static str>(
+            || Ok(()),
+            &shown,
+            || {
+                Ok(route::Plan {
+                    options: shown.clone(),
+                    chain: None,
+                    identity: None,
+                })
+            },
+            |_| Ok(route::Verdict::Trusted(None)),
+            |_, _| {
+                connect_called = true;
+                Ok("connected")
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, Checked::Started("connected")));
+        assert!(connect_called);
     }
 }

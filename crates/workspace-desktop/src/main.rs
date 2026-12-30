@@ -305,7 +305,7 @@ impl Tab {
     const PRIMARY: [Self; 4] = [Self::Home, Self::Library, Self::Files, Self::Network];
     const COUNT: usize = Self::Network as usize + 1;
 
-    const SESSIONS: [Self; 2] = [Self::Terminal, Self::Replay];
+    const SESSIONS: [Self; 1] = [Self::Terminal];
 
     fn initial(smoke_replay: bool) -> Self {
         if smoke_replay {
@@ -456,6 +456,7 @@ struct Desktop {
     library: library::Screen,
     sidebar_preference: Option<bool>,
     palette_open: bool,
+    terminal_inspector_open: bool,
     palette_selected: usize,
     palette_query: gpui::Entity<home::Input>,
     palette_snippet: Option<usize>,
@@ -593,12 +594,12 @@ impl Desktop {
 
         let palette_query = cx.new(|cx| {
             home::Input::new(
-                "Search hosts, commands, and snippets",
+                "Search hosts or commands · sftp, tunnel, rdp + host",
                 String::new(),
                 120,
                 cx,
             )
-            .with_placeholder_vi("Tìm máy chủ, lệnh và đoạn lệnh…")
+            .with_placeholder_vi("Tìm máy chủ hoặc lệnh · sftp, tunnel, rdp + tên máy")
         });
         cx.observe(&palette_query, |desktop, _, cx| {
             desktop.palette_selected = 0;
@@ -629,6 +630,7 @@ impl Desktop {
             library: library::Screen::new(cx),
             sidebar_preference: None,
             palette_open: false,
+            terminal_inspector_open: false,
             palette_selected: 0,
             palette_query,
             palette_snippet: None,
@@ -668,6 +670,7 @@ impl Desktop {
             playback: None,
         };
         if !smoke_replay {
+            desktop.home.sync_recent_ssh(&desktop.restored_sessions);
             desktop.home.start_load(window, cx);
         }
         desktop
@@ -715,6 +718,7 @@ impl Desktop {
         }
         self.invalidate_terminal_input();
         if self.tab != tab {
+            self.home.close_menus();
             self.terminal_ai = Default::default();
             self.network.reset_ai();
         }
@@ -728,6 +732,7 @@ impl Desktop {
     }
 
     fn search_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.home.close_menus();
         if self.smoke_paint.is_some() {
             return;
         }
@@ -749,6 +754,9 @@ impl Desktop {
     fn connect_host(&mut self, host: &home::Host, window: &mut Window, cx: &mut Context<Self>) {
         match host.profile.protocol {
             home::Protocol::Ssh => {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                self.open_saved_ssh(host, window, cx);
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 self.open_ssh(host, window, cx);
             }
             home::Protocol::Rdp => {
@@ -851,10 +859,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.files
-            .set_host_id(&host.id, &host.profile.address, host.profile.port);
-        self.files
-            .prefill_host(&host.profile.address, host.profile.port, None, cx);
+            .prefill_from_host(host, ssh_ui::preferred_ssh_user(host).as_deref(), cx);
+        #[cfg(target_os = "windows")]
+        let _ = host;
         self.select(Tab::Files, window, cx);
     }
 
@@ -865,6 +874,14 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.network.set_tunnel_host(&host.id);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.network.prefill_tunnel_with_user(
+            &host.profile.address,
+            host.profile.port,
+            ssh_ui::preferred_ssh_user(host).as_deref(),
+            cx,
+        );
+        #[cfg(target_os = "windows")]
         self.network
             .prefill_tunnel(&host.profile.address, host.profile.port, cx);
         self.select(Tab::Network, window, cx);
@@ -896,6 +913,7 @@ impl Desktop {
                     .into_iter()
                     .map(|metadata| RestoredSession { metadata })
                     .collect();
+                self.home.sync_recent_ssh(&self.restored_sessions);
             }
             Err(error) => {
                 self.show_toast(error, cx);
@@ -950,6 +968,7 @@ impl Desktop {
             return;
         }
         self.restored_sessions.remove(index);
+        self.home.sync_recent_ssh(&self.restored_sessions);
         let rows = self
             .restored_sessions
             .iter()
@@ -2198,8 +2217,8 @@ impl Render for Desktop {
                                             .font_weight(FontWeight::NORMAL)
                                             .child(ShellIcon::Search.sized(13., theme::muted()))
                                             .child(self.localized(
-                                                "Search hosts and commands",
-                                                "Tìm máy chủ và lệnh",
+                                                "Quick connect or find a command",
+                                                "Kết nối nhanh hoặc tìm lệnh",
                                             )),
                                     )
                                     .child(
@@ -2296,11 +2315,13 @@ impl Render for Desktop {
                                     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                                     terminal_ui::view(self, window, cx)
                                 }
-                                Tab::Files => self.files.view(cx),
+                                Tab::Files => self.files.view(self.home.all_hosts_slice(), cx),
                                 Tab::Library => self.library.view(&self.home, collapsed, cx),
                                 Tab::Settings => self.settings.view(&self.home, cx),
                                 Tab::Network => self.network.view(cx),
-                                Tab::Replay => self.replay_panel(cx),
+                                Tab::Replay => self
+                                    .replay_panel(cx)
+                                    .track_focus(&self.route_focus[Tab::Replay as usize]),
                             })
                             .child({
                                 let (status, color) = self.status();
@@ -2505,7 +2526,7 @@ impl Desktop {
         &'static str,
         &'static str,
         PaletteAction,
-    ); 9] {
+    ); 10] {
         [
             (
                 "cmd-hosts",
@@ -2548,6 +2569,13 @@ impl Desktop {
                 "Cài đặt & Trợ năng",
                 "⌘,",
                 PaletteAction::Tab(Tab::Settings),
+            ),
+            (
+                "cmd-replay",
+                "Developer tools · Offline RDP replay",
+                "Công cụ phát triển · Phát lại RDP ngoại tuyến",
+                "⌘2",
+                PaletteAction::Tab(Tab::Replay),
             ),
             (
                 "cmd-add-host",
@@ -2605,9 +2633,13 @@ impl Desktop {
                 self.palette_open = false;
                 self.open_quick_connect(target, window, cx);
             }
-            PaletteItem::Host(host) => {
+            PaletteItem::Host(host, action) => {
                 self.palette_open = false;
-                self.connect_host(&host, window, cx);
+                match action {
+                    HostAction::Connect => self.connect_host(&host, window, cx),
+                    HostAction::Files => self.open_files_for_host(&host, window, cx),
+                    HostAction::Tunnel => self.open_tunnel_for_host(&host, window, cx),
+                }
             }
             PaletteItem::Command(command) => {
                 self.palette_open = false;
@@ -2690,7 +2722,16 @@ impl Desktop {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::muted()))
                                 .child(t("Hosts", "Máy chủ"))
-                                .child(t("Enter to connect", "Enter để kết nối")),
+                                .child(match &item {
+                                    PaletteItem::Host(_, HostAction::Files) => {
+                                        t("Enter to open Files", "Enter để mở Tệp")
+                                    }
+                                    PaletteItem::Host(_, HostAction::Tunnel) => t(
+                                        "Enter to set up a tunnel",
+                                        "Enter để thiết lập đường hầm",
+                                    ),
+                                    _ => t("Enter to connect", "Enter để kết nối"),
+                                }),
                         );
                     }
                     PaletteSection::Command => {
@@ -2784,7 +2825,7 @@ impl Desktop {
                             ),
                     );
                 }
-                PaletteItem::Host(host) => {
+                PaletteItem::Host(host, action) => {
                     let is_prod = host.profile.environment == home::Environment::Production;
                     let connect_host = host.clone();
                     let ring = ring.clone();
@@ -2819,8 +2860,11 @@ impl Desktop {
                             .hover(|s| s.border_color(rgb(theme::accent())))
                             .focus(move |s| s.shadow(ring.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.palette_open = false;
-                                this.connect_host(&connect_host, window, cx);
+                                this.execute_palette_item(
+                                    PaletteItem::Host(connect_host.clone(), action),
+                                    window,
+                                    cx,
+                                );
                             }))
                             .child(
                                 div()
@@ -2899,10 +2943,12 @@ impl Desktop {
                                             } else {
                                                 theme::muted()
                                             }))
-                                            .child(if highlighted {
-                                                "↵"
-                                            } else {
-                                                host.profile.protocol.label()
+                                            .child(match action {
+                                                HostAction::Connect => {
+                                                    host.profile.protocol.label()
+                                                }
+                                                HostAction::Files => "SFTP",
+                                                HostAction::Tunnel => t("Tunnel", "Đường hầm"),
                                             }),
                                     ),
                             ),
@@ -3030,7 +3076,7 @@ impl Desktop {
             }
         }
 
-        if !rendered_snippets_header {
+        if !rendered_snippets_header && self.palette_query.read(cx).value.trim().is_empty() {
             card = card.child(
                 div()
                     .flex()
@@ -3308,6 +3354,8 @@ impl Desktop {
                 ))
                 .child(if theme::is_vi() {
                     format!("{total_items} mục")
+                } else if total_items == 1 {
+                    "1 item".to_owned()
                 } else {
                     format!("{total_items} items")
                 }),
@@ -3507,10 +3555,17 @@ enum PaletteSection {
     Snippet,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostAction {
+    Connect,
+    Files,
+    Tunnel,
+}
+
 #[derive(Clone)]
 enum PaletteItem {
     QuickConnect(quick_connect::QuickConnect),
-    Host(home::Host),
+    Host(home::Host, HostAction),
     Command(PaletteCommand),
     Snippet { index: usize, label: String },
 }
@@ -3519,7 +3574,7 @@ impl PaletteItem {
     fn section(&self) -> PaletteSection {
         match self {
             Self::QuickConnect(_) => PaletteSection::QuickConnect,
-            Self::Host(_) => PaletteSection::Host,
+            Self::Host(..) => PaletteSection::Host,
             Self::Command(_) => PaletteSection::Command,
             Self::Snippet { .. } => PaletteSection::Snippet,
         }
@@ -3541,6 +3596,23 @@ fn build_palette_items(
 ) -> Vec<PaletteItem> {
     let trimmed = raw_query.trim();
     let query = trimmed.to_lowercase();
+    // A scoped search must never fall back to connecting to a typed endpoint.
+    for (prefix, protocol, action) in [
+        ("sftp ", home::Protocol::Ssh, HostAction::Files),
+        ("tunnel ", home::Protocol::Ssh, HostAction::Tunnel),
+        ("đường hầm ", home::Protocol::Ssh, HostAction::Tunnel),
+        ("rdp ", home::Protocol::Rdp, HostAction::Connect),
+        ("ssh ", home::Protocol::Ssh, HostAction::Connect),
+    ] {
+        if let Some(needle) = query.strip_prefix(prefix) {
+            return home::rank_matching_hosts(hosts, needle, hosts.len())
+                .into_iter()
+                .filter(|host| host.profile.protocol == protocol)
+                .take(6)
+                .map(|host| PaletteItem::Host(host, action))
+                .collect();
+        }
+    }
     let quick_target = quick_connect::parse(trimmed).ok();
     let quick_first = quick_target.is_some() && is_explicit_quick_connect(trimmed);
     let mut items = Vec::new();
@@ -3548,7 +3620,7 @@ fn build_palette_items(
         items.push(PaletteItem::QuickConnect(target));
     }
     for host in home::rank_matching_hosts(hosts, &query, 6) {
-        items.push(PaletteItem::Host(host));
+        items.push(PaletteItem::Host(host, HostAction::Connect));
     }
     for (id, en, vi, shortcut, action) in Desktop::palette_commands() {
         if query.is_empty()
@@ -3675,7 +3747,10 @@ fn main() {
                     MenuItem::action("Search Hosts", SearchHosts),
                     MenuItem::action("Settings", ShowSettings),
                     MenuItem::action("Terminal", ShowTerminal),
-                    MenuItem::action("Frame Replay", ShowReplay),
+                    MenuItem::submenu(Menu {
+                        name: "Developer Tools".into(),
+                        items: vec![MenuItem::action("Offline RDP Replay", ShowReplay)],
+                    }),
                     MenuItem::separator(),
                     MenuItem::action("Quit Workspace", Quit),
                 ],
@@ -3856,6 +3931,27 @@ mod tests {
     }
 
     #[test]
+    fn palette_host_verbs_only_target_compatible_saved_hosts() {
+        let mut hosts = sample_hosts();
+        hosts[1].profile.protocol = home::Protocol::Rdp;
+        use super::HostAction::{Connect, Files, Tunnel};
+        for (query, expected) in [
+            ("sftp prod", Files),
+            ("Tunnel prod", Tunnel),
+            ("đường hầm prod", Tunnel),
+            ("rdp staging", Connect),
+            ("ssh prod", Connect),
+        ] {
+            let items = build_palette_items(query, &hosts, &[]);
+            assert_eq!(items.len(), 1, "{query}");
+            assert!(matches!(items[0], PaletteItem::Host(_, action) if action == expected));
+        }
+        for query in ["sftp staging", "tunnel staging", "rdp prod", "sftp missing"] {
+            assert!(build_palette_items(query, &hosts, &[]).is_empty());
+        }
+    }
+
+    #[test]
     fn palette_query_prod_selects_saved_host_and_puts_quick_connect_last() {
         let hosts = sample_hosts();
         let snippets = vec![UserSnippet {
@@ -3865,7 +3961,7 @@ mod tests {
         let items = build_palette_items("prod", &hosts, &snippets);
         assert!(items.len() >= 2);
         match &items[0] {
-            PaletteItem::Host(host) => assert_eq!(host.id, "h-prod"),
+            PaletteItem::Host(host, super::HostAction::Connect) => assert_eq!(host.id, "h-prod"),
             _ => panic!("expected saved host at index 0 for query 'prod'"),
         }
         assert!(matches!(items.last(), Some(PaletteItem::QuickConnect(_))));
@@ -3942,7 +4038,7 @@ mod tests {
         let mut focus_slots = [false; Tab::COUNT];
         for route in Tab::PRIMARY
             .into_iter()
-            .chain([Tab::Settings])
+            .chain([Tab::Settings, Tab::Replay])
             .chain(Tab::SESSIONS)
         {
             assert!(!std::mem::replace(&mut focus_slots[route as usize], true));

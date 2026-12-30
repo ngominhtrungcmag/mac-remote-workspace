@@ -33,7 +33,7 @@ impl Screen {
     pub(super) fn dismiss_safety_dialog(&mut self, _cx: &mut Context<Desktop>) -> bool {
         false
     }
-    pub(super) fn view(&self, _cx: &mut Context<Desktop>) -> Div {
+    pub(super) fn view(&self, _hosts: &[super::home::Host], _cx: &mut Context<Desktop>) -> Div {
         div().child("File transfers are unavailable on Windows.")
     }
 }

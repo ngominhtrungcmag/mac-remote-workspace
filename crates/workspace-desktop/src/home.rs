@@ -1,3 +1,4 @@
+mod actions;
 mod input;
 mod metadata;
 mod metadata_ui;
@@ -6,8 +7,14 @@ mod store;
 use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
 
 use gpui::{
-    Context, Div, Entity, FocusHandle, FontWeight, ScrollStrategy, Stateful, Task,
-    UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+    Context, Div, Entity, FocusHandle, FontWeight, MouseButton, Pixels, Point, ScrollStrategy,
+    Stateful, Task, UniformListScrollHandle, Window, anchored, deferred, div, prelude::*, px, rgb,
+    uniform_list,
+};
+
+use self::actions::{
+    HostAction, RecentSshIndex, ToolbarMenuAction, contextual_host_actions, host_action_icon,
+    host_action_label, toolbar_menu_actions,
 };
 
 pub(super) use self::input::Input;
@@ -122,11 +129,14 @@ struct Filter {
     environment: Option<Environment>,
     protocol: Option<Protocol>,
     favorites_only: bool,
+    recent_ssh_only: bool,
 }
 
 impl Filter {
-    fn shows(self, host: &Host, query: &str) -> bool {
-        (!self.favorites_only || host.favorite) && self.matches(&host.profile, query)
+    fn shows(self, host: &Host, query: &str, recent_ssh: &RecentSshIndex) -> bool {
+        (!self.favorites_only || host.favorite)
+            && (!self.recent_ssh_only || recent_ssh.matches(host))
+            && self.matches(&host.profile, query)
     }
 
     fn matches(self, profile: &Profile, query: &str) -> bool {
@@ -462,6 +472,12 @@ impl Editor {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct HostMenu {
+    host_id: String,
+    anchor: Option<Point<Pixels>>,
+}
+
 pub(super) struct Screen {
     hosts: Vec<Host>,
     selected: Option<String>,
@@ -473,6 +489,7 @@ pub(super) struct Screen {
     search: Entity<Input>,
     search_focus: FocusHandle,
     list_focus: FocusHandle,
+    toolbar_more_focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
     grid_scroll: UniformListScrollHandle,
     grid_cols: Cell<usize>,
@@ -490,12 +507,16 @@ pub(super) struct Screen {
     ssh_import_error: Option<String>,
     ssh_import_modal_error: Option<String>,
     ssh_import_notice: Option<String>,
+    recent_ssh: RecentSshIndex,
+    toolbar_more_open: bool,
+    host_menu: Option<HostMenu>,
 }
 
 impl Screen {
     pub(super) fn new(cx: &mut Context<Desktop>, _smoke_replay: bool) -> Self {
         let search = cx.new(|cx| {
-            Input::new("Search hosts", String::new(), 240, cx).with_placeholder_vi("Tìm máy chủ…")
+            Input::new("Filter this list", String::new(), 240, cx)
+                .with_placeholder_vi("Lọc danh sách…")
         });
         cx.observe(&search, |desktop, search, cx| {
             let query = search.read(cx).value.trim().to_lowercase();
@@ -521,6 +542,7 @@ impl Screen {
             query: String::new(),
             search_focus: search.read(cx).focus.clone(),
             list_focus: cx.focus_handle().tab_stop(true),
+            toolbar_more_focus: cx.focus_handle().tab_stop(true),
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: UniformListScrollHandle::new(),
             grid_cols: Cell::new(3),
@@ -539,7 +561,35 @@ impl Screen {
             ssh_import_error: None,
             ssh_import_modal_error: None,
             ssh_import_notice: None,
+            recent_ssh: RecentSshIndex::default(),
+            toolbar_more_open: false,
+            host_menu: None,
         }
+    }
+
+    pub(super) fn sync_recent_ssh(&mut self, sessions: &[super::RestoredSession]) {
+        let next = RecentSshIndex::from_sessions(sessions.iter().map(|item| &item.metadata));
+        if self.recent_ssh == next {
+            return;
+        }
+        self.recent_ssh = next;
+        self.keep_visible_selection();
+    }
+
+    pub(super) fn close_menus(&mut self) {
+        self.toolbar_more_open = false;
+        self.host_menu = None;
+    }
+
+    fn request_delete_host(&mut self, id: &str, window: &mut Window) {
+        let Some(host) = self.hosts.iter().find(|host| host.id == id).cloned() else {
+            return;
+        };
+        self.close_menus();
+        self.selected = Some(host.id.clone());
+        self.deleting = Some(host);
+        self.error = None;
+        window.focus(&self.cancel_delete);
     }
 
     pub(super) fn start_load(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
@@ -901,7 +951,9 @@ impl Screen {
     }
 
     pub(super) fn has_overlay(&self) -> bool {
-        self.ssh_import.is_some()
+        self.host_menu.is_some()
+            || self.toolbar_more_open
+            || self.ssh_import.is_some()
             || self.deleting.is_some()
             || self.editor.is_some()
             || self.metadata.review.is_some()
@@ -912,6 +964,17 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) -> DismissOutcome {
+        if self.host_menu.take().is_some() {
+            window.focus(&self.list_focus);
+            cx.notify();
+            return DismissOutcome::Dismissed;
+        }
+        if self.toolbar_more_open {
+            self.toolbar_more_open = false;
+            window.focus(&self.toolbar_more_focus);
+            cx.notify();
+            return DismissOutcome::Dismissed;
+        }
         if self.ssh_import.is_some() {
             if self.saving {
                 return DismissOutcome::KeptOpen;
@@ -1068,6 +1131,7 @@ impl Screen {
                             home.error = None;
                         }
                         home.load = Load::Ready;
+                        home.sync_recent_ssh(&desktop.restored_sessions);
                         home.keep_visible_selection();
                     }
                     Err(error) => {
@@ -1162,11 +1226,12 @@ impl Screen {
     }
 
     fn visible_host_indices(&self) -> Vec<usize> {
-        self.hosts
+        let mut indices: Vec<usize> = self
+            .hosts
             .iter()
             .enumerate()
             .filter(|(_, host)| {
-                self.filter.shows(host, &self.query)
+                self.filter.shows(host, &self.query, &self.recent_ssh)
                     && self.selected_tag.as_deref().is_none_or(|tag| {
                         host.profile
                             .tags
@@ -1175,19 +1240,21 @@ impl Screen {
                     })
             })
             .map(|(idx, _)| idx)
-            .collect()
+            .collect();
+        if self.filter.recent_ssh_only {
+            indices.sort_by_key(|&idx| {
+                self.recent_ssh
+                    .recency_rank(&self.hosts[idx])
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        indices
     }
 
-    fn visible_hosts(&self) -> impl Iterator<Item = &Host> {
-        self.hosts.iter().filter(|host| {
-            self.filter.shows(host, &self.query)
-                && self.selected_tag.as_deref().is_none_or(|tag| {
-                    host.profile
-                        .tags
-                        .split(',')
-                        .any(|value| value.trim().eq_ignore_ascii_case(tag))
-                })
-        })
+    fn visible_hosts(&self) -> impl Iterator<Item = &Host> + '_ {
+        self.visible_host_indices()
+            .into_iter()
+            .map(|idx| &self.hosts[idx])
     }
 
     pub(super) fn selected_host(&self) -> Option<&Host> {
@@ -1245,6 +1312,7 @@ impl Screen {
     }
 
     fn show_editor(&mut self, editor: Editor, window: &mut Window, cx: &mut Context<Desktop>) {
+        self.close_menus();
         window.focus(&editor.fields[0].read(cx).focus);
         self.editor = Some(editor);
         self.error = None;
@@ -1305,6 +1373,7 @@ impl Screen {
     pub(super) fn sidebar(&self, cx: &mut Context<Desktop>) -> Stateful<Div> {
         let total = self.hosts.len();
         let starred = self.hosts.iter().filter(|host| host.favorite).count();
+        let recent_ssh = self.recent_ssh.matching_count(&self.hosts);
         let env_count = |env: Environment| {
             self.hosts
                 .iter()
@@ -1314,6 +1383,7 @@ impl Screen {
 
         let all_active = self.filter.environment.is_none()
             && !self.filter.favorites_only
+            && !self.filter.recent_ssh_only
             && self.selected_tag.is_none();
 
         div()
@@ -1346,6 +1416,24 @@ impl Screen {
                     cx.notify();
                 })),
             )
+            .child(
+                sidebar_item(
+                    "home-recent-ssh",
+                    sidebar_group(
+                        div().child(ShellIcon::History.sized(14., theme::accent())),
+                        t("Recent SSH", "SSH gần đây"),
+                        recent_ssh.to_string(),
+                        self.filter.recent_ssh_only,
+                    ),
+                    self.filter.recent_ssh_only,
+                )
+                .on_click(cx.listener(|desktop, _, _, cx| {
+                    desktop.home.sync_recent_ssh(&desktop.restored_sessions);
+                    desktop.home.filter.recent_ssh_only = !desktop.home.filter.recent_ssh_only;
+                    desktop.home.keep_visible_selection();
+                    cx.notify();
+                })),
+            )
             .child(sidebar_section_label(t("Environments", "Môi trường")))
             .child(
                 sidebar_item(
@@ -1361,6 +1449,7 @@ impl Screen {
                 .on_click(cx.listener(|desktop, _, _, cx| {
                     desktop.home.filter.environment = None;
                     desktop.home.filter.favorites_only = false;
+                    desktop.home.filter.recent_ssh_only = false;
                     desktop.home.selected_tag = None;
                     desktop.home.keep_visible_selection();
                     cx.notify();
@@ -1625,74 +1714,86 @@ impl Screen {
                                 .py_1()
                                 .px(px(10.)),
                             )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .when(
-                        self.load != Load::Loading
-                            && !self.saving
-                            && self.metadata.review.is_none()
-                            && !editing,
-                        |bar| {
-                            bar.child(
-                                action(
-                                    "reload-hosts",
-                                    t("Reload", "Tải lại"),
-                                    false,
-                                    cx,
-                                    |home, window, cx| home.reload(window, cx),
+                            .child(
+                                button(
+                                    "home-compact-recent-ssh",
+                                    t("Recent SSH", "SSH gần đây"),
+                                    self.filter.recent_ssh_only,
                                 )
                                 .min_h(px(28.))
                                 .py_1()
-                                .px(px(10.)),
+                                .px(px(10.))
+                                .on_click(cx.listener(
+                                    |desktop, _, _, cx| {
+                                        desktop.home.sync_recent_ssh(&desktop.restored_sessions);
+                                        desktop.home.filter.recent_ssh_only =
+                                            !desktop.home.filter.recent_ssh_only;
+                                        desktop.home.keep_visible_selection();
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                        },
-                    )
-                    .when(!self.inventory_busy() && !editing, |bar| {
+                    }),
+            )
+            .child({
+                let toolbar_actions = toolbar_menu_actions(
+                    self.load,
+                    self.saving,
+                    self.metadata.review.is_some(),
+                    editing,
+                );
+                let more_open = self.toolbar_more_open;
+                let more_fg = if more_open {
+                    theme::button_selected_fg()
+                } else {
+                    theme::muted()
+                };
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .when(!toolbar_actions.is_empty(), |bar| {
                         bar.child(
-                            button("import-ssh-config", t("SSH config…", "Nhập SSH…"), false)
+                            button("home-toolbar-more", "", more_open)
+                                .track_focus(&self.toolbar_more_focus)
                                 .min_h(px(28.))
                                 .py_1()
                                 .px(px(10.))
+                                .gap(px(6.))
+                                .child(ShellIcon::More.sized(14., more_fg))
+                                .child(t("More", "Tùy chọn"))
+                                .child(ShellIcon::Down.sized(12., more_fg))
                                 .on_click(cx.listener(|desktop, _, _, cx| {
-                                    desktop.home.import_ssh_config_preview(cx)
-                                })),
+                                    desktop.home.host_menu = None;
+                                    desktop.home.toolbar_more_open =
+                                        !desktop.home.toolbar_more_open;
+                                    cx.notify();
+                                }))
+                                .on_key_down(cx.listener(
+                                    |desktop, event: &gpui::KeyDownEvent, _, cx| {
+                                        if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                            && !event.keystroke.modifiers.modified()
+                                        {
+                                            cx.stop_propagation();
+                                            desktop.home.host_menu = None;
+                                            desktop.home.toolbar_more_open =
+                                                !desktop.home.toolbar_more_open;
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
                         )
-                        .child(
-                            action(
-                                "import-hosts",
-                                t("Import…", "Nhập JSON…"),
-                                false,
-                                cx,
-                                |home, _, cx| {
-                                    home.choose_metadata(true, cx);
-                                },
+                        .when(more_open, |bar| {
+                            bar.child(
+                                div()
+                                    .absolute()
+                                    .top_full()
+                                    .right_0()
+                                    .child(self.toolbar_more_menu(&toolbar_actions, cx)),
                             )
-                            .min_h(px(28.))
-                            .py_1()
-                            .px(px(10.)),
-                        )
-                        .child(
-                            action(
-                                "export-hosts",
-                                t("Export…", "Xuất JSON…"),
-                                false,
-                                cx,
-                                |home, _, cx| {
-                                    home.choose_metadata(false, cx);
-                                },
-                            )
-                            .min_h(px(28.))
-                            .py_1()
-                            .px(px(10.)),
-                        )
-                    }),
-            );
+                        })
+                    })
+            });
 
         let inventory = div()
             .flex()
@@ -1797,14 +1898,32 @@ impl Screen {
             .when(
                 self.load == Load::Ready && !self.hosts.is_empty() && count == 0 && !editing,
                 |inventory| {
-                    inventory.child(
-                        empty_state(
+                    let recent_empty = self.filter.recent_ssh_only
+                        && self.recent_ssh.matching_count(&self.hosts) == 0;
+                    let (icon, title, description) = if recent_empty {
+                        (
+                            ShellIcon::History,
+                            t("No recent saved SSH hosts", "Chưa có máy chủ SSH đã lưu gần đây"),
+                            t(
+                                "Saved SSH hosts you connect to appear here when their endpoint matches a recent session.",
+                                "Các máy chủ SSH đã lưu bạn từng kết nối sẽ xuất hiện tại đây khi khớp với phiên gần đây.",
+                            ),
+                        )
+                    } else {
+                        (
                             ShellIcon::Search,
                             t("No matching hosts", "Không có máy chủ phù hợp"),
                             t(
                                 "No hosts match the current search query or active filters.",
                                 "Không có máy chủ nào khớp với từ khóa hoặc bộ lọc hiện tại.",
                             ),
+                        )
+                    };
+                    inventory.child(
+                        empty_state(
+                            icon,
+                            title,
+                            description,
                             Some(
                                 button("home-clear-filters", t("Clear filters", "Xóa bộ lọc"), false)
                                     .on_click(cx.listener(|desktop, _, _, cx| {
@@ -2033,6 +2152,7 @@ impl Screen {
             });
 
         let mut root = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -2061,10 +2181,293 @@ impl Screen {
                         )
                     }),
             );
+        if self.toolbar_more_open {
+            root = root.child(
+                div()
+                    .id("home-toolbar-more-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|desktop, _, window, cx| {
+                            desktop.home.toolbar_more_open = false;
+                            window.focus(&desktop.home.toolbar_more_focus);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|desktop, _, window, cx| {
+                            desktop.home.toolbar_more_open = false;
+                            window.focus(&desktop.home.toolbar_more_focus);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        if let Some(menu) = &self.host_menu
+            && let Some(host) = self.hosts.iter().find(|host| host.id == menu.host_id)
+        {
+            root = root.child(self.host_context_menu(host, menu.anchor, cx));
+        }
         if self.ssh_import.is_some() {
             root = root.child(self.ssh_import_modal(cx));
         }
         root
+    }
+
+    fn toolbar_more_menu(
+        &self,
+        actions: &[ToolbarMenuAction],
+        cx: &mut Context<Desktop>,
+    ) -> gpui::Deferred {
+        let vi = theme::is_vi();
+        let ring = focus_ring();
+        let mut list = div()
+            .id("home-toolbar-more-menu")
+            .w(px(220.))
+            .p_1()
+            .rounded(px(theme::RADIUS_MD))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::surface_elevated()))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+
+        for (index, &menu_action) in actions.iter().enumerate() {
+            if index > 0 && menu_action == ToolbarMenuAction::ImportSshConfig {
+                list = list.child(div().h(px(1.)).my_1().bg(rgb(theme::border())));
+            }
+            let item_ring = ring.clone();
+            let hover_bg = theme::selected();
+            list = list.child(
+                div()
+                    .id(menu_action.id())
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(6.))
+                    .rounded(px(4.))
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::text()))
+                    .hover(move |style| style.bg(rgb(hover_bg)))
+                    .focus(move |style| style.shadow(item_ring.clone()))
+                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                        cx.stop_propagation();
+                        desktop
+                            .home
+                            .execute_toolbar_menu_action(menu_action, window, cx);
+                    }))
+                    .on_key_down(cx.listener(
+                        move |desktop, event: &gpui::KeyDownEvent, window, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                && !event.keystroke.modifiers.modified()
+                            {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                desktop
+                                    .home
+                                    .execute_toolbar_menu_action(menu_action, window, cx);
+                            }
+                        },
+                    ))
+                    .child(menu_action.icon().sized(14., theme::muted()))
+                    .child(menu_action.label(vi)),
+            );
+        }
+
+        deferred(
+            anchored()
+                .anchor(gpui::Corner::TopRight)
+                .offset(gpui::point(px(0.), px(4.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(list),
+        )
+        .with_priority(1)
+    }
+
+    fn execute_toolbar_menu_action(
+        &mut self,
+        menu_action: ToolbarMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        self.toolbar_more_open = false;
+        match menu_action {
+            ToolbarMenuAction::Reload => self.reload(window, cx),
+            ToolbarMenuAction::ImportSshConfig => self.import_ssh_config_preview(cx),
+            ToolbarMenuAction::ImportJson => self.choose_metadata(true, cx),
+            ToolbarMenuAction::ExportJson => self.choose_metadata(false, cx),
+        }
+        cx.notify();
+    }
+
+    fn host_context_menu(
+        &self,
+        host: &Host,
+        anchor: Option<Point<Pixels>>,
+        cx: &mut Context<Desktop>,
+    ) -> Stateful<Div> {
+        let vi = theme::is_vi();
+        let is_prod = host.profile.environment == Environment::Production;
+        let actions =
+            contextual_host_actions(host, self.inventory_busy(), self.load == Load::Ready);
+        let ring = focus_ring();
+        let key = host_action_key(&host.id);
+
+        let mut panel = div()
+            .id(("home-host-context-menu", key))
+            .w(px(236.))
+            .p_1()
+            .rounded(px(theme::RADIUS_MD))
+            .border_1()
+            .border_color(rgb(if is_prod {
+                theme::prod()
+            } else {
+                theme::border()
+            }))
+            .bg(rgb(theme::surface_elevated()))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_2()
+                    .py(px(6.))
+                    .mb(px(2.))
+                    .border_b_1()
+                    .border_color(rgb(theme::border()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(ellipsis_text(
+                        host.profile.name.clone(),
+                        theme::text(),
+                        12.,
+                        FontWeight::SEMIBOLD,
+                        false,
+                    ))
+                    .when(is_prod, |header| {
+                        header.child(status_pill(
+                            Some(ShellIcon::AlertTriangle),
+                            "Prod",
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                        ))
+                    }),
+            );
+
+        let mut saw_management = false;
+        for &action_item in &actions {
+            if action_item.is_management() && !saw_management {
+                saw_management = true;
+                panel = panel.child(div().h(px(1.)).my_1().bg(rgb(theme::border())));
+            }
+            let item_ring = ring.clone();
+            let destructive = action_item.is_destructive();
+            let text_color = if destructive {
+                theme::status_danger()
+            } else {
+                theme::text()
+            };
+            let icon_color = if destructive {
+                theme::status_danger()
+            } else if action_item == HostAction::ToggleFavorite && host.favorite {
+                theme::prod()
+            } else {
+                theme::muted()
+            };
+            let hover_bg = if destructive {
+                theme::danger_bg()
+            } else {
+                theme::selected()
+            };
+            let host_clone = host.clone();
+            let host_for_key = host.clone();
+            panel = panel.child(
+                div()
+                    .id((action_item.id(), key))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(6.))
+                    .rounded(px(4.))
+                    .text_size(px(13.))
+                    .text_color(rgb(text_color))
+                    .hover(move |style| style.bg(rgb(hover_bg)))
+                    .focus(move |style| style.shadow(item_ring.clone()))
+                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                        cx.stop_propagation();
+                        execute_host_action(desktop, &host_clone, action_item, window, cx);
+                    }))
+                    .on_key_down(cx.listener(
+                        move |desktop, event: &gpui::KeyDownEvent, window, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                && !event.keystroke.modifiers.modified()
+                            {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                execute_host_action(
+                                    desktop,
+                                    &host_for_key,
+                                    action_item,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    ))
+                    .child(host_action_icon(action_item, host).sized(14., icon_color))
+                    .child(host_action_label(action_item, host, vi)),
+            );
+        }
+
+        let positioned = anchored()
+            .anchor(gpui::Corner::TopLeft)
+            .position(anchor.unwrap_or_else(|| gpui::point(px(360.), px(220.))))
+            .snap_to_window_with_margin(px(12.))
+            .child(panel);
+
+        div()
+            .id("home-host-menu-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|desktop, _, window, cx| {
+                    desktop.home.host_menu = None;
+                    window.focus(&desktop.home.list_focus);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|desktop, _, window, cx| {
+                    desktop.home.host_menu = None;
+                    window.focus(&desktop.home.list_focus);
+                    cx.notify();
+                }),
+            )
+            .child(deferred(positioned).with_priority(2))
     }
 
     pub(super) fn rdp_pending(&self) -> bool {
@@ -2274,7 +2677,7 @@ impl Screen {
                     panel.child(
                         button("open-ssh", t("Connect SSH", "Kết nối SSH"), true).on_click(
                             cx.listener(move |desktop, _, window, cx| {
-                                desktop.open_ssh(&host, window, cx);
+                                desktop.connect_host(&host, window, cx);
                             }),
                         ),
                     )
@@ -2322,30 +2725,41 @@ impl Screen {
                         .children(self.rdp_status(host).map(note))
                 },
             )
-            .child({
-                let host = host.clone();
-                button(
-                    "open-files-sftp",
-                    t("Open in Files (SFTP)", "Mở trong Tệp (SFTP)"),
-                    false,
-                )
-                .on_click(cx.listener(move |desktop, _, window, cx| {
-                    desktop.files.set_pending_host_identity(
-                        &host.profile.name,
-                        &host.profile.address,
-                        host.profile.port,
-                        host.profile.environment,
-                    );
-                    desktop.open_files_for_host(&host, window, cx);
-                }))
-            })
-            .child({
-                let host = host.clone();
-                button("add-host-tunnel", t("Add Tunnel", "Tạo đường hầm"), false).on_click(
-                    cx.listener(move |desktop, _, window, cx| {
-                        desktop.open_tunnel_for_host(&host, window, cx);
-                    }),
-                )
+            .when(profile.protocol == Protocol::Ssh, |panel| {
+                panel
+                    .child({
+                        let host = host.clone();
+                        button(
+                            "open-files-sftp",
+                            t("Open in Files (SFTP)", "Mở trong Tệp (SFTP)"),
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            move |desktop, _, window, cx| {
+                                execute_host_action(
+                                    desktop,
+                                    &host,
+                                    HostAction::OpenFilesSftp,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ))
+                    })
+                    .child({
+                        let host = host.clone();
+                        button("add-host-tunnel", t("Add Tunnel", "Tạo đường hầm"), false).on_click(
+                            cx.listener(move |desktop, _, window, cx| {
+                                execute_host_action(
+                                    desktop,
+                                    &host,
+                                    HostAction::AddTunnel,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                    })
             })
             .when(!self.inventory_busy(), |panel| {
                 panel.child(
@@ -2382,10 +2796,11 @@ impl Screen {
                             t("Delete host", "Xóa máy chủ"),
                             false,
                             cx,
-                            |home, window, _| {
-                                home.deleting = home.selected_host().cloned();
-                                home.error = None;
-                                window.focus(&home.cancel_delete);
+                            {
+                                let id = host.id.clone();
+                                move |home, window, _| {
+                                    home.request_delete_host(&id, window);
+                                }
                             },
                         )),
                 )
@@ -2958,90 +3373,64 @@ fn host_action_key(id: &str) -> u64 {
     })
 }
 
-fn host_quick_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) -> Div {
-    let id = host.id.clone();
-    let key = host_action_key(&id);
-    let host_for_connect = host.clone();
-    let host_for_files = host.clone();
-    let host_for_tunnel = host.clone();
-    let primary_label = match host.profile.protocol {
-        Protocol::Ssh => t("Connect", "Kết nối"),
-        Protocol::Rdp => t("Open RDP", "Mở RDP"),
-    };
-    let mut primary = button("host-connect", primary_label, selected)
-        .id(("host-connect", key))
-        .min_h(px(26.))
-        .py_1()
-        .px_2()
-        .text_size(px(12.))
-        .on_click(cx.listener(move |desktop, _, window, cx| {
-            cx.stop_propagation();
-            desktop.connect_host(&host_for_connect, window, cx);
-        }));
-    if !selected {
-        primary = primary
-            .bg(rgb(theme::info_bg()))
-            .border_color(rgb(theme::accent()))
-            .text_color(rgb(theme::accent()));
+fn execute_host_action(
+    desktop: &mut Desktop,
+    host: &Host,
+    action: HostAction,
+    window: &mut Window,
+    cx: &mut Context<Desktop>,
+) {
+    desktop.home.close_menus();
+    match action {
+        HostAction::Connect => desktop.connect_host(host, window, cx),
+        HostAction::ConnectionOptions => {
+            desktop.open_ssh(host, window, cx);
+        }
+        HostAction::OpenFilesSftp => desktop.open_files_for_host(host, window, cx),
+        HostAction::AddTunnel => desktop.open_tunnel_for_host(host, window, cx),
+        HostAction::CopyRdpEndpoint => desktop.home.copy_pc_endpoint(&host.id, cx),
+        HostAction::ToggleFavorite => desktop.home.toggle_favorite(&host.id, window, cx),
+        HostAction::Edit => desktop.home.edit_host(&host.id, window, cx),
+        HostAction::Delete => {
+            desktop.home.request_delete_host(&host.id, window);
+            cx.notify();
+        }
     }
-
-    let mut row = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_1()
-        .child(primary);
-    if host.profile.protocol == Protocol::Ssh {
-        row = row
-            .child(
-                button("host-sftp", "SFTP", false)
-                    .id(("host-sftp", key))
-                    .min_h(px(26.))
-                    .py_1()
-                    .px_2()
-                    .text_size(px(12.))
-                    .on_click(cx.listener(move |desktop, _, window, cx| {
-                        cx.stop_propagation();
-                        desktop.files.set_pending_host_identity(
-                            &host_for_files.profile.name,
-                            &host_for_files.profile.address,
-                            host_for_files.profile.port,
-                            host_for_files.profile.environment,
-                        );
-                        desktop.open_files_for_host(&host_for_files, window, cx)
-                    })),
-            )
-            .child(
-                button("host-tunnel", t("Tunnel", "Đường hầm"), false)
-                    .id(("host-tunnel", key))
-                    .min_h(px(26.))
-                    .py_1()
-                    .px_2()
-                    .text_size(px(12.))
-                    .on_click(cx.listener(move |desktop, _, window, cx| {
-                        cx.stop_propagation();
-                        desktop.open_tunnel_for_host(&host_for_tunnel, window, cx)
-                    })),
-            );
-    }
-    row.child(
-        button("host-edit", t("Edit", "Sửa"), false)
-            .id(("host-edit", key))
-            .min_h(px(26.))
-            .py_1()
-            .px_2()
-            .text_size(px(12.))
-            .on_click(cx.listener({
-                let id = id.clone();
-                move |desktop, _, window, cx| {
-                    cx.stop_propagation();
-                    desktop.home.edit_host(&id, window, cx);
-                }
-            })),
-    )
 }
 
-fn host_row_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) -> Div {
+fn open_host_context_menu(
+    desktop: &mut Desktop,
+    id: &str,
+    anchor: Option<Point<Pixels>>,
+    cx: &mut Context<Desktop>,
+) {
+    if desktop.home.visible_hosts().any(|host| host.id == id) {
+        desktop.home.toolbar_more_open = false;
+        desktop.home.selected = Some(id.to_owned());
+        let toggle_off = desktop
+            .home
+            .host_menu
+            .as_ref()
+            .is_some_and(|menu| menu.host_id == id && anchor.is_none());
+        desktop.home.host_menu = if toggle_off {
+            None
+        } else {
+            Some(HostMenu {
+                host_id: id.to_owned(),
+                anchor,
+            })
+        };
+        cx.notify();
+    }
+}
+
+fn host_actions_bar(
+    host: &Host,
+    selected: bool,
+    menu_open: bool,
+    row_layout: bool,
+    cx: &mut Context<Desktop>,
+) -> Div {
     let id = host.id.clone();
     let key = host_action_key(&id);
     let host_for_connect = host.clone();
@@ -3049,63 +3438,86 @@ fn host_row_actions(host: &Host, selected: bool, cx: &mut Context<Desktop>) -> D
         Protocol::Ssh => t("Connect", "Kết nối"),
         Protocol::Rdp => t("Open RDP", "Mở RDP"),
     };
-    let mut primary = button("row-connect", primary_label, selected)
-        .id(("row-connect", key))
-        .min_h(px(26.))
-        .h(px(26.))
-        .px(px(10.))
-        .py_0()
-        .text_size(px(12.))
-        .on_click(cx.listener(move |desktop, _, window, cx| {
-            cx.stop_propagation();
-            desktop.connect_host(&host_for_connect, window, cx);
-        }));
+    let mut primary = button(
+        if row_layout {
+            "row-connect"
+        } else {
+            "host-connect"
+        },
+        primary_label,
+        selected,
+    )
+    .id((
+        if row_layout {
+            "row-connect"
+        } else {
+            "host-connect"
+        },
+        key,
+    ))
+    .min_h(px(26.))
+    .h(px(26.))
+    .px(px(10.))
+    .py_0()
+    .text_size(px(12.))
+    .on_click(cx.listener(move |desktop, _, window, cx| {
+        cx.stop_propagation();
+        execute_host_action(desktop, &host_for_connect, HostAction::Connect, window, cx);
+    }));
     if !selected {
         primary = primary
             .bg(rgb(theme::info_bg()))
             .border_color(rgb(theme::accent()))
             .text_color(rgb(theme::accent()));
     }
-    let edit_id = id.clone();
+
     let more_id = id.clone();
-    div()
-        .w(px(164.))
-        .flex_shrink_0()
+    let more_key_id = id;
+    let more_fg = if menu_open {
+        theme::button_selected_fg()
+    } else {
+        theme::muted()
+    };
+    let more_btn = button(
+        if row_layout { "row-more" } else { "host-more" },
+        "",
+        menu_open,
+    )
+    .id((if row_layout { "row-more" } else { "host-more" }, key))
+    .min_h(px(26.))
+    .h(px(26.))
+    .w(px(28.))
+    .px_0()
+    .py_0()
+    .child(ShellIcon::More.sized(14., more_fg))
+    .on_click(
+        cx.listener(move |desktop, event: &gpui::ClickEvent, _, cx| {
+            cx.stop_propagation();
+            open_host_context_menu(desktop, &more_id, Some(event.position()), cx);
+        }),
+    )
+    .on_key_down(
+        cx.listener(move |desktop, event: &gpui::KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                && !event.keystroke.modifiers.modified()
+            {
+                cx.stop_propagation();
+                open_host_context_menu(desktop, &more_key_id, None, cx);
+            }
+        }),
+    );
+
+    let bar = div()
         .flex()
         .items_center()
-        .justify_end()
         .gap_1()
         .child(primary)
-        .child(
-            button("row-edit", t("Edit", "Sửa"), false)
-                .id(("row-edit", key))
-                .min_h(px(26.))
-                .h(px(26.))
-                .px_2()
-                .py_0()
-                .text_size(px(12.))
-                .on_click(cx.listener(move |desktop, _, window, cx| {
-                    cx.stop_propagation();
-                    desktop.home.edit_host(&edit_id, window, cx);
-                })),
-        )
-        .child(
-            button("row-more", "", false)
-                .id(("row-more", key))
-                .min_h(px(26.))
-                .h(px(26.))
-                .w(px(26.))
-                .px_0()
-                .py_0()
-                .child(ShellIcon::More.sized(14., theme::muted()))
-                .on_click(cx.listener(move |desktop, _, _, cx| {
-                    cx.stop_propagation();
-                    if desktop.home.visible_hosts().any(|host| host.id == more_id) {
-                        desktop.home.selected = Some(more_id.clone());
-                        cx.notify();
-                    }
-                })),
-        )
+        .child(more_btn);
+    if row_layout {
+        bar.w(px(164.)).flex_shrink_0().justify_end()
+    } else {
+        bar.justify_between()
+    }
 }
 
 fn host_row(
@@ -3239,13 +3651,22 @@ fn host_row(
                 .child(environment_badge(profile.environment)),
         )
         .child(div().w(px(64.)).flex_shrink_0().child(protocol_pill))
-        .child(host_row_actions(host, selected, cx))
+        .child(host_actions_bar(host, selected, false, true, cx))
         .when(!editing, |row| {
+            let right_id = id.clone();
             row.cursor_pointer()
                 .hover(move |style| style.bg(rgb(hover_bg)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |desktop, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        open_host_context_menu(desktop, &right_id, Some(event.position), cx);
+                    }),
+                )
                 .on_click(
                     cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
                         if desktop.home.visible_hosts().any(|host| host.id == id) {
+                            desktop.home.close_menus();
                             desktop.home.selected = Some(id.clone());
                             window.focus(&desktop.home.list_focus);
                             if event.click_count() >= 2 {
@@ -3381,13 +3802,22 @@ fn host_card(
                     theme::border(),
                 )),
         )
-        .child(host_quick_actions(host, selected, cx))
+        .child(host_actions_bar(host, selected, false, false, cx))
         .when(!editing, |card| {
+            let right_id = id.clone();
             card.cursor_pointer()
                 .hover(move |style| style.bg(rgb(card_hover)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |desktop, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        open_host_context_menu(desktop, &right_id, Some(event.position), cx);
+                    }),
+                )
                 .on_click(
                     cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
                         if desktop.home.visible_hosts().any(|host| host.id == id) {
+                            desktop.home.close_menus();
                             desktop.home.selected = Some(id.clone());
                             window.focus(&desktop.home.list_focus);
                             if event.click_count() >= 2 {
@@ -3831,6 +4261,7 @@ mod tests {
             environment: Some(Environment::Production),
             protocol: Some(Protocol::Ssh),
             favorites_only: false,
+            recent_ssh_only: false,
         };
         for query in ["ỨNG", "WEB", "YELLOW", "SSH", "PRODUCTION"] {
             assert!(filter.matches(&profile, &query.to_lowercase()));
@@ -3863,10 +4294,11 @@ mod tests {
             favorites_only: true,
             ..Filter::default()
         };
-        assert!(!filter.shows(&host, "desktop"));
+        let empty_recent = RecentSshIndex::default();
+        assert!(!filter.shows(&host, "desktop", &empty_recent));
         host.favorite = true;
-        assert!(filter.shows(&host, "desktop"));
-        assert!(!filter.shows(&host, "staging"));
+        assert!(filter.shows(&host, "desktop", &empty_recent));
+        assert!(!filter.shows(&host, "staging", &empty_recent));
     }
 
     #[test]
@@ -4134,9 +4566,10 @@ mod tests {
         assert_eq!(wrap_id, "host-0000");
 
         // Filter still matches entries past index 100.
+        let empty_recent = RecentSshIndex::default();
         let matching_999: Vec<&Host> = hosts
             .iter()
-            .filter(|h| Filter::default().shows(h, "server-0999"))
+            .filter(|h| Filter::default().shows(h, "server-0999", &empty_recent))
             .collect();
         assert_eq!(matching_999.len(), 1);
         assert_eq!(matching_999[0].id, "host-0999");
@@ -4188,5 +4621,91 @@ mod tests {
             ssh_import_entry_summary(&bare),
             "plain → 127.0.0.1:22 · user=— · jump=—"
         );
+    }
+
+    #[test]
+    fn recent_ssh_filter_combines_with_query_env_and_favorites() {
+        let sessions = [
+            crate::session_persistence::SessionMetadata {
+                label: "Bastion".into(),
+                address: "bastion.example.test".into(),
+                port: 22,
+                user: "ops".into(),
+            },
+            crate::session_persistence::SessionMetadata {
+                label: "DB".into(),
+                address: "db.example.test".into(),
+                port: 2222,
+                user: "dba".into(),
+            },
+        ];
+        let recent = RecentSshIndex::from_sessions(sessions.iter());
+        let mk =
+            |id: &str, addr: &str, port: u16, proto: Protocol, env: Environment, fav: bool| Host {
+                options: Default::default(),
+                id: id.into(),
+                revision: 1,
+                favorite: fav,
+                profile: Profile {
+                    name: format!("host-{id}"),
+                    address: addr.into(),
+                    port,
+                    protocol: proto,
+                    environment: env,
+                    tags: "infra".into(),
+                },
+            };
+
+        let bastion = mk(
+            "1",
+            "BASTION.EXAMPLE.TEST",
+            22,
+            Protocol::Ssh,
+            Environment::Production,
+            true,
+        );
+        let db = mk(
+            "2",
+            "db.example.test",
+            2222,
+            Protocol::Ssh,
+            Environment::Staging,
+            false,
+        );
+        let rdp_bastion = mk(
+            "3",
+            "bastion.example.test",
+            22,
+            Protocol::Rdp,
+            Environment::Production,
+            true,
+        );
+        let other_ssh = mk(
+            "4",
+            "other.example.test",
+            22,
+            Protocol::Ssh,
+            Environment::Production,
+            true,
+        );
+
+        let recent_only = Filter {
+            recent_ssh_only: true,
+            ..Filter::default()
+        };
+        assert!(recent_only.shows(&bastion, "", &recent));
+        assert!(recent_only.shows(&db, "", &recent));
+        assert!(!recent_only.shows(&rdp_bastion, "", &recent));
+        assert!(!recent_only.shows(&other_ssh, "", &recent));
+
+        let combined = Filter {
+            recent_ssh_only: true,
+            favorites_only: true,
+            environment: Some(Environment::Production),
+            protocol: Some(Protocol::Ssh),
+        };
+        assert!(combined.shows(&bastion, "infra", &recent));
+        assert!(!combined.shows(&db, "infra", &recent));
+        assert!(!combined.shows(&bastion, "missing", &recent));
     }
 }

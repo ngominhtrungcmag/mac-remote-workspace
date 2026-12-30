@@ -21,7 +21,7 @@ use super::{
         ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, heading,
         key_value_row, modal_overlay, page_header, section_tab, status_pill, text_tooltip,
     },
-    home::{Environment, Host, Input},
+    home::{Environment, Host, Input, Protocol},
     route,
     theme::{self, t},
 };
@@ -93,7 +93,7 @@ fn open_remote(
     let plan = route::plan(
         super::home::saved_hosts(),
         id.as_deref(),
-        false,
+        id.is_some(),
         &target,
         user,
     )
@@ -280,6 +280,7 @@ enum SafetyDialog {
     SwitchHostConfirm {
         current: HostTarget,
         next: HostTarget,
+        next_host_id: Option<String>,
         username: Option<String>,
         active_count: usize,
     },
@@ -317,7 +318,7 @@ pub(super) struct Screen {
     active_host: Option<HostTarget>,
     /// The saved host this screen was last opened for; picks its route.
     host_id: Option<String>,
-    pending_host_hint: Option<HostTarget>,
+    session_user: Option<String>,
     transfer_hosts: HashMap<u64, HostTarget>,
     transfer_contexts: HashMap<u64, TransferContext>,
     prompted_collisions: HashSet<u64>,
@@ -336,37 +337,6 @@ pub(super) struct Screen {
 }
 
 impl Screen {
-    pub(super) fn set_pending_host_identity(
-        &mut self,
-        name: &str,
-        address: &str,
-        port: u16,
-        environment: Environment,
-    ) {
-        self.pending_host_hint = Some(HostTarget {
-            name: name.to_owned(),
-            address: address.trim().to_owned(),
-            port,
-            environment: Some(environment),
-        });
-    }
-
-    pub(super) fn set_host_id(&mut self, id: &str, address: &str, port: u16) {
-        let changed = self.host_id.as_deref() != Some(id);
-        self.host_id = Some(id.to_owned());
-        // Another saved host on the same endpoint may route elsewhere: drop the
-        // connected client. Different endpoints go through the switch dialog.
-        let next = HostTarget::from_endpoint(address, port);
-        if changed
-            && self
-                .active_host
-                .clone()
-                .is_some_and(|current| current.same_endpoint(&next))
-        {
-            self.reset_remote_session_for_host(next);
-        }
-    }
-
     fn accept_generation(&self, generation: u64) -> bool {
         self.host_generation == generation
     }
@@ -386,13 +356,35 @@ impl Screen {
         }
     }
 
+    fn needs_host_switch_with_id(&self, next: &HostTarget, next_host_id: Option<&str>) -> bool {
+        self.needs_host_switch(next)
+            || (self.active_host.is_some() && self.host_id.as_deref() != next_host_id)
+    }
+
+    #[cfg(test)]
     fn request_host_switch_state(
         &mut self,
         target: HostTarget,
         username: Option<String>,
         active_transfers: usize,
     ) -> bool {
-        if self.needs_host_switch(&target) {
+        let host_id = self.host_id.clone();
+        self.request_host_switch_state_with_id(target, host_id, username, active_transfers)
+    }
+
+    fn request_host_switch_state_with_id(
+        &mut self,
+        target: HostTarget,
+        next_host_id: Option<String>,
+        username: Option<String>,
+        active_transfers: usize,
+    ) -> bool {
+        let account_changed = self
+            .session_user
+            .as_ref()
+            .zip(username.as_ref())
+            .is_some_and(|(current, next)| current != next);
+        if account_changed || self.needs_host_switch_with_id(&target, next_host_id.as_deref()) {
             if active_transfers > 0 {
                 let current = self
                     .active_host
@@ -401,16 +393,19 @@ impl Screen {
                 self.safety_dialog = Some(SafetyDialog::SwitchHostConfirm {
                     current,
                     next: target,
+                    next_host_id,
                     username,
                     active_count: active_transfers,
                 });
                 self.transfers = false;
                 return false;
             }
+            self.host_id = next_host_id;
             self.reset_remote_session_for_host(target);
             return true;
         }
         if self.sftp.is_none() && self.remote_entries.is_none() && !self.remote_loading {
+            self.host_id = next_host_id;
             self.reset_remote_session_for_host(target);
             return true;
         }
@@ -428,6 +423,7 @@ impl Screen {
     }
 
     fn reset_remote_session_for_host(&mut self, target: HostTarget) {
+        self.session_user = None;
         self.host_generation = self.host_generation.wrapping_add(1);
         // Drop the browser's SftpClient handle without cancelling it so already-queued
         // transfers for the previous host keep running cleanly against that host.
@@ -447,10 +443,12 @@ impl Screen {
     fn apply_host_switch(
         &mut self,
         target: HostTarget,
+        next_host_id: Option<String>,
         username: Option<&str>,
         cx: &mut Context<Desktop>,
     ) {
         let endpoint = target.endpoint();
+        self.host_id = next_host_id;
         self.reset_remote_session_for_host(target);
         self.sync_inputs_for_host(&endpoint, username, cx);
         cx.notify();
@@ -464,37 +462,38 @@ impl Screen {
     ) {
         if let Some(input) = &self.sftp_host {
             input.update(cx, |input, cx| {
-                input.value = endpoint.to_owned();
+                input.prefill(endpoint.to_owned());
                 cx.notify();
             });
         }
         if let Some(input) = &self.sftp_user {
             input.update(cx, |input, cx| {
-                input.value = username.unwrap_or("").to_owned();
+                input.prefill(username.unwrap_or("").to_owned());
                 cx.notify();
             });
         }
         if let Some(input) = &self.sftp_path {
             input.update(cx, |input, cx| {
-                input.value = "/".into();
+                input.prefill("/".into());
                 cx.notify();
             });
         }
         if let Some(input) = &self.sftp_name {
             input.update(cx, |input, cx| {
-                input.value.clear();
+                input.prefill(String::new());
                 cx.notify();
             });
         }
         if let Some(input) = &self.remote_filter {
             input.update(cx, |input, cx| {
-                input.value.clear();
+                input.prefill(String::new());
                 cx.notify();
             });
         }
     }
 
     fn disconnect_sftp(&mut self, cx: &mut Context<Desktop>) {
+        self.session_user = None;
         self.host_generation = self.host_generation.wrapping_add(1);
         self.sftp = None;
         self.remote_entries = None;
@@ -514,28 +513,35 @@ impl Screen {
         cx.notify();
     }
 
-    pub(super) fn prefill_host(
+    pub(super) fn prefill_from_host(
         &mut self,
-        address: &str,
-        port: u16,
+        host: &Host,
         username: Option<&str>,
         cx: &mut Context<Desktop>,
     ) {
-        let fallback = HostTarget::from_endpoint(address, port);
-        let target = match self.pending_host_hint.take() {
-            Some(hint) if hint.same_endpoint(&fallback) => hint,
-            _ => fallback,
+        let saved = host.revision != 0;
+        let target = if saved {
+            HostTarget::from_host(host)
+        } else {
+            HostTarget::from_endpoint(&host.profile.address, host.profile.port)
         };
+        let next_host_id = saved.then(|| host.id.clone());
         let endpoint = target.endpoint();
+        let user = username.map(str::trim).filter(|u| !u.is_empty());
         let active_transfers = self.active_transfer_count();
-        if self.request_host_switch_state(target, username.map(str::to_owned), active_transfers) {
-            self.sync_inputs_for_host(&endpoint, username, cx);
-        } else if let Some(username) = username
+        if self.request_host_switch_state_with_id(
+            target,
+            next_host_id,
+            user.map(str::to_owned),
+            active_transfers,
+        ) {
+            self.sync_inputs_for_host(&endpoint, user, cx);
+        } else if let Some(user) = user
             && self.safety_dialog.is_none()
             && let Some(input) = &self.sftp_user
         {
             input.update(cx, |input, cx| {
-                input.value = username.to_owned();
+                input.prefill(user.to_owned());
                 cx.notify();
             });
         }
@@ -837,7 +843,7 @@ impl Screen {
             host_generation: 0,
             active_host: None,
             host_id: None,
-            pending_host_hint: None,
+            session_user: None,
             transfer_hosts: HashMap::new(),
             transfer_contexts: HashMap::new(),
             prompted_collisions: HashSet::new(),
@@ -916,11 +922,29 @@ impl Screen {
             );
             return;
         }
-        let target = inventory
-            .iter()
-            .find(|item| {
-                item.profile.port == endpoint.port
-                    && item.profile.address.eq_ignore_ascii_case(&endpoint.address)
+        if self.active_host.as_ref().is_some_and(|active| {
+            !active.same_endpoint(&HostTarget::from_endpoint(&endpoint.address, endpoint.port))
+        }) {
+            self.host_id = None;
+        }
+        self.session_user = Some(user.clone());
+        let target = self
+            .host_id
+            .as_deref()
+            .and_then(|id| {
+                inventory.iter().find(|item| {
+                    item.profile.protocol == Protocol::Ssh
+                        && item.id == id
+                        && item.profile.port == endpoint.port
+                        && item.profile.address.eq_ignore_ascii_case(&endpoint.address)
+                })
+            })
+            .or_else(|| {
+                inventory.iter().find(|item| {
+                    item.profile.protocol == Protocol::Ssh
+                        && item.profile.port == endpoint.port
+                        && item.profile.address.eq_ignore_ascii_case(&endpoint.address)
+                })
             })
             .map(HostTarget::from_host)
             .or_else(|| {
@@ -1513,7 +1537,16 @@ impl Screen {
         self.pane = pane;
     }
 
-    pub(super) fn view(&self, cx: &mut Context<Desktop>) -> Div {
+    fn is_selected_saved_host(&self, host: &Host) -> bool {
+        self.host_id.as_deref() == Some(host.id.as_str())
+            || (self.host_id.is_none()
+                && self
+                    .active_host
+                    .as_ref()
+                    .is_some_and(|cur| cur.same_endpoint(&HostTarget::from_host(host))))
+    }
+
+    pub(super) fn view(&self, hosts: &[Host], cx: &mut Context<Desktop>) -> Div {
         let snapshots = self.transfer_queue.snapshot();
         let active_count = snapshots
             .iter()
@@ -1658,13 +1691,13 @@ impl Screen {
                     .child(if self.transfers {
                         self.queue(cx)
                     } else {
-                        self.browser(cx)
+                        self.browser(hosts, cx)
                     }),
             )
             .children(self.safety_modal(cx))
     }
 
-    fn browser(&self, cx: &mut Context<Desktop>) -> Div {
+    fn browser(&self, hosts: &[Host], cx: &mut Context<Desktop>) -> Div {
         let can_upload = self.sftp.is_some() && !self.remote_loading;
         let can_download =
             self.sftp.is_some() && self.remote_selected.is_some() && !self.remote_loading;
@@ -1734,7 +1767,7 @@ impl Screen {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.remote_controls(cx))
+            .child(self.remote_controls(hosts, cx))
             .when(show_local_controls, |container| {
                 container.child(self.local_controls(cx))
             })
@@ -1762,11 +1795,125 @@ impl Screen {
             })
     }
 
-    fn remote_controls(&self, cx: &mut Context<Desktop>) -> Div {
+    fn remote_controls(&self, hosts: &[Host], cx: &mut Context<Desktop>) -> Div {
+        let ssh_hosts = saved_ssh_hosts(hosts);
+        let ring = focus_ring();
         div()
             .flex()
             .flex_col()
             .gap_2()
+            .when(!ssh_hosts.is_empty(), |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py(px(6.))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::surface()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::muted()))
+                                .child(saved_host_picker_label(theme::is_vi())),
+                        )
+                        .child(
+                            div()
+                                .id("files-saved-ssh-hosts")
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1()
+                                .overflow_x_scroll()
+                                .children(ssh_hosts.into_iter().enumerate().map(|(idx, host)| {
+                                    let selected = self.is_selected_saved_host(host);
+                                    let is_prod =
+                                        host.profile.environment == Environment::Production;
+                                    let host_clone = (*host).clone();
+                                    let tip = format!(
+                                        "{} · {}:{}",
+                                        host.profile.name, host.profile.address, host.profile.port
+                                    );
+                                    let chip_ring = ring.clone();
+                                    div()
+                                        .id(("files-saved-host", idx))
+                                        .tab_index(0)
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .px_2()
+                                        .py(px(4.))
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .border_1()
+                                        .border_color(rgb(if selected {
+                                            if is_prod {
+                                                theme::prod()
+                                            } else {
+                                                theme::accent()
+                                            }
+                                        } else {
+                                            theme::border()
+                                        }))
+                                        .bg(rgb(if selected {
+                                            theme::selected()
+                                        } else {
+                                            theme::bg()
+                                        }))
+                                        .hover(|style| style.bg(rgb(theme::surface_elevated())))
+                                        .focus(move |style| style.shadow(chip_ring.clone()))
+                                        .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+                                        .child(if is_prod {
+                                            ShellIcon::AlertTriangle.sized(12., theme::prod())
+                                        } else {
+                                            ShellIcon::Server.sized(
+                                                12.,
+                                                if selected {
+                                                    theme::accent()
+                                                } else {
+                                                    theme::muted()
+                                                },
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(if selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(rgb(theme::text()))
+                                                .child(host.profile.name.clone()),
+                                        )
+                                        .when(is_prod, |chip| {
+                                            chip.child(
+                                                div()
+                                                    .px(px(4.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(rgb(theme::warning_bg()))
+                                                    .border_1()
+                                                    .border_color(rgb(theme::prod()))
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::prod()))
+                                                    .child("PROD"),
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_files_for_host(&host_clone, window, cx);
+                                        }))
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2888,12 +3035,14 @@ impl Screen {
             SafetyDialog::SwitchHostConfirm {
                 current,
                 next,
+                next_host_id,
                 username,
                 active_count,
             } => {
                 let current_label = current.display_label();
                 let next_label = next.display_label();
                 let next_target = next.clone();
+                let next_id = next_host_id.clone();
                 let next_user = username.clone();
                 let count = *active_count;
                 div()
@@ -2972,6 +3121,7 @@ impl Screen {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.files.apply_host_switch(
                                         next_target.clone(),
+                                        next_id.clone(),
                                         next_user.as_deref(),
                                         cx,
                                     );
@@ -3368,6 +3518,21 @@ impl RenderOnce for BrowserPanes {
                     }),
             )
         }
+    }
+}
+
+fn saved_ssh_hosts(hosts: &[Host]) -> Vec<&Host> {
+    hosts
+        .iter()
+        .filter(|host| host.profile.protocol == Protocol::Ssh)
+        .collect()
+}
+
+fn saved_host_picker_label(vi: bool) -> &'static str {
+    if vi {
+        "Máy chủ SSH đã lưu"
+    } else {
+        "Saved SSH hosts"
     }
 }
 
@@ -4160,5 +4325,105 @@ mod tests {
         assert!(summary.starts_with("1 transfer ·"), "{summary}");
         assert!(cancellation_notice(3, true).contains("hủy"));
         assert_eq!(remote_parent_path("/a /b ").as_deref(), Some("/a "));
+    }
+
+    fn sample_host(id: &str, protocol: Protocol, revision: i64, env: Environment) -> Host {
+        Host {
+            options: Default::default(),
+            id: id.into(),
+            revision,
+            favorite: false,
+            profile: super::super::home::Profile {
+                name: format!("host-{id}"),
+                address: format!("{id}.example.test"),
+                port: 22,
+                protocol,
+                environment: env,
+                tags: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn saved_ssh_hosts_filters_out_rdp_and_localizes_picker_label() {
+        let hosts = vec![
+            sample_host("ssh-1", Protocol::Ssh, 1, Environment::Production),
+            sample_host("rdp-1", Protocol::Rdp, 1, Environment::Development),
+            sample_host("ssh-2", Protocol::Ssh, 2, Environment::Staging),
+        ];
+        let ssh = saved_ssh_hosts(&hosts);
+        assert_eq!(ssh.len(), 2);
+        assert_eq!(ssh[0].id, "ssh-1");
+        assert_eq!(ssh[1].id, "ssh-2");
+        assert_eq!(saved_host_picker_label(false), "Saved SSH hosts");
+        assert_eq!(saved_host_picker_label(true), "Máy chủ SSH đã lưu");
+    }
+
+    #[test]
+    fn request_host_switch_state_with_id_preserves_saved_identity_and_guards_active_transfers() {
+        let mut screen = Screen::default();
+        let saved_prod = sample_host("prod-1", Protocol::Ssh, 3, Environment::Production);
+        let saved_same_ep = Host {
+            id: "prod-2".into(),
+            revision: 4,
+            ..saved_prod.clone()
+        };
+        let unsaved = sample_host("quick", Protocol::Ssh, 0, Environment::Development);
+
+        assert!(screen.request_host_switch_state_with_id(
+            HostTarget::from_host(&saved_prod),
+            Some(saved_prod.id.clone()),
+            Some("ops".into()),
+            0,
+        ));
+        assert_eq!(screen.host_id.as_deref(), Some("prod-1"));
+        assert!(
+            screen
+                .active_host
+                .as_ref()
+                .is_some_and(HostTarget::is_production)
+        );
+        assert!(screen.is_selected_saved_host(&saved_prod));
+        assert!(!screen.is_selected_saved_host(&saved_same_ep));
+
+        screen.session_user = Some("ops".into());
+        assert!(!screen.request_host_switch_state_with_id(
+            HostTarget::from_host(&saved_prod),
+            Some(saved_prod.id.clone()),
+            Some("other".into()),
+            1
+        ));
+        assert!(matches!(
+            screen.safety_dialog,
+            Some(SafetyDialog::SwitchHostConfirm { .. })
+        ));
+        assert_eq!(screen.session_user.as_deref(), Some("ops"));
+        screen.safety_dialog = None;
+        // Active transfer on prod-1: switching to another host prompts without mutating host_id.
+        assert!(!screen.request_host_switch_state_with_id(
+            HostTarget::from_host(&saved_same_ep),
+            Some(saved_same_ep.id.clone()),
+            None,
+            1,
+        ));
+        assert_eq!(screen.host_id.as_deref(), Some("prod-1"));
+        assert!(matches!(
+            screen.safety_dialog,
+            Some(SafetyDialog::SwitchHostConfirm {
+                next_host_id: Some(ref next_id),
+                active_count: 1,
+                ..
+            }) if next_id == "prod-2"
+        ));
+
+        // Unsaved host clears host_id when switched without active transfers.
+        screen.safety_dialog = None;
+        assert!(screen.request_host_switch_state_with_id(
+            HostTarget::from_endpoint(&unsaved.profile.address, unsaved.profile.port),
+            None,
+            None,
+            0,
+        ));
+        assert_eq!(screen.host_id, None);
     }
 }

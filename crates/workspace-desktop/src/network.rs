@@ -79,7 +79,7 @@ fn start_tunnel(
     let plan = route::plan(
         super::home::saved_hosts(),
         id.as_deref(),
-        false,
+        id.is_some(),
         &endpoint,
         user,
     )
@@ -160,25 +160,25 @@ impl Screen {
     pub(super) fn prefill_tunnel(&mut self, address: &str, port: u16, cx: &mut Context<Desktop>) {
         if let Some(input) = &self.tunnel_ssh_host {
             input.update(cx, |input, cx| {
-                input.value = address.to_owned();
+                input.prefill(address.to_owned());
                 cx.notify();
             });
         }
         if let Some(input) = &self.tunnel_ssh_port {
             input.update(cx, |input, cx| {
-                input.value = port.to_string();
+                input.prefill(port.to_string());
                 cx.notify();
             });
         }
         if let Some(input) = &self.tunnel_target_host {
             input.update(cx, |input, cx| {
-                input.value = address.to_owned();
+                input.prefill(address.to_owned());
                 cx.notify();
             });
         }
         if let Some(input) = &self.tunnel_target_port {
             input.update(cx, |input, cx| {
-                input.value = port.to_string();
+                input.prefill(port.to_string());
                 cx.notify();
             });
         }
@@ -187,7 +187,33 @@ impl Screen {
     }
 
     pub(super) fn set_tunnel_host(&mut self, id: &str) {
-        self.tunnel_host_id = Some(id.to_owned());
+        self.apply_tunnel_host_identity(Some(id));
+    }
+
+    pub(super) fn clear_tunnel_host(&mut self) {
+        self.apply_tunnel_host_identity(None);
+    }
+
+    pub(super) fn apply_tunnel_host_identity(&mut self, host_id: Option<&str>) {
+        self.tunnel_host_id = host_id.map(str::to_owned);
+    }
+
+    pub(super) fn prefill_tunnel_with_user(
+        &mut self,
+        address: &str,
+        port: u16,
+        username: Option<&str>,
+        cx: &mut Context<Desktop>,
+    ) {
+        self.prefill_tunnel(address, port, cx);
+        let user = normalized_tunnel_user(username);
+        if let Some(input) = &self.tunnel_ssh_user {
+            input.update(cx, |input, cx| {
+                input.prefill(user);
+                cx.notify();
+            });
+        }
+        cx.notify();
     }
 
     pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
@@ -1774,6 +1800,10 @@ fn scan_serial_ports() -> Vec<String> {
     ports
 }
 
+fn normalized_tunnel_user(username: Option<&str>) -> String {
+    username.map(str::trim).unwrap_or("").to_owned()
+}
+
 fn panel() -> Div {
     div()
         .flex()
@@ -1807,5 +1837,31 @@ mod tests {
         for (i, (_, id, _, _)) in TABS.iter().enumerate() {
             assert!(TABS[..i].iter().all(|tab| tab.1 != *id));
         }
+    }
+
+    #[test]
+    fn apply_tunnel_host_identity_preserves_saved_id_and_clears_unsaved_without_starting() {
+        let mut screen = Screen::default();
+        screen.apply_tunnel_host_identity(Some("host-1"));
+        assert_eq!(screen.tunnel_host_id.as_deref(), Some("host-1"));
+        assert!(screen.tunnels.is_empty());
+        assert!(screen.tunnel_processes.is_empty());
+
+        screen.clear_tunnel_host();
+        assert_eq!(screen.tunnel_host_id, None);
+        assert!(screen.tunnels.is_empty());
+
+        screen.apply_tunnel_host_identity(Some("host-2"));
+        assert_eq!(screen.tunnel_host_id.as_deref(), Some("host-2"));
+        screen.apply_tunnel_host_identity(None);
+        assert_eq!(screen.tunnel_host_id, None);
+        assert!(screen.tunnels.is_empty());
+    }
+
+    #[test]
+    fn normalized_tunnel_user_trims_and_clears_without_leaking() {
+        assert_eq!(normalized_tunnel_user(Some("  deploy  ")), "deploy");
+        assert_eq!(normalized_tunnel_user(Some("   ")), "");
+        assert_eq!(normalized_tunnel_user(None), "");
     }
 }

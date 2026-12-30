@@ -22,6 +22,12 @@ pub(crate) struct Input {
 }
 
 impl Input {
+    pub(crate) fn prefill(&mut self, value: String) {
+        self.value = value;
+        self.layout = None;
+        self.select(self.value.len(), false);
+    }
+
     pub fn new(
         placeholder: &'static str,
         value: String,
