@@ -533,10 +533,6 @@ impl Desktop {
                 this.frames = Some(frames);
                 cx.notify();
                 window.refresh();
-                // The frame arrives from a background worker. Request a fresh
-                // layout/paint cycle explicitly so headless X11 runners do not
-                // finish the smoke timeout before the replay canvas is drawn.
-                window.request_animation_frame();
                 if smoke_replay {
                     if let Some(error) = error {
                         replay_shutdown.smoke_error.set(Some(error));
@@ -1768,13 +1764,10 @@ impl Desktop {
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    // Keep the replay surface measurable on headless X11.
-                    // A flex child with only `size_full` can otherwise resolve
-                    // to zero height before the first frame is painted.
-                    .min_h(px(300.))
                     .p_4()
                     .rounded_md()
                     .bg(rgb(TERMINAL_BG))
@@ -1804,7 +1797,9 @@ impl Desktop {
                                 }
                             },
                         )
-                        .size_full(),
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
                     ),
             )
     }

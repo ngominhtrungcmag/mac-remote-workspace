@@ -85,7 +85,11 @@ Stable release requires CHANGELOG, known limitations, license inventory, privacy
 
 ## Native release artifacts
 
-Build and bundle Rust with `./bundle-app.sh`. Use `./scripts/release-macos.sh` for signing and notarization with the required credentials. On version tags, CI creates or updates a draft GitHub release and uploads ad-hoc-signed artifacts.
+The [CI workflow](../.github/workflows/ci.yml) runs on pull requests to `main`, pushes to `main`, and manual dispatch. It checks formatting, compilation, strict Clippy, tests, and release builds on Ubuntu, Windows x64, macOS Apple Silicon, and macOS Intel. Linux exercises offline replay on both X11 and Wayland. macOS CI checks both app bundles and runs the disposable SSH/SFTP fixture on Apple Silicon. Successful runs on `main` provide downloadable macOS ZIP artifacts for 14 days.
+
+The [release workflow](../.github/workflows/release.yml) accepts `vMAJOR.MINOR.PATCH` tags whose commits are in `main`. It reruns CI at the tagged commit, verifies the app version and architecture, then uploads `Mac-Remote-Workspace-<version>-arm64.zip`, `Mac-Remote-Workspace-<version>-x86_64.zip`, and `SHA256SUMS.txt` to a draft release. It refuses to replace a published release. CI signs candidates ad hoc; it does not publish them or submit them to Apple.
+
+Before publishing, review the draft notes and dependency inventory. Build on each architecture (with `MRW_VERSION` set to the tag version without `v`), sign the bundle with Developer ID and notarize using `./scripts/release-macos.sh`, then verify Gatekeeper and a clean Finder launch on both architectures. Replace the draft ZIPs with the signed, stapled bundles and regenerate `SHA256SUMS.txt` from those exact ZIPs before publishing. If the gate fails, leave the draft unpublished and keep the previous public release available.
 
 ## Update policy
 

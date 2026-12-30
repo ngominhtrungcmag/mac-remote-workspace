@@ -1,32 +1,81 @@
-name: Release
+name: Release candidate
+
 on:
   push:
-    tags: ["v*"]
+    tags: ['v*']
+
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
 jobs:
-  release:
-    runs-on: macos-15
+  validate-tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+          persist-credentials: false
+      - name: Validate version and main ancestry
+        id: tag
+        shell: bash
+        run: |
+          version_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$GITHUB_REF_NAME" =~ $version_pattern ]]; then
+            echo 'Expected a version tag such as v1.2.3.' >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor HEAD origin/main
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: validate-tag
+    uses: ./.github/workflows/ci.yml
+    with:
+      release-version: ${{ needs.validate-tag.outputs.version }}
+
+  draft:
+    needs: [validate-tag, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.validate-tag.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
-          toolchain: stable
-      - run: cargo test --locked --workspace
-      - run: ./bundle-app.sh
-      # ponytail: ad-hoc signed only; Developer ID signing + notarization run locally via scripts/release-macos.sh.
-      - name: Package
+          name: macos-arm64
+          path: release-assets
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: macos-x86_64
+          path: release-assets
+      - name: Generate checksums
+        working-directory: release-assets
         run: |
-          v=${GITHUB_REF_NAME#v}
-          zip="Mac-Remote-Workspace-$v-arm64.zip"
-          ditto -c -k --keepParent ".build/NativeApp/Mac Remote Workspace.app" "$zip"
-          shasum -a 256 "$zip" > SHA256SUMS.txt
-      - name: Upload to release
-        env:
-          GH_TOKEN: ${{ github.token }}
+          sha256sum "Mac-Remote-Workspace-$VERSION-arm64.zip" \
+            "Mac-Remote-Workspace-$VERSION-x86_64.zip" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+      - name: Upload verified assets to a draft only
+        working-directory: release-assets
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --draft --title "Mac Remote Workspace ${GITHUB_REF_NAME#v}" --notes-file CHANGELOG.md
-          gh release upload "$GITHUB_REF_NAME" Mac-Remote-Workspace-*.zip SHA256SUMS.txt --clobber
+          if ! gh release view "$GITHUB_REF_NAME" --json isDraft >/dev/null; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+              --title "Mac Remote Workspace $VERSION" --generate-notes \
+              --notes 'Candidate builds are ad-hoc signed and have not been notarized.'
+          fi
+          if [[ $(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft') != true ]]; then
+            echo 'Refusing to change an already published release.' >&2
+            exit 1
+          fi
+          gh release upload "$GITHUB_REF_NAME" \
+            "Mac-Remote-Workspace-$VERSION-arm64.zip" \
+            "Mac-Remote-Workspace-$VERSION-x86_64.zip" SHA256SUMS.txt --clobber

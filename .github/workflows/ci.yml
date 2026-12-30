@@ -1,34 +1,105 @@
 name: CI
+
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
-  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release-version:
+        type: string
+        required: true
+
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
-  native:
-    runs-on: macos-15
+  verify:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux (X11 and Wayland)
+            runner: ubuntu-24.04
+          - platform: Windows x64
+            runner: windows-2025
+          - platform: macOS Apple Silicon
+            runner: macos-15
+            arch: arm64
+          - platform: macOS Intel
+            runner: macos-15-intel
+            arch: x86_64
+    env:
+      RUST_BACKTRACE: short
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-      - run: cargo fmt --all -- --check
-      - run: cargo test --locked --workspace
-      - run: ./run-ssh-fixture.sh
-      - run: ./bundle-app.sh
-      - name: Verify bundle
+          persist-credentials: false
+      - name: Select stable Rust
         run: |
-          app='.build/NativeApp/Mac Remote Workspace.app'
-          plutil -lint "$app/Contents/Info.plist"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDevelopmentRegion' "$app/Contents/Info.plist")" = en
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleLocalizations:1' "$app/Contents/Info.plist")" = vi
-          test -n "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
-          test -n "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")"
-          test -f "$app/Contents/Resources/LICENSE"
-          test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
-          test -x "$app/Contents/MacOS/workspace-desktop"
-          test -x "$app/Contents/MacOS/rdp-helper"
-          codesign --verify --strict "$app"
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup override set stable
+          rustc -Vv
+      - name: Install Linux build and display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig1-dev libwayland-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config \
+            libvulkan1 mesa-vulkan-drivers fonts-dejavu-core openbox xvfb weston
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo check --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Build release binaries
+        id: release-binaries
+        if: runner.os != 'macOS'
+        run: cargo build --locked --workspace --release
+      - name: Smoke test Linux replay on X11
+        if: runner.os == 'Linux'
+        run: env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a -s '-screen 0 1600x1000x24' \
+          bash scripts/smoke-x11.sh target/release/workspace-desktop
+      - name: Smoke test Linux replay on Wayland
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release-binaries.outcome == 'success' }}
+        run: xvfb-run -a bash scripts/smoke-wayland.sh target/release/workspace-desktop
+      - name: Run disposable SSH and SFTP fixture
+        if: runner.os == 'macOS' && matrix.arch == 'arm64'
+        run: ./run-ssh-fixture.sh
+      - name: Build and verify macOS bundle
+        if: runner.os == 'macOS'
+        env:
+          MRW_VERSION: ${{ inputs.release-version }}
+          MRW_ARCH: ${{ matrix.arch }}
+        run: |
+          ./bundle-app.sh
+          sh scripts/verify-macos-bundle.sh '.build/NativeApp/Mac Remote Workspace.app' "$MRW_ARCH" "$MRW_VERSION"
+      - name: Archive macOS bundle
+        if: runner.os == 'macOS' && github.event_name != 'pull_request'
+        env:
+          MRW_ARCH: ${{ matrix.arch }}
+          MRW_VERSION: ${{ inputs.release-version || github.sha }}
+        run: |
+          mkdir release-assets
+          ditto -c -k --keepParent '.build/NativeApp/Mac Remote Workspace.app' \
+            "release-assets/Mac-Remote-Workspace-$MRW_VERSION-$MRW_ARCH.zip"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: runner.os == 'macOS' && github.event_name != 'pull_request'
+        with:
+          name: macos-${{ matrix.arch }}
+          path: release-assets/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

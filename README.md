@@ -1,74 +1,53 @@
-# Mac Remote Workspace
+# Remote Workspace
 
-A native, local-first macOS workspace for SSH, SFTP, local tunnels, and remote-desktop launching, built in Rust with GPUI.
+[![CI](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml)
+[Releases](https://github.com/ngominhtrungcmag/remote-workspace/releases) · [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
-## Features
+A native, local-first workspace for SSH, SFTP, and remote desktop handoff. The current app is built with Rust and GPUI for macOS and appears in Finder as **Mac Remote Workspace**.
 
-- **Host & remote-desktop inventory:** Local SQLite inventory with `Development`, `Staging`, and `Production` environments, favorites, tags, search and filtering, optional ProxyJump route and private-key path per SSH host, `~/.ssh/config` preview/import including supported ProxyJump and IdentityFile entries (never opens private keys), and JSON metadata import/export (excluding secrets and host-trust decisions)
-- **SSH & local terminal:** Native Rust/GPUI PTY terminal with multiple local and SSH tabs, strict SSH host-key verification of every ProxyJump hop and the destination before authentication, SSH agent, selected key file, or one-shot password delivery, `Cmd+K` command palette with Quick Connect and user-confirmed command snippets, and metadata-only restored session history (sessions return disconnected and require explicit reconnection)
-- **SFTP file manager:** Dual-pane local and SFTP browser using OpenSSH `sftp` batch mode with verified host keys, the host's ProxyJump route, and SSH agent or key file; single-file upload and download, create folder, rename, delete, transfer cancellation, observed download progress, host-scoped switching with active-transfer warning, and explicit confirmation before overwriting on collision
-- **Network tools & external RDP:** External RDP launcher (`Windows App` handoff on macOS, endpoint copy on other platforms), local loopback-only SSH tunnels (`127.0.0.1`), DNS/TCP/TLS connectivity diagnostics, and macOS `/dev/cu.*` serial console sessions
-- **Security & appearance:** macOS Keychain-backed credential reference management, trusted `known_hosts` and SSH agent public-key inspection, Dark/Light/System themes, accent colors, accessibility controls, and English / Vietnamese interfaces
+![Remote Workspace host inventory with SSH and RDP profiles, favorites, and environment filters](evidence/host-inventory.png)
 
-Requires macOS 14 or later on Apple Silicon or Intel.
+*Current Rust/GPUI build on macOS, using example host profiles.*
 
-## Not yet implemented
+## What you can do
 
-- **Live split terminal panes:** Sessions open in tabs; one tab is visible at a time.
-- **Remote/external SFTP file editing:** Opening a remote SFTP file in an external editor and syncing edits back is not implemented.
-- **Live embedded RDP sessions:** Remote desktops launch in an external RDP client. The bundled `rdp-helper` currently provides an offline deterministic frame-replay smoke test (`Offline replay`), not live embedded RDP rendering.
+- **Organize hosts.** Store SSH and RDP profiles locally in SQLite. Filter by favorite, tag, protocol, or Development, Staging, and Production. Preview `~/.ssh/config` imports, including supported `ProxyJump` and `IdentityFile` entries, and import or export JSON metadata.
+- **Work across terminal tabs.** Open multiple local and SSH sessions, search scrollback, and use Quick Connect or reviewed snippets from the `⌘K` command palette. Session history restores disconnected entries; reconnecting is explicit.
+- **Browse and transfer files.** Use the dual-pane SFTP browser to upload or download individual files, create folders, rename, and delete. Cancel an active transfer, see download progress, and review collisions before replacing files.
+- **Use network tools.** Set up loopback-only SSH port forwarding, review ProxyJump routes, run connection diagnostics, and open macOS `/dev/cu.*` serial devices. Hand off a validated RDP endpoint to Microsoft Windows App on macOS.
+- **Keep data local.** Unknown SSH host keys require approval before authentication; changed keys block it. SSH supports an agent, a selected key, or one-shot password delivery. macOS Keychain stores saved secrets; inventory exports exclude credentials and trust decisions. The app offers English and Vietnamese, light and dark themes, and optional on-device assistance when the signed helper and Apple Intelligence are available.
 
-## Install and update
+## Get the current build
 
-Download the app from [GitHub Releases](https://github.com/ngominhtrungcmag/mac-remote-workspace/releases). Automatic updates are disabled; to update, download and install the new release manually. See the [release runbook](docs/11-build-release-runbook.md#sparkle-update-release-gate-sec-t08) for the future signed-updater release gate.
+The Rust app targets macOS 14 or later on Apple Silicon and Intel. The [latest public release](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.1) (`v1.0.1`) is from the earlier macOS implementation. For the app shown here, download `macos-arm64` or `macos-x86_64` from a successful [CI run on `main`](https://github.com/ngominhtrungcmag/remote-workspace/actions/workflows/ci.yml?query=branch%3Amain) while the artifact is available, or build from source. CI artifacts are ad-hoc signed and have not been notarized. Updates are manual.
 
-Release builds are ad-hoc signed, not notarized. If Gatekeeper blocks the app, open it via right-click then Open, or allow it in System Settings, Privacy & Security.
-
-## Build from source
-
-Install stable Rust and the macOS command line tools, then run:
+Install stable Rust and the macOS Xcode command-line tools, then run:
 
 ```sh
-cargo fmt --all -- --check
+git clone https://github.com/ngominhtrungcmag/remote-workspace.git
+cd remote-workspace
 cargo test --locked --workspace
 ./bundle-app.sh
+open '.build/NativeApp/Mac Remote Workspace.app'
 ```
 
-`./build-native.sh` is a compatibility entrypoint for the Rust release build. `./bundle-app.sh` builds the Cargo workspace and creates the Rust/GPUI app bundle.
+`./bundle-app.sh --install` copies the bundle to `/Applications` and backs up an existing installation. The Cargo workspace is the build and test entry point; a macOS 26 SDK on Apple Silicon enables the optional Foundation Models helper build.
 
-The app is produced in `.build/NativeApp/Mac Remote Workspace.app`. `./bundle-app.sh --install` installs it in `/Applications`, backing up an existing app. The bundle contains `workspace-desktop` and `rdp-helper`, both built from Cargo.
+## Offline replay
 
-The Rust workspace is the only supported build and test target. Xcode and SwiftPM are not part of the product build.
+![Offline replay showing the first of four locally decoded RDP test frames](evidence/offline-replay.png)
 
-## Security
+*The bundled helper decodes a local test pattern. Live remote desktops open in an external RDP client.*
 
-Host keys must be explicitly trusted before authentication; unknown keys require explicit approval and mismatches block authentication. Saved credential secrets are stored in macOS Keychain (with only labels and references in local metadata), and SSH password authentication delivers the secret through a one-shot FIFO without writing secrets to disk. macOS may ask you to allow Keychain access. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+## Current limits
 
-Local SSH tunnels bind only to loopback (`127.0.0.1`). SFTP transfers use staging files, default to rejecting collisions (`ConflictPolicy::Reject`), and require explicit confirmation (with an extra warning on `Production` hosts) before replacing an existing file. Metadata exports exclude secrets and host-trust decisions.
+- Terminal sessions open in tabs, with one visible at a time. History contains metadata only; terminal output and credentials are not persisted there.
+- SFTP uses system OpenSSH in batch mode. It supports single-file transfers, with no folder upload, Finder drag-and-drop, or external editor sync. Uploads show activity and file size rather than a percentage. Filenames containing OpenSSH batch metacharacters (`*`, `?`, `[`, `]`, `\`) cannot be operated on; server filenames with newlines may produce misleading listings.
+- ProxyJump hops authenticate through the SSH agent. Load passphrase-protected keys into the agent for SFTP or tunnels. SSH config import does not apply `Include`, `Match`, or `Host *` rules and blocks hosts using `ProxyCommand`.
+- Linux and Windows are CI build and test targets. The release workflow packages macOS only; Windows currently has no SSH, SFTP, or tunnel backend.
 
-Run `./run-ssh-fixture.sh` for disposable local SSH/SFTP integration tests.
+## CI and releases
 
-## Screenshots
+GitHub Actions checks Linux (including X11 and Wayland replay), Windows x64, and both macOS architectures. macOS CI also runs the disposable loopback SSH/SFTP fixture and verifies app bundles. A version tag on `main` runs the same checks before uploading both macOS archives and SHA-256 checksums to a draft release. See the [release runbook](docs/11-build-release-runbook.md#native-release-artifacts) for signing, notarization, and publication gates.
 
-![Workspace with groups](evidence/native-workspace-groups-disposable.png)
-
-![Empty host inventory](evidence/host-inventory-empty.png)
-
-## Limitations
-
-- SFTP connects via OpenSSH batch mode using the active SSH agent and pre-verified host keys; SFTP listings are parsed from `ls -lna` output, and a server crafting filenames with newlines can display misleading rows.
-- ProxyJump hops authenticate only through the SSH agent. For SFTP and tunnels, a passphrase-protected key must also be loaded in the agent.
-- `~/.ssh/config` import does not apply `Include`, `Match`, or `Host *` rules and blocks hosts that use `ProxyCommand`.
-- SFTP rejects remote names containing `*`, `?`, `[`, `]`, or `\`.
-- SFTP transfers operate on single files (no folder upload or Finder drag-and-drop). Downloads report observed staging bytes and time out after 5 minutes without progress; OpenSSH batch does not expose upload byte progress, so uploads report active status and file size without a percentage and have no idle timeout (cancel manually).
-- Credentials for the SSH password prompt are delivered through a one-shot FIFO that waits up to 30 seconds for `ssh` to read.
-- Restored session history stores metadata only; live sessions and terminal transcripts are never persisted or restored.
-- Updates are installed manually from GitHub Releases.
-
-## Reporting issues
-
-Use GitHub Issues. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
-
-## Contributing and license
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development and [LICENSE](LICENSE) for the MIT license.
+Report bugs in [GitHub Issues](https://github.com/ngominhtrungcmag/remote-workspace/issues) and vulnerabilities privately via [SECURITY.md](SECURITY.md). Licensed under the [MIT License](LICENSE).
