@@ -19,16 +19,16 @@ A native, local-first workspace for SSH, SFTP, and remote desktop handoff, built
 
 ## Download the preview
 
-The current Rust/GPUI preview is [v1.0.4](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.4). Choose the archive for your platform and extract it. The older [v1.0.1](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.1) is from the earlier macOS implementation.
+For the [v1.2.0 Rust/GPUI preview](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.2.0), choose the archive for your platform and extract it. The older [v1.0.1](https://github.com/ngominhtrungcmag/remote-workspace/releases/tag/v1.0.1) is from the earlier macOS implementation.
 
 | Platform | Download | Run after extracting |
 |---|---|---|
-| macOS 14+, Apple Silicon | [ZIP](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/Remote-Workspace-1.0.4-macos-arm64.zip) | Open `Remote Workspace.app` |
-| macOS 14+, Intel | [ZIP](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/Remote-Workspace-1.0.4-macos-x86_64.zip) | Open `Remote Workspace.app` |
-| Linux x86_64, tested on Ubuntu 24.04 | [TAR.GZ](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/Remote-Workspace-1.0.4-linux-x86_64.tar.gz) | Run `./remote-workspace` from the extracted directory |
-| Windows x64 | [ZIP](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/Remote-Workspace-1.0.4-windows-x86_64.zip) | Open `Remote-Workspace.exe` from the extracted directory |
+| macOS 14+, Apple Silicon | [ZIP](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.2.0/Remote-Workspace-1.2.0-macos-arm64.zip) | Open `Remote Workspace.app` |
+| macOS 14+, Intel | [ZIP](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.2.0/Remote-Workspace-1.2.0-macos-x86_64.zip) | Open `Remote Workspace.app` |
+| Linux x86_64 (Ubuntu 24.04) | [TAR.GZ](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.2.0/Remote-Workspace-1.2.0-linux-x86_64.tar.gz) | Run `./remote-workspace` from the extracted directory |
+| Windows x64 | [ZIP](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.2.0/Remote-Workspace-1.2.0-windows-x86_64.zip) | Open `Remote-Workspace.exe` from the extracted directory |
 
-Compare your archive's SHA-256 hash with its entry in [SHA256SUMS.txt](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.0.4/SHA256SUMS.txt). Run `shasum -a 256 <archive>` on macOS, `sha256sum <archive>` on Linux, or `Get-FileHash -Algorithm SHA256 <archive>` in PowerShell, replacing `<archive>` with the downloaded filename.
+Compare your archive's SHA-256 hash with its entry in [SHA256SUMS.txt](https://github.com/ngominhtrungcmag/remote-workspace/releases/download/v1.2.0/SHA256SUMS.txt). Run `shasum -a 256 <archive>` on macOS, `sha256sum <archive>` on Linux, or `Get-FileHash -Algorithm SHA256 <archive>` in PowerShell, replacing `<archive>` with the downloaded filename.
 
 Linux and Windows builds are portable previews. Leave `rdp-helper` (or `rdp-helper.exe`) next to the app. Linux needs an X11 or Wayland desktop, a Vulkan driver, and the runtime libraries for FreeType, XCB, and XKB (on Ubuntu: `libfreetype6 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1`; Mesa drivers are available as `mesa-vulkan-drivers`). Install `openssh-client` to use SSH and SFTP on Linux.
 
