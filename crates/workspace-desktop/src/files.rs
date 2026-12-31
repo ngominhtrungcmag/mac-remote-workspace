@@ -77,6 +77,13 @@ impl HostTarget {
             format!("{} ({endpoint})", self.name)
         }
     }
+
+    fn switch_label(&self, user: Option<&str>) -> String {
+        match user {
+            Some(user) => format!("{user} · {}", self.display_label()),
+            None => self.display_label(),
+        }
+    }
 }
 
 /// Blocking: resolves the saved route, requires every key already trusted, lists.
@@ -553,9 +560,16 @@ impl Screen {
     }
 
     pub(super) fn dismiss_safety_dialog(&mut self, cx: &mut Context<Desktop>) -> bool {
+        let dismissed = self.dismiss_safety_dialog_state();
+        if dismissed {
+            cx.notify();
+        }
+        dismissed
+    }
+
+    fn dismiss_safety_dialog_state(&mut self) -> bool {
         if self.safety_dialog.take().is_some() {
             self.pending_overwrite = None;
-            cx.notify();
             true
         } else {
             false
@@ -3039,8 +3053,8 @@ impl Screen {
                 username,
                 active_count,
             } => {
-                let current_label = current.display_label();
-                let next_label = next.display_label();
+                let current_label = current.switch_label(self.session_user.as_deref());
+                let next_label = next.switch_label(username.as_deref());
                 let next_target = next.clone();
                 let next_id = next_host_id.clone();
                 let next_user = username.clone();
@@ -3108,8 +3122,7 @@ impl Screen {
                                     false,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.files.safety_dialog = None;
-                                    cx.notify();
+                                    this.files.dismiss_safety_dialog(cx);
                                 })),
                             )
                             .child(
@@ -3474,9 +3487,7 @@ impl Screen {
             modal_overlay("files-safety-modal", 520., card).on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.files.safety_dialog = None;
-                    this.files.pending_overwrite = None;
-                    cx.notify();
+                    this.files.dismiss_safety_dialog(cx);
                 }),
             ),
         )
@@ -4357,6 +4368,98 @@ mod tests {
         assert_eq!(ssh[1].id, "ssh-2");
         assert_eq!(saved_host_picker_label(false), "Saved SSH hosts");
         assert_eq!(saved_host_picker_label(true), "Máy chủ SSH đã lưu");
+    }
+
+    #[test]
+    fn cancelling_same_endpoint_account_switch_keeps_browser_and_transfer_client() {
+        let host = sample_host("shared", Protocol::Ssh, 1, Environment::Development);
+        let target = HostTarget::from_host(&host);
+        let client = Arc::new(
+            SftpClient::new(
+                sftp::Endpoint::new(&target.address, target.port).unwrap(),
+                "ops",
+                "/nonexistent/known_hosts",
+            )
+            .unwrap(),
+        );
+        let entry = RemoteEntry {
+            name: "report".into(),
+            path: "/home/ops/report".into(),
+            kind: EntryKind::File,
+            size: 100,
+        };
+        let mut screen = Screen::default();
+        screen.host_id = Some(host.id.clone());
+        screen.active_host = Some(target.clone());
+        screen.session_user = Some("ops".into());
+        screen.sftp = Some(client.clone());
+        screen.remote_path = "/home/ops".into();
+        screen.remote_entries = Some(vec![entry.clone()]);
+        screen.remote_selected = Some(entry.clone());
+        screen.transfer_contexts.insert(
+            7,
+            TransferContext {
+                client: client.clone(),
+                host: target.clone(),
+                kind: sftp::TransferKind::Download,
+                source: entry.path.clone(),
+                destination: "/nonexistent/report".into(),
+                size: Some(entry.size),
+            },
+        );
+        let generation = screen.host_generation;
+        let request = |screen: &mut Screen, user: &str, count| {
+            screen.request_host_switch_state_with_id(
+                target.clone(),
+                Some(host.id.clone()),
+                Some(user.into()),
+                count,
+            )
+        };
+        assert!(!request(&mut screen, "ops", 1));
+        assert!(!screen.has_safety_dialog());
+        assert!(!request(&mut screen, "deploy", 1));
+        let Some(SafetyDialog::SwitchHostConfirm {
+            current,
+            next,
+            username,
+            next_host_id,
+            active_count: 1,
+        }) = &screen.safety_dialog
+        else {
+            panic!("changing accounts must prompt before switching");
+        };
+        assert_eq!(current, next);
+        assert_eq!(next_host_id, &screen.host_id);
+        assert_eq!(username.as_deref(), Some("deploy"));
+        assert!(
+            current
+                .switch_label(screen.session_user.as_deref())
+                .starts_with("ops · ")
+        );
+        assert!(
+            next.switch_label(username.as_deref())
+                .starts_with("deploy · ")
+        );
+        assert!(screen.dismiss_safety_dialog_state());
+        assert!(!screen.has_safety_dialog());
+        assert!(screen.accept_generation(generation));
+        assert_eq!(screen.host_id.as_ref(), Some(&host.id));
+        assert_eq!(screen.active_host.as_ref(), Some(&target));
+        assert_eq!(screen.session_user.as_deref(), Some("ops"));
+        assert_eq!(screen.remote_path, "/home/ops");
+        assert_eq!(screen.remote_entries.as_ref().unwrap()[0].path, entry.path);
+        assert_eq!(screen.remote_selected.as_ref().unwrap().path, entry.path);
+        assert!(Arc::ptr_eq(screen.sftp.as_ref().unwrap(), &client));
+        assert!(Arc::ptr_eq(&screen.transfer_contexts[&7].client, &client));
+
+        // Once the transfer finishes, the other account gets a fresh browser.
+        assert!(request(&mut screen, "deploy", 0));
+        assert!(!screen.accept_generation(generation));
+        assert!(screen.sftp.is_none() && screen.session_user.is_none());
+        assert!(screen.remote_entries.is_none() && screen.remote_selected.is_none());
+        assert_eq!(screen.remote_path, "/");
+        assert!(Arc::ptr_eq(&screen.transfer_contexts[&7].client, &client));
     }
 
     #[test]

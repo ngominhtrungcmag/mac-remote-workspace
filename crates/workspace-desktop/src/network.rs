@@ -16,7 +16,7 @@ use super::{
         ShellIcon, button, callout_box, empty_state, focus_ring, page_header, section_card,
         section_tab, status_pill,
     },
-    home::Input,
+    home::{Host, Input},
     rdp_launch, route,
     theme::{self, t},
 };
@@ -64,6 +64,15 @@ const TABS: [(Section, &str, &str, ShellIcon); 5] = [
     ),
 ];
 
+fn tunnel_plan(
+    hosts: Result<Vec<Host>, &'static str>,
+    id: Option<&str>,
+    endpoint: &workspace_core::ssh::Endpoint,
+    user: &str,
+) -> Result<route::Plan, &'static str> {
+    route::plan(hosts, id, id.is_some(), endpoint, user)
+}
+
 /// Blocking: resolves the saved route and requires every key already trusted.
 fn start_tunnel(
     id: Option<String>,
@@ -76,14 +85,8 @@ fn start_tunnel(
     let fail = |error| route::explain(error).to_owned();
     let store = super::home::ssh_trust_directory().map_err(fail)?;
     let endpoint = workspace_core::ssh::Endpoint::new(host, port).map_err(fail)?;
-    let plan = route::plan(
-        super::home::saved_hosts(),
-        id.as_deref(),
-        id.is_some(),
-        &endpoint,
-        user,
-    )
-    .map_err(fail)?;
+    let plan =
+        tunnel_plan(super::home::saved_hosts(), id.as_deref(), &endpoint, user).map_err(fail)?;
     let chain = route::trusted(route::verify(
         &endpoint,
         user,
@@ -1856,6 +1859,74 @@ mod tests {
         screen.apply_tunnel_host_identity(None);
         assert_eq!(screen.tunnel_host_id, None);
         assert!(screen.tunnels.is_empty());
+    }
+
+    #[test]
+    fn tunnel_handoff_uses_selected_profile_and_account_on_shared_endpoint() {
+        use super::super::home::{Environment, Profile, Protocol};
+        let endpoint = workspace_core::ssh::Endpoint::new("shared.example.test", 2222).unwrap();
+        let profile = |id: &str, hop: &str| {
+            let mut host = Host {
+                id: id.into(),
+                revision: 1,
+                favorite: false,
+                profile: Profile {
+                    name: id.into(),
+                    address: endpoint.address().into(),
+                    port: endpoint.port(),
+                    protocol: Protocol::Ssh,
+                    environment: Environment::Development,
+                    tags: String::new(),
+                },
+                options: Default::default(),
+            };
+            host.options.proxy_jump = Some(hop.into());
+            host
+        };
+        let hosts = vec![
+            profile("a", "a.example.test"),
+            profile("b", "b.example.test"),
+        ];
+        let mut screen = Screen::default();
+        for (id, user, hop) in [
+            ("a", "ops", "a.example.test"),
+            ("b", "deploy", "b.example.test"),
+            ("b", "ops", "b.example.test"),
+        ] {
+            screen.set_tunnel_host(id);
+            let plan = tunnel_plan(
+                Ok(hosts.clone()),
+                screen.tunnel_host_id.as_deref(),
+                &endpoint,
+                &normalized_tunnel_user(Some(user)),
+            )
+            .unwrap();
+            let chain = plan.chain.unwrap();
+            assert_eq!(chain.hops().len(), 1);
+            assert_eq!(chain.hops()[0].host, hop);
+            assert_eq!(chain.hops()[0].user, user);
+        }
+        // A removed profile cannot silently fall back to the other account's route.
+        assert!(
+            tunnel_plan(
+                Ok(vec![hosts[0].clone()]),
+                screen.tunnel_host_id.as_deref(),
+                &endpoint,
+                "ops"
+            )
+            .is_err()
+        );
+        screen.clear_tunnel_host();
+        assert!(
+            tunnel_plan(
+                Ok(hosts),
+                screen.tunnel_host_id.as_deref(),
+                &endpoint,
+                "ops"
+            )
+            .is_err()
+        );
+        assert!(screen.tunnels.is_empty() && screen.tunnel_processes.is_empty());
     }
 
     #[test]
