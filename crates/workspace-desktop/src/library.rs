@@ -9,8 +9,8 @@ use std::sync::{Arc, LazyLock};
 use super::{
     Desktop,
     components::{
-        ShellIcon, button, ellipsis_text, empty_state, focus_ring, heading, page_header,
-        sidebar_group, sidebar_item, sidebar_section_label, status_pill, text_tooltip,
+        ShellIcon, button, ellipsis_text, empty_state, field_error, focus_ring, heading,
+        page_header, sidebar_group, sidebar_item, sidebar_section_label, status_pill, text_tooltip,
     },
     home::{self, Environment, Host, Input, Load},
     theme::{self, t},
@@ -730,7 +730,7 @@ impl Screen {
                 )
             })
             .when_some(home.load_error(), |view, error| {
-                view.child(div().text_color(rgb(theme::prod())).child(error))
+                view.child(field_error(error))
             })
             .when(home.load_state() == Load::Failed, |view| {
                 view.child(

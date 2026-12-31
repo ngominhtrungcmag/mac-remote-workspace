@@ -1,5 +1,10 @@
 //! Explicit, transient on-device actions. No background prompts or history.
-use super::{Desktop, MONO, components::button, home::Input, theme};
+use super::{
+    Desktop, MONO,
+    components::{button, field_error},
+    home::Input,
+    theme::{self, t},
+};
 use gpui::{Context, Div, Entity, Window, div, prelude::*, px, rgb};
 use std::sync::{
     Arc,
@@ -48,24 +53,43 @@ impl Job {
 
 pub(super) fn availability_message(reason: AiAvailability) -> &'static str {
     match reason {
-        AiAvailability::UnsupportedOs => "On-device AI requires macOS 26 or later.",
-        AiAvailability::IneligibleDevice => "This device does not support Apple Intelligence.",
-        AiAvailability::Disabled => {
-            "Apple Intelligence is off. You can enable it in System Settings."
-        }
-        AiAvailability::ModelNotReady => {
-            "Apple Intelligence is preparing the model. Try again later."
-        }
-        AiAvailability::HelperMissing => {
-            "This build has no signed AI helper. Use the macOS app bundle."
-        }
-        AiAvailability::Timeout => "The local model timed out. Try again.",
-        AiAvailability::Cancelled => "AI request cancelled.",
-        AiAvailability::MalformedResponse => {
-            "AI returned no supported result. Try a simpler request."
-        }
-        AiAvailability::ProtocolError => "Could not verify the AI helper or its response.",
-        _ => "The on-device model is unavailable.",
+        AiAvailability::UnsupportedOs => t(
+            "On-device AI requires macOS 26 or later.",
+            "AI trên thiết bị yêu cầu macOS 26 trở lên.",
+        ),
+        AiAvailability::IneligibleDevice => t(
+            "This device does not support Apple Intelligence.",
+            "Thiết bị này không hỗ trợ Apple Intelligence.",
+        ),
+        AiAvailability::Disabled => t(
+            "Apple Intelligence is off. You can enable it in System Settings.",
+            "Apple Intelligence đang tắt. Bạn có thể bật trong Cài đặt hệ thống.",
+        ),
+        AiAvailability::ModelNotReady => t(
+            "Apple Intelligence is preparing the model. Try again later.",
+            "Apple Intelligence đang chuẩn bị mô hình. Hãy thử lại sau.",
+        ),
+        AiAvailability::HelperMissing => t(
+            "This build has no signed AI helper. Use the macOS app bundle.",
+            "Bản dựng này chưa có helper AI có chữ ký. Hãy dùng gói ứng dụng macOS.",
+        ),
+        AiAvailability::Timeout => t(
+            "The local model timed out. Try again.",
+            "Mô hình cục bộ hết thời gian chờ. Hãy thử lại.",
+        ),
+        AiAvailability::Cancelled => t("AI request cancelled.", "Đã hủy yêu cầu AI."),
+        AiAvailability::MalformedResponse => t(
+            "AI returned no supported result. Try a simpler request.",
+            "AI không trả về kết quả hợp lệ. Hãy thử yêu cầu đơn giản hơn.",
+        ),
+        AiAvailability::ProtocolError => t(
+            "Could not verify the AI helper or its response.",
+            "Không thể xác minh helper AI hoặc phản hồi.",
+        ),
+        _ => t(
+            "The on-device model is unavailable.",
+            "Mô hình trên thiết bị hiện không khả dụng.",
+        ),
     }
 }
 
@@ -322,12 +346,24 @@ impl Desktop {
             State::Ask(task, input) => {
                 let draft = *task == AiTask::DraftCommand;
                 div().flex().flex_col().gap_1()
-                    .child(if draft { "Only your request goes to Apple Intelligence. Use a read-only check." } else { "Only this line goes to Apple Intelligence. Remove any secrets before sharing." })
+                    .child(if draft {
+                        t(
+                            "Only your request goes to Apple Intelligence. Use a read-only check.",
+                            "Chỉ yêu cầu của bạn được gửi tới Apple Intelligence. Hãy dùng lệnh chỉ đọc.",
+                        )
+                    } else {
+                        t(
+                            "Only this line goes to Apple Intelligence. Remove any secrets before sharing.",
+                            "Chỉ dòng này được gửi tới Apple Intelligence. Xóa thông tin nhạy cảm trước khi chia sẻ.",
+                        )
+                    })
                     .child(row.child(div().flex_1().min_w(px(180.)).child(input.clone()))
-                    .child(button("ai-submit", if draft { "Generate draft" } else { "Explain line" }, true).on_click(cx.listener(|this, _, _, cx| this.generate(cx)))))
+                    .child(button("ai-submit", if draft { t("Generate draft", "Tạo lệnh nháp") } else { t("Explain line", "Giải thích dòng") }, true).on_click(cx.listener(|this, _, _, cx| this.generate(cx)))))
             }
-            State::Loading { .. } => row.child("Working on this Mac…"),
-            State::Failed(message) => row.text_color(rgb(theme::prod())).child(*message),
+            State::Loading { .. } => {
+                row.child(t("Working on this Mac…", "Đang xử lý trên máy Mac…"))
+            }
+            State::Failed(message) => row.child(field_error(*message)),
             State::Explanation(text) => div().child(
                 div()
                     .id("ai-explanation")
@@ -336,10 +372,10 @@ impl Desktop {
                     .child(text.clone()),
             ),
             State::Edit(input) => row
-                .child("Edit draft")
+                .child(t("Edit draft", "Sửa lệnh nháp"))
                 .child(div().flex_1().min_w(px(180.)).child(input.clone()))
                 .child(
-                    button("ai-preview", "Preview", true)
+                    button("ai-preview", t("Preview", "Xem trước"), true)
                         .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
                 ),
             State::Review(review, _) | State::Production(review, _) => {
@@ -347,17 +383,31 @@ impl Desktop {
                 let is_prod = review.environment() == "Production";
                 div().flex().flex_col().gap_1()
                     .child(div().text_color(rgb(if is_prod { theme::prod() } else { theme::text() }))
-                        .child(format!("{} · {} · Check for an empty shell prompt. Press Enter yourself to run.", review.target(), review.environment())))
+                        .child(if theme::is_vi() {
+                            format!("{} · {} · Kiểm tra dấu nhắc trống. Tự nhấn Enter để chạy.", review.target(), review.environment())
+                        } else {
+                            format!("{} · {} · Check for an empty shell prompt. Press Enter yourself to run.", review.target(), review.environment())
+                        }))
                     .child(row.child(div().font_family(MONO).flex_1().child(review.command().to_owned()))
-                        .child(button("ai-edit", "Edit", false).on_click(cx.listener(|this, _, window, cx| {
+                        .child(button("ai-edit", t("Edit", "Sửa"), false).on_click(cx.listener(|this, _, window, cx| {
                             if let State::Review(review, _) | State::Production(review, _) = &this.terminal_ai.state {
-                                let input = cx.new(|cx| Input::new("Inspection command", review.command().into(), 128, cx));
+                                let input = cx.new(|cx| Input::new("Inspection command", review.command().into(), 128, cx).with_placeholder_vi("Lệnh kiểm tra"));
                                 window.focus(&input.read(cx).focus);
                                 this.terminal_ai.state = State::Edit(input);
                                 cx.notify();
                             }
                         })))
-                        .child(button(if production { "ai-production" } else { "ai-confirm" }, if production { "Confirm production insert" } else if is_prod { "Review production" } else { "Insert without Enter" }, !is_prod)
+                        .child(button(
+                            if production { "ai-production" } else { "ai-confirm" },
+                            if production {
+                                t("Confirm production insert", "Xác nhận chèn lên Production")
+                            } else if is_prod {
+                                t("Review production", "Xem lại Production")
+                            } else {
+                                t("Insert without Enter", "Chèn không nhấn Enter")
+                            },
+                            !is_prod,
+                        )
                             .on_click(cx.listener(move |this, _, window, cx| this.insert(production, window, cx)))))
             }
         };
@@ -382,15 +432,15 @@ impl Desktop {
                         div()
                             .flex_1()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("On-device AI"),
+                            .child(t("On-device AI", "AI trên thiết bị")),
                     )
                     .child(
                         button(
                             "close-ai",
                             if matches!(state, State::Loading { .. }) {
-                                "Cancel"
+                                t("Cancel", "Hủy")
                             } else {
-                                "Close"
+                                t("Close", "Đóng")
                             },
                             false,
                         )
@@ -402,11 +452,7 @@ impl Desktop {
                     ),
             )
             .child(body)
-            .children(
-                self.terminal_ai
-                    .error
-                    .map(|message| div().text_color(rgb(theme::prod())).child(message)),
-            )
+            .children(self.terminal_ai.error.map(field_error))
     }
 }
 

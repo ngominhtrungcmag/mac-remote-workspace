@@ -22,9 +22,9 @@ use self::store::Change;
 use super::{
     Desktop,
     components::{
-        ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, heading,
-        key_value_row, modal_overlay, page_header, sidebar_group, sidebar_item,
-        sidebar_section_label, status_pill, text_tooltip,
+        ShellIcon, button, callout_box, ellipsis_text, empty_state, field_error, focus_ring,
+        form_field, heading, key_value_row, modal_overlay, page_header, sidebar_group,
+        sidebar_item, sidebar_section_label, status_pill, text_tooltip,
     },
     theme::{self, t},
 };
@@ -384,9 +384,14 @@ impl Editor {
         } else {
             let port = port.trim();
             if !port.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err("Enter a port from 1 to 65535.");
+                return Err(t(
+                    "Enter a port from 1 to 65535.",
+                    "Nhập cổng từ 1 đến 65535.",
+                ));
             }
-            profile.port = port.parse().map_err(|_| "Enter a port from 1 to 65535.")?;
+            profile.port = port
+                .parse()
+                .map_err(|_| t("Enter a port from 1 to 65535.", "Nhập cổng từ 1 đến 65535."))?;
         }
         profile.validate()?;
         Ok(match self.target.as_ref() {
@@ -1279,7 +1284,7 @@ impl Screen {
                     }
                     Err("invalid-ssh-key-file") => {
                         if let Some(editor) = home.editor.as_mut() {
-                            editor.section = EditorSection::Host;
+                            editor.section = EditorSection::Advanced;
                             editor.option_error = Some((5, t("Use an accessible regular key file, not a link. If permissions are too broad, run chmod 600 on the file.", "Dùng tệp khóa thường có thể truy cập, không dùng liên kết. Nếu quyền quá rộng, chạy chmod 600 cho tệp.")));
                         }
                     }
@@ -1698,18 +1703,15 @@ impl Screen {
                     ),
             );
         if !self.inventory_busy() && !editing {
-            actions = actions.child(
-                action(
-                    "add-host",
-                    t("+ Add host", "+ Thêm máy chủ"),
-                    true,
-                    cx,
-                    |home, window, cx| {
-                        home.open_editor(false, window, cx);
-                    },
-                )
-                .gap_1(),
-            );
+            actions = actions.child(action(
+                "add-host",
+                t("+ Add host", "+ Thêm máy chủ"),
+                true,
+                cx,
+                |home, window, cx| {
+                    home.open_editor(false, window, cx);
+                },
+            ));
         }
 
         let subtitle = if theme::is_vi() {
@@ -2196,7 +2198,7 @@ impl Screen {
                                             .map(|row_idx| {
                                                 let start = row_idx * cols;
                                                 let mut row = div()
-                                                    .h(px(164.))
+                                                    .h(px(192.))
                                                     .pb_3()
                                                     .flex()
                                                     .gap_3()
@@ -2628,7 +2630,7 @@ impl Screen {
         let message = match super::rdp_launch::endpoint(&host.profile.address, host.profile.port) {
             Ok(endpoint) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(endpoint));
-                "RDP endpoint copied."
+                t("RDP endpoint copied.", "Đã sao chép địa chỉ RDP.")
             }
             Err(error) => error.message(),
         };
@@ -2668,10 +2670,7 @@ impl Screen {
                         host.profile.name, host.profile.address, host.profile.port
                     )
                 })
-                .children(
-                    self.error
-                        .map(|error| note(error).text_color(rgb(theme::prod()))),
-                )
+                .children(self.error.map(field_error))
                 .child(self.commit_buttons(
                     t("Delete host", "Xóa máy chủ"),
                     false,
@@ -3050,7 +3049,7 @@ impl Screen {
                             .flex_wrap()
                             .gap_2()
                             .items_center()
-                            .child(note(t("Protocol", "Giao thức")))
+                            .child(note(t("Protocol", "Giao thức")).text_size(px(12.)))
                             .children(Protocol::ALL.map(|protocol| {
                                 action(
                                     protocol.label(),
@@ -3066,29 +3065,13 @@ impl Screen {
                             })),
                     )
                 })
-                .when(editor.protocol == Protocol::Ssh, |form| {
-                    let picker_field = identity.clone();
-                    let field_error = |index| editor.option_error.filter(|(field, _)| *field == index)
-                        .map(|(_, message)| note(message).text_color(rgb(theme::prod())));
-                    form.child(div().flex().flex_col().gap_1()
-                        .child(t("ProxyJump (optional)", "ProxyJump (tùy chọn)"))
-                        .child(proxy.clone())
-                        .child(note(t("Hop without a username uses the destination login. All hops require SSH agent.", "Hop không có tên đăng nhập sẽ dùng tên đăng nhập máy đích. Mọi hop cần SSH agent.")))
-                        .children(field_error(4)))
-                        .child(div().flex().flex_col().gap_1()
-                        .child(t("SSH key file (optional)", "Tệp khóa SSH (tùy chọn)"))
-                        .child(div().flex().flex_wrap().gap_2().child(div().flex_1().min_w(px(180.)).child(identity.clone()))
-                            .child(button("choose-ssh-key", t("Choose file…", "Chọn tệp…"), false)
-                                .on_click(cx.listener(move |_, _, _, cx| Editor::choose_key(picker_field.clone(), cx)))))
-                        .children(field_error(5)))
-                })
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_2()
                         .items_center()
-                        .child(note(t("Environment", "Môi trường")))
+                        .child(note(t("Environment", "Môi trường")).text_size(px(12.)))
                         .children(Environment::ALL.into_iter().map(|environment| {
                             let dot = match environment {
                                 Environment::Production => theme::prod(),
@@ -3099,7 +3082,7 @@ impl Screen {
                             action(
                                 environment.label(),
                                 environment.display_label(),
-                                false,
+                                active,
                                 cx,
                                 move |home, _, _| {
                                     if let Some(editor) = &mut home.editor {
@@ -3108,13 +3091,17 @@ impl Screen {
                                     }
                                 },
                             )
-                            .when(active, |btn| {
-                                btn.bg(rgb(theme::selected()))
-                                    .border_color(rgb(theme::accent()))
-                                    .text_color(rgb(theme::text()))
-                            })
                             .gap(px(6.))
-                            .child(div().size(px(7.)).rounded(px(999.)).bg(rgb(dot)))
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded(px(999.))
+                                    .bg(rgb(if active {
+                                        theme::button_selected_fg()
+                                    } else {
+                                        dot
+                                    })),
+                            )
                         })),
                 ),
             EditorSection::Authentication if pc => div().child(callout_box(
@@ -3145,7 +3132,7 @@ impl Screen {
                         .p_3()
                         .rounded_md()
                         .border_1()
-                        .border_color(rgb(theme::border()))
+                        .border_color(rgb(theme::border_subtle()))
                         .bg(rgb(theme::bg()))
                         .flex()
                         .flex_col()
@@ -3172,18 +3159,46 @@ impl Screen {
                             false,
                         )),
                 ),
-            EditorSection::Advanced => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(t("Tags", "Thẻ"))
-                        .child(tags_input.clone()),
-                )
+            EditorSection::Advanced => {
+                let picker_field = identity.clone();
+                let field_error_msg = |index| {
+                    editor
+                        .option_error
+                        .filter(|(field, _)| *field == index)
+                        .map(|(_, message)| message)
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(editor.protocol == Protocol::Ssh, |form| {
+                        form.child(form_field(
+                            t("ProxyJump (optional)", "ProxyJump (tùy chọn)"),
+                            proxy.clone(),
+                            Some(t(
+                                "Hop without a username uses the destination login. All hops require SSH agent.",
+                                "Hop không có tên đăng nhập sẽ dùng tên đăng nhập máy đích. Mọi hop cần SSH agent.",
+                            )),
+                            field_error_msg(4),
+                        ))
+                        .child(form_field(
+                            t("SSH key file (optional)", "Tệp khóa SSH (tùy chọn)"),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(div().flex_1().min_w(px(180.)).child(identity.clone()))
+                                .child(
+                                    button("choose-ssh-key", t("Choose file…", "Chọn tệp…"), false)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            Editor::choose_key(picker_field.clone(), cx)
+                                        })),
+                                ),
+                            None::<&'static str>,
+                            field_error_msg(5),
+                        ))
+                    })
+                    .child(form_field(t("Tags", "Thẻ"), tags_input.clone(), None::<&str>, None::<&str>))
                 .child(if pc { callout_box(
                     ShellIcon::Pc, theme::accent(), theme::info_bg(), theme::border(),
                     t("Display and devices", "Màn hình và thiết bị"),
@@ -3198,7 +3213,8 @@ impl Screen {
                         "Unknown or changed SSH host keys are always verified before authentication.",
                         "Khóa máy chủ SSH lạ hoặc thay đổi luôn được kiểm tra trước khi xác thực.",
                     ),
-                ) }),
+                ) })
+            }
         };
 
         let commit_label = if editor.from_library && editor.target.is_some() {
@@ -3263,45 +3279,32 @@ impl Screen {
                     .min_h_0()
                     .overflow_y_scroll()
                     .pr_1()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .w(px(148.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .pr_2()
-                                    .border_r_1()
-                                    .border_color(rgb(theme::border()))
-                                    .child(section_button(
-                                        EditorSection::Host,
-                                        "editor-section-host",
-                                        if pc { ShellIcon::Pc } else { ShellIcon::Server },
-                                        if pc { t("General", "Chung") } else { t("Host", "Máy chủ") },
-                                        cx,
-                                    ))
-                                    .child(section_button(
-                                        EditorSection::Authentication,
-                                        "editor-section-auth",
-                                        ShellIcon::Key,
-                                        if pc { t("Account", "Tài khoản") } else { t("Authentication", "Xác thực") },
-                                        cx,
-                                    ))
-                                    .child(section_button(
-                                        EditorSection::Advanced,
-                                        "editor-section-advanced",
-                                        ShellIcon::Settings,
-                                        t("Advanced", "Nâng cao"),
-                                        cx,
-                                    )),
-                            )
-                            .child(div().flex_1().min_w(px(220.)).child(section_body)),
-                    ),
+                    .child(EditorBodyLayout {
+                        tabs: vec![
+                            section_button(
+                                EditorSection::Host,
+                                "editor-section-host",
+                                if pc { ShellIcon::Pc } else { ShellIcon::Server },
+                                if pc { t("General", "Chung") } else { t("Host", "Máy chủ") },
+                                cx,
+                            ),
+                            section_button(
+                                EditorSection::Authentication,
+                                "editor-section-auth",
+                                ShellIcon::Key,
+                                if pc { t("Account", "Tài khoản") } else { t("Authentication", "Xác thực") },
+                                cx,
+                            ),
+                            section_button(
+                                EditorSection::Advanced,
+                                "editor-section-advanced",
+                                ShellIcon::Settings,
+                                t("Advanced", "Nâng cao"),
+                                cx,
+                            ),
+                        ],
+                        body: section_body,
+                    }),
             )
             .child(
                 div()
@@ -3381,23 +3384,14 @@ impl Screen {
                                 ),
                         )
                     })
-                    .children(self.error.map(|error| {
-                        note(error)
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(theme::prod()))
-                            .bg(rgb(theme::warning_bg()))
-                            .text_color(rgb(theme::prod()))
-                    }))
+                    .children(self.error.map(field_error))
                     .child(
                         div()
                             .flex()
                             .justify_end()
                             .pt_2()
                             .border_t_1()
-                            .border_color(rgb(theme::border()))
+                            .border_color(rgb(theme::border_subtle()))
                             .child(self.commit_buttons(commit_label, true, cx, |home, window, cx| {
                                 if let Some(editor) = &home.editor {
                                     match editor.change(cx) {
@@ -3410,7 +3404,7 @@ impl Screen {
                                             ),
                                             Err(error) => {
                                                 if let Some(editor) = home.editor.as_mut() {
-                                                    editor.section = EditorSection::Host;
+                                                    editor.section = EditorSection::Advanced;
                                                     editor.option_error = Some(error);
                                                 }
                                             }
@@ -3496,8 +3490,55 @@ fn panel() -> Div {
         .p_3()
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::border()))
+        .border_color(rgb(theme::border_subtle()))
         .bg(rgb(theme::surface()))
+}
+
+#[derive(gpui::IntoElement)]
+struct EditorBodyLayout {
+    tabs: Vec<Stateful<Div>>,
+    body: Div,
+}
+
+impl RenderOnce for EditorBodyLayout {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        if window.viewport_size().width >= px(640.) {
+            div()
+                .w_full()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(148.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pr_2()
+                        .border_r_1()
+                        .border_color(rgb(theme::border_subtle()))
+                        .children(self.tabs),
+                )
+                .child(div().flex_1().min_w_0().child(self.body))
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(rgb(theme::border_subtle()))
+                        .children(self.tabs),
+                )
+                .child(div().w_full().min_w_0().child(self.body))
+        }
+    }
 }
 
 fn note(text: impl Into<gpui::SharedString>) -> Div {
@@ -3825,23 +3866,21 @@ fn host_card(
     let is_prod = profile.environment == Environment::Production;
     let base_bg = if selected {
         theme::selected()
-    } else if is_prod {
-        theme::prod_row_bg()
     } else {
         theme::surface()
     };
     let card_hover = if selected {
         theme::selected()
-    } else if is_prod {
-        theme::warning_bg()
     } else {
         theme::surface_elevated()
     };
+    let star_ring = focus_ring();
     let full_name = profile.name.clone();
     let full_addr = format!("{}:{}", profile.address, profile.port);
     let tooltip_addr = full_addr.clone();
     div()
         .id(gpui::SharedString::from(format!("card-{id}")))
+        .relative()
         .w_full()
         .min_w_0()
         .overflow_hidden()
@@ -3853,13 +3892,21 @@ fn host_card(
         .border_1()
         .border_color(rgb(if selected {
             theme::accent()
-        } else if is_prod {
-            theme::prod()
         } else {
-            theme::border()
+            theme::border_subtle()
         }))
-        .when(is_prod, |card| card.border_l(px(3.)))
         .bg(rgb(base_bg))
+        .when(is_prod, |card| {
+            card.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.))
+                    .bg(rgb(theme::prod())),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -3887,13 +3934,17 @@ fn host_card(
                         .tab_index(0)
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .px_1()
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(4.))
                         .text_color(rgb(if host.favorite {
                             theme::prod()
                         } else {
                             theme::muted()
                         }))
+                        .focus(move |style| style.shadow(star_ring.clone()))
                         .on_click(cx.listener(move |desktop, _, window, cx| {
                             cx.stop_propagation();
                             desktop.home.toggle_favorite(&star_id, window, cx);

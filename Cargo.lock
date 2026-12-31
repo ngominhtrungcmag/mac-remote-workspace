@@ -7163,10 +7163,13 @@ dependencies = [
 name = "workspace-desktop"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "cc",
  "dirs 5.0.1",
  "gpui",
  "image",
+ "objc2",
+ "objc2-foundation",
  "rusqlite",
  "serde",
  "serde_json",

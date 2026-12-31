@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     Desktop, MONO,
     components::{
-        ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, page_header,
-        section_card, section_tab, text_tooltip,
+        ShellIcon, button, button_sm, callout_box, ellipsis_text, empty_state, field_error,
+        focus_ring, form_field, page_header, section_card, section_tab, table_header, table_shell,
+        text_tooltip,
     },
     home::{self, Environment, Protocol},
     theme::{self, ACCENT, CYAN_ACCENT, ThemeMode, t},
@@ -31,9 +32,11 @@ enum Section {
     Security,
     Activity,
     Accessibility,
+    #[cfg(target_os = "macos")]
+    Updates,
 }
 
-const SECTIONS: [(&str, Section, ShellIcon); 6] = [
+const SECTIONS: &[(&str, Section, ShellIcon)] = &[
     ("appearance", Section::Appearance, ShellIcon::Settings),
     ("terminal", Section::Terminal, ShellIcon::Terminal),
     ("shortcuts", Section::KeyboardShortcuts, ShellIcon::Command),
@@ -44,6 +47,8 @@ const SECTIONS: [(&str, Section, ShellIcon); 6] = [
         Section::Accessibility,
         ShellIcon::Accessibility,
     ),
+    #[cfg(target_os = "macos")]
+    ("updates", Section::Updates, ShellIcon::Settings),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +89,8 @@ impl Section {
             Self::Security => "Security",
             Self::Activity => "Activity",
             Self::Accessibility => "Accessibility",
+            #[cfg(target_os = "macos")]
+            Self::Updates => "Updates",
         }
     }
 
@@ -95,6 +102,8 @@ impl Section {
             Self::Security => t("Security", "Bảo mật"),
             Self::Activity => t("Activity", "Hoạt động"),
             Self::Accessibility => t("Accessibility", "Trợ năng"),
+            #[cfg(target_os = "macos")]
+            Self::Updates => t("Updates", "Cập nhật"),
         }
     }
 }
@@ -498,13 +507,24 @@ impl Screen {
         let label = label_input.read(cx).value.trim().to_owned();
         let mut secret = secret_input.read(cx).value.as_bytes().to_vec();
         if !valid_credential_label(&label) {
-            self.credential_error =
-                Some("Enter a label with 1–120 characters and no control characters.".to_owned());
+            self.credential_error = Some(
+                t(
+                    "Enter a label with 1–120 characters and no control characters.",
+                    "Nhập nhãn từ 1–120 ký tự và không chứa ký tự điều khiển.",
+                )
+                .to_owned(),
+            );
             cx.notify();
             return;
         }
         if secret.is_empty() {
-            self.credential_error = Some("Enter a secret to save in Keychain.".to_owned());
+            self.credential_error = Some(
+                t(
+                    "Enter a secret to save in Keychain.",
+                    "Nhập bí mật để lưu vào Keychain.",
+                )
+                .to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -545,12 +565,18 @@ impl Screen {
                 desktop.settings.credential_busy = false;
                 if let Some(input) = desktop.settings.credential_secret.as_ref() {
                     input.update(cx, |input, cx| {
-                        input.value.clear();
+                        input.clear();
                         cx.notify();
                     });
                 }
                 match result {
                     Ok(references) => {
+                        if let Some(input) = desktop.settings.credential_label.as_ref() {
+                            input.update(cx, |input, cx| {
+                                input.clear();
+                                cx.notify();
+                            });
+                        }
                         desktop.settings.credential_references = references;
                         desktop.settings.record_activity(
                             "Security",
@@ -849,7 +875,7 @@ impl Screen {
                     panel.child(note(t("Updating font size…", "Đang lưu cỡ chữ…")))
                 })
                 .when_some(self.font_size_error, |panel, message| {
-                    panel.child(div().text_color(rgb(theme::prod())).child(message))
+                    panel.child(field_error(message))
                 }),
         )
     }
@@ -1355,21 +1381,9 @@ impl Screen {
                             None,
                         )
                     } else {
-                        div()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(theme::border()))
-                            .overflow_hidden()
+                        table_shell()
                             .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .px_3()
-                                    .min_h(px(32.))
-                                    .items_center()
-                                    .bg(rgb(theme::surface_elevated()))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme::muted()))
+                                table_header()
                                     .child(div().flex_1().min_w_0().child(t("Host", "Máy chủ")))
                                     .child(div().w(px(108.)).flex_shrink_0().child(t("Algorithm", "Thuật toán")))
                                     .child(div().flex_1().min_w_0().child(t("Fingerprint", "Dấu vân tay")))
@@ -1448,7 +1462,7 @@ impl Screen {
                                             )
                                             .child(
                                                 div().w(px(96.)).flex_shrink_0().flex().justify_end().child(
-                                                    button(
+                                                    button_sm(
                                                         "remove-known-host",
                                                         if pending {
                                                             t("Pending…", "Đang chờ…")
@@ -1458,11 +1472,9 @@ impl Screen {
                                                         false,
                                                     )
                                                     .id(("remove-known-host", idx))
-                                                    .min_h(px(26.))
-                                                    .py_0()
+                                                    .text_color(rgb(theme::status_danger()))
                                                     .when(pending, |btn| {
                                                         btn.border_color(rgb(theme::status_danger()))
-                                                            .text_color(rgb(theme::status_danger()))
                                                     })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.settings.revoke_pending =
@@ -1537,13 +1549,23 @@ impl Screen {
                 div()
                     .flex()
                     .flex_wrap()
-                    .items_center()
+                    .items_end()
                     .gap_2()
                     .when_some(label_input, |row, input| {
-                        row.child(div().flex_1().min_w(px(180.)).child(input))
+                        row.child(div().flex_1().min_w(px(180.)).child(form_field(
+                            t("Label", "Nhãn"),
+                            input,
+                            None::<&'static str>,
+                            None::<&'static str>,
+                        )))
                     })
                     .when_some(secret_input, |row, input| {
-                        row.child(div().flex_1().min_w(px(180.)).child(input))
+                        row.child(div().flex_1().min_w(px(180.)).child(form_field(
+                            t("Secret", "Bí mật"),
+                            input,
+                            None::<&'static str>,
+                            None::<&'static str>,
+                        )))
                     })
                     .child(
                         button(
@@ -1563,7 +1585,7 @@ impl Screen {
                     ),
             )
             .when_some(self.credential_error.as_deref(), |panel, error| {
-                panel.child(div().text_color(rgb(theme::prod())).child(error.to_owned()))
+                panel.child(field_error(error.to_owned()))
             });
 
         if self.credential_references.is_empty() {
@@ -1607,7 +1629,7 @@ impl Screen {
                                         ),
                                 )
                                 .child(
-                                    button(
+                                    button_sm(
                                         "delete-credential-reference",
                                         if confirm {
                                             t("Confirm delete", "Xác nhận xóa")
@@ -1617,9 +1639,9 @@ impl Screen {
                                         false,
                                     )
                                     .id(("delete-credential-reference", index))
+                                    .text_color(rgb(theme::status_danger()))
                                     .when(confirm, |btn| {
                                         btn.border_color(rgb(theme::status_danger()))
-                                            .text_color(rgb(theme::status_danger()))
                                     })
                                     .when(
                                         !self.credential_busy,
@@ -1743,7 +1765,12 @@ impl Screen {
         }
     }
 
-    pub(super) fn view(&self, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
+    pub(super) fn view(
+        &self,
+        home: &home::Screen,
+        #[cfg(target_os = "macos")] updater: &super::updater::Updater,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
         let (description, content) = match self.section {
             Section::Appearance => (
                 t(
@@ -1787,6 +1814,14 @@ impl Screen {
                 ),
                 self.accessibility_tab(cx),
             ),
+            #[cfg(target_os = "macos")]
+            Section::Updates => (
+                t(
+                    "Software updates from GitHub Releases",
+                    "Bản cập nhật từ GitHub Releases",
+                ),
+                updater.view(cx),
+            ),
         };
         let title = self.section.title();
 
@@ -1813,7 +1848,7 @@ impl Screen {
                     .bg(rgb(theme::surface()))
                     .border_b_1()
                     .border_color(rgb(theme::border()))
-                    .children(SECTIONS.map(|(id, section, icon)| {
+                    .children(SECTIONS.iter().map(|&(id, section, icon)| {
                         section_tab(id, icon, section.display_title(), self.section == section)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.activate(id);

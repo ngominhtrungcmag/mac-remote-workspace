@@ -159,6 +159,100 @@ pub(super) fn button(
     control
 }
 
+pub(super) fn button_sm(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    button(id, label, selected)
+        .min_h(px(28.))
+        .h(px(28.))
+        .px_2()
+        .py_0()
+        .text_size(px(12.))
+}
+
+pub(super) fn field_error(message: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(6.))
+        .px_2()
+        .py(px(6.))
+        .rounded(px(RADIUS_MD))
+        .bg(rgb(theme::warning_bg()))
+        .border_1()
+        .border_color(rgb(theme::prod()))
+        .text_size(px(12.))
+        .text_color(rgb(theme::prod()))
+        .child(
+            div()
+                .pt(px(1.))
+                .flex_shrink_0()
+                .child(ShellIcon::AlertTriangle.sized(13., theme::prod())),
+        )
+        .child(div().flex_1().min_w_0().child(message.into()))
+}
+
+pub(super) fn form_field(
+    label: impl Into<SharedString>,
+    input: impl IntoElement,
+    hint: Option<impl Into<SharedString>>,
+    error: Option<impl Into<SharedString>>,
+) -> Div {
+    let label = label.into();
+    let hint = hint.map(Into::into);
+    let error = error.map(Into::into);
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w_0()
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme::muted()))
+                .child(label),
+        )
+        .child(input)
+        .when_some(hint, |el, text| {
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::muted()))
+                    .child(text),
+            )
+        })
+        .when_some(error, |el, text| el.child(field_error(text)))
+}
+
+pub(super) fn table_shell() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(RADIUS_MD))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(theme::border_subtle()))
+        .bg(rgb(theme::surface()))
+}
+
+pub(super) fn table_header() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_h(px(34.))
+        .px_3()
+        .bg(rgb(theme::surface_elevated()))
+        .border_b_1()
+        .border_color(rgb(theme::border_subtle()))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme::muted()))
+}
+
 pub(super) fn heading(label: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(16.))
@@ -178,7 +272,7 @@ pub(super) fn section_card(
         .p_4()
         .rounded(px(RADIUS_LG))
         .border_1()
-        .border_color(rgb(theme::border()))
+        .border_color(rgb(theme::border_subtle()))
         .bg(rgb(theme::surface()))
         .flex()
         .flex_col()
@@ -518,7 +612,7 @@ pub(super) fn page_header(
         .gap_3()
         .pb(px(12.))
         .border_b_1()
-        .border_color(rgb(theme::border()))
+        .border_color(rgb(theme::border_subtle()))
         .child(
             div()
                 .flex()
@@ -618,7 +712,7 @@ pub(super) fn empty_state(
         .p(px(28.))
         .rounded(px(RADIUS_LG))
         .border_1()
-        .border_color(rgb(theme::border()))
+        .border_color(rgb(theme::border_subtle()))
         .bg(rgb(theme::surface()))
         .child(
             div()

@@ -16,8 +16,8 @@ use workspace_core::{
 use super::{
     Desktop, Tab,
     components::{
-        ShellIcon, button, callout_box, ellipsis_text, focus_ring, heading, key_value_row,
-        text_tooltip,
+        ShellIcon, button, callout_box, ellipsis_text, field_error, focus_ring, heading,
+        key_value_row, text_tooltip,
     },
     home::{ConnectionOptions, Host, Input, saved_hosts, ssh_trust_directory},
     route,
@@ -1220,11 +1220,16 @@ impl Connection {
             }))
             .child(content)
             .children(self.message.clone().map(|(message, error)| {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_color(rgb(if error { theme::prod() } else { theme::muted() }))
-                    .child(message)
+                if error {
+                    field_error(message)
+                } else {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
+                        .child(message)
+                }
             }))
             .child(controls);
         div()

@@ -207,6 +207,10 @@ impl Input {
         input
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.prefill(String::new());
+    }
+
     fn replace(&mut self, range: Range<usize>, text: &str) -> bool {
         let replaced = self
             .selection
@@ -452,8 +456,9 @@ impl Render for Input {
         let focus = self.focus.clone();
         let focus_border = theme::accent();
         let ring = components::focus_ring();
+        let element_id = SharedString::from(format!("input-{:?}", cx.entity_id()));
         div()
-            .id(self.placeholder)
+            .id(element_id)
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .w_full()
@@ -464,7 +469,7 @@ impl Render for Input {
             .border_1()
             .border_color(rgb(theme::border()))
             .rounded_md()
-            .bg(rgb(theme::bg()))
+            .bg(rgb(theme::surface_elevated()))
             .focus(move |style| style.border_color(rgb(focus_border)).shadow(ring.clone()))
             .overflow_hidden()
             .on_key_down(cx.listener(Self::key))
@@ -680,6 +685,21 @@ mod tests {
         let range = selection.replacement_range(&value, None).unwrap();
         assert!(selection.replace(&mut value, range, "ế", 64));
         assert_eq!(value, "a界ế");
+    }
+
+    #[test]
+    fn paste_preserves_password_spaces_symbols_and_unicode() {
+        for ending in ["", "\n", "\r", "\r\n"] {
+            let text = format!(" Đ🛠!@#  {ending}");
+            assert_eq!(super::clipboard_line(&text), Some(" Đ🛠!@#  "));
+        }
+    }
+
+    #[test]
+    fn empty_or_multiline_paste_does_not_replace_selection() {
+        for text in ["", "\n", "\r\n", "a\nb", "a\rb", "a\n\n", "a\r\nb\r\n"] {
+            assert_eq!(super::clipboard_line(text), None);
+        }
     }
 
     #[test]

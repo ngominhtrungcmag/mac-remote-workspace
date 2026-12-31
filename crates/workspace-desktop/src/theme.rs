@@ -103,6 +103,10 @@ pub(super) fn border() -> u32 {
     if is_dark() { BORDER } else { LIGHT_BORDER }
 }
 
+pub(super) fn border_subtle() -> u32 {
+    if is_dark() { 0x222731 } else { 0xE2E8F0 }
+}
+
 pub(super) fn text() -> u32 {
     if is_dark() { TEXT } else { LIGHT_TEXT }
 }

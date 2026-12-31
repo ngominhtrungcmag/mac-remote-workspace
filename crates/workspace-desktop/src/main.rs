@@ -59,6 +59,8 @@ mod theme;
 mod trust_fixture;
 #[cfg(test)]
 mod trust_ui;
+#[cfg(target_os = "macos")]
+mod updater;
 
 #[cfg(test)]
 mod trust_window {
@@ -462,6 +464,8 @@ struct Desktop {
     files: files::Screen,
     network: network::Screen,
     settings: settings::Screen,
+    #[cfg(target_os = "macos")]
+    updater: updater::Updater,
     library: library::Screen,
     sidebar_preference: Option<bool>,
     palette_open: bool,
@@ -590,13 +594,14 @@ impl Desktop {
         .detach();
 
         let view = cx.weak_entity();
+        let close_shutdown = shutdown.clone();
         window.on_window_should_close(cx, move |window, cx| {
-            shutdown.cancel.close();
+            close_shutdown.cancel.close();
             let terminal_stopping = view
-                .update(cx, |this, cx| this.begin_quit(&shutdown, window, cx))
+                .update(cx, |this, cx| this.begin_quit(&close_shutdown, window, cx))
                 .unwrap_or(false);
             if !terminal_stopping {
-                shutdown.request_quit(cx);
+                close_shutdown.request_quit(cx);
             }
             false
         });
@@ -635,6 +640,12 @@ impl Desktop {
                 settings::Screen::default()
             } else {
                 settings::Screen::load(cx)
+            },
+            #[cfg(target_os = "macos")]
+            updater: if smoke_replay {
+                Default::default()
+            } else {
+                updater::Updater::start(cx, shutdown.clone())
             },
             library: library::Screen::new(cx),
             sidebar_preference: None,
@@ -1970,6 +1981,18 @@ impl Render for Desktop {
         theme::set_runtime_locale(self.settings.is_vietnamese());
         theme::set_runtime_focus_ring(self.settings.focus_ring_enabled());
 
+        #[cfg(target_os = "macos")]
+        if self.updater.preparing_restart() {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(theme::bg()))
+                .text_color(rgb(theme::text()))
+                .child(t("Preparing to restart…", "Đang chuẩn bị khởi động lại…"));
+        }
+
         let collapsed = sidebar_collapsed(window.viewport_size().width, self.sidebar_preference);
         let setup_generation = self.visible_setup_generation();
         let mut root = div()
@@ -2343,7 +2366,12 @@ impl Render for Desktop {
                                 }
                                 Tab::Files => self.files.view(self.home.all_hosts_slice(), cx),
                                 Tab::Library => self.library.view(&self.home, collapsed, cx),
-                                Tab::Settings => self.settings.view(&self.home, cx),
+                                Tab::Settings => self.settings.view(
+                                    &self.home,
+                                    #[cfg(target_os = "macos")]
+                                    &self.updater,
+                                    cx,
+                                ),
                                 Tab::Network => self.network.view(cx),
                                 Tab::Replay => self
                                     .replay_panel(cx)

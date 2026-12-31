@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-- FreeRDP 3.33.1: upstream security and macOS audio/clipboard fixes. The build now includes VideoToolbox H.264 and macOS audio support, not yet enabled at runtime.
+## 1.3.0 — 2026-12-31 (Preview)
+
+- Open remote desktops in built-in FreeRDP sessions on macOS and configure display and device options at sign-in.
+- Refine host forms, file and tunnel tables, and credential fields. Password fields accept single-line paste while blocking copy and cut.
+- View the installed macOS version and open GitHub Releases from Settings → Updates. Preview builds still require manual updates.
+
+- Bundle FreeRDP 3.35.1 with VideoToolbox H.264 support and optional audio and clipboard channels on macOS.
 
 ## 1.2.0 — 2026-12-31 (Preview)
 

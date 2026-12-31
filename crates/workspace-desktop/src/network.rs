@@ -13,8 +13,8 @@ use super::{
     Desktop, MONO,
     ai_ui::{Job, availability_message},
     components::{
-        ShellIcon, button, callout_box, empty_state, focus_ring, page_header, section_card,
-        section_tab, status_pill,
+        ShellIcon, button, button_sm, callout_box, empty_state, focus_ring, page_header,
+        section_card, section_tab, status_pill, table_header, table_shell,
     },
     home::{Host, Input},
     rdp_launch, route,
@@ -507,7 +507,8 @@ impl Screen {
     fn validate_jump_chain(&mut self, cx: &mut Context<Desktop>) {
         match ProxyJumpChain::new(self.jump_hops.clone()).and_then(|chain| chain.argument()) {
             Ok(arg) => {
-                self.jump_status = Some((format!("Chain ready: {arg}"), false));
+                let prefix = t("Chain ready:", "Chuỗi sẵn sàng:");
+                self.jump_status = Some((format!("{prefix} {arg}"), false));
             }
             Err(err) => {
                 self.jump_status = Some((err.to_owned(), true));
@@ -958,18 +959,8 @@ impl Screen {
                 None,
             ));
         } else {
-            let mut table = panel().child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .bg(rgb(theme::surface_elevated()))
-                    .border_b_1()
-                    .border_color(rgb(theme::border()))
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::muted()))
+            let mut table = table_shell().child(
+                table_header()
                     .child(
                         div()
                             .flex_1()
@@ -997,6 +988,21 @@ impl Screen {
                     ),
             );
             for (index, tunnel) in self.tunnels.iter().enumerate() {
+                let process_status = self
+                    .tunnel_processes
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(SshTunnel::status);
+                let failed = matches!(
+                    process_status,
+                    Some(workspace_core::tunnel::SshTunnelStatus::Failed(_))
+                );
+                let running = matches!(
+                    process_status,
+                    Some(workspace_core::tunnel::SshTunnelStatus::Running)
+                ) || (process_status.is_none()
+                    && self.tunnel_running.get(index).copied().unwrap_or(false));
+                let starting = self.tunnel_starting.get(index).copied().unwrap_or(false);
                 table = table.child(
                     div()
                         .flex()
@@ -1005,7 +1011,7 @@ impl Screen {
                         .px_3()
                         .py_2()
                         .border_t_1()
-                        .border_color(rgb(theme::border()))
+                        .border_color(rgb(theme::border_subtle()))
                         .child(
                             div()
                                 .flex_1()
@@ -1024,50 +1030,33 @@ impl Screen {
                                 .text_size(px(12.))
                                 .child(format!("{}:{}", tunnel.target.host, tunnel.target.port)),
                         )
-                        .child(div().w(px(120.)).flex_shrink_0().child({
-                            let process_status = self
-                                .tunnel_processes
-                                .get(index)
-                                .and_then(Option::as_ref)
-                                .map(SshTunnel::status);
-                            let failed = matches!(
-                                process_status,
-                                Some(workspace_core::tunnel::SshTunnelStatus::Failed(_))
-                            );
-                            let running = matches!(
-                                process_status,
-                                Some(workspace_core::tunnel::SshTunnelStatus::Running)
-                            ) || (process_status.is_none()
-                                && self.tunnel_running.get(index).copied().unwrap_or(false));
-                            status_pill(
-                                None,
-                                if failed {
-                                    t("Failed", "Thất bại")
-                                } else if running {
-                                    t("Running", "Đang chạy")
-                                } else if self.tunnel_starting.get(index).copied().unwrap_or(false)
-                                {
-                                    t("Starting…", "Đang bật…")
-                                } else {
-                                    t("Stopped", "Đã dừng")
-                                },
-                                if failed {
-                                    theme::prod()
-                                } else if running {
-                                    theme::status_success()
-                                } else {
-                                    theme::muted()
-                                },
-                                if failed {
-                                    theme::warning_bg()
-                                } else if running {
-                                    theme::success_bg()
-                                } else {
-                                    theme::muted_pill_bg()
-                                },
-                                theme::border(),
-                            )
-                        }))
+                        .child(div().w(px(120.)).flex_shrink_0().child(status_pill(
+                            None,
+                            if failed {
+                                t("Failed", "Thất bại")
+                            } else if running {
+                                t("Running", "Đang chạy")
+                            } else if starting {
+                                t("Starting…", "Đang bật…")
+                            } else {
+                                t("Stopped", "Đã dừng")
+                            },
+                            if failed {
+                                theme::prod()
+                            } else if running {
+                                theme::status_success()
+                            } else {
+                                theme::muted()
+                            },
+                            if failed {
+                                theme::warning_bg()
+                            } else if running {
+                                theme::success_bg()
+                            } else {
+                                theme::muted_pill_bg()
+                            },
+                            theme::border(),
+                        )))
                         .child(
                             div()
                                 .w(px(208.))
@@ -1076,17 +1065,13 @@ impl Screen {
                                 .justify_end()
                                 .gap_1()
                                 .child(
-                                    button(
+                                    button_sm(
                                         "toggle-tunnel",
-                                        if self.tunnel_running.get(index).copied().unwrap_or(false)
-                                        {
+                                        if failed {
+                                            t("Retry", "Thử lại")
+                                        } else if running {
                                             t("Stop", "Dừng")
-                                        } else if self
-                                            .tunnel_starting
-                                            .get(index)
-                                            .copied()
-                                            .unwrap_or(false)
-                                        {
+                                        } else if starting {
                                             t("Starting…", "Đang bật…")
                                         } else {
                                             t("Start", "Bật")
@@ -1094,10 +1079,8 @@ impl Screen {
                                         false,
                                     )
                                     .id(("toggle-tunnel", index))
-                                    .min_h(px(26.))
-                                    .py_0()
                                     .when(
-                                        !self.tunnel_starting.get(index).copied().unwrap_or(false),
+                                        !starting,
                                         |button| {
                                             button.on_click(cx.listener(move |this, _, _, cx| {
                                                 this.network.toggle_tunnel(index, cx);
@@ -1106,10 +1089,8 @@ impl Screen {
                                     ),
                                 )
                                 .child(
-                                    button("copy-tunnel-endpoint", t("Copy", "Chép"), false)
+                                    button_sm("copy-tunnel-endpoint", t("Copy", "Chép"), false)
                                         .id(("copy-tunnel-endpoint", index))
-                                        .min_h(px(26.))
-                                        .py_0()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(tunnel) = this.network.tunnels.get(index) {
                                                 cx.write_to_clipboard(
@@ -1129,10 +1110,9 @@ impl Screen {
                                         })),
                                 )
                                 .child(
-                                    button("remove-tunnel", t("Remove", "Xóa"), false)
+                                    button_sm("remove-tunnel", t("Remove", "Xóa"), false)
                                         .id(("remove-tunnel", index))
-                                        .min_h(px(26.))
-                                        .py_0()
+                                        .text_color(rgb(theme::status_danger()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.network.remove_tunnel(index, cx);
                                         })),
@@ -1821,14 +1801,7 @@ fn normalized_tunnel_user(username: Option<&str>) -> String {
 }
 
 fn panel() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .rounded_md()
-        .overflow_hidden()
-        .border_1()
-        .border_color(rgb(theme::border()))
-        .bg(rgb(theme::bg()))
+    table_shell()
 }
 
 #[cfg(test)]

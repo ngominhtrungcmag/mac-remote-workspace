@@ -18,8 +18,9 @@ use workspace_core::sftp::{
 use super::{
     Desktop, MONO,
     components::{
-        ShellIcon, button, callout_box, ellipsis_text, empty_state, focus_ring, heading,
-        key_value_row, modal_overlay, page_header, section_tab, status_pill, text_tooltip,
+        ShellIcon, button, button_sm, callout_box, ellipsis_text, empty_state, field_error,
+        focus_ring, heading, key_value_row, modal_overlay, page_header, section_tab, status_pill,
+        text_tooltip,
     },
     home::{Environment, Host, Input, Protocol},
     route,
@@ -320,6 +321,7 @@ pub(super) struct Screen {
     sftp_user: Option<gpui::Entity<Input>>,
     sftp_path: Option<gpui::Entity<Input>>,
     sftp_name: Option<gpui::Entity<Input>>,
+    rename_input: Option<gpui::Entity<Input>>,
     sftp: Option<Arc<SftpClient>>,
     host_generation: u64,
     active_host: Option<HostTarget>,
@@ -348,7 +350,7 @@ impl Screen {
         self.host_generation == generation
     }
 
-    fn active_transfer_count(&self) -> usize {
+    pub(super) fn active_transfer_count(&self) -> usize {
         self.transfer_queue
             .snapshot()
             .iter()
@@ -570,6 +572,7 @@ impl Screen {
     fn dismiss_safety_dialog_state(&mut self) -> bool {
         if self.safety_dialog.take().is_some() {
             self.pending_overwrite = None;
+            self.rename_input = None;
             true
         } else {
             false
@@ -853,6 +856,7 @@ impl Screen {
             sftp_name: Some(cx.new(|cx| {
                 Input::new("name", String::new(), 255, cx).with_placeholder_vi("tên mới")
             })),
+            rename_input: None,
             sftp: None,
             host_generation: 0,
             active_host: None,
@@ -1355,11 +1359,22 @@ impl Screen {
         let (Some(client), Some(entry)) = (self.sftp.clone(), self.remote_selected.clone()) else {
             return;
         };
-        let Ok(name) = self.remote_name(cx) else {
+        let name = self
+            .rename_input
+            .as_ref()
+            .map(|input| input.read(cx).value.trim().to_owned())
+            .unwrap_or_default();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+            || name.chars().any(char::is_control)
+        {
             self.remote_error =
                 Some(t("Enter a valid remote name.", "Nhập tên từ xa hợp lệ.").into());
             return;
-        };
+        }
         let parent =
             entry.path.rsplit_once('/').map_or(
                 "/",
@@ -2062,8 +2077,15 @@ impl Screen {
                             )
                             .child(
                                 button("files-rename", t("Rename…", "Đổi tên…"), false).on_click(
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(|this, _, window, cx| {
                                         if let Some(entry) = this.files.remote_selected.clone() {
+                                            let initial_name = entry.name.clone();
+                                            let input = cx.new(|cx| {
+                                                Input::new("New name", initial_name, 255, cx)
+                                                    .with_placeholder_vi("Tên mới")
+                                            });
+                                            window.focus(&input.read(cx).focus);
+                                            this.files.rename_input = Some(input);
                                             this.files.safety_dialog =
                                                 Some(SafetyDialog::Rename { entry });
                                             cx.notify();
@@ -2356,9 +2378,7 @@ impl Screen {
                         .child(t("Loading local folder…", "Đang tải thư mục cục bộ…")),
                 )
             })
-            .when_some(self.error, |header, error| {
-                header.child(div().text_color(rgb(theme::prod())).child(error))
-            })
+            .when_some(self.error, |header, error| header.child(field_error(error)))
             .when(!self.loading, |header| {
                 header.children(self.retry.clone().map(|request| {
                     folder_button("files-retry-folder", t("Retry", "Thử lại"), request, cx)
@@ -3460,7 +3480,7 @@ impl Screen {
                                 format!("Rename \"{}\" on {host_label} to:", entry.name)
                             }),
                     )
-                    .children(self.sftp_name.clone())
+                    .children(self.rename_input.clone())
                     .child(
                         div()
                             .flex()
@@ -3469,6 +3489,7 @@ impl Screen {
                             .child(button("rename-cancel", t("Cancel", "Hủy"), false).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.files.safety_dialog = None;
+                                    this.files.rename_input = None;
                                     cx.notify();
                                 }),
                             ))
@@ -3477,6 +3498,8 @@ impl Screen {
                                     cx.listener(|this, _, _, cx| {
                                         this.files.safety_dialog = None;
                                         this.files.remote_rename(cx);
+                                        this.files.rename_input = None;
+                                        cx.notify();
                                     }),
                                 ),
                             ),
@@ -3553,41 +3576,10 @@ fn control(
     selected: bool,
     cx: &mut Context<Desktop>,
 ) -> Stateful<Div> {
-    let label = label.into();
-    let hover_bg = theme::border();
-    let ring = focus_ring();
-    div()
-        .id(id)
-        .tab_index(0)
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .min_h_8()
-        .rounded_md()
-        .px_3()
-        .py_1()
-        .text_size(px(13.))
-        .font_weight(FontWeight::MEDIUM)
-        .border_1()
-        .bg(rgb(if selected {
-            theme::selected()
-        } else {
-            theme::surface()
-        }))
-        .border_color(rgb(if selected {
-            theme::accent()
-        } else {
-            theme::border()
-        }))
-        .text_color(rgb(theme::text()))
-        .hover(move |style| style.bg(rgb(hover_bg)))
-        .focus(move |style| style.shadow(ring.clone()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.files.activate(id);
-            cx.notify();
-        }))
-        .child(label)
+    button_sm(id, label, selected).on_click(cx.listener(move |this, _, _, cx| {
+        this.files.activate(id);
+        cx.notify();
+    }))
 }
 
 fn format_breadcrumb_path(path: &str) -> String {
