@@ -19,6 +19,7 @@ impl LaunchError {
 pub(super) struct RdpTarget<'a> {
     pub host: &'a str,
     pub port: u16,
+    #[cfg(not(target_os = "windows"))]
     pub endpoint: String,
 }
 
@@ -40,6 +41,9 @@ pub(super) fn rdp_target<'a>(
         return Err(LaunchError::InvalidEndpoint);
     }
     let port = port.parse().map_err(|_| LaunchError::InvalidEndpoint)?;
+    #[cfg(target_os = "windows")]
+    endpoint(host, port)?;
+    #[cfg(not(target_os = "windows"))]
     let endpoint = endpoint(host, port)?;
     let host = host
         .strip_prefix('[')
@@ -48,6 +52,7 @@ pub(super) fn rdp_target<'a>(
     Ok(RdpTarget {
         host,
         port,
+        #[cfg(not(target_os = "windows"))]
         endpoint,
     })
 }

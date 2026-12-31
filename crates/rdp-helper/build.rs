@@ -54,6 +54,20 @@ fn main() {
     ] {
         println!("cargo:rustc-link-arg={}", archive.display());
     }
+    // Intel WinPR uses Clang's __cpu_model. Link the compiler runtime after
+    // the static archives so the linker sees the reference from libwinpr.
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        let output = Command::new("xcrun")
+            .args(["clang", "-print-resource-dir"])
+            .output()
+            .expect("locate Clang runtime");
+        assert!(output.status.success(), "cannot locate Clang runtime");
+        let resource = String::from_utf8(output.stdout).unwrap();
+        println!(
+            "cargo:rustc-link-arg={}/lib/darwin/libclang_rt.osx.a",
+            resource.trim()
+        );
+    }
     for framework in [
         "Security",
         "CoreFoundation",

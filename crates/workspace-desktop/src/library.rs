@@ -631,24 +631,25 @@ impl Screen {
             .when_some(self.sort_focus.as_ref(), |actions, focus| {
                 actions.child(self.sort_control(focus, cx))
             })
-            .child(view_toggle)
-            .child(
-                button(
-                    "library-quick-rdp",
-                    t("Quick connect", "Kết nối nhanh"),
-                    false,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.select(super::Tab::Network, window, cx);
-                    this.network.show_rdp(window, cx);
-                })),
+            .child(view_toggle);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let actions = actions.child(
+            button(
+                "library-quick-rdp",
+                t("Quick connect", "Kết nối nhanh"),
+                false,
             )
-            .when(ready, |actions| {
-                actions.child(
-                    button("library-add", t("+ Add PC", "+ Thêm máy tính"), true)
-                        .on_click(cx.listener(|this, _, window, cx| this.add_pc(window, cx))),
-                )
-            });
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.select(super::Tab::Network, window, cx);
+                this.network.show_rdp(window, cx);
+            })),
+        );
+        let actions = actions.when(ready, |actions| {
+            actions.child(
+                button("library-add", t("+ Add PC", "+ Thêm máy tính"), true)
+                    .on_click(cx.listener(|this, _, window, cx| this.add_pc(window, cx))),
+            )
+        });
 
         let library = div()
             .flex()

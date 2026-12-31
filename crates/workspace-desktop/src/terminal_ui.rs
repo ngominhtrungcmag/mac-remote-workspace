@@ -182,10 +182,12 @@ impl<T> Tabs<T> {
         self.arrange(id, action)
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn is_pinned(&self, id: u64) -> bool {
         self.items[..self.pinned].iter().any(|item| item.0 == id)
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn toggle_pin(&mut self, id: u64) -> bool {
         let action = if self.is_pinned(id) {
             TabAction::Unpin
@@ -196,6 +198,7 @@ impl<T> Tabs<T> {
     }
 
     /// Move to the target's display index without changing selection or pin membership.
+    #[cfg(target_os = "macos")]
     pub(super) fn reorder(&mut self, id: u64, target: u64) -> bool {
         let index = |id| self.items.iter().position(|item| item.0 == id);
         let (Some(from), Some(to)) = (index(id), index(target)) else {
