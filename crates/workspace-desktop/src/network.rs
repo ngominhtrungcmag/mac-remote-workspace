@@ -112,6 +112,20 @@ fn start_tunnel(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RdpAction {
+    Copy,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RdpStatus {
+    Copied,
+    Failed(rdp_launch::LaunchError),
+}
+
+use super::rdp_launch::rdp_target;
+
 #[derive(Default)]
 pub(super) struct Screen {
     section: Section,
@@ -120,10 +134,7 @@ pub(super) struct Screen {
     // RDP Launcher
     rdp_host: Option<Entity<Input>>,
     rdp_port: Option<Entity<Input>>,
-    rdp_launching: bool,
-    rdp_error: Option<rdp_launch::LaunchError>,
-    rdp_notice: Option<String>,
-    rdp_task: Option<Task<()>>,
+    rdp_status: Option<RdpStatus>,
     // SSH Tunnels
     tunnel_local_port: Option<Entity<Input>>,
     tunnel_ssh_host: Option<Entity<Input>>,
@@ -222,17 +233,29 @@ impl Screen {
     pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
         let serial_ports = scan_serial_ports();
         let selected_serial_port = serial_ports.first().cloned();
+        let rdp_host = cx.new(|cx| Input::new("pc.example.com:3389", String::new(), 259, cx));
+        let rdp_port = cx.new(|cx| Input::new("3389", "3389".into(), 5, cx));
+        for input in [&rdp_host, &rdp_port] {
+            // Input also notifies on caret movement and selection.
+            let mut previous = input.read(cx).value.clone();
+            cx.observe(input, move |desktop, input, cx| {
+                let value = &input.read(cx).value;
+                if *value != previous {
+                    previous.clone_from(value);
+                    desktop.network.rdp_status = None;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         Self {
             section: Section::default(),
             show_failure: false,
             serial_ports,
             selected_serial_port,
-            rdp_host: Some(cx.new(|cx| Input::new("rdp.example.internal", String::new(), 253, cx))),
-            rdp_port: Some(cx.new(|cx| Input::new("3389", "3389".into(), 5, cx))),
-            rdp_launching: false,
-            rdp_error: None,
-            rdp_notice: None,
-            rdp_task: None,
+            rdp_host: Some(rdp_host),
+            rdp_port: Some(rdp_port),
+            rdp_status: None,
             tunnel_local_port: Some(cx.new(|cx| Input::new("15432", "15432".into(), 5, cx))),
             tunnel_ssh_host: Some(cx.new(|cx| {
                 Input::new("SSH host", String::new(), 253, cx).with_placeholder_vi("máy-chủ-ssh")
@@ -268,47 +291,36 @@ impl Screen {
         }
     }
 
-    fn launch_rdp(&mut self, cx: &mut Context<Desktop>) {
-        if self.rdp_launching {
-            return;
+    pub(super) fn show_rdp(&mut self, window: &mut gpui::Window, cx: &mut Context<Desktop>) {
+        self.section = Section::RdpLauncher;
+        if let Some(host) = &self.rdp_host {
+            window.focus(&host.read(cx).focus);
         }
-        let host = self
-            .rdp_host
-            .as_ref()
-            .map(|i| i.read(cx).value.trim().to_owned())
-            .unwrap_or_default();
-        let port = self
-            .rdp_port
-            .as_ref()
-            .and_then(|i| i.read(cx).value.trim().parse::<u16>().ok())
-            .unwrap_or(0);
-        if let Err(err) = rdp_launch::endpoint(&host, port) {
-            self.rdp_error = Some(err);
-            self.rdp_notice = None;
+        cx.notify();
+    }
+
+    fn rdp_action(&mut self, action: RdpAction, cx: &mut Context<Desktop>) {
+        let Some((host, port)) = self.rdp_host.as_ref().zip(self.rdp_port.as_ref()) else {
+            return;
+        };
+        let target = match rdp_target(&host.read(cx).value, &port.read(cx).value) {
+            Ok(target) => target,
+            Err(err) => {
+                self.rdp_status = Some(RdpStatus::Failed(err));
+                cx.notify();
+                return;
+            }
+        };
+        if action == RdpAction::Copy {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(target.endpoint));
+            self.rdp_status = Some(RdpStatus::Copied);
             cx.notify();
             return;
         }
-        self.rdp_launching = true;
-        self.rdp_error = None;
-        self.rdp_notice = None;
-        self.rdp_task = Some(cx.spawn(async move |view, cx| {
-            let result = rdp_launch::launch(&host, port).await;
-            let _ = view.update(cx, |desktop, cx| {
-                let net = &mut desktop.network;
-                net.rdp_launching = false;
-                match result {
-                    Ok(()) => {
-                        net.rdp_error = None;
-                        net.rdp_notice = Some("Opened endpoint in external RDP client.".into());
-                    }
-                    Err(err) => {
-                        net.rdp_error = Some(err);
-                        net.rdp_notice = None;
-                    }
-                }
-                cx.notify();
-            });
-        }));
+        let (host, port) = (target.host.to_owned(), target.port);
+        self.rdp_status = rdp_launch::open(&host, port, cx)
+            .err()
+            .map(RdpStatus::Failed);
         cx.notify();
     }
 
@@ -668,10 +680,10 @@ impl Screen {
     fn rdp_launcher(&self, cx: &mut Context<Desktop>) -> Div {
         let mut root = div().flex().flex_col().gap_4();
         let form = section_card(
-            t("External RDP handoff", "Mở kết nối RDP bên ngoài"),
+            t("Remote desktop", "Máy tính từ xa"),
             Some(t(
-                "Pass only the validated endpoint to your installed RDP client.",
-                "Chỉ chuyển địa chỉ đã xác thực sang ứng dụng RDP trên máy.",
+                "Enter a PC name or IP address. A port in host:port or [IPv6]:port overrides the Port field.",
+                "Nhập tên máy hoặc địa chỉ IP. Cổng trong tên-máy:cổng hoặc [IPv6]:cổng được ưu tiên hơn ô Cổng.",
             )),
             div()
                 .flex()
@@ -693,7 +705,10 @@ impl Screen {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(rgb(theme::muted()))
-                                        .child(t("Host", "Máy chủ")),
+                                        .child(t(
+                                            "PC name or IP address",
+                                            "Tên máy hoặc địa chỉ IP",
+                                        )),
                                 )
                                 .children(self.rdp_host.clone()),
                         )
@@ -733,50 +748,41 @@ impl Screen {
                                 .text_color(rgb(theme::muted()))
                                 .child(ShellIcon::Info.sized(14., theme::muted()))
                                 .child(t(
-                                    "This only launches the RDP client. Sign-in happens in the client; no password is stored or passed here.",
-                                    "Chỉ mở ứng dụng RDP. Việc đăng nhập diễn ra trong ứng dụng đó; mật khẩu không được lưu hoặc truyền đi.",
+                                    "Verify the certificate before signing in.",
+                                    "Xác minh chứng chỉ trước khi đăng nhập.",
                                 )),
                         )
                         .child(
                             button(
-                                "launch-rdp-client",
-                                if self.rdp_launching {
-                                    t("Opening…", "Đang mở…")
-                                } else {
-                                    t("Open in RDP Client", "Mở trong ứng dụng RDP")
-                                },
-                                true,
+                                "copy-rdp-endpoint",
+                                t("Copy endpoint", "Sao chép địa chỉ"),
+                                false,
                             )
-                            .when(!self.rdp_launching, |btn| {
-                                btn.on_click(
-                                    cx.listener(|this, _, _, cx| this.network.launch_rdp(cx)),
-                                )
-                            }),
-                        ),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.network.rdp_action(RdpAction::Copy, cx)
+                            })),
+                        )
+                        .when(cfg!(target_os = "macos"), |row| {
+                            row.child(
+                                button("launch-rdp-client", t("Connect", "Kết nối"), true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.network.rdp_action(RdpAction::Open, cx)
+                                    })),
+                            )
+                        }),
                 ),
         );
         root = root.child(form);
-        if let Some(err) = self.rdp_error {
-            let title = match err {
-                rdp_launch::LaunchError::InvalidEndpoint => {
-                    t("Invalid endpoint", "Địa chỉ không hợp lệ")
-                }
-                #[cfg(target_os = "macos")]
-                rdp_launch::LaunchError::ClientNotFound => {
-                    t("Client missing", "Không tìm thấy ứng dụng RDP")
-                }
-                #[cfg(target_os = "macos")]
-                rdp_launch::LaunchError::HandoffFailed => {
-                    t("Handoff failed", "Chuyển tiếp thất bại")
-                }
-                #[cfg(target_os = "macos")]
-                rdp_launch::LaunchError::TimedOut => {
-                    t("Handoff timed out", "Hết thời gian chuyển tiếp")
-                }
-                #[cfg(not(target_os = "macos"))]
-                rdp_launch::LaunchError::UnsupportedPlatform => {
-                    t("Manual RDP handoff", "Mở RDP thủ công")
-                }
+        if let Some(RdpStatus::Failed(err)) = self.rdp_status {
+            let (title, body_vi) = match err {
+                rdp_launch::LaunchError::InvalidEndpoint => (
+                    t("Invalid endpoint", "Địa chỉ không hợp lệ"),
+                    "Nhập tên máy hoặc địa chỉ IP hợp lệ và cổng từ 1 đến 65535.",
+                ),
+                rdp_launch::LaunchError::Unavailable => (
+                    t("RDP unavailable", "RDP không khả dụng"),
+                    "Không thể mở cửa sổ máy tính từ xa.",
+                ),
             };
             root = root.child(callout_box(
                 ShellIcon::AlertTriangle,
@@ -784,17 +790,24 @@ impl Screen {
                 theme::warning_bg(),
                 theme::prod(),
                 title,
-                err.message(),
+                t(err.message(), body_vi),
             ));
         }
-        if let Some(notice) = &self.rdp_notice {
+        if self.rdp_status == Some(RdpStatus::Copied) {
+            let (title, body) = (
+                t("Endpoint copied", "Đã sao chép địa chỉ"),
+                t(
+                    "The PC address and port are on the clipboard.",
+                    "Đã sao chép địa chỉ máy tính và cổng vào bảng nhớ tạm.",
+                ),
+            );
             root = root.child(callout_box(
                 ShellIcon::CheckCircle,
                 theme::status_success(),
                 theme::success_bg(),
                 theme::border(),
-                t("Handoff requested", "Đã gửi yêu cầu mở RDP"),
-                notice.clone(),
+                title,
+                body,
             ));
         }
         root
@@ -1821,6 +1834,62 @@ fn panel() -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdp_copy_and_launch_use_the_same_canonical_endpoint() {
+        for (input, port, expected) in [
+            (" PC.Example ", "3390", "pc.example:3390"),
+            ("PC.Example:443", "3389", "pc.example:443"),
+            ("192.0.2.10:65535", "", "192.0.2.10:65535"),
+            ("[2001:0db8::1]:443", "3389", "[2001:db8::1]:443"),
+            ("[::1]", "1", "[::1]:1"),
+            ("2001:db8::1:443", "3389", "[2001:db8::1:443]:3389"),
+        ] {
+            let target = rdp_target(input, port).unwrap();
+            assert_eq!(target.endpoint, expected);
+            assert_eq!(
+                rdp_launch::endpoint(target.host, target.port).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn rdp_rejects_malformed_or_injected_endpoints_without_port_fallback() {
+        for input in [
+            "",
+            ":3389",
+            "pc:",
+            "pc:0",
+            "pc:65536",
+            "pc:+22",
+            "pc:1:2",
+            "[::1]:",
+            "[::1]:22:44",
+            "[pc]:443",
+            "[::1",
+            "999.0.0.1",
+            "rdp://pc:3389",
+            "user:password@pc",
+            "pc;open",
+            "-option",
+            "pc:3389&x=1",
+            "pc%0A",
+            "pc\n",
+            "pc:3389\r\nusername:s:x",
+        ] {
+            assert!(
+                matches!(
+                    rdp_target(input, "3389"),
+                    Err(rdp_launch::LaunchError::InvalidEndpoint)
+                ),
+                "{input:?}"
+            );
+        }
+        for port in ["", "0", "65536", "+22", "3389\n", "22;id"] {
+            assert!(rdp_target("::1", port).is_err());
+        }
+    }
 
     #[test]
     fn independent_network_tabs_start_on_tunnels_without_failure() {

@@ -7,6 +7,11 @@ use std::{net::IpAddr, path::Path, time::Duration};
 
 use sha2::{Digest, Sha256};
 
+pub mod files;
+pub mod remote_app;
+#[cfg(target_os = "macos")]
+pub mod snapshot;
+
 pub const MAX_HELPER_MESSAGE: usize = 1024 * 1024;
 pub const MAX_FRAME_DIMENSION: u32 = 16_384;
 

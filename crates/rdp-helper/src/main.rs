@@ -95,7 +95,23 @@ fn replay(mut out: impl Write) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if !args.next().is_some_and(|arg| arg == "--offline-replay") || args.next().is_some() {
+    let mode = args.next();
+    if args.next().is_some() {
+        return ExitCode::FAILURE;
+    }
+    #[cfg(target_os = "macos")]
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--live")) {
+        unsafe extern "C" {
+            fn rw_live() -> std::ffi::c_int;
+        }
+        // SAFETY: process entry point with exclusive use of stdin/stdout, no borrowed pointers.
+        return if unsafe { rw_live() } == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    if !mode.is_some_and(|arg| arg == "--offline-replay") {
         return ExitCode::FAILURE;
     }
 

@@ -50,10 +50,43 @@ fn emits_four_top_down_opaque_bgra_test_cards() {
 
 #[test]
 fn rejects_other_invocations_without_output() {
-    for args in [&[][..], &["--other"], &["--offline-replay", "extra"]] {
+    for args in [
+        &[][..],
+        &["--other"],
+        &["--offline-replay", "extra"],
+        &["--live", "extra"],
+    ] {
         let output = Command::new(HELPER).args(args).output().unwrap();
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_rejects_malformed_private_pipe_input_before_network_access() {
+    use std::{io::Write, process::Stdio};
+    for malformed in [
+        b"\x00\x00".as_slice(),
+        b"\xfe\x00",
+        b"\x03\x00/a/\x01\x00",
+        b"\x02\x00pc\x00\x00",
+        b"\x02\x00pc\x01\x00",
+        b"\x02\x00pc\x01\x00\x10\x00\x00",
+    ] {
+        let mut child = Command::new(HELPER)
+            .arg("--live")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(malformed).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.stdout, b"E\x04");
         assert!(output.stderr.is_empty());
     }
 }

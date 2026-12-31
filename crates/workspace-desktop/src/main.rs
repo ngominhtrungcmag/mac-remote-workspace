@@ -15,6 +15,10 @@ mod network;
 #[path = "network_windows.rs"]
 mod network;
 mod rdp_launch;
+#[cfg(target_os = "macos")]
+mod rdp_session;
+#[cfg(target_os = "macos")]
+mod rdp_window;
 mod replay;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod route;
@@ -575,7 +579,6 @@ impl Desktop {
         cx.on_app_quit(|this, cx| {
             this.terminal_ai = Default::default();
             this.network.reset_ai();
-            this.home.cancel_rdp_launch();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             this.network.stop_tunnels();
             this.save_restored_sessions();
@@ -794,7 +797,7 @@ impl Desktop {
 
     fn launch_pc(&mut self, id: &str, cx: &mut Context<Self>) {
         self.settings
-            .record_activity("RDP", "Launch handoff", "Requested");
+            .record_activity("RDP", "Remote desktop", "Requested");
         self.home.launch_rdp(id, cx);
     }
 
@@ -2125,7 +2128,6 @@ impl Render for Desktop {
                             ListKeyAction::ActivateSelected => {
                                 if let Some(id) = this.library.selected_host_id(&this.home)
                                     && !this.home.inventory_busy()
-                                    && !this.home.rdp_pending()
                                 {
                                     if cfg!(target_os = "macos") {
                                         this.launch_pc(&id, cx);

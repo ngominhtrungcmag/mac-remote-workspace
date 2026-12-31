@@ -81,6 +81,13 @@ impl CredentialStore {
         platform::save(&self.service, reference, secret)
     }
 
+    /// Creates an item or replaces its data in place, preserving its access controls.
+    pub fn upsert(&self, reference: &str, secret: &[u8]) -> Result<(), Error> {
+        validate_reference(reference)?;
+        validate_secret(secret)?;
+        platform::upsert(&self.service, reference, secret)
+    }
+
     pub fn read(&self, reference: &str) -> Result<Secret, Error> {
         validate_reference(reference)?;
         platform::read(&self.service, reference)
@@ -119,6 +126,9 @@ mod platform {
     pub(super) fn save(_: &str, _: &str, _: &[u8]) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
+    pub(super) fn upsert(_: &str, _: &str, _: &[u8]) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
     pub(super) fn read(_: &str, _: &str) -> Result<Secret, Error> {
         Err(Error::Unsupported)
     }
@@ -153,6 +163,7 @@ mod platform {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFAllocatorDefault: CFAllocatorRef;
+        static kCFAllocatorNull: CFAllocatorRef;
         static kCFBooleanTrue: CFTypeRef;
         fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
@@ -161,7 +172,12 @@ mod platform {
             encoding: u32,
             is_external_representation: bool,
         ) -> CFStringRef;
-        fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+        fn CFDataCreateWithBytesNoCopy(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            length: CFIndex,
+            bytes_deallocator: CFAllocatorRef,
+        ) -> CFDataRef;
         fn CFDataGetLength(data: CFDataRef) -> CFIndex;
         fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
         fn CFDictionaryCreateMutable(
@@ -175,6 +191,7 @@ mod platform {
             key: CFTypeRef,
             value: CFTypeRef,
         );
+        fn CFDictionaryRemoveValue(dictionary: CFMutableDictionaryRef, key: CFTypeRef);
         fn CFRelease(object: CFTypeRef);
     }
 
@@ -187,38 +204,83 @@ mod platform {
         static kSecValueData: CFStringRef;
         static kSecReturnData: CFStringRef;
         fn SecItemAdd(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFDictionaryRef, attributes: CFDictionaryRef) -> OSStatus;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
     }
 
     pub(super) fn save(service: &str, reference: &str, secret: &[u8]) -> Result<(), Error> {
+        write(service, reference, secret, false)
+    }
+
+    pub(super) fn upsert(service: &str, reference: &str, secret: &[u8]) -> Result<(), Error> {
+        write(service, reference, secret, true)
+    }
+
+    fn write(service: &str, reference: &str, secret: &[u8], replace: bool) -> Result<(), Error> {
         unsafe {
             let service = cf_string(service)?;
-            let account = cf_string(reference)?;
-            let data = CFDataCreate(
+            let account = cf_account(service, reference)?;
+            // The caller's buffer outlives the synchronous Security framework call.
+            let data = CFDataCreateWithBytesNoCopy(
                 kCFAllocatorDefault,
                 secret.as_ptr(),
                 secret.len() as CFIndex,
+                kCFAllocatorNull,
             );
             if data.is_null() {
                 CFRelease(service);
                 CFRelease(account);
                 return Err(Error::Keychain(-1));
             }
-            let query = query(service, account, data, ptr::null());
-            let status = SecItemAdd(query as CFDictionaryRef, ptr::null_mut());
-            release_all(query, service, account, data);
-            map_status(status, Error::AlreadyExists)
+            let item = query(service, account, false);
+            let status = if item.is_null() {
+                -1
+            } else if replace {
+                upsert_item(item, data)
+            } else {
+                CFDictionarySetValue(item, kSecValueData, data);
+                SecItemAdd(item as CFDictionaryRef, ptr::null_mut())
+            };
+            release_all(item, service, account, data);
+            if !replace && status == ERR_SEC_ITEM_NOT_FOUND {
+                return Err(Error::AlreadyExists);
+            }
+            map_status(status)
         }
+    }
+
+    unsafe fn upsert_item(item: CFMutableDictionaryRef, data: CFDataRef) -> OSStatus {
+        let attributes =
+            CFDictionaryCreateMutable(kCFAllocatorDefault, 1, ptr::null(), ptr::null());
+        if attributes.is_null() {
+            return -1;
+        }
+        CFDictionarySetValue(attributes, kSecValueData, data);
+        let mut status = SecItemUpdate(item, attributes);
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            CFDictionarySetValue(item, kSecValueData, data);
+            status = SecItemAdd(item, ptr::null_mut());
+            if status == ERR_SEC_DUPLICATE_ITEM {
+                CFDictionaryRemoveValue(item, kSecValueData);
+                status = SecItemUpdate(item, attributes);
+            }
+        }
+        CFRelease(attributes);
+        status
     }
 
     pub(super) fn read(service: &str, reference: &str) -> Result<Secret, Error> {
         unsafe {
             let service = cf_string(service)?;
-            let account = cf_string(reference)?;
-            let query = query(service, account, ptr::null(), kCFBooleanTrue);
+            let account = cf_account(service, reference)?;
+            let query = query(service, account, true);
             let mut result: CFTypeRef = ptr::null();
-            let status = SecItemCopyMatching(query as CFDictionaryRef, &mut result);
+            let status = if query.is_null() {
+                -1
+            } else {
+                SecItemCopyMatching(query as CFDictionaryRef, &mut result)
+            };
             release_all(query, service, account, ptr::null());
             if status != 0 {
                 if !result.is_null() {
@@ -247,12 +309,20 @@ mod platform {
     pub(super) fn delete(service: &str, reference: &str) -> Result<(), Error> {
         unsafe {
             let service = cf_string(service)?;
-            let account = cf_string(reference)?;
-            let query = query(service, account, ptr::null(), ptr::null());
-            let status = SecItemDelete(query as CFDictionaryRef);
+            let account = cf_account(service, reference)?;
+            let query = query(service, account, false);
+            let status = if query.is_null() {
+                -1
+            } else {
+                SecItemDelete(query as CFDictionaryRef)
+            };
             release_all(query, service, account, ptr::null());
-            map_status(status, Error::NotFound)
+            map_status(status)
         }
+    }
+
+    unsafe fn cf_account(service: CFStringRef, reference: &str) -> Result<CFStringRef, Error> {
+        cf_string(reference).inspect_err(|_| CFRelease(service))
     }
 
     unsafe fn cf_string(value: &str) -> Result<CFStringRef, Error> {
@@ -271,19 +341,18 @@ mod platform {
     unsafe fn query(
         service: CFStringRef,
         account: CFStringRef,
-        data: CFDataRef,
-        return_data: CFTypeRef,
+        return_data: bool,
     ) -> CFMutableDictionaryRef {
         let dictionary =
             CFDictionaryCreateMutable(kCFAllocatorDefault, 5, ptr::null(), ptr::null());
+        if dictionary.is_null() {
+            return dictionary;
+        }
         CFDictionarySetValue(dictionary, kSecClass, kSecClassGenericPassword);
         CFDictionarySetValue(dictionary, kSecAttrService, service);
         CFDictionarySetValue(dictionary, kSecAttrAccount, account);
-        if !data.is_null() {
-            CFDictionarySetValue(dictionary, kSecValueData, data);
-        }
-        if !return_data.is_null() {
-            CFDictionarySetValue(dictionary, kSecReturnData, return_data);
+        if return_data {
+            CFDictionarySetValue(dictionary, kSecReturnData, kCFBooleanTrue);
         }
         dictionary
     }
@@ -294,7 +363,9 @@ mod platform {
         account: CFStringRef,
         data: CFDataRef,
     ) {
-        CFRelease(dictionary as CFTypeRef);
+        if !dictionary.is_null() {
+            CFRelease(dictionary as CFTypeRef);
+        }
         CFRelease(service);
         CFRelease(account);
         if !data.is_null() {
@@ -302,13 +373,9 @@ mod platform {
         }
     }
 
-    fn map_status(status: OSStatus, fallback: Error) -> Result<(), Error> {
+    fn map_status(status: OSStatus) -> Result<(), Error> {
         if status == 0 {
             Ok(())
-        } else if status == ERR_SEC_DUPLICATE_ITEM {
-            Err(Error::AlreadyExists)
-        } else if status == ERR_SEC_ITEM_NOT_FOUND {
-            Err(fallback)
         } else {
             Err(map_status_code(status))
         }
@@ -316,6 +383,7 @@ mod platform {
 
     fn map_status_code(status: OSStatus) -> Error {
         match status {
+            ERR_SEC_DUPLICATE_ITEM => Error::AlreadyExists,
             ERR_SEC_ITEM_NOT_FOUND => Error::NotFound,
             ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_AUTH_INVALID => Error::Locked,
             ERR_SEC_AUTH_FAILED => Error::AccessDenied,
@@ -342,6 +410,11 @@ mod tests {
             Err(Error::InvalidReference)
         );
         assert_eq!(store.save("ref", b""), Err(Error::InvalidSecret));
+        assert_eq!(
+            store.upsert("bad\0ref", b"secret"),
+            Err(Error::InvalidReference)
+        );
+        assert_eq!(store.upsert("ref", b""), Err(Error::InvalidSecret));
         assert_eq!(
             store.save("ref", &vec![b'x'; MAX_SECRET + 1]),
             Err(Error::InvalidSecret)

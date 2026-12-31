@@ -218,8 +218,26 @@ struct Editor {
     environment: Environment,
     section: EditorSection,
     from_library: bool,
+    imported_rdp: bool,
     initial: EditorSnapshot,
     discard_confirm: bool,
+}
+
+fn prepare_pc(profile: &mut Profile, port: &str) -> Result<(), &'static str> {
+    let target =
+        super::rdp_launch::rdp_target(&profile.address, port).map_err(|error| error.message())?;
+    profile.port = target.port;
+    profile.address = target.host.to_ascii_lowercase();
+    if profile.name.trim().is_empty() {
+        if profile.address.len() > 120 {
+            return Err(t(
+                "Enter a friendly name for this long PC address.",
+                "Hãy đặt tên gợi nhớ cho địa chỉ máy tính dài này.",
+            ));
+        }
+        profile.name = profile.address.clone();
+    }
+    Ok(())
 }
 
 impl Editor {
@@ -269,8 +287,17 @@ impl Editor {
             environment,
         };
         let fields = [
-            ("Name", "Tên máy chủ", name, 120),
-            ("Hostname or IP", "Tên miền hoặc địa chỉ IP", address, 253),
+            if from_library {
+                (
+                    "Defaults to PC address",
+                    "Mặc định dùng địa chỉ máy tính",
+                    name,
+                    120,
+                )
+            } else {
+                ("Name", "Tên máy chủ", name, 120)
+            },
+            ("Hostname or IP", "Tên miền hoặc địa chỉ IP", address, 259),
             ("Port", "Cổng", port, 5),
             (
                 "Comma-separated tags",
@@ -306,6 +333,7 @@ impl Editor {
             environment,
             section: EditorSection::Host,
             from_library,
+            imported_rdp: false,
             initial,
             discard_confirm: false,
         }
@@ -343,18 +371,23 @@ impl Editor {
             .fields
             .each_ref()
             .map(|field| field.read(cx).value.clone());
-        let port = port.trim();
-        if !port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("Enter a port from 1 to 65535.");
-        }
         let mut profile = Profile {
             name,
             address,
             tags,
-            port: port.parse().map_err(|_| "Enter a port from 1 to 65535.")?,
+            port: self.protocol.default_port(),
             protocol: self.protocol,
             environment: self.environment,
         };
+        if self.protocol == Protocol::Rdp {
+            prepare_pc(&mut profile, &port)?;
+        } else {
+            let port = port.trim();
+            if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("Enter a port from 1 to 65535.");
+            }
+            profile.port = port.parse().map_err(|_| "Enter a port from 1 to 65535.")?;
+        }
         profile.validate()?;
         Ok(match self.target.as_ref() {
             Some((id, revision)) => Change::Update {
@@ -499,7 +532,6 @@ pub(super) struct Screen {
     saving: bool,
     metadata: metadata_ui::State,
     error: Option<&'static str>,
-    rdp_launch: Option<Task<()>>,
     rdp_notice: Option<(String, i64, &'static str)>,
     ssh_import: Option<Vec<workspace_core::ssh_config::SshConfigEntry>>,
     ssh_import_selected: Vec<bool>,
@@ -556,7 +588,6 @@ impl Screen {
             saving: false,
             metadata: metadata_ui::State::default(),
             error: None,
-            rdp_launch: None,
             rdp_notice: None,
             ssh_import: None,
             ssh_import_selected: Vec::new(),
@@ -1231,7 +1262,7 @@ impl Screen {
                         home.hosts = hosts;
                         if !favorite_change {
                             if return_to_library && let Some(id) = target.as_deref() {
-                                desktop.library.select(id);
+                                desktop.library.reveal_saved(id, home, window, cx);
                             }
                             home.selected = target;
                             home.editor = None;
@@ -1346,9 +1377,27 @@ impl Screen {
         self.show_editor(editor, window, cx);
     }
 
+    pub(super) fn preview_rdp_file(
+        &mut self,
+        endpoint: workspace_core::rdp::Endpoint,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> bool {
+        if self.inventory_busy() || self.editor.is_some() || self.deleting.is_some() {
+            return false;
+        }
+        let mut editor = Editor::new(None, true, cx);
+        editor.imported_rdp = true;
+        editor.fields[1].update(cx, |field, _| field.prefill(endpoint.address));
+        editor.fields[2].update(cx, |field, _| field.prefill(endpoint.port.to_string()));
+        self.show_editor(editor, window, cx);
+        true
+    }
+
     fn show_editor(&mut self, editor: Editor, window: &mut Window, cx: &mut Context<Desktop>) {
         self.close_menus();
-        window.focus(&editor.fields[0].read(cx).focus);
+        let first = usize::from(editor.from_library);
+        window.focus(&editor.fields[first].read(cx).focus);
         self.editor = Some(editor);
         self.error = None;
     }
@@ -2564,14 +2613,6 @@ impl Screen {
             .child(deferred(positioned).with_priority(2))
     }
 
-    pub(super) fn rdp_pending(&self) -> bool {
-        self.rdp_launch.is_some()
-    }
-
-    pub(super) fn cancel_rdp_launch(&mut self) {
-        self.rdp_launch = None;
-    }
-
     pub(super) fn rdp_status(&self, host: &Host) -> Option<&'static str> {
         self.rdp_notice
             .as_ref()
@@ -2596,28 +2637,15 @@ impl Screen {
     }
 
     pub(super) fn launch_rdp(&mut self, id: &str, cx: &mut Context<Desktop>) {
-        if self.rdp_pending() || self.load != Load::Ready {
+        if self.load != Load::Ready {
             return;
         }
         let Some(host) = self.rdp_hosts().find(|host| host.id == id).cloned() else {
             return;
         };
-        self.rdp_notice = None;
-        self.rdp_launch = Some(cx.spawn(async move |view, cx| {
-            let result = super::rdp_launch::launch(&host.profile.address, host.profile.port).await;
-            let _ = view.update(cx, |desktop, cx| {
-                desktop.home.rdp_launch = None;
-                desktop.home.rdp_notice = Some((
-                    host.id,
-                    host.revision,
-                    result.map_or_else(
-                        super::rdp_launch::LaunchError::message,
-                        |()| "Handoff sent. Continue in Windows App.",
-                    ),
-                ));
-                cx.notify();
-            });
-        }));
+        self.rdp_notice = super::rdp_launch::open(&host.profile.address, host.profile.port, cx)
+            .err()
+            .map(|e| (host.id, host.revision, e.message()));
         cx.notify();
     }
 
@@ -2786,16 +2814,10 @@ impl Screen {
                 profile.protocol == Protocol::Rdp && self.load == Load::Ready,
                 |panel| {
                     panel
-                        .child(if self.rdp_pending() {
-                            note(t("Opening RDP client…", "Đang mở ứng dụng RDP…"))
-                        } else {
-                            div().child(action(
+                        .when(cfg!(target_os = "macos"), |panel| {
+                            panel.child(action(
                                 "launch-rdp",
-                                if cfg!(target_os = "macos") {
-                                    t("Open in Windows App", "Mở trong Windows App")
-                                } else {
-                                    t("Open RDP client", "Mở ứng dụng RDP")
-                                },
+                                t("Connect", "Kết nối"),
                                 true,
                                 cx,
                                 |home, _, cx| {
@@ -2978,31 +3000,37 @@ impl Screen {
             identity,
         ] = &editor.fields;
 
+        let pc = editor.protocol == Protocol::Rdp;
+        let name_field = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(if pc {
+                    t("Friendly name (optional)", "Tên gợi nhớ (tùy chọn)")
+                } else {
+                    t("Name", "Tên")
+                })
+                .child(name_input.clone())
+        };
         let section_body = match editor.section {
             EditorSection::Host => div()
                 .flex()
                 .flex_col()
                 .gap_3()
+                .when(!editor.from_library, |form| form.child(name_field()))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(t("Name", "Tên"))
-                        .child(name_input.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(t("Address", "Địa chỉ"))
+                        .child(if pc { t("PC name or IP address", "Tên máy tính hoặc địa chỉ IP") } else { t("Address", "Địa chỉ") })
                         .child(addr_input.clone())
                         .child(
-                            note(t(
+                            note(if pc { t("A port in PC:port or [IPv6]:port overrides the Port field.", "Cổng trong tên-máy:cổng hoặc [IPv6]:cổng được ưu tiên hơn ô Cổng.") } else { t(
                                 "Hostname or IP only · no URL, username, or port",
                                 "Chỉ tên miền hoặc IP · không gồm URL, tài khoản hoặc cổng",
-                            ))
+                            ) })
                             .text_size(px(11.)),
                         ),
                 )
@@ -3014,6 +3042,7 @@ impl Screen {
                         .child(t("Port", "Cổng"))
                         .child(div().w(px(110.)).child(port_input.clone())),
                 )
+                .when(editor.from_library, |form| form.child(name_field()))
                 .when(!editor.from_library, |form| {
                     form.child(
                         div()
@@ -3088,6 +3117,11 @@ impl Screen {
                             .child(div().size(px(7.)).rounded(px(999.)).bg(rgb(dot)))
                         })),
                 ),
+            EditorSection::Authentication if pc => div().child(callout_box(
+                ShellIcon::Lock, theme::accent(), theme::info_bg(), theme::border(),
+                t("Windows account", "Tài khoản Windows"),
+                t("Verify the PC certificate before signing in. Your password is used only for that session.", "Xác minh chứng chỉ máy tính trước khi đăng nhập. Mật khẩu chỉ dùng cho phiên này."),
+            )),
             EditorSection::Authentication => div()
                 .flex()
                 .flex_col()
@@ -3150,7 +3184,11 @@ impl Screen {
                         .child(t("Tags", "Thẻ"))
                         .child(tags_input.clone()),
                 )
-                .child(callout_box(
+                .child(if pc { callout_box(
+                    ShellIcon::Pc, theme::accent(), theme::info_bg(), theme::border(),
+                    t("Display and devices", "Màn hình và thiết bị"),
+                    t("Choose a resolution at sign-in. Audio, text clipboard and read-only folder sharing are opt-in for each session.", "Chọn độ phân giải khi đăng nhập. Bạn có thể bật âm thanh, bảng nhớ văn bản và chia sẻ thư mục chỉ đọc cho từng phiên."),
+                ) } else { callout_box(
                     ShellIcon::ShieldAlert,
                     theme::status_success(),
                     theme::success_bg(),
@@ -3160,19 +3198,28 @@ impl Screen {
                         "Unknown or changed SSH host keys are always verified before authentication.",
                         "Khóa máy chủ SSH lạ hoặc thay đổi luôn được kiểm tra trước khi xác thực.",
                     ),
-                )),
+                ) }),
         };
 
-        let commit_label = if editor.target.is_some() {
+        let commit_label = if editor.from_library && editor.target.is_some() {
+            t("Save PC", "Lưu máy tính")
+        } else if editor.from_library {
+            t("Add PC", "Thêm máy tính")
+        } else if editor.target.is_some() {
             t("Save host", "Lưu máy chủ")
         } else {
             t("Add host", "Thêm máy chủ")
         };
 
-        let subtitle = if editor.from_library {
+        let subtitle = if editor.imported_rdp {
             t(
-                "Save the Windows endpoint once, then launch it in the external client.",
-                "Lưu địa chỉ Windows một lần, sau đó mở bằng ứng dụng RDP bên ngoài.",
+                "Review the .rdp address and port. Add PC saves a new profile without connecting.",
+                "Kiểm tra địa chỉ và cổng từ tệp .rdp. Thêm máy tính chỉ lưu hồ sơ mới, không kết nối.",
+            )
+        } else if editor.from_library {
+            t(
+                "Save this PC to your remote desktops.",
+                "Lưu máy tính này vào danh sách máy tính từ xa.",
             )
         } else {
             t(
@@ -3234,15 +3281,15 @@ impl Screen {
                                     .child(section_button(
                                         EditorSection::Host,
                                         "editor-section-host",
-                                        ShellIcon::Server,
-                                        t("Host", "Máy chủ"),
+                                        if pc { ShellIcon::Pc } else { ShellIcon::Server },
+                                        if pc { t("General", "Chung") } else { t("Host", "Máy chủ") },
                                         cx,
                                     ))
                                     .child(section_button(
                                         EditorSection::Authentication,
                                         "editor-section-auth",
                                         ShellIcon::Key,
-                                        t("Authentication", "Xác thực"),
+                                        if pc { t("Account", "Tài khoản") } else { t("Authentication", "Xác thực") },
                                         cx,
                                     ))
                                     .child(section_button(
@@ -4284,6 +4331,37 @@ pub(super) fn rank_matching_hosts(hosts: &[Host], query: &str, limit: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pc_friendly_name_is_optional_but_address_must_be_launchable() {
+        let mut pc = Profile {
+            name: "  ".into(),
+            address: "PC.Example".into(),
+            port: 3389,
+            protocol: Protocol::Rdp,
+            environment: Environment::Development,
+            tags: String::new(),
+        };
+        prepare_pc(&mut pc, "3389").unwrap();
+        pc.validate().unwrap();
+        assert_eq!(pc.name, "pc.example");
+        pc.address = "[2001:db8::1]:3395".into();
+        pc.name = "Lab".into();
+        prepare_pc(&mut pc, "3389").unwrap();
+        assert_eq!(pc.port, 3395);
+        pc.validate().unwrap();
+        assert_eq!(pc.address, "2001:db8::1");
+        assert_eq!(pc.name, "Lab");
+        for address in ["", "user@host", "rdp://host", "999.0.0.1", "pc&password=x"] {
+            pc.address = address.into();
+            assert!(prepare_pc(&mut pc, "3389").is_err());
+        }
+        pc.address = format!("{}.{}", "a".repeat(61), "b".repeat(62));
+        pc.name.clear();
+        assert!(prepare_pc(&mut pc, "3389").is_err());
+        pc.name = "Long domain".into();
+        assert!(prepare_pc(&mut pc, "3389").is_ok());
+    }
 
     #[test]
     fn adjacent_selection_wraps_and_handles_empty_list() {

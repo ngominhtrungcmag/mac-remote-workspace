@@ -179,6 +179,37 @@ impl<T> Tabs<T> {
         if self.selected != Some(id) {
             return false;
         }
+        self.arrange(id, action)
+    }
+
+    pub(super) fn is_pinned(&self, id: u64) -> bool {
+        self.items[..self.pinned].iter().any(|item| item.0 == id)
+    }
+
+    pub(super) fn toggle_pin(&mut self, id: u64) -> bool {
+        let action = if self.is_pinned(id) {
+            TabAction::Unpin
+        } else {
+            TabAction::Pin
+        };
+        self.arrange(id, action)
+    }
+
+    /// Move to the target's display index without changing selection or pin membership.
+    pub(super) fn reorder(&mut self, id: u64, target: u64) -> bool {
+        let index = |id| self.items.iter().position(|item| item.0 == id);
+        let (Some(from), Some(to)) = (index(id), index(target)) else {
+            return false;
+        };
+        if from == to || (from < self.pinned) != (to < self.pinned) {
+            return false;
+        }
+        let item = self.items.remove(from);
+        self.items.insert(to, item);
+        true
+    }
+
+    fn arrange(&mut self, id: u64, action: TabAction) -> bool {
         let Some(index) = self.items.iter().position(|item| item.0 == id) else {
             return false;
         };

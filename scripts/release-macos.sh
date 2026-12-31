@@ -23,7 +23,7 @@ id=${DEVELOPER_ID:-"<DEVELOPER_ID>"}
 [ -d "$app" ] || { echo "error: app bundle not found: $app" >&2; exit 1; }
 [ -f "$ent" ] || { echo "error: entitlements missing: $ent" >&2; exit 1; }
 
-sign() { run codesign --force --timestamp --options runtime --entitlements "$ent" -s "$id" "$1"; }
+sign() { run codesign --force --timestamp --options runtime --entitlements "${2:-$ent}" -s "$id" "$1"; }
 
 # Inside-out order; never --deep for the release signature.
 echo "==> Signing nested code"
@@ -38,11 +38,11 @@ find "$app/Contents/Frameworks" "$app/Contents/Resources" -type f \( -name '*.dy
 find "$app/Contents/Frameworks" -maxdepth 1 -name '*.framework' 2>/dev/null |
   while IFS= read -r f; do sign "$f"; done
 if [ -e "$app/Contents/MacOS/rdp-helper" ]; then
-  sign "$app/Contents/MacOS/rdp-helper"
+  sign "$app/Contents/MacOS/rdp-helper" "$root/scripts/RdpAudio.entitlements"
 else
   echo "note: rdp-helper not present in bundle; skipped"
 fi
-sign "$app/Contents/MacOS/workspace-desktop"
+sign "$app/Contents/MacOS/workspace-desktop" "$root/scripts/RdpAudio.entitlements"
 if [ -e "$ai" ] && [ "$dry" = 0 ]; then
   team() { codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p'; }
   helper_team=$(team "$ai")
@@ -52,7 +52,7 @@ if [ -e "$ai" ] && [ "$dry" = 0 ]; then
   }
 fi
 echo "==> Signing bundle"
-sign "$app"
+sign "$app" "$root/scripts/RdpAudio.entitlements"
 
 echo "==> Verifying signature"
 run codesign --verify --deep --strict --verbose=2 "$app"

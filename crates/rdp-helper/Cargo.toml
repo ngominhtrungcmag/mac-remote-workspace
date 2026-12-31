@@ -7,6 +7,9 @@ publish = false
 [dependencies]
 ironrdp-graphics = "=0.11.2"
 
+[build-dependencies]
+cc = "=1.14.0"
+
 [[bin]]
 name = "rdp-helper"
 path = "src/main.rs"

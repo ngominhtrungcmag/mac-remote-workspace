@@ -1,0 +1,473 @@
+use super::*;
+use crate::rdp_session::{ADAPTIVE_QUALITY, LOST, MICROPHONE, OFFLINE, TIMEOUT};
+use zeroize::Zeroizing;
+
+pub(super) const AUDIO: u8 = 2;
+pub(super) const H264: u8 = 8;
+
+#[derive(Default)]
+pub(super) struct Options {
+    pub folder: Option<std::path::PathBuf>,
+    picker: Option<Task<()>>,
+    pub flags: u8,
+    pub print_job: Option<Zeroizing<Vec<u8>>>,
+    print_busy: bool,
+    pub auto: bool,
+    confirming_mic: bool,
+    pub account: Option<Credentials>,
+    pub attempt: u8,
+    pub pending: Option<Task<()>>,
+    pub dual: bool,
+    pub clipboard: clipboard::Clipboard,
+    open: bool,
+}
+
+impl Options {
+    pub(super) fn microphone(&self) -> bool {
+        self.flags & MICROPHONE != 0
+    }
+    pub(super) fn begin_connection(&mut self, consent: bool) {
+        self.confirming_mic = false;
+        self.flags &= !MICROPHONE;
+        if consent {
+            self.clear_retry();
+            self.auto = false;
+            self.flags |= MICROPHONE;
+        }
+    }
+    pub(super) fn can_retry(&self) -> bool {
+        self.auto && !self.microphone() && self.folder.is_none()
+    }
+    pub(super) fn deactivate(&mut self) {
+        self.confirming_mic = false;
+        self.picker = None;
+    }
+    pub fn clear_retry(&mut self) {
+        self.account = None;
+        self.attempt = 0;
+        self.pending = None;
+    }
+    pub fn reset(&mut self) {
+        self.begin_connection(false);
+        self.flags &= !PRINT_OPTION;
+        self.print_job = None;
+        self.print_busy = false;
+        self.clear_retry();
+        self.clipboard = Default::default();
+        self.flags &= !1;
+        self.dual = false;
+        self.open = false;
+        self.folder = None;
+        self.picker = None;
+    }
+}
+
+fn retry_delay(stage: Stage, message: &str, attempt: u8) -> Option<u64> {
+    let interrupted = stage == Stage::Live && message == LOST;
+    let unavailable =
+        stage == Stage::Connecting && attempt > 0 && matches!(message, OFFLINE | TIMEOUT);
+    (interrupted || unavailable)
+        .then(|| [2, 5, 10].get(attempt as usize).copied())
+        .flatten()
+}
+
+impl Desktop {
+    fn dismiss_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.options.print_job.take().is_some() {
+            self.options.print_busy = false;
+            self.send(RemoteInput::ReleasePrint, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn remember_mode(&self) {
+        if let Some(session) = &self.session {
+            session.send(RemoteInput::DisplayMode {
+                fit: self.fit.enabled,
+                retina: self.fit.retina,
+            });
+        }
+    }
+    pub(super) fn handle_failure(
+        &mut self,
+        message: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.options.can_retry()
+            && self.gateway.route().is_none()
+            && self.options.account.is_some()
+            && let Some(delay) = retry_delay(self.stage, message, self.options.attempt)
+        {
+            let attempt = self.options.attempt + 1;
+            let account = self.options.account.take();
+            self.stop(
+                t("Network lost. Retrying…", "Mất mạng. Đang thử lại…"),
+                window,
+                cx,
+            );
+            self.options.account = account;
+            self.options.attempt = attempt;
+            self.options.pending = Some(cx.spawn_in(window, async move |view, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(delay))
+                    .await;
+                let _ = view.update_in(cx, |this, window, cx| {
+                    if this.options.attempt == attempt && this.options.pending.is_some() {
+                        this.start(window, cx);
+                    }
+                });
+            }));
+        } else {
+            self.stop(message, window, cx);
+        }
+    }
+
+    pub(super) fn options_bar(
+        &self,
+        bar: gpui::Div,
+        live: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let bar = bar.when(self.options.microphone(), |bar| {
+            bar.child(
+                div()
+                    .text_color(rgb(theme::status_danger()))
+                    .child(t("Mic sharing requested", "Đã yêu cầu chia sẻ mic")),
+            )
+            .child(
+                button(
+                    "rdp-mic-stop",
+                    t("Stop & disconnect", "Dừng và ngắt kết nối"),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.options.microphone() {
+                        this.stop(
+                            t("Microphone sharing stopped.", "Đã dừng chia sẻ mic."),
+                            window,
+                            cx,
+                        );
+                    }
+                })),
+            )
+        });
+        if self.stage == Stage::Login && !self.options.microphone() {
+            if self.options.confirming_mic {
+                return bar.child(t(
+                    "This PC can listen until you disconnect or switch tabs. Auto reconnect will turn off.",
+                    "Máy này có thể nghe đến khi ngắt kết nối hoặc đổi thẻ. Tự kết nối lại sẽ tắt.",
+                ))
+                .child(button("rdp-mic-cancel", t("Keep off", "Không chia sẻ"), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.options.confirming_mic = false;
+                        cx.notify();
+                    })))
+                .child(button("rdp-mic-confirm", t("Share for this session", "Chia sẻ cho phiên này"), true)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.selected && this.stage == Stage::Login && this.options.confirming_mic {
+                            this.take_password(cx).zeroize();
+                            this.start_connection(true, window, cx);
+                        }
+                    })));
+            }
+            let direct = self.options.folder.is_none() && self.gateway.route().is_none();
+            let mut row = bar.when(direct, |bar| {
+                let auto = button("rdp-auto",t("Auto reconnect","Tự kết nối lại"),self.options.auto)
+                    .tooltip(|_,cx|text_tooltip(t(
+                        "Keep credentials in memory for up to three network retries.",
+                        "Giữ tài khoản trong bộ nhớ phiên để thử lại tối đa ba lần khi mất mạng."
+                    ),cx))
+                    .on_click(cx.listener(|this,_,_,cx|{
+                        this.options.auto = !this.options.auto;
+                        cx.notify();
+                    }));
+                bar.child(auto)
+            });
+            for (bit, id, label) in [
+                (1, "rdp-clip", t("Clipboard", "Bảng nhớ")),
+                (AUDIO, "rdp-audio", t("Audio", "Âm thanh")),
+                (H264, "rdp-avc", "H.264"),
+                (
+                    ADAPTIVE_QUALITY,
+                    "rdp-adaptive",
+                    t("Adaptive quality", "Chất lượng tự động"),
+                ),
+                (PRINT_OPTION, "rdp-print", t("PDF printer", "Máy in PDF")),
+            ] {
+                let hint = if bit == PRINT_OPTION {
+                    t(
+                        "Requires Microsoft Print to PDF. Review each job on this Mac (8 MiB maximum).",
+                        "Cần Microsoft Print to PDF. Xác nhận từng tài liệu trên Mac (tối đa 8 MiB).",
+                    )
+                } else if bit == ADAPTIVE_QUALITY {
+                    t(
+                        "Let supported servers adjust quality using RDP network measurements. Reopens the connection.",
+                        "Cho phép máy chủ hỗ trợ điều chỉnh chất lượng theo số đo mạng RDP. Kết nối sẽ mở lại.",
+                    )
+                } else {
+                    t(
+                        "Reopens the secure connection before sign-in.",
+                        "Mở lại kết nối bảo mật trước khi đăng nhập.",
+                    )
+                };
+                row = row.child(
+                    button(id, label, self.options.flags & bit != 0)
+                        .tooltip(move |_, cx| text_tooltip(hint, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.stage != Stage::Login {
+                                return;
+                            }
+                            this.options.flags ^= bit;
+                            this.take_password(cx).zeroize();
+                            this.session = None;
+                            this.reader = None;
+                            this.start(window, cx);
+                        })),
+                );
+            }
+            row = row.child(
+                button("rdp-mic", t("Share microphone…", "Chia sẻ mic…"), false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if this.selected && this.stage == Stage::Login && !this.options.microphone()
+                        {
+                            this.options.confirming_mic = true;
+                            cx.notify();
+                        }
+                    }),
+                ),
+            );
+            return row.child(
+                button(
+                    "rdp-folder",
+                    if self.options.folder.is_some() {
+                        t("Remove share", "Bỏ chia sẻ")
+                    } else {
+                        t("Share read-only…", "Chia sẻ chỉ đọc…")
+                    },
+                    self.options.folder.is_some(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.options.folder.take().is_some() {
+                        this.take_password(cx).zeroize();
+                        this.start(window, cx);
+                        return;
+                    }
+                    let generation = this.generation.0;
+                    let request = cx.prompt_for_paths(gpui::PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some(
+                            t(
+                                "Share read-only copy (64 MiB max)",
+                                "Chia sẻ bản sao chỉ đọc (tối đa 64 MiB)",
+                            )
+                            .into(),
+                        ),
+                    });
+                    this.options.picker = Some(cx.spawn_in(window, async move |view, cx| {
+                        if let Ok(Ok(Some(paths))) = request.await
+                            && let Some(path) = paths.into_iter().next()
+                        {
+                            let _ = view.update_in(cx, |this, window, cx| {
+                                if this.selected
+                                    && this.stage == Stage::Login
+                                    && this.generation.is_current(generation)
+                                {
+                                    this.options.folder = Some(path);
+                                    this.options.auto = false;
+                                    this.take_password(cx).zeroize();
+                                    this.start(window, cx);
+                                }
+                            });
+                        }
+                    }));
+                })),
+            );
+        }
+        let bar = if live && let Some(job) = &self.options.print_job {
+            let generation = self.generation.0;
+            let mut row = bar.child(if job.is_empty() {
+                t(
+                    "Rejected: PDF only, up to 8 MiB",
+                    "Đã từ chối: chỉ PDF tối đa 8 MiB",
+                )
+            } else if self.options.print_busy {
+                t("Print panel busy", "Hộp thoại in đang bận")
+            } else {
+                t("Remote PDF ready", "Đã nhận PDF từ xa")
+            });
+            if !job.is_empty() && !self.view_only {
+                row = row.child(
+                    button("rdp-review-pdf", t("Review & print…", "Xem và in…"), true).on_click(
+                        cx.listener(move |this, event, window, cx| {
+                            if !keyboard_menu_click(event)
+                                || !window.is_window_active()
+                                || !this.selected
+                                || this.view_only
+                                || !this.generation.is_current(generation)
+                                || this.stage != Stage::Live
+                            {
+                                return;
+                            }
+                            this.release(window, cx);
+                            let Some(job) =
+                                this.options.print_job.as_ref().filter(|j| !j.is_empty())
+                            else {
+                                return;
+                            };
+                            unsafe extern "C" {
+                                fn rw_review_pdf(bytes: *const u8, length: usize) -> i32;
+                            }
+                            // SAFETY: the main-thread bridge copies the slice before returning.
+                            if unsafe { rw_review_pdf(job.as_ptr(), job.len()) } == 0 {
+                                this.options.print_busy = true;
+                            } else {
+                                this.dismiss_job(window, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            row.child(
+                button("rdp-discard-pdf", t("Discard", "Bỏ qua"), false).on_click(cx.listener(
+                    move |this, event, window, cx| {
+                        if this.selected
+                            && this.generation.is_current(generation)
+                            && keyboard_menu_click(event)
+                        {
+                            this.dismiss_job(window, cx);
+                        }
+                    },
+                )),
+            )
+        } else {
+            bar
+        };
+        if !live
+            || self.view_only
+            || self.frame.is_none()
+            || (!self.options.dual && self.options.flags & 1 == 0)
+        {
+            return bar;
+        }
+        let mut row = bar.child(
+            button(
+                "rdp-tools",
+                if self.options.clipboard.auto {
+                    t("More · Auto text ↔", "Thêm · Tự đồng bộ chữ ↔")
+                } else {
+                    t("More", "Thêm")
+                },
+                self.options.open,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.release(window, cx);
+                this.options.open = !this.options.open;
+                window.focus(&this.focus);
+                cx.notify();
+            })),
+        );
+        if !self.options.open {
+            return row;
+        }
+        if self.options.dual {
+            for (dual, id, label) in [
+                (true, "rdp-dual", t("2 displays", "2 màn hình")),
+                (false, "rdp-single", t("1 display", "1 màn hình")),
+            ] {
+                row = row.child(button(id, label, false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.release(window, cx);
+                        this.close_screen(cx);
+                        if !this.input_ready(window) || !this.options.dual {
+                            return;
+                        }
+                        this.fit.enabled = false;
+                        this.remember_mode();
+                        this.fit.cancel_pending();
+                        this.fit.requested = None;
+                        let (width, height) = this.resolution;
+                        let input = if dual {
+                            RemoteInput::Dual {
+                                width: 1280,
+                                height: 800,
+                            }
+                        } else {
+                            RemoteInput::Resize { width, height }
+                        };
+                        this.screens.requested = this.send(input, window, cx) && dual;
+                        window.focus(&this.focus);
+                        cx.notify();
+                    },
+                )));
+            }
+            row = self.screen_control(row, window, cx);
+        }
+        if self.options.flags & 1 != 0 {
+            row = self.clipboard_bar(row, cx);
+        }
+        row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mic_consent_expires_on_stop_or_a_new_connection() {
+        let mut options = Options::default();
+        assert!(!options.microphone());
+        options.flags = 11;
+        options.auto = true;
+        options.attempt = 2;
+        options.begin_connection(true);
+        assert_eq!(options.flags, 43);
+        assert!(!options.auto);
+        assert_eq!(options.attempt, 0);
+        options.auto = true;
+        assert!(!options.can_retry());
+        options.begin_connection(false);
+        assert_eq!(options.flags, 11);
+        options.begin_connection(true);
+        options.reset();
+        assert_eq!(options.flags, AUDIO | H264);
+        assert!(!options.can_retry());
+    }
+    #[test]
+    fn printer_is_opt_in_for_each_connection() {
+        let mut options = Options::default();
+        assert_eq!(options.flags & PRINT_OPTION, 0);
+        options.flags |= PRINT_OPTION;
+        options.print_job = Some(Zeroizing::new(b"%PDF-".to_vec()));
+        options.reset();
+        assert_eq!(options.flags & PRINT_OPTION, 0);
+        assert!(options.print_job.is_none());
+    }
+
+    #[test]
+    fn session_reset_revokes_clipboard_permission_only() {
+        let mut options = Options::default();
+        assert_eq!(options.flags & 1, 0);
+        options.flags = 11;
+        options.reset();
+        assert_eq!(options.flags, 10);
+    }
+    #[test]
+    fn only_transient_transport_failures_can_retry() {
+        assert_eq!(retry_delay(Stage::Live, LOST, 0), Some(2));
+        assert_eq!(retry_delay(Stage::Connecting, OFFLINE, 1), Some(5));
+        assert_eq!(retry_delay(Stage::Connecting, TIMEOUT, 2), Some(10));
+        assert_eq!(retry_delay(Stage::Connecting, OFFLINE, 3), None);
+        assert_eq!(retry_delay(Stage::Connecting, OFFLINE, 0), None);
+        assert_eq!(retry_delay(Stage::SigningIn, LOST, 1), None);
+        assert_eq!(retry_delay(Stage::Live, "authentication failed", 0), None);
+        assert_eq!(
+            retry_delay(Stage::Connecting, "certificate changed", 1),
+            None
+        );
+    }
+}

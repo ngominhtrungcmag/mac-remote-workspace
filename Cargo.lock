@@ -4503,6 +4503,7 @@ dependencies = [
 name = "rdp-helper"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "ironrdp-graphics",
 ]
 
@@ -7162,6 +7163,7 @@ dependencies = [
 name = "workspace-desktop"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "dirs 5.0.1",
  "gpui",
  "image",
@@ -7171,6 +7173,7 @@ dependencies = [
  "smol",
  "tempfile",
  "workspace-core",
+ "zeroize",
 ]
 
 [[package]]

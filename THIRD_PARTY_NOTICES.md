@@ -4,8 +4,8 @@ Remote Workspace uses the following open-source software. License texts below ar
 
 - SwiftTerm 1.5.0 (MIT) — https://github.com/migueldeicaza/SwiftTerm
 - swift-argument-parser 1.8.2 (Apache-2.0; SwiftTerm dependency) — https://github.com/apple/swift-argument-parser
-- FreeRDP and WinPR 3.33.1 (Apache-2.0; the release ships no NOTICE file) — https://github.com/FreeRDP/FreeRDP
-- OpenSSL 3.4.1 (Apache-2.0) — https://github.com/openssl/openssl
+- FreeRDP and WinPR 3.35.1 (Apache-2.0; the release ships no NOTICE file) — https://github.com/FreeRDP/FreeRDP
+- OpenSSL 3.5.10 (Apache-2.0) — https://github.com/openssl/openssl
 - zlib (zlib License): system library provided by macOS, not bundled or built by this project. Its license text is not included here; see https://zlib.net/zlib_license.html.
 
 ---
@@ -258,7 +258,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ---
 
-## FreeRDP and WinPR 3.33.1 (Apache-2.0)
+## FreeRDP and WinPR 3.35.1 (Apache-2.0)
 
 ```text
 
@@ -467,7 +467,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ---
 
-## OpenSSL 3.4.1 (Apache-2.0)
+## OpenSSL 3.5.10 (Apache-2.0)
 
 ```text
 

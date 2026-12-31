@@ -110,13 +110,15 @@ cat > "$app/Contents/Info.plist" <<EOF
 	<string>$build_number</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Share your microphone with the remote PC only when you enable it for an RDP session.</string>
 </dict>
 </plist>
 EOF
 
-codesign --force --sign - "$app/Contents/MacOS/rdp-helper"
+codesign --force --options runtime --entitlements "$root/scripts/RdpAudio.entitlements" --sign - "$app/Contents/MacOS/rdp-helper"
 codesign --force --sign - "$app/Contents/MacOS/workspace-desktop"
-codesign --force --sign - "$app"
+codesign --force --entitlements "$root/scripts/RdpAudio.entitlements" --sign - "$app"
 codesign --verify --deep --strict "$app"
 
 if [ "${1:-}" = "--install" ] || [ "${1:-}" = "-i" ]; then
