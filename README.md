@@ -56,7 +56,8 @@ open '.build/NativeApp/Remote Workspace.app'
 
 ## Current limits
 
-- Terminal sessions open in tabs, with one visible at a time. History contains metadata only; terminal output and credentials are not persisted there.
+- In this source build, use **More → Quick details** to inspect a saved host offline. In the terminal strip, **Pin** keeps the selected tab at the front with other pinned tabs. The arrows reorder tabs within each group. Pins reset on quit.
+- With two or more terminal tabs open, choose **Side by side** or **Stack** to pair the current tab with the next one (the last pairs with the first). Drag the divider to resize, click a pane before typing or pasting, or choose **Maximize** and **Restore**. **Unsplit** keeps both tabs open. Only one pair is retained per run. History contains metadata only; terminal output and credentials are not persisted there.
 - SFTP uses system OpenSSH in batch mode. It supports single-file transfers, with no folder upload, Finder drag-and-drop, or external editor sync. Uploads show activity and file size rather than a percentage. Filenames containing OpenSSH batch metacharacters (`*`, `?`, `[`, `]`, `\`) cannot be operated on; server filenames with newlines may produce misleading listings.
 - ProxyJump hops authenticate through the SSH agent. Load passphrase-protected keys into the agent for SFTP or tunnels. SSH config import does not apply `Include`, `Match`, or `Host *` rules and blocks hosts using `ProxyCommand`.
 - Linux and Windows do not have the macOS Keychain integration. External RDP handoff and serial connections are macOS-only. Windows x64 has no SSH, SFTP, or tunnel backend yet.
