@@ -282,22 +282,84 @@ impl Desktop {
         card: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let header = |title: &'static str, subtitle: Option<String>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::muted()))
+                        .child(format!("RDP · {}", self.endpoint)),
+                )
+                .child(heading(title))
+                .when_some(subtitle, |el, sub| {
+                    el.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(theme::muted()))
+                            .child(sub),
+                    )
+                })
+        };
         match self.stage {
             Stage::GatewayConnecting | Stage::GatewaySigningIn => card
-                .child(heading(self.stage.gateway_status().unwrap_or_default()))
-                .child(self.gateway.label()),
+                .child(header(
+                    self.stage.gateway_status().unwrap_or_default(),
+                    Some(self.gateway.label()),
+                )),
             Stage::GatewaySetup => card
-                .child(heading(t("PC settings", "Cài đặt PC")))
-                .child(t(
-                    "RD Gateway: enter an address and port (for example gateway.example.com:443), or leave it empty for a direct connection.",
-                    "RD Gateway: nhập địa chỉ và cổng (ví dụ gateway.example.com:443), hoặc để trống để kết nối trực tiếp.",
+                .child(header(
+                    t("PC settings", "Cài đặt PC"),
+                    Some(
+                        t(
+                            "Configure RD Gateway, audio playback, and video encoding for this PC.",
+                            "Cấu hình RD Gateway, phát âm thanh và mã hóa video cho PC này.",
+                        )
+                        .to_owned(),
+                    ),
                 ))
-                .when(!self.preferences.writing(), |card| card.child(self.gateway.address.clone()))
+                .when(!self.preferences.writing(), |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(t("RD Gateway", "Cổng RD Gateway")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(t(
+                                        "Enter an address and port (e.g. gateway.example.com:443), or leave empty for a direct connection.",
+                                        "Nhập địa chỉ và cổng (ví dụ gateway.example.com:443), hoặc để trống để kết nối trực tiếp.",
+                                    )),
+                            )
+                            .child(self.gateway.address.clone()),
+                    )
+                })
                 .when(self.gateway.invalid, |card| {
-                    card.child(div().text_color(rgb(theme::status_danger())).child(t(
-                        "Enter a valid address and port (1–65535). Put IPv6 addresses in brackets.",
-                        "Nhập địa chỉ hợp lệ và cổng (1–65535). Đặt địa chỉ IPv6 trong ngoặc vuông.",
-                    )))
+                    card.child(
+                        div()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(rgb(theme::bg()))
+                            .border_1()
+                            .border_color(rgb(theme::status_danger()))
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::status_danger()))
+                            .child(t(
+                                "Enter a valid address and port (1–65535). Put IPv6 addresses in brackets.",
+                                "Nhập địa chỉ hợp lệ và cổng (1–65535). Đặt địa chỉ IPv6 trong ngoặc vuông.",
+                            )),
+                    )
                 })
                 .child(self.preference_controls(cx)),
             Stage::GatewayVerify => {

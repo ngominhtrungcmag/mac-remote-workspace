@@ -4,7 +4,7 @@ use gpui::{DispatchPhase, MouseExitEvent, MouseMoveEvent};
 const AUTO_HIDE_DELAY: Duration = Duration::from_millis(450);
 
 pub(super) fn floating_width(viewport_width: Pixels) -> Pixels {
-    (viewport_width - px(32.)).clamp(px(0.), px(1160.))
+    (viewport_width - px(32.)).clamp(px(0.), px(760.))
 }
 
 #[derive(Default)]
@@ -199,10 +199,11 @@ impl Desktop {
                 .track_focus(&self.toolbar.focus)
                 .flex()
                 .flex_col()
+                .mt_2()
                 .w(width)
                 .overflow_hidden()
-                .rounded_md()
-                .shadow_md()
+                .rounded_xl()
+                .shadow_lg()
                 .border_1()
                 .border_color(rgb(theme::border()))
                 .bg(rgb(theme::surface()))
@@ -220,14 +221,13 @@ impl Desktop {
                 .children(self.connection_info(cx))
         } else {
             div()
-                .w(px(160.))
-                .h(px(16.))
+                .w(px(140.))
+                .h(px(6.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_b_md()
                 .cursor_pointer()
-                .bg(rgb(theme::surface_elevated()))
                 .occlude()
                 .on_any_mouse_down(
                     cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -235,13 +235,6 @@ impl Desktop {
                             this.toolbar_hover(true, window, cx);
                         }
                     }),
-                )
-                .child(
-                    div()
-                        .w(px(32.))
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(rgb(theme::muted())),
                 )
         };
         let hitbox = self.toolbar.hitbox.clone();
