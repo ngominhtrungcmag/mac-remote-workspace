@@ -259,8 +259,8 @@ impl Input {
                     ..TextSelection::at(0)
                 };
             }
-            "c" | "x" if primary && !self.secret => {
-                if !selection.is_empty() {
+            "c" | "x" if primary => {
+                if !self.secret && !selection.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         self.value[selection.clone()].to_owned(),
                     ));
@@ -269,9 +269,11 @@ impl Input {
                     }
                 }
             }
-            "v" if primary && !self.secret => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.replace(selection, &text);
+            "v" if primary => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && let Some(line) = clipboard_line(&text)
+                {
+                    self.replace(selection, line);
                 }
             }
             _ => {
@@ -291,6 +293,14 @@ impl Input {
         window.prevent_default();
         cx.notify();
     }
+}
+
+fn clipboard_line(text: &str) -> Option<&str> {
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix(['\r', '\n']))
+        .unwrap_or(text);
+    (!line.is_empty() && !line.contains(['\r', '\n'])).then_some(line)
 }
 
 fn display_offset(value: &str, secret: bool, value_byte_offset: usize) -> usize {
@@ -564,6 +574,14 @@ fn paint(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paste_preserves_password_spaces_and_rejects_multiple_lines() {
+        assert_eq!(super::clipboard_line(" Đ🛠!  \r\n"), Some(" Đ🛠!  "));
+        for text in ["", "\n", "a\nb", "a\rb", "a\n\n"] {
+            assert_eq!(super::clipboard_line(text), None);
+        }
+    }
+
     use super::{TextSelection, byte_offset};
     use gpui::Keystroke;
 
