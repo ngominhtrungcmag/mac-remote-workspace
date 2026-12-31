@@ -317,7 +317,7 @@ pub(super) struct Poll {
     pub(super) selected_ended: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn poll(tabs: &mut Tabs<Session>) -> Poll {
     poll_visible(tabs, &Panes::default())
 }
