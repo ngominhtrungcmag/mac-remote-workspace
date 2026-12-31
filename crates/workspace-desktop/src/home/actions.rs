@@ -1,6 +1,6 @@
 use std::{collections::HashSet, net::IpAddr};
 
-use super::{Host, Load, Protocol};
+use super::{Environment, Host, Load, Profile, Protocol};
 use crate::{components::ShellIcon, session_persistence::SessionMetadata};
 
 /// Normalize a host address for exact endpoint matching.
@@ -73,6 +73,7 @@ pub(super) enum HostAction {
     OpenFilesSftp,
     AddTunnel,
     CopyRdpEndpoint,
+    QuickDetails,
     ToggleFavorite,
     Edit,
     Delete,
@@ -94,6 +95,7 @@ impl HostAction {
             Self::OpenFilesSftp => "host-action-sftp",
             Self::AddTunnel => "host-action-tunnel",
             Self::CopyRdpEndpoint => "host-action-copy-rdp",
+            Self::QuickDetails => "host-action-quick-details",
             Self::ToggleFavorite => "host-action-favorite",
             Self::Edit => "host-action-edit",
             Self::Delete => "host-action-delete",
@@ -107,9 +109,12 @@ pub(super) fn contextual_host_actions(
     inventory_busy: bool,
     load_ready: bool,
 ) -> Vec<HostAction> {
-    let mut actions = Vec::with_capacity(6);
-    if host.profile.protocol == Protocol::Rdp && load_ready {
-        actions.push(HostAction::CopyRdpEndpoint);
+    let mut actions = Vec::with_capacity(7);
+    if load_ready {
+        actions.push(HostAction::QuickDetails);
+        if host.profile.protocol == Protocol::Rdp {
+            actions.push(HostAction::CopyRdpEndpoint);
+        }
     }
     if host.profile.protocol == Protocol::Ssh {
         actions.push(HostAction::ConnectionOptions);
@@ -160,6 +165,13 @@ pub(super) fn host_action_label(action: HostAction, host: &Host, vi: bool) -> &'
                 "Copy RDP endpoint"
             }
         }
+        HostAction::QuickDetails => {
+            if vi {
+                "Xem nhanh chi tiết"
+            } else {
+                "Quick details"
+            }
+        }
         HostAction::ToggleFavorite => match (host.favorite, vi) {
             (true, true) => "Bỏ sao",
             (true, false) => "Remove star",
@@ -193,10 +205,49 @@ pub(super) fn host_action_icon(action: HostAction, host: &Host) -> ShellIcon {
         HostAction::OpenFilesSftp => ShellIcon::Folder,
         HostAction::AddTunnel => ShellIcon::Network,
         HostAction::CopyRdpEndpoint => ShellIcon::Copy,
+        HostAction::QuickDetails => ShellIcon::Info,
         HostAction::ToggleFavorite => ShellIcon::Star,
         HostAction::Edit => ShellIcon::Settings,
         HostAction::Delete => ShellIcon::Close,
     }
+}
+
+/// Only saved inventory fields are available to the details view.
+pub(super) fn quick_detail_rows(profile: &Profile, vi: bool) -> [(&'static str, String, bool); 5] {
+    let environment = match (profile.environment, vi) {
+        (Environment::Development, true) => "Phát triển",
+        (Environment::Staging, true) => "Tiền sản xuất",
+        (Environment::Production, true) => "Sản xuất",
+        (environment, false) => environment.label(),
+    };
+    let tags = if profile.tags.is_empty() {
+        if vi { "Không có" } else { "None" }
+    } else {
+        &profile.tags
+    };
+    [
+        (
+            if vi { "Địa chỉ" } else { "Address" },
+            profile.address.clone(),
+            true,
+        ),
+        (
+            if vi { "Cổng" } else { "Port" },
+            profile.port.to_string(),
+            true,
+        ),
+        (
+            if vi { "Giao thức" } else { "Protocol" },
+            profile.protocol.label().to_owned(),
+            false,
+        ),
+        (
+            if vi { "Môi trường" } else { "Environment" },
+            environment.to_owned(),
+            false,
+        ),
+        (if vi { "Thẻ" } else { "Tags" }, tags.to_owned(), false),
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +389,7 @@ mod tests {
         assert_eq!(
             contextual_host_actions(&ssh_host, false, true),
             vec![
+                HostAction::QuickDetails,
                 HostAction::ConnectionOptions,
                 HostAction::OpenFilesSftp,
                 HostAction::AddTunnel,
@@ -349,11 +401,16 @@ mod tests {
         assert_eq!(
             contextual_host_actions(&rdp_host, false, true),
             vec![
+                HostAction::QuickDetails,
                 HostAction::CopyRdpEndpoint,
                 HostAction::ToggleFavorite,
                 HostAction::Edit,
                 HostAction::Delete,
             ]
+        );
+        assert!(contextual_host_actions(&ssh_host, true, true).contains(&HostAction::QuickDetails));
+        assert!(
+            !contextual_host_actions(&ssh_host, true, false).contains(&HostAction::QuickDetails)
         );
         assert!(contextual_host_actions(&rdp_host, true, false).is_empty());
 
@@ -376,6 +433,44 @@ mod tests {
         );
         assert!(HostAction::Delete.is_destructive());
         assert!(!HostAction::Edit.is_destructive());
+    }
+
+    #[test]
+    fn quick_details_localize_saved_fields_and_omit_connection_options() {
+        let mut host = mk_host("1", "prod-api", "2001:db8::1", 2222, Protocol::Ssh);
+        host.options.identity_path = Some("/private/ssh-key".into());
+        host.options.proxy_jump = Some("user@private-jump".into());
+
+        assert_eq!(
+            host_action_label(HostAction::QuickDetails, &host, false),
+            "Quick details"
+        );
+        assert_eq!(
+            host_action_label(HostAction::QuickDetails, &host, true),
+            "Xem nhanh chi tiết"
+        );
+        assert_eq!(
+            quick_detail_rows(&host.profile, false),
+            [
+                ("Address", "2001:db8::1".to_owned(), true),
+                ("Port", "2222".to_owned(), true),
+                ("Protocol", "SSH".to_owned(), false),
+                ("Environment", "Production".to_owned(), false),
+                ("Tags", "None".to_owned(), false),
+            ]
+        );
+        assert_eq!(
+            quick_detail_rows(&host.profile, true),
+            [
+                ("Địa chỉ", "2001:db8::1".to_owned(), true),
+                ("Cổng", "2222".to_owned(), true),
+                ("Giao thức", "SSH".to_owned(), false),
+                ("Môi trường", "Sản xuất".to_owned(), false),
+                ("Thẻ", "Không có".to_owned(), false),
+            ]
+        );
+        host.profile.tags = "Miền Bắc, QA".into();
+        assert_eq!(quick_detail_rows(&host.profile, true)[4].1, "Miền Bắc, QA");
     }
 
     #[test]

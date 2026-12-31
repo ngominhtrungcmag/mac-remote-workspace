@@ -14,7 +14,7 @@ use gpui::{
 
 use self::actions::{
     HostAction, RecentSshIndex, ToolbarMenuAction, contextual_host_actions, host_action_icon,
-    host_action_label, toolbar_menu_actions,
+    host_action_label, quick_detail_rows, toolbar_menu_actions,
 };
 
 pub(super) use self::input::Input;
@@ -472,10 +472,9 @@ impl Editor {
     }
 }
 
-#[derive(Clone, PartialEq)]
 struct HostMenu {
     host_id: String,
-    anchor: Option<Point<Pixels>>,
+    anchor: Point<Pixels>,
 }
 
 pub(super) struct Screen {
@@ -510,6 +509,9 @@ pub(super) struct Screen {
     recent_ssh: RecentSshIndex,
     toolbar_more_open: bool,
     host_menu: Option<HostMenu>,
+    host_menu_details_focus: FocusHandle,
+    quick_details_host: Option<String>,
+    quick_details_close_focus: FocusHandle,
 }
 
 impl Screen {
@@ -564,6 +566,9 @@ impl Screen {
             recent_ssh: RecentSshIndex::default(),
             toolbar_more_open: false,
             host_menu: None,
+            host_menu_details_focus: cx.focus_handle().tab_stop(true),
+            quick_details_host: None,
+            quick_details_close_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -579,6 +584,32 @@ impl Screen {
     pub(super) fn close_menus(&mut self) {
         self.toolbar_more_open = false;
         self.host_menu = None;
+        self.quick_details_host = None;
+    }
+
+    fn open_quick_details(&mut self, id: &str, window: &mut Window, cx: &mut Context<Desktop>) {
+        if self.load != Load::Ready
+            || self.has_overlay()
+            || !self.hosts.iter().any(|host| host.id == id)
+        {
+            return;
+        }
+        self.quick_details_host = Some(id.to_owned());
+        window.focus(&self.quick_details_close_focus);
+        cx.notify();
+    }
+
+    fn close_quick_details(&mut self, window: &mut Window, cx: &mut Context<Desktop>) -> bool {
+        if self.quick_details_host.take().is_none() {
+            return false;
+        }
+        if self.selected_host().is_some() {
+            window.focus(&self.list_focus);
+        } else {
+            self.focus_search(window);
+        }
+        cx.notify();
+        true
     }
 
     fn request_delete_host(&mut self, id: &str, window: &mut Window) {
@@ -953,6 +984,7 @@ impl Screen {
     pub(super) fn has_overlay(&self) -> bool {
         self.host_menu.is_some()
             || self.toolbar_more_open
+            || self.quick_details_host.is_some()
             || self.ssh_import.is_some()
             || self.deleting.is_some()
             || self.editor.is_some()
@@ -964,6 +996,9 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) -> DismissOutcome {
+        if self.close_quick_details(window, cx) {
+            return DismissOutcome::Dismissed;
+        }
         if self.host_menu.take().is_some() {
             window.focus(&self.list_focus);
             cx.notify();
@@ -2216,7 +2251,81 @@ impl Screen {
         if self.ssh_import.is_some() {
             root = root.child(self.ssh_import_modal(cx));
         }
+        if let Some(id) = &self.quick_details_host {
+            root = root.child(self.quick_details_modal(id, cx));
+        }
         root
+    }
+
+    fn quick_details_modal(&self, id: &str, cx: &mut Context<Desktop>) -> Stateful<Div> {
+        let profile = self
+            .hosts
+            .iter()
+            .find(|host| host.id == id)
+            .map(|host| &host.profile);
+        let body = match (self.load, profile) {
+            (Load::Loading, _) => note(t("Loading saved hosts…", "Đang tải máy chủ đã lưu…")),
+            (Load::Failed, _) => note(t(
+                "Could not load saved hosts.",
+                "Không thể tải máy chủ đã lưu.",
+            )),
+            (Load::Ready, Some(profile)) => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(profile.name.clone()),
+                )
+                .child(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg()))
+                        .p_3()
+                        .children(
+                            quick_detail_rows(profile, theme::is_vi())
+                                .map(|(label, value, mono)| key_value_row(label, value, mono)),
+                        ),
+                ),
+            (Load::Ready, None) => note(t(
+                "This host is no longer saved.",
+                "Máy chủ này không còn trong danh sách.",
+            )),
+        };
+
+        let card = div()
+            .id("host-quick-details-card")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            // Close is the only control in this modal; Tab stays on it.
+            .on_action(|_: &super::NextControl, _, cx| cx.stop_propagation())
+            .on_action(|_: &super::PreviousControl, _, cx| cx.stop_propagation())
+            .child(heading(t("Saved host details", "Chi tiết máy chủ đã lưu")))
+            .child(body)
+            .child(
+                div().flex().justify_end().child(
+                    button("close-host-quick-details", t("Close", "Đóng"), true)
+                        .track_focus(&self.quick_details_close_focus)
+                        .on_click(cx.listener(|desktop, _, window, cx| {
+                            desktop.home.close_quick_details(window, cx);
+                        })),
+                ),
+            );
+
+        modal_overlay("host-quick-details-modal", 520., card)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|desktop, _, window, cx| {
+                    desktop.home.close_quick_details(window, cx);
+                }),
+            )
     }
 
     fn toolbar_more_menu(
@@ -2313,7 +2422,7 @@ impl Screen {
     fn host_context_menu(
         &self,
         host: &Host,
-        anchor: Option<Point<Pixels>>,
+        anchor: Point<Pixels>,
         cx: &mut Context<Desktop>,
     ) -> Stateful<Div> {
         let vi = theme::is_vi();
@@ -2396,11 +2505,13 @@ impl Screen {
                 theme::selected()
             };
             let host_clone = host.clone();
-            let host_for_key = host.clone();
             panel = panel.child(
                 div()
                     .id((action_item.id(), key))
                     .tab_index(0)
+                    .when(action_item == HostAction::QuickDetails, |item| {
+                        item.track_focus(&self.host_menu_details_focus)
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -2416,23 +2527,6 @@ impl Screen {
                         cx.stop_propagation();
                         execute_host_action(desktop, &host_clone, action_item, window, cx);
                     }))
-                    .on_key_down(cx.listener(
-                        move |desktop, event: &gpui::KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                && !event.keystroke.modifiers.modified()
-                            {
-                                cx.stop_propagation();
-                                window.prevent_default();
-                                execute_host_action(
-                                    desktop,
-                                    &host_for_key,
-                                    action_item,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        },
-                    ))
                     .child(host_action_icon(action_item, host).sized(14., icon_color))
                     .child(host_action_label(action_item, host, vi)),
             );
@@ -2440,7 +2534,7 @@ impl Screen {
 
         let positioned = anchored()
             .anchor(gpui::Corner::TopLeft)
-            .position(anchor.unwrap_or_else(|| gpui::point(px(360.), px(220.))))
+            .position(anchor)
             .snap_to_window_with_margin(px(12.))
             .child(panel);
 
@@ -3380,7 +3474,11 @@ fn execute_host_action(
     window: &mut Window,
     cx: &mut Context<Desktop>,
 ) {
+    let from_menu = desktop.home.host_menu.is_some();
     desktop.home.close_menus();
+    if from_menu {
+        window.focus(&desktop.home.list_focus);
+    }
     match action {
         HostAction::Connect => desktop.connect_host(host, window, cx),
         HostAction::ConnectionOptions => {
@@ -3389,6 +3487,7 @@ fn execute_host_action(
         HostAction::OpenFilesSftp => desktop.open_files_for_host(host, window, cx),
         HostAction::AddTunnel => desktop.open_tunnel_for_host(host, window, cx),
         HostAction::CopyRdpEndpoint => desktop.home.copy_pc_endpoint(&host.id, cx),
+        HostAction::QuickDetails => desktop.home.open_quick_details(&host.id, window, cx),
         HostAction::ToggleFavorite => desktop.home.toggle_favorite(&host.id, window, cx),
         HostAction::Edit => desktop.home.edit_host(&host.id, window, cx),
         HostAction::Delete => {
@@ -3401,25 +3500,20 @@ fn execute_host_action(
 fn open_host_context_menu(
     desktop: &mut Desktop,
     id: &str,
-    anchor: Option<Point<Pixels>>,
+    anchor: Point<Pixels>,
+    window: &mut Window,
     cx: &mut Context<Desktop>,
 ) {
     if desktop.home.visible_hosts().any(|host| host.id == id) {
         desktop.home.toolbar_more_open = false;
         desktop.home.selected = Some(id.to_owned());
-        let toggle_off = desktop
-            .home
-            .host_menu
-            .as_ref()
-            .is_some_and(|menu| menu.host_id == id && anchor.is_none());
-        desktop.home.host_menu = if toggle_off {
-            None
-        } else {
-            Some(HostMenu {
-                host_id: id.to_owned(),
-                anchor,
-            })
-        };
+        desktop.home.host_menu = Some(HostMenu {
+            host_id: id.to_owned(),
+            anchor,
+        });
+        if desktop.home.load == Load::Ready {
+            window.focus(&desktop.home.host_menu_details_focus);
+        }
         cx.notify();
     }
 }
@@ -3471,8 +3565,7 @@ fn host_actions_bar(
             .text_color(rgb(theme::accent()));
     }
 
-    let more_id = id.clone();
-    let more_key_id = id;
+    let more_label = t("Host actions", "Thao tác máy chủ");
     let more_fg = if menu_open {
         theme::button_selected_fg()
     } else {
@@ -3489,21 +3582,12 @@ fn host_actions_bar(
     .w(px(28.))
     .px_0()
     .py_0()
+    .tooltip(move |_, cx| text_tooltip(more_label, cx))
     .child(ShellIcon::More.sized(14., more_fg))
     .on_click(
-        cx.listener(move |desktop, event: &gpui::ClickEvent, _, cx| {
+        cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
             cx.stop_propagation();
-            open_host_context_menu(desktop, &more_id, Some(event.position()), cx);
-        }),
-    )
-    .on_key_down(
-        cx.listener(move |desktop, event: &gpui::KeyDownEvent, _, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                && !event.keystroke.modifiers.modified()
-            {
-                cx.stop_propagation();
-                open_host_context_menu(desktop, &more_key_id, None, cx);
-            }
+            open_host_context_menu(desktop, &id, event.position(), window, cx);
         }),
     );
 
@@ -3658,9 +3742,9 @@ fn host_row(
                 .hover(move |style| style.bg(rgb(hover_bg)))
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |desktop, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |desktop, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        open_host_context_menu(desktop, &right_id, Some(event.position), cx);
+                        open_host_context_menu(desktop, &right_id, event.position, window, cx);
                     }),
                 )
                 .on_click(
@@ -3809,9 +3893,9 @@ fn host_card(
                 .hover(move |style| style.bg(rgb(card_hover)))
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |desktop, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |desktop, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        open_host_context_menu(desktop, &right_id, Some(event.position), cx);
+                        open_host_context_menu(desktop, &right_id, event.position, window, cx);
                     }),
                 )
                 .on_click(

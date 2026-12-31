@@ -2,8 +2,9 @@ use std::ops::Range;
 
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, ShapedLine, SharedString, TextRun,
-    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+    FocusHandle, KeyDownEvent, Keystroke, MouseButton, Pixels, Point, ShapedLine, SharedString,
+    TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, rgb,
+    size,
 };
 
 use super::super::{components, theme};
@@ -15,17 +16,149 @@ pub(crate) struct Input {
     placeholder_vi: Option<&'static str>,
     limit: usize,
     secret: bool,
+    selection: TextSelection,
+    layout: Option<(ShapedLine, Point<Pixels>)>,
+}
+
+struct TextSelection {
     anchor: usize,
     caret: usize,
     marked: Option<Range<usize>>,
-    layout: Option<(ShapedLine, Point<Pixels>)>,
+}
+
+impl TextSelection {
+    fn at(index: usize) -> Self {
+        Self {
+            anchor: index,
+            caret: index,
+            marked: None,
+        }
+    }
+
+    fn positions(&self, value: &str) -> (usize, usize) {
+        // Callers can replace Input::value directly. Old offsets may no longer be UTF-8 boundaries.
+        if value.is_char_boundary(self.anchor) && value.is_char_boundary(self.caret) {
+            (self.anchor, self.caret)
+        } else {
+            (value.len(), value.len())
+        }
+    }
+
+    fn range(&self, value: &str) -> Range<usize> {
+        let (anchor, caret) = self.positions(value);
+        anchor.min(caret)..anchor.max(caret)
+    }
+
+    fn marked(&self, value: &str) -> Option<Range<usize>> {
+        self.marked
+            .clone()
+            .filter(|range| value.get(range.clone()).is_some())
+    }
+
+    fn select(&mut self, value: &str, index: usize, extend: bool) {
+        self.anchor = if extend {
+            self.positions(value).0
+        } else {
+            index
+        };
+        self.caret = index;
+        self.marked = None;
+    }
+
+    fn replace(
+        &mut self,
+        value: &mut String,
+        range: Range<usize>,
+        text: &str,
+        limit: usize,
+    ) -> bool {
+        if value.len() - range.len() + text.len() > limit || text.chars().any(char::is_control) {
+            return false;
+        }
+        let offset = range.start + text.len();
+        value.replace_range(range, text);
+        *self = Self::at(offset);
+        true
+    }
+
+    fn replacement_range(&self, value: &str, utf16: Option<Range<usize>>) -> Option<Range<usize>> {
+        match utf16 {
+            Some(range) => byte_range(value, range),
+            None => Some(self.marked(value).unwrap_or_else(|| self.range(value))),
+        }
+    }
+
+    fn replace_and_mark(
+        &mut self,
+        value: &mut String,
+        range: Range<usize>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        limit: usize,
+    ) -> bool {
+        let start = range.start;
+        if !self.replace(value, range, text, limit) {
+            return false;
+        }
+        self.marked = (!text.is_empty()).then_some(start..start + text.len());
+        if let Some(selection) = selection
+            && let (Some(anchor), Some(caret)) = (
+                byte_offset(text, selection.start),
+                byte_offset(text, selection.end),
+            )
+        {
+            self.anchor = start + anchor;
+            self.caret = start + caret;
+        }
+        true
+    }
+
+    fn edit_key(&mut self, value: &mut String, keystroke: &Keystroke, limit: usize) -> bool {
+        if self.marked(value).is_some() {
+            return false;
+        }
+        let mods = keystroke.modifiers;
+        let key = keystroke.key.as_str();
+        let selection = self.range(value);
+        let (_, caret) = self.positions(value);
+        let previous = value[..caret]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(offset, _)| offset);
+        let next = caret + value[caret..].chars().next().map_or(0, char::len_utf8);
+        match key {
+            "left" | "right" if !mods.alt && !mods.control && !mods.platform => {
+                let position = match (key, mods.shift || selection.is_empty()) {
+                    ("left", true) => previous,
+                    ("left", false) => selection.start,
+                    (_, true) => next,
+                    (_, false) => selection.end,
+                };
+                self.select(value, position, mods.shift);
+            }
+            "home" => self.select(value, 0, mods.shift),
+            "end" => self.select(value, value.len(), mods.shift),
+            "backspace" | "delete" => {
+                let range = if !selection.is_empty() {
+                    selection
+                } else if key == "backspace" {
+                    previous..caret
+                } else {
+                    caret..next
+                };
+                self.replace(value, range, "", limit);
+            }
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl Input {
     pub(crate) fn prefill(&mut self, value: String) {
         self.value = value;
         self.layout = None;
-        self.select(self.value.len(), false);
+        self.selection = TextSelection::at(self.value.len());
     }
 
     pub fn new(
@@ -35,15 +168,13 @@ impl Input {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            anchor: value.len(),
-            caret: value.len(),
+            selection: TextSelection::at(value.len()),
             value,
             focus: cx.focus_handle().tab_stop(true),
             placeholder,
             placeholder_vi: None,
             limit,
             secret: false,
-            marked: None,
             layout: None,
         }
     }
@@ -54,7 +185,7 @@ impl Input {
     }
 
     pub fn has_marked_text(&self) -> bool {
-        self.marked.is_some()
+        self.selection.marked(&self.value).is_some()
     }
 
     fn display_placeholder(&self) -> &'static str {
@@ -76,31 +207,14 @@ impl Input {
         input
     }
 
-    fn selection(&self) -> Range<usize> {
-        self.anchor.min(self.caret)..self.anchor.max(self.caret)
-    }
-
     fn replace(&mut self, range: Range<usize>, text: &str) -> bool {
-        if self.value.len() - range.len() + text.len() > self.limit
-            || text.chars().any(char::is_control)
-        {
-            return false;
+        let replaced = self
+            .selection
+            .replace(&mut self.value, range, text, self.limit);
+        if replaced {
+            self.layout = None;
         }
-        let offset = range.start + text.len();
-        self.value.replace_range(range, text);
-        self.layout = None;
-        self.anchor = offset;
-        self.caret = offset;
-        self.marked = None;
-        true
-    }
-
-    fn select(&mut self, index: usize, extend: bool) {
-        if !extend {
-            self.anchor = index;
-        }
-        self.caret = index;
-        self.marked = None;
+        replaced
     }
 
     fn display_offset(&self, value_byte_offset: usize) -> usize {
@@ -126,19 +240,6 @@ impl Input {
         self.value[..offset].encode_utf16().count()
     }
 
-    fn byte_range(&self, range: Range<usize>) -> Option<Range<usize>> {
-        let start = byte_offset(&self.value, range.start)?;
-        let end = byte_offset(&self.value, range.end)?;
-        (start <= end).then_some(start..end)
-    }
-
-    fn replacement_range(&self, utf16: Option<Range<usize>>) -> Option<Range<usize>> {
-        match utf16 {
-            Some(range) => self.byte_range(range),
-            None => Some(self.marked.clone().unwrap_or_else(|| self.selection())),
-        }
-    }
-
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = event.keystroke.modifiers;
         let primary = if cfg!(target_os = "macos") {
@@ -147,23 +248,16 @@ impl Input {
             mods.control
         };
         let key = event.keystroke.key.as_str();
-        if self.marked.is_some() {
+        if self.has_marked_text() {
             return;
         }
-        let selection = self.selection();
-        let previous = self.value[..self.caret]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(offset, _)| offset);
-        let next = self.caret
-            + self.value[self.caret..]
-                .chars()
-                .next()
-                .map_or(0, char::len_utf8);
+        let selection = self.selection.range(&self.value);
         match key {
             "a" if primary => {
-                self.anchor = 0;
-                self.caret = self.value.len();
+                self.selection = TextSelection {
+                    caret: self.value.len(),
+                    ..TextSelection::at(0)
+                };
             }
             "c" | "x" if primary && !self.secret => {
                 if !selection.is_empty() {
@@ -180,28 +274,18 @@ impl Input {
                     self.replace(selection, &text);
                 }
             }
-            "left" | "right" if !mods.alt && !mods.control && !mods.platform => {
-                let position = match (key, mods.shift || selection.is_empty()) {
-                    ("left", true) => previous,
-                    ("left", false) => selection.start,
-                    (_, true) => next,
-                    (_, false) => selection.end,
-                };
-                self.select(position, mods.shift);
+            _ => {
+                let previous_len = self.value.len();
+                if !self
+                    .selection
+                    .edit_key(&mut self.value, &event.keystroke, self.limit)
+                {
+                    return;
+                }
+                if self.value.len() != previous_len {
+                    self.layout = None;
+                }
             }
-            "home" => self.select(0, mods.shift),
-            "end" => self.select(self.value.len(), mods.shift),
-            "backspace" | "delete" => {
-                let range = if !selection.is_empty() {
-                    selection
-                } else if key == "backspace" {
-                    previous..self.caret
-                } else {
-                    self.caret..next
-                };
-                self.replace(range, "");
-            }
-            _ => return,
         }
         cx.stop_propagation();
         window.prevent_default();
@@ -243,6 +327,12 @@ fn byte_offset(value: &str, target: usize) -> Option<usize> {
     (utf16 == target).then_some(value.len())
 }
 
+fn byte_range(value: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let start = byte_offset(value, range.start)?;
+    let end = byte_offset(value, range.end)?;
+    (start <= end).then_some(start..end)
+}
+
 impl EntityInputHandler for Input {
     fn text_for_range(
         &mut self,
@@ -251,7 +341,10 @@ impl EntityInputHandler for Input {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let text = self.value.get(self.byte_range(range.clone())?)?.into();
+        let text = self
+            .value
+            .get(byte_range(&self.value, range.clone())?)?
+            .into();
         *actual = Some(range);
         Some(text)
     }
@@ -262,21 +355,21 @@ impl EntityInputHandler for Input {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let range = self.selection();
+        let (anchor, caret) = self.selection.positions(&self.value);
         Some(UTF16Selection {
-            range: self.utf16(range.start)..self.utf16(range.end),
-            reversed: self.caret < self.anchor,
+            range: self.utf16(anchor.min(caret))..self.utf16(anchor.max(caret)),
+            reversed: caret < anchor,
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked
-            .as_ref()
+        self.selection
+            .marked(&self.value)
             .map(|range| self.utf16(range.start)..self.utf16(range.end))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        self.selection.marked = None;
         cx.notify();
     }
 
@@ -288,7 +381,7 @@ impl EntityInputHandler for Input {
         cx: &mut Context<Self>,
     ) {
         if self.focus.is_focused(window)
-            && let Some(range) = self.replacement_range(range)
+            && let Some(range) = self.selection.replacement_range(&self.value, range)
             && self.replace(range, text)
         {
             cx.notify();
@@ -306,21 +399,14 @@ impl EntityInputHandler for Input {
         if !self.focus.is_focused(window) {
             return;
         }
-        let Some(range) = self.replacement_range(range) else {
+        let Some(range) = self.selection.replacement_range(&self.value, range) else {
             return;
         };
-        let start = range.start;
-        if self.replace(range, text) {
-            self.marked = (!text.is_empty()).then_some(start..start + text.len());
-            if let Some(selection) = selection
-                && let (Some(anchor), Some(caret)) = (
-                    byte_offset(text, selection.start),
-                    byte_offset(text, selection.end),
-                )
-            {
-                self.anchor = start + anchor;
-                self.caret = start + caret;
-            }
+        if self
+            .selection
+            .replace_and_mark(&mut self.value, range, text, selection, self.limit)
+        {
+            self.layout = None;
             cx.notify();
         }
     }
@@ -332,7 +418,7 @@ impl EntityInputHandler for Input {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let range = self.byte_range(range)?;
+        let range = byte_range(&self.value, range)?;
         let (line, origin) = self.layout.as_ref()?;
         let x = line.x_for_index(self.display_offset(range.start));
         bounds.origin.x = origin.x + x;
@@ -376,7 +462,9 @@ impl Render for Input {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     window.focus(&this.focus);
-                    this.select(this.index(event.position), event.modifiers.shift);
+                    let index = this.index(event.position);
+                    this.selection
+                        .select(&this.value, index, event.modifiers.shift);
                     cx.notify();
                 }),
             )
@@ -432,7 +520,7 @@ fn paint(
         }),
         strikethrough: None,
     };
-    let runs: Vec<_> = if let Some(marked) = field.marked.as_ref() {
+    let runs: Vec<_> = if let Some(marked) = field.selection.marked(&field.value) {
         let marked_start = field.display_offset(marked.start);
         let marked_end = field.display_offset(marked.end);
         [
@@ -448,10 +536,11 @@ fn paint(
         vec![run(value.len(), false)]
     };
     let line = window.text_system().shape_line(value, px(14.), &runs, None);
-    let cursor = line.x_for_index(field.display_offset(field.caret));
+    let (_, caret) = field.selection.positions(&field.value);
+    let cursor = line.x_for_index(field.display_offset(caret));
     let origin = bounds.origin - point((cursor - bounds.size.width + px(2.)).max(px(0.)), px(0.));
     if focus.is_focused(window) {
-        let selection = field.selection();
+        let selection = field.selection.range(&field.value);
         let left = line.x_for_index(field.display_offset(selection.start));
         let right = line.x_for_index(field.display_offset(selection.end));
         if !selection.is_empty() {
@@ -475,7 +564,105 @@ fn paint(
 
 #[cfg(test)]
 mod tests {
-    use super::byte_offset;
+    use super::{TextSelection, byte_offset};
+    use gpui::Keystroke;
+
+    #[test]
+    fn keyboard_extends_and_collapses_multilingual_selection() {
+        let mut value = String::from("Đà🛠界");
+        let mut selection = TextSelection::at(value.len());
+        let mut press = |key: &str| {
+            assert!(selection.edit_key(&mut value, &Keystroke::parse(key).unwrap(), 64));
+            selection.positions(&value)
+        };
+
+        assert_eq!(press("shift-left"), (11, 8));
+        assert_eq!(press("shift-left"), (11, 4));
+        assert_eq!(press("right"), (11, 11));
+        assert_eq!(press("shift-home"), (11, 0));
+        assert_eq!(press("left"), (0, 0));
+        assert_eq!(press("end"), (11, 11));
+        assert_eq!(press("backspace"), (8, 8));
+        assert_eq!(value, "Đà🛠");
+    }
+
+    #[test]
+    fn vietnamese_marked_updates_replace_the_same_span_and_commit_once() {
+        let prefix = "🛠 ";
+        let mut value = format!("{prefix}!");
+        let mut selection = TextSelection::at(prefix.len());
+        for (marked, caret_utf16) in [("Tie", 3), ("Tie\u{302}", 4), ("Tiếng", 5)] {
+            let range = selection.replacement_range(&value, None).unwrap();
+            assert!(selection.replace_and_mark(
+                &mut value,
+                range,
+                marked,
+                Some(caret_utf16..caret_utf16),
+                64,
+            ));
+            assert_eq!(value, format!("{prefix}{marked}!"));
+            let end = prefix.len() + marked.len();
+            assert_eq!(selection.marked(&value), Some(prefix.len()..end));
+            assert_eq!(selection.positions(&value), (end, end));
+            assert!(!selection.edit_key(&mut value, &Keystroke::parse("left").unwrap(), 64));
+            assert_eq!(selection.positions(&value), (end, end));
+        }
+
+        let range = selection.replacement_range(&value, None).unwrap();
+        assert!(selection.replace(&mut value, range, "Tiếng", 64));
+        assert_eq!(value, "🛠 Tiếng!");
+        assert_eq!(selection.marked(&value), None);
+        assert_eq!(selection.positions(&value), (12, 12));
+    }
+
+    #[test]
+    fn long_multilingual_text_respects_the_byte_limit_and_utf16_replacements() {
+        let text = "Tiếng Việt 🛠 日本語 ".repeat(128);
+        let limit = text.len();
+        let mut value = String::new();
+        let mut selection = TextSelection::at(0);
+        assert!(selection.replace(&mut value, 0..0, &text, limit));
+        let end = selection.replacement_range(&value, None).unwrap();
+        assert!(!selection.replace(&mut value, end, "界", limit));
+        assert_eq!(value, text);
+        assert_eq!(selection.positions(&value), (limit, limit));
+
+        let emoji_utf16 = "Tiếng Việt ".encode_utf16().count();
+        assert_eq!(
+            selection.replacement_range(&value, Some(emoji_utf16 + 1..emoji_utf16 + 2)),
+            None
+        );
+        let valid = selection
+            .replacement_range(&value, Some(emoji_utf16..emoji_utf16 + 2))
+            .unwrap();
+        assert!(selection.replace(&mut value, valid, "字", limit));
+        assert_eq!(value, text.replacen('🛠', "字", 1));
+    }
+
+    #[test]
+    fn keyboard_recovers_after_external_text_replaces_a_marked_span() {
+        let mut value = String::from("old");
+        let mut selection = TextSelection::at(value.len());
+        assert!(selection.replace_and_mark(&mut value, 3..3, "Tiếng", None, 64));
+
+        // Several callers assign to Input::value directly when clearing or prefilling fields.
+        value = String::from("世界");
+        assert!(selection.edit_key(&mut value, &Keystroke::parse("backspace").unwrap(), 64));
+        assert_eq!(value, "世");
+        assert_eq!(selection.positions(&value), (3, 3));
+        assert_eq!(selection.marked(&value), None);
+    }
+
+    #[test]
+    fn replacement_range_recovers_when_an_old_offset_splits_a_utf8_character() {
+        let mut value = String::from("abcd");
+        let mut selection = TextSelection::at(2);
+        value.replace_range(1.., "界");
+
+        let range = selection.replacement_range(&value, None).unwrap();
+        assert!(selection.replace(&mut value, range, "ế", 64));
+        assert_eq!(value, "a界ế");
+    }
 
     #[test]
     fn refuses_offsets_inside_surrogate_pairs() {
