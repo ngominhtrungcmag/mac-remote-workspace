@@ -1,3 +1,4 @@
+use super::panes::{Axis, Panes};
 use gpui::{
     AnyElement, App, Bounds, Context, Div, ElementInputHandler, FontWeight, InputHandler, Pixels,
     Point, ScrollHandle, SharedString, UTF16Selection, Window, canvas, div, font, prelude::*, px,
@@ -74,10 +75,20 @@ impl Viewport {
     }
 }
 
-/// Sessions in the order they were opened. Every change of the selected session
+#[derive(Clone, Copy)]
+enum TabAction {
+    Pin,
+    Unpin,
+    Left,
+    Right,
+}
+
+/// Sessions in display order. Every change of the selected session
 /// rotates `input`, so platform input handlers created for another session are stale.
 pub(super) struct Tabs<T> {
     items: Vec<(u64, T)>,
+    /// The first `pinned` sessions form a separately reorderable group.
+    pinned: usize,
     selected: Option<u64>,
     last: u64,
     pub(super) input: Rc<Cell<u64>>,
@@ -87,6 +98,7 @@ impl<T> Default for Tabs<T> {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            pinned: 0,
             selected: None,
             last: 0,
             input: Rc::default(),
@@ -150,9 +162,55 @@ impl<T> Tabs<T> {
         found
     }
 
+    fn destination(&self, index: usize, action: TabAction) -> Option<usize> {
+        let pinned = index < self.pinned;
+        match action {
+            TabAction::Pin if !pinned => Some(self.pinned),
+            TabAction::Unpin if pinned => Some(self.pinned - 1),
+            TabAction::Left if index != self.pinned => index.checked_sub(1),
+            TabAction::Right if index + 1 != self.pinned && index + 1 < self.items.len() => {
+                Some(index + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn arrange_selected(&mut self, id: u64, action: TabAction) -> bool {
+        if self.selected != Some(id) {
+            return false;
+        }
+        let Some(index) = self.items.iter().position(|item| item.0 == id) else {
+            return false;
+        };
+        let Some(target) = self.destination(index, action) else {
+            return false;
+        };
+        match action {
+            TabAction::Pin => self.pinned += 1,
+            TabAction::Unpin => self.pinned -= 1,
+            TabAction::Left | TabAction::Right => {}
+        }
+        let item = self.items.remove(index);
+        self.items.insert(target, item);
+        true
+    }
+
+    pub(super) fn close_pane(&mut self, id: u64, panes: &mut Panes) -> Option<T> {
+        let partner = panes.pair(id).filter(|_| self.selected == Some(id));
+        let item = self.close(id)?;
+        panes.remove(id);
+        if let Some((first, second, ..)) = partner {
+            self.select(if id == first { second } else { first });
+        }
+        Some(item)
+    }
+
     /// Closing the selected tab selects its right neighbour, else its left one.
     pub(super) fn close(&mut self, id: u64) -> Option<T> {
         let position = self.items.iter().position(|(i, _)| *i == id)?;
+        if position < self.pinned {
+            self.pinned -= 1;
+        }
         let (_, item) = self.items.remove(position);
         if self.selected == Some(id) {
             let next = self.items.get(position).or_else(|| self.items.last());
@@ -259,16 +317,24 @@ pub(super) struct Poll {
     pub(super) selected_ended: bool,
 }
 
-/// The selected session gets a full snapshot; the others only report status and new output.
+#[cfg(test)]
 pub(super) fn poll(tabs: &mut Tabs<Session>) -> Poll {
+    poll_visible(tabs, &Panes::default())
+}
+
+/// Both visible PTYs need fresh snapshots, but only the selected one owns input.
+pub(super) fn poll_visible(tabs: &mut Tabs<Session>, panes: &Panes) -> Poll {
     let mut tick = Poll::default();
     let selected = tabs.selected;
+    let split = selected
+        .filter(|&id| !panes.maximized(id))
+        .and_then(|id| panes.pair(id));
     for (id, session) in &mut tabs.items {
-        if Some(*id) == selected {
+        if Some(*id) == selected || split.is_some_and(|(a, b, ..)| *id == a || *id == b) {
             tick.changed |= std::mem::take(&mut session.new_output);
             let revision = session.snapshot.as_ref().map_or(0, |s| s.revision);
             if let Some(next) = session.terminal.snapshot(revision) {
-                tick.selected_ended |= !next.status.active();
+                tick.selected_ended |= Some(*id) == selected && !next.status.active();
                 session
                     .view
                     .retain_selection(session.snapshot.as_ref(), &next);
@@ -657,7 +723,13 @@ impl Desktop {
     }
 
     pub(super) fn scroll_terminal(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(session) = self.sessions.current_mut() {
+        if let Some(id) = self.sessions.selected() {
+            self.scroll_pane(id, delta, cx);
+        }
+    }
+
+    fn scroll_pane(&mut self, id: u64, delta: isize, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get_mut(id) {
             session.terminal.scroll(delta);
             session.view.clear_selection();
             // Closed sessions may have no watcher left.
@@ -678,6 +750,7 @@ enum ActiveTabKey {
 struct TabStripScroll {
     handle: ScrollHandle,
     last_active: Option<ActiveTabKey>,
+    last_index: Option<usize>,
     last_count: usize,
 }
 
@@ -686,6 +759,7 @@ impl Default for TabStripScroll {
         Self {
             handle: ScrollHandle::new(),
             last_active: None,
+            last_index: None,
             last_count: 0,
         }
     }
@@ -723,11 +797,13 @@ fn tab_strip_scroll_handle(
     let count = ids.len() + usize::from(has_pending_ssh);
     TAB_STRIP_SCROLL.with(|cell| {
         let mut state = cell.borrow_mut();
-        if state.last_active != active_key || state.last_count != count {
+        let index = active_tab_scroll_index(ids, selected, setup_visible, has_pending_ssh);
+        if state.last_active != active_key || state.last_count != count || state.last_index != index
+        {
             state.last_active = active_key;
+            state.last_index = index;
             state.last_count = count;
-            if let Some(ix) = active_tab_scroll_index(ids, selected, setup_visible, has_pending_ssh)
-            {
+            if let Some(ix) = index {
                 state.handle.scroll_to_item(ix);
             }
         }
@@ -747,11 +823,18 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
     let scroll_handle = tab_strip_scroll_handle(&ids, selected, setup, pending_label.is_some());
     let ring = focus_ring();
 
-    let tabs =
-        desktop.sessions.iter().map(|(id, session)| {
+    let tabs = desktop
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(index, (id, session))| {
             let is_selected = !setup && selected == Some(id);
+            let pinned = index < desktop.sessions.pinned;
             let is_prod = session.production();
-            let full_label = session.label();
+            let mut full_label = session.label();
+            if pinned {
+                full_label.push_str(theme::t(" · Pinned", " · Đã ghim"));
+            }
             let name = session.name();
             let name_width = tab_name_width(&name, 42., 144.);
             let state_text = session.state_label();
@@ -817,6 +900,9 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
                         .py(px(5.))
                         .focus(move |style| style.shadow(ring_tab.clone()))
                         .tooltip(move |_, cx| text_tooltip(full_label.clone(), cx))
+                        .when(pinned, |el| {
+                            el.child(div().text_color(rgb(theme::accent())).child("◆"))
+                        })
                         .when(session.new_output, |el| {
                             el.child(
                                 div()
@@ -959,6 +1045,79 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
         .pl_1()
         .border_l_1()
         .border_color(rgb(theme::border()))
+        .when_some(selected.filter(|_| !setup), |mut bar, id| {
+            let Some(index) = ids.iter().position(|&i| i == id) else {
+                return bar;
+            };
+            let pin = if index < desktop.sessions.pinned {
+                (
+                    TabAction::Unpin,
+                    theme::t("Unpin", "Bỏ ghim"),
+                    theme::t("Unpin tab", "Bỏ ghim tab"),
+                )
+            } else {
+                (
+                    TabAction::Pin,
+                    theme::t("Pin", "Ghim"),
+                    theme::t("Pin tab", "Ghim tab"),
+                )
+            };
+            for (key, (action, label, hint)) in [
+                ("tab-pin", pin),
+                (
+                    "tab-left",
+                    (
+                        TabAction::Left,
+                        "←",
+                        theme::t("Move tab left", "Di chuyển tab sang trái"),
+                    ),
+                ),
+                (
+                    "tab-right",
+                    (
+                        TabAction::Right,
+                        "→",
+                        theme::t("Move tab right", "Di chuyển tab sang phải"),
+                    ),
+                ),
+            ] {
+                let arrow = matches!(action, TabAction::Left | TabAction::Right);
+                if arrow && ids.len() == 1 {
+                    continue;
+                }
+                // Keep both arrows stationary when a move reaches a group boundary.
+                if desktop.sessions.destination(index, action).is_none() {
+                    bar = bar.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.))
+                            .h(px(32.))
+                            .text_size(px(13.))
+                            .text_color(rgb(theme::muted()))
+                            .opacity(0.5)
+                            .child(label),
+                    );
+                    continue;
+                }
+                bar = bar.child(
+                    button(key, label, false)
+                        .when(arrow, |el| el.w(px(30.)))
+                        .min_h(px(32.))
+                        .px(px(7.))
+                        .py(px(5.))
+                        .tooltip(move |_, cx| text_tooltip(hint, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !this.ssh_visible() && this.sessions.arrange_selected(id, action) {
+                                window.focus(&this.terminal_focus);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            bar
+        })
         .child(
             button("new-local-tab", theme::t("+ Local", "+ Cục bộ"), false)
                 .min_h(px(32.))
@@ -1156,7 +1315,7 @@ fn lifecycle_pill(state: LifecycleState) -> Div {
 fn pane_header(title: impl Into<SharedString>) -> Div {
     div()
         .flex()
-        .flex_wrap()
+        .overflow_hidden()
         .items_center()
         .min_h(px(32.))
         .gap_2()
@@ -1167,7 +1326,222 @@ fn pane_header(title: impl Into<SharedString>) -> Div {
         .border_color(rgb(theme::border()))
         .text_size(px(13.))
         .line_height(px(20.))
-        .child(title.into())
+        .child(div().min_w_0().truncate().child(title.into()))
+}
+
+fn pane_title(desktop: &Desktop, id: u64) -> String {
+    desktop
+        .sessions
+        .iter()
+        .enumerate()
+        .find(|(_, (key, _))| *key == id)
+        .map(|(index, (_, session))| {
+            format!(
+                "{} · {}{}",
+                index + 1,
+                if session.production() { "PROD · " } else { "" },
+                session.name()
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn pane_controls(mut bar: Div, desktop: &Desktop, id: u64, cx: &Context<Desktop>) -> Div {
+    let pair = desktop.panes.pair(id);
+    let Some(next) = desktop.sessions.cycle(false).filter(|next| *next != id) else {
+        return bar;
+    };
+    for (key, label, axis) in [
+        (
+            "pane-columns",
+            theme::t("Side by side", "Đặt cạnh nhau"),
+            Axis::Horizontal,
+        ),
+        ("pane-rows", theme::t("Stack", "Xếp dọc"), Axis::Vertical),
+    ] {
+        let (first, second) = pair.map_or((id, next), |(a, b, ..)| (a, b));
+        let partner = pane_title(desktop, if first == id { second } else { first });
+        bar = bar.child(
+            button(
+                key,
+                label,
+                pair.is_some_and(|(_, _, current, _)| current == axis),
+            )
+            .tooltip(move |_, cx| text_tooltip(format!("{label} · {partner}"), cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.sessions.selected() != Some(id)
+                    || this.sessions.get(first).is_none()
+                    || this.sessions.get(second).is_none()
+                {
+                    return;
+                }
+                this.panes.split(first, second, axis);
+                this.refresh_terminals(cx);
+                window.focus(&this.terminal_focus);
+                cx.notify();
+            })),
+        );
+    }
+    bar.when(pair.is_some(), |bar| {
+        let label = if desktop.panes.maximized(id) {
+            theme::t("Restore", "Khôi phục")
+        } else {
+            theme::t("Maximize", "Phóng to")
+        };
+        bar.child(button("pane-maximize", label, false).on_click(cx.listener(
+            move |this, _, window, cx| {
+                if this.sessions.selected() == Some(id) {
+                    this.panes.toggle_maximize(id);
+                    this.refresh_terminals(cx);
+                    window.focus(&this.terminal_focus);
+                    cx.notify();
+                }
+            },
+        )))
+        .child(
+            button("pane-clear", theme::t("Unsplit", "Bỏ chia"), false).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    if this.sessions.selected() == Some(id) {
+                        this.panes.clear();
+                        window.focus(&this.terminal_focus);
+                        cx.notify();
+                    }
+                },
+            )),
+        )
+    })
+}
+
+struct Divider(u64, u64, Axis);
+const DIVIDER: f32 = 8.;
+
+fn split_layout(
+    active: Div,
+    desktop: &Desktop,
+    id: u64,
+    window: &Window,
+    cx: &Context<Desktop>,
+) -> Div {
+    let Some((first, second, axis, ratio)) = desktop
+        .panes
+        .pair(id)
+        .filter(|_| !desktop.panes.maximized(id))
+    else {
+        return active;
+    };
+    let other = if first == id { second } else { first };
+    let Some(session) = desktop.sessions.get(other) else {
+        return active;
+    };
+    let passive = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .bg(rgb(terminal_bg()))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                if this.sessions.selected() == Some(id)
+                    && !this.panes.maximized(id)
+                    && this
+                        .panes
+                        .pair(id)
+                        .is_some_and(|(a, b, ..)| (a, b) == (first, second))
+                {
+                    this.switch_terminal(other, window, cx);
+                    cx.stop_propagation();
+                }
+            }),
+        )
+        .child(
+            pane_header(pane_title(desktop, other))
+                .cursor_pointer()
+                .text_color(rgb(if session.production() {
+                    theme::prod()
+                } else {
+                    theme::muted()
+                }))
+                .child(session.state_label()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .p_3()
+                .child(terminal_contents(desktop, other, window, cx)),
+        );
+    let horizontal = axis == Axis::Horizontal;
+    let (mut left, mut right) = if id == first {
+        (active, passive)
+    } else {
+        (passive, active)
+    };
+    left.style().flex_grow = Some(ratio);
+    right.style().flex_grow = Some(1. - ratio);
+    // Match the PTY's 12-column / 2-row floor, plus padding, border and header.
+    let size = desktop.settings.terminal_font_size();
+    let text = window.text_system();
+    let cell = text
+        .ch_advance(text.resolve_font(&font(MONO)), px(size))
+        .unwrap_or(px(size * (8. / 14.)));
+    let insets = window.rem_size() * 1.5 + px(2.);
+    let fit = |pane: Div| {
+        if horizontal {
+            pane.min_h_0().min_w(cell * 12. + insets + px(1.))
+        } else {
+            pane.min_h(px(32. + 2. * (size + 6.)) + insets)
+        }
+    };
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .when(!horizontal, |el| el.flex_col())
+        .on_drag_move::<Divider>(cx.listener(
+            move |this, event: &gpui::DragMoveEvent<Divider>, _, cx| {
+                let Divider(a, b, direction) = *event.drag(cx);
+                if (a, b, direction) != (first, second, axis) {
+                    return;
+                }
+                let point = event.event.position - event.bounds.origin;
+                let (offset, span) = if horizontal {
+                    (point.x, event.bounds.size.width)
+                } else {
+                    (point.y, event.bounds.size.height)
+                };
+                if span > px(DIVIDER) {
+                    this.panes
+                        .set_ratio((offset - px(DIVIDER / 2.)) / (span - px(DIVIDER)));
+                    cx.notify();
+                }
+            },
+        ))
+        .child(fit(left).id(("terminal-pane", first)))
+        .child(
+            div()
+                .id("terminal-divider")
+                .flex_none()
+                .rounded_md()
+                .bg(rgb(theme::border()))
+                .hover(|style| style.bg(rgb(theme::accent())))
+                .when_else(
+                    horizontal,
+                    |el| el.w(px(DIVIDER)).cursor_col_resize(),
+                    |el| el.h(px(DIVIDER)).cursor_row_resize(),
+                )
+                .on_drag(Divider(first, second, axis), |_, _, _, cx| {
+                    cx.new(|_| gpui::EmptyView)
+                }),
+        )
+        .child(fit(right).id(("terminal-pane", second)))
 }
 
 pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desktop>) -> Div {
@@ -1225,7 +1599,11 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .when(desktop.accepts_terminal_input(), |output| {
             output.key_context("TerminalInput")
         })
-        .on_key_down(cx.listener(Desktop::terminal_key))
+        .on_key_down(cx.listener(move |this, event, window, cx| {
+            if this.sessions.selected() == Some(id) && this.terminal_focus.is_focused(window) {
+                this.terminal_key(event, window, cx);
+            }
+        }))
         .overflow_hidden()
         .flex_1()
         .min_h_0()
@@ -1238,7 +1616,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
             let focus_accent = theme::ACCENT;
             move |style| style.border_t_1().border_color(rgb(focus_accent))
         })
-        .child(terminal_contents(desktop, window, cx));
+        .child(terminal_contents(desktop, id, window, cx));
     let error = desktop
         .error
         .or_else(|| session.and_then(|session| session.error))
@@ -1670,6 +2048,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         })),
                     )
                 })
+                .map(|bar| pane_controls(bar, desktop, id, cx))
                 .child(control),
         )
         .when(desktop.terminal_ai.open(), |panel| {
@@ -1782,15 +2161,21 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         .flex_1()
                         .min_w_0()
                         .border_1()
-                        .border_color(rgb(theme::border()))
+                        .border_color(rgb(if desktop.panes.pair(id).is_some() {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        }))
                         .rounded_md()
                         .overflow_hidden()
                         .bg(rgb(terminal_bg()))
                         .child(
-                            pane_header(if remote.is_some() {
-                                theme::t("Remote SSH · PTY", "SSH từ xa · PTY")
+                            pane_header(if desktop.panes.pair(id).is_some() {
+                                pane_title(desktop, id)
+                            } else if remote.is_some() {
+                                theme::t("Remote SSH · PTY", "SSH từ xa · PTY").into()
                             } else {
-                                theme::t("Local machine · PTY", "Máy cục bộ · PTY")
+                                theme::t("Local machine · PTY", "Máy cục bộ · PTY").into()
                             })
                             .child(div().text_color(rgb(color)).child(status.clone())),
                         )
@@ -1799,6 +2184,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             el.child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .px_3()
@@ -1862,7 +2248,8 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                         "Đã tắt nhập liệu terminal (kết nối bị gián đoạn)",
                                     )),
                             )
-                        }),
+                        })
+                        .map(|pane| split_layout(pane, desktop, id, window, cx)),
                 )
                 .when_some(
                     remote.filter(|_| desktop.terminal_inspector_open),
@@ -2068,11 +2455,16 @@ fn find_bar(find: &Find, cx: &mut Context<Desktop>) -> Div {
         )
 }
 
-fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) -> AnyElement {
-    if let Some(session) = desktop.sessions.current()
+fn terminal_contents(
+    desktop: &Desktop,
+    id: u64,
+    window: &Window,
+    cx: &Context<Desktop>,
+) -> AnyElement {
+    let focused = desktop.sessions.selected() == Some(id);
+    if let Some(session) = desktop.sessions.get(id)
         && let Some(snapshot) = &session.snapshot
     {
-        let id = desktop.sessions.selected().unwrap_or_default();
         let font_size = desktop.settings.terminal_font_size();
         let line_height = px(font_size + 6.);
         let text = window.text_system();
@@ -2099,19 +2491,18 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
         div()
             .on_scroll_wheel(
                 cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
-                    let Some((row, col)) = hit(this, event.position) else {
-                        return;
-                    };
-                    let accepts = this.accepts_terminal_input();
+                    let position = hit(this, event.position);
+                    let accepts = focused && this.accepts_terminal_input();
                     let selecting = this.terminal_ai.selecting();
-                    let Some(session) = this.sessions.current_mut() else {
+                    let Some(session) = this.sessions.get_mut(id) else {
                         return;
                     };
                     session.view.wheel += event.delta.pixel_delta(line_height).y / line_height;
                     let delta = session.view.wheel as isize;
                     session.view.wheel -= delta as f32;
                     if delta != 0 {
-                        let bytes = if accepts
+                        let bytes = if let Some((row, col)) = position
+                            && accepts
                             && !event.modifiers.shift
                             && !selecting
                             && session.view.pending.is_none()
@@ -2128,7 +2519,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                         if let Some(bytes) = bytes {
                             this.send_terminal_input(&bytes, cx);
                         } else {
-                            this.scroll_terminal(delta, cx);
+                            this.scroll_pane(id, delta, cx);
                         }
                     }
                     cx.stop_propagation();
@@ -2187,6 +2578,21 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 el.on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        if !focused {
+                            let Some(selected) = this.sessions.selected() else {
+                                return;
+                            };
+                            if this.panes.maximized(selected)
+                                || this
+                                    .panes
+                                    .pair(selected)
+                                    .is_none_or(|(a, b, ..)| a != id && b != id)
+                            {
+                                return;
+                            }
+                            this.switch_terminal(id, window, cx);
+                            cx.stop_propagation();
+                        }
                         window.focus(&this.terminal_focus);
                         let Some(pos) = hit(this, event.position) else {
                             return;
@@ -2242,7 +2648,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), _, cx| {
-                        if let Some(session) = view.read(cx).sessions.current() {
+                        if let Some(session) = view.read(cx).sessions.get(id) {
                             session.view.origin.set(bounds.origin);
                             session.terminal.resize(
                                 (bounds.size.height / line_height) as u16,
@@ -2258,11 +2664,13 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 let revision = snapshot.revision;
                 div()
                     .id(("terminal-line", index))
-                    .when(desktop.terminal_ai.selecting(), |line| {
+                    .when(focused && desktop.terminal_ai.selecting(), |line| {
                         line.cursor_pointer()
                             .hover(|style| style.bg(rgb(0x213c4e)))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_ai_line(revision, index, window, cx)
+                                if this.sessions.selected() == Some(id) {
+                                    this.select_ai_line(revision, index, window, cx)
+                                }
                             }))
                     })
                     .h(line_height)
@@ -2301,7 +2709,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     })
             }))
             .when(
-                snapshot.cursor.is_some() && desktop.preedit.is_none(),
+                focused && snapshot.cursor.is_some() && desktop.preedit.is_none(),
                 |panel| {
                     panel.child(
                         div()
@@ -2314,7 +2722,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     )
                 },
             )
-            .when(desktop.accepts_terminal_input(), |panel| {
+            .when(focused && desktop.accepts_terminal_input(), |panel| {
                 let panel = panel.when_some(desktop.preedit.as_ref(), |panel, (text, _)| {
                     panel.child(
                         div()
@@ -2358,7 +2766,7 @@ fn terminal_contents(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
             })
             .into_any_element()
     } else {
-        let label = if desktop.sessions.current().is_some() {
+        let label = if desktop.sessions.get(id).is_some() {
             theme::t("Opening PTY…", "Đang mở PTY…")
         } else {
             theme::t(
@@ -2480,7 +2888,7 @@ impl InputHandler for RegisteredInput {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseTarget, TabCommand, Tabs, close_target, tab_command};
+    use super::{CloseTarget, TabAction, TabCommand, Tabs, close_target, tab_command};
     #[cfg(unix)]
     use super::{Session, poll, retry_target, stop_all, take_pending_paste};
     #[cfg(unix)]
@@ -2520,7 +2928,109 @@ mod tests {
     }
 
     #[test]
-    fn order_is_fixed_and_cycles_both_ways() {
+    fn closing_a_split_selects_its_partner_only_if_focused() {
+        let mut tabs = Tabs::default();
+        let a = tabs.push("first", true);
+        let b = tabs.push("unrelated", false);
+        let c = tabs.push("partner", false);
+        let mut panes = super::Panes::default();
+        panes.split(a, c, super::Axis::Vertical);
+        panes.toggle_maximize(a);
+        let token = tabs.input.get();
+        assert_eq!(tabs.close_pane(a, &mut panes), Some("first"));
+        assert_eq!(tabs.selected(), Some(c));
+        assert_ne!(tabs.input.get(), token);
+        assert!(panes.pair(c).is_none());
+        panes.split(b, c, super::Axis::Horizontal);
+        let token = tabs.input.get();
+        assert_eq!(tabs.close_pane(b, &mut panes), Some("unrelated"));
+        assert_eq!(tabs.selected(), Some(c));
+        assert_eq!(tabs.input.get(), token);
+        assert!(panes.pair(c).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_refreshes_independent_pty_sizes_and_isolates_input_and_exit() {
+        let (mut tabs, ids) = shells(2);
+        let (a, b) = (ids[0], ids[1]);
+        let mut panes = super::Panes::default();
+        panes.split(a, b, super::Axis::Horizontal);
+        tabs.get(a).unwrap().terminal.resize(17, 53);
+        tabs.get(b).unwrap().terminal.resize(22, 72);
+        wait("independent sizes", || {
+            super::poll_visible(&mut tabs, &panes);
+            [(a, (17, 53)), (b, (22, 72))].iter().all(|(id, size)| {
+                tabs.get(*id)
+                    .unwrap()
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.size == *size)
+            })
+        });
+        tabs.get_mut(a).unwrap().view.pending = Some("echo wrong".into());
+        let token = tabs.input.get();
+        let pair = panes.pair(b);
+        assert!(tabs.arrange_selected(b, TabAction::Pin));
+        assert!(tabs.arrange_selected(b, TabAction::Unpin));
+        assert!(tabs.arrange_selected(b, TabAction::Right));
+        assert_eq!(tabs.selected(), Some(b));
+        assert_eq!(tabs.input.get(), token);
+        assert_eq!(panes.pair(b), pair);
+        assert!(take_pending_paste(&mut tabs, a).is_none());
+        tabs.current()
+            .unwrap()
+            .terminal
+            .send(b"stty size\r")
+            .unwrap();
+        wait("focused kernel size", || {
+            output(tabs.get(b).unwrap()).contains("22 72")
+        });
+        assert!(!output(tabs.get(a).unwrap()).contains("stty size"));
+        tabs.get(a).unwrap().terminal.send(b"exit 4\r").unwrap();
+        wait("passive pane exit", || {
+            assert!(!super::poll_visible(&mut tabs, &panes).selected_ended);
+            tabs.get(a).unwrap().snapshot.as_ref().unwrap().status == Status::Exited(4)
+        });
+        assert!(tabs.current().unwrap().terminal.accepts_input());
+    }
+
+    #[test]
+    fn pins_partition_navigation_and_close_without_retargeting_input() {
+        use TabAction::*;
+        let mut tabs = Tabs::default();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| tabs.push(name, true));
+        let order = |tabs: &Tabs<&str>| tabs.iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert!(tabs.arrange_selected(d, Pin));
+        assert!(!tabs.arrange_selected(d, Pin));
+        assert!(!tabs.arrange_selected(d, Right));
+        assert!(tabs.select(b));
+        let token = tabs.input.get();
+        assert!(!tabs.arrange_selected(d, Unpin));
+        assert!(tabs.arrange_selected(b, Pin));
+        assert_eq!(order(&tabs), [d, b, a, c]);
+        assert!(tabs.arrange_selected(b, Left));
+        assert!(!tabs.arrange_selected(b, Left));
+        assert_eq!(tabs.nth(1), Some(b));
+        assert_eq!(tabs.cycle(false), Some(d));
+        assert_eq!(tabs.cycle(true), Some(c));
+        assert!(tabs.arrange_selected(b, Unpin));
+        assert!(!tabs.arrange_selected(b, Left));
+        assert!(!tabs.arrange_selected(b, Unpin));
+        assert!(tabs.arrange_selected(b, Right));
+        assert_eq!(order(&tabs), [d, a, b, c]);
+        assert_eq!(tabs.close(d), Some("d"));
+        assert_eq!(tabs.pinned, 0);
+        assert!(!tabs.arrange_selected(d, Pin));
+        assert_eq!(tabs.current(), Some(&"b"));
+        assert_eq!(tabs.input.get(), token);
+        assert_eq!(tabs.close(b), Some("b"));
+        assert_eq!(tabs.selected(), Some(c));
+        assert_ne!(tabs.input.get(), token);
+    }
+
+    #[test]
+    fn selection_preserves_order_and_cycles_both_ways() {
         let mut tabs = Tabs::default();
         let [a, b, c] = ["a", "b", "c"].map(|name| tabs.push(name, true));
         let order = |tabs: &Tabs<&str>| tabs.iter().map(|(id, _)| id).collect::<Vec<_>>();

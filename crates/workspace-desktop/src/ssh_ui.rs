@@ -1,5 +1,6 @@
 mod remembered_user;
 
+use std::cell::Cell;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -141,6 +142,66 @@ fn trust_then_verify_and_connect<T>(
     verify_and_connect(shown, plan_fn, verify_fn, connect_fn)
 }
 
+// A new review can belong to a different hop even within the same setup.
+// Never reuse the previous controls or their GPUI press state across transitions.
+struct SetupGuard {
+    generation: u64,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl SetupGuard {
+    fn next_generation() -> u64 {
+        // Only the GPUI thread creates and dispatches setup controls.
+        thread_local! { static LAST: Cell<u64> = const { Cell::new(0) }; }
+        let next = LAST
+            .get()
+            .checked_add(1)
+            .expect("SSH setup generation exhausted");
+        LAST.set(next);
+        next
+    }
+
+    fn new() -> Self {
+        Self {
+            generation: Self::next_generation(),
+            cancelled: None,
+        }
+    }
+
+    fn accepts(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+
+    fn begin(&mut self) -> Arc<AtomicBool> {
+        debug_assert!(self.cancelled.is_none());
+        self.generation = Self::next_generation();
+        let request = Arc::new(AtomicBool::new(false));
+        self.cancelled = Some(request.clone());
+        request
+    }
+
+    fn finish(&mut self, request: &Arc<AtomicBool>) -> bool {
+        if !self
+            .cancelled
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, request))
+        {
+            return false;
+        }
+        self.cancelled = None;
+        self.generation = Self::next_generation();
+        true
+    }
+}
+
+impl Drop for SetupGuard {
+    fn drop(&mut self) {
+        if let Some(cancelled) = &self.cancelled {
+            cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub(super) struct Connection {
     label: String,
     retry_host: Host,
@@ -154,15 +215,73 @@ pub(super) struct Connection {
     cancel_focus: FocusHandle,
     phase: Phase,
     message: Option<(String, bool)>,
-    cancelled: Option<Arc<AtomicBool>>,
+    guard: SetupGuard,
     task: Option<Task<()>>,
 }
 
-impl Drop for Connection {
-    fn drop(&mut self) {
-        if let Some(cancelled) = &self.cancelled {
-            cancelled.store(true, Ordering::Release);
+impl Desktop {
+    pub(super) fn visible_setup_generation(&self) -> Option<u64> {
+        self.ssh
+            .as_ref()
+            .filter(|_| self.tab == Tab::Terminal && self.ssh_shown)
+            .map(|setup| setup.guard.generation)
+    }
+
+    fn current_setup(&mut self, generation: u64) -> Option<&mut Connection> {
+        if self.tab != Tab::Terminal || !self.ssh_shown || self.palette_open || self.restored_open {
+            return None;
         }
+        self.ssh
+            .as_mut()
+            .filter(|setup| setup.guard.accepts(generation))
+    }
+}
+
+#[cfg(test)]
+mod setup_guard_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_setup_cannot_cancel_or_complete_its_replacement() {
+        let mut first = SetupGuard::new();
+        let form = first.generation;
+        let late = first.begin();
+        let cancel = first.generation;
+        drop(first);
+        assert!(late.load(Ordering::Acquire));
+
+        let mut replacement = SetupGuard::new();
+        assert!(!replacement.accepts(form));
+        let active = replacement.begin();
+        let displayed = replacement.generation;
+        assert!(!replacement.accepts(cancel));
+        assert!(!replacement.finish(&late));
+        assert!(replacement.accepts(displayed));
+        assert!(!active.load(Ordering::Acquire));
+        assert!(replacement.finish(&active));
+        assert!(!replacement.finish(&active));
+        drop(replacement);
+        assert!(!active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn approval_expires_before_saving_and_cannot_approve_the_next_hop() {
+        let mut setup = SetupGuard::new();
+        let check = setup.begin();
+        assert!(setup.finish(&check));
+        let approve = setup.generation;
+        assert!(setup.accepts(approve));
+        let save = setup.begin();
+        assert!(!setup.accepts(approve));
+        let cancel_save = setup.generation;
+        assert!(!setup.finish(&check));
+        assert!(setup.finish(&save));
+        assert!(!setup.accepts(approve));
+        assert!(!setup.accepts(cancel_save));
+        let next_review = setup.generation;
+        assert!(!setup.finish(&save));
+        assert!(setup.accepts(next_review));
+        assert!(!SetupGuard::new().accepts(next_review));
     }
 }
 
@@ -275,7 +394,7 @@ impl Desktop {
             cancel_focus: cx.focus_handle().tab_stop(true),
             phase: Phase::Ready,
             message: route_error,
-            cancelled: None,
+            guard: SetupGuard::new(),
             task: None,
         });
         self.ssh_shown = true;
@@ -356,14 +475,9 @@ impl Desktop {
         let Some(setup) = &mut self.ssh else {
             return;
         };
-        if !setup
-            .cancelled
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &request))
-        {
+        if !setup.guard.finish(&request) {
             return;
         }
-        setup.cancelled = None;
         match result {
             Ok(Checked::Started(terminal)) => {
                 let label = setup.label.clone();
@@ -492,8 +606,7 @@ impl Desktop {
         };
         let auth_mode = setup.auth_mode;
         let remember_opt_in = setup.remember_username;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        setup.cancelled = Some(cancelled.clone());
+        let cancelled = setup.guard.begin();
         let request = cancelled.clone();
         setup.phase = Phase::Checking;
         let endpoint = setup.endpoint.clone();
@@ -561,8 +674,7 @@ impl Desktop {
         let remember_opt_in = setup.remember_username;
         setup.phase = Phase::Saving;
         // A late save/connect result must not touch a setup opened after this one.
-        let cancelled = Arc::new(AtomicBool::new(false));
-        setup.cancelled = Some(cancelled.clone());
+        let cancelled = setup.guard.begin();
         let request = cancelled.clone();
         let endpoint = setup.endpoint.clone();
         let id = setup.retry_host.id.clone();
@@ -651,6 +763,7 @@ impl Connection {
     }
 
     pub(super) fn view(&self, cx: &mut Context<Desktop>) -> Div {
+        let generation = self.guard.generation;
         let options = &self.retry_host.options;
         let route_line = self.route_line(&self.username.read(cx).value);
         let mut notes = Vec::new();
@@ -682,8 +795,8 @@ impl Connection {
                             "ssh-auth-agent",
                             theme::t("SSH agent", "Tác nhân SSH"),
                             self.auth_mode == AuthMode::Agent,
-                        ).on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(setup) = this.ssh.as_mut() {
+                        ).on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(setup) = this.current_setup(generation) {
                                 setup.auth_mode = AuthMode::Agent;
                                 cx.notify();
                             }
@@ -692,8 +805,8 @@ impl Connection {
                             "ssh-auth-password",
                             theme::t("One-shot password", "Mật khẩu một lần"),
                             self.auth_mode == AuthMode::Password,
-                        ).on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(setup) = this.ssh.as_mut() {
+                        ).on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(setup) = this.current_setup(generation) {
                                 setup.auth_mode = AuthMode::Password;
                                 cx.notify();
                             }
@@ -718,11 +831,11 @@ impl Connection {
                         view.child(
                             div()
                                 .id("ssh-remember-username")
-                                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                                     if matches!(event.keystroke.key.as_str(), "space" | "enter") && !event.keystroke.modifiers.modified() {
                                         cx.stop_propagation();
                                         window.prevent_default();
-                                        if let Some(setup) = this.ssh.as_mut() {
+                                        if let Some(setup) = this.current_setup(generation) {
                                             setup.remember_username = !setup.remember_username;
                                             cx.notify();
                                         }
@@ -743,8 +856,8 @@ impl Connection {
                                 }))
                                 .bg(rgb(theme::bg()))
                                 .focus(move |style| style.shadow(ring.clone()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(setup) = this.ssh.as_mut() {
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(setup) = this.current_setup(generation) {
                                         setup.remember_username = !setup.remember_username;
                                         cx.notify();
                                     }
@@ -996,7 +1109,10 @@ impl Connection {
             .child(
                 button("cancel-ssh-setup", theme::t("Cancel", "Hủy"), false)
                     .track_focus(&self.cancel_focus)
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.current_setup(generation).is_none() {
+                            return;
+                        }
                         this.ssh = None;
                         this.ssh_shown = false;
                         this.select(Tab::Home, window, cx);
@@ -1013,7 +1129,11 @@ impl Connection {
                     },
                     true,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.check_ssh(window, cx))),
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.current_setup(generation).is_some() {
+                        this.check_ssh(window, cx);
+                    }
+                })),
             ),
             Phase::Review { .. } => controls.child(
                 button(
@@ -1024,7 +1144,11 @@ impl Connection {
                 .bg(rgb(theme::success_bg()))
                 .border_color(rgb(theme::status_success()))
                 .text_color(rgb(theme::status_success()))
-                .on_click(cx.listener(|this, _, window, cx| this.trust_and_connect(window, cx))),
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.current_setup(generation).is_some() {
+                        this.trust_and_connect(window, cx);
+                    }
+                })),
             ),
             Phase::Checking | Phase::Saving => controls,
         };
@@ -1109,11 +1233,11 @@ impl Connection {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(setup_scroll_shell(card))
+            .child(setup_scroll_shell(card.id(("ssh-form", generation))))
     }
 }
 
-fn setup_scroll_shell(card: Div) -> gpui::Stateful<Div> {
+fn setup_scroll_shell(card: impl IntoElement) -> gpui::Stateful<Div> {
     div()
         .id("ssh-setup")
         .flex_1()
@@ -1293,6 +1417,173 @@ mod tests {
             expected: "SHA256:aaa".into(),
             observed: "SHA256:bbb".into(),
         }));
+    }
+
+    #[test]
+    fn restored_route_change_requires_another_connect_and_fresh_hop_checks() {
+        use crate::home::{Environment, Profile, Protocol};
+
+        let endpoint = Endpoint::new("target.example.test", 22).unwrap();
+        let mut host = Host {
+            id: "saved".into(),
+            revision: 1,
+            favorite: false,
+            profile: Profile {
+                name: "Target".into(),
+                address: endpoint.address().into(),
+                port: endpoint.port(),
+                protocol: Protocol::Ssh,
+                environment: Environment::Development,
+                tags: String::new(),
+            },
+            options: ConnectionOptions {
+                proxy_jump: Some("old".into()),
+                identity_path: None,
+            },
+        };
+        let shown =
+            route::options_for(std::slice::from_ref(&host), None, false, &endpoint).unwrap();
+        host.options.proxy_jump = Some("edge,ops@inner:2222".into());
+        let plan = || {
+            route::plan(
+                Ok(vec![host.clone()]),
+                Some("restored-target.example.test-22"),
+                false,
+                &endpoint,
+                "deploy",
+            )
+            .map_err(str::to_owned)
+        };
+        let changed = verify_and_connect::<()>(
+            &shown,
+            plan,
+            |_| panic!("probed an unseen route"),
+            |_, _| panic!("connected on route change"),
+        )
+        .unwrap();
+        let Checked::RouteChanged(reviewed) = changed else {
+            panic!("expected route review")
+        };
+        assert_eq!(reviewed, host.options);
+
+        // A second explicit Connect must check the replacement route from hop zero.
+        let mut seen = Vec::new();
+        let retry = verify_and_connect::<()>(
+            &reviewed,
+            plan,
+            |chain| {
+                route::verify(&endpoint, "deploy", chain, |target, prefix| {
+                    seen.push(target.address().to_owned());
+                    if target.address() == "edge" {
+                        assert!(prefix.is_none());
+                        return Ok(ssh::HostTrust::Trusted);
+                    }
+                    assert_eq!(prefix.unwrap().argument().unwrap(), "deploy@edge:22");
+                    Ok(ssh::HostTrust::Changed {
+                        expected: "old".into(),
+                        observed: "new".into(),
+                    })
+                })
+                .map_err(|(_, error)| error.to_owned())
+            },
+            |_, _| panic!("authenticated after a changed jump key"),
+        )
+        .unwrap();
+        assert_eq!(seen, ["edge", "inner"]);
+        assert!(
+            matches!(retry, Checked::Stopped(route::Verdict::Changed { name, hop: Some(1), expected, observed })
+            if name == "ops@inner:2222" && expected == "old" && observed == "new")
+        );
+    }
+
+    #[test]
+    fn cancellation_after_trusted_hop_stops_destination_probe_before_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("trust");
+        let endpoint = Endpoint::new("127.0.0.1", 2222).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut probe = route::probe(&store, &cancelled);
+        let shown = ConnectionOptions {
+            proxy_jump: Some("127.0.0.1:2223".into()),
+            identity_path: None,
+        };
+        let result = verify_and_connect::<()>(
+            &shown,
+            || {
+                Ok(route::Plan {
+                    options: shown.clone(),
+                    chain: Some(
+                        ProxyJumpChain::parse(shown.proxy_jump.as_deref().unwrap(), "ops").unwrap(),
+                    ),
+                    identity: None,
+                })
+            },
+            |chain| {
+                route::verify(&endpoint, "ops", chain, |target, prefix| {
+                    if target.port() == 2223 {
+                        cancelled.store(true, Ordering::Release);
+                        return Ok(ssh::HostTrust::Trusted);
+                    }
+                    assert!(prefix.is_some() && cancelled.load(Ordering::Acquire));
+                    probe(target, prefix)
+                })
+                .map_err(|(name, error)| format!("{name}: {error}"))
+            },
+            |_, _| panic!("authenticated after cancellation"),
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("ops@127.0.0.1:2222: SSH connection cancelled.")
+        );
+        assert!(!endpoint.known_hosts_file(&store).exists());
+    }
+
+    #[test]
+    #[ignore = "requires MRW_RUST_TEST_SSH_PORT from the disposable loopback sshd"]
+    fn loopback_first_trust_requires_review_and_reprobes_before_connect() {
+        let port = std::env::var("MRW_RUST_TEST_SSH_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("trust");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let shown = ConnectionOptions::default();
+        let plan = || route::plan(Ok(vec![]), None, false, &endpoint, "ops").map_err(str::to_owned);
+        let verify = |chain| {
+            route::verify(&endpoint, "ops", chain, route::probe(&store, &cancelled))
+                .map_err(|(_, error)| error.to_owned())
+        };
+        let first = verify_and_connect::<()>(&shown, plan, verify, |_, _| {
+            panic!("unknown key reached authentication")
+        })
+        .unwrap();
+        let Checked::Stopped(route::Verdict::Review {
+            key,
+            prefix: None,
+            name,
+            hop: None,
+        }) = first
+        else {
+            panic!("expected first trust review")
+        };
+        assert_eq!(name, format!("ops@127.0.0.1:{port}"));
+        assert!(key.fingerprint().starts_with("SHA256:"));
+        assert!(!endpoint.known_hosts_file(&store).exists());
+        let result = trust_then_verify_and_connect(
+            || ssh::accept(&store, &key).map_err(str::to_owned),
+            &shown,
+            plan,
+            verify,
+            |identity, chain| {
+                assert!(identity.is_none() && chain.is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, Checked::Started(())));
+        assert!(endpoint.known_hosts_file(&store).is_file());
     }
 
     #[test]

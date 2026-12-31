@@ -42,8 +42,13 @@ mod ssh_ui {
         pub(super) fn pending_ssh_label(&self) -> Option<String> {
             None
         }
+
+        pub(super) fn visible_setup_generation(&self) -> Option<u64> {
+            None
+        }
     }
 }
+mod panes;
 mod terminal_ui;
 mod theme;
 #[cfg(test)]
@@ -475,6 +480,7 @@ struct Desktop {
     route_focus: [FocusHandle; Tab::COUNT],
     terminal_focus: FocusHandle,
     sessions: terminal_ui::Tabs<terminal_ui::Session>,
+    panes: panes::Panes,
     /// Workers of closed tabs, awaited on quit.
     retiring: Vec<terminal_ui::Probe>,
     terminal_watch: Option<Task<()>>,
@@ -652,6 +658,7 @@ impl Desktop {
             route_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             terminal_focus,
             sessions: Default::default(),
+            panes: Default::default(),
             retiring: Vec::new(),
             terminal_watch: None,
             confirming_close: None,
@@ -1008,7 +1015,7 @@ impl Desktop {
     }
 
     fn refresh_terminals(&mut self, cx: &mut Context<Self>) -> bool {
-        let tick = terminal_ui::poll(&mut self.sessions);
+        let tick = terminal_ui::poll_visible(&mut self.sessions, &self.panes);
         if tick.selected_ended {
             self.terminal_ai = Default::default();
             self.invalidate_terminal_input();
@@ -1035,6 +1042,17 @@ impl Desktop {
 
     fn switch_terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.sessions.get(id).is_none() {
+            return;
+        }
+        // Keep an in-progress native composition attached to its original shell.
+        if self.preedit.is_some() && self.sessions.selected() != Some(id) {
+            self.show_toast(
+                t(
+                    "Finish typing or press Esc before switching terminals.",
+                    "Hoàn tất nhập hoặc nhấn Esc trước khi đổi terminal.",
+                ),
+                cx,
+            );
             return;
         }
         if self.sessions.selected() != Some(id)
@@ -1105,7 +1123,7 @@ impl Desktop {
     /// A pending SSH connection is never touched here: it has no tab yet.
     fn close_terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let was_selected = self.sessions.selected() == Some(id);
-        let Some(session) = self.sessions.close(id) else {
+        let Some(session) = self.sessions.close_pane(id, &mut self.panes) else {
             return;
         };
         session.terminal.stop();
@@ -1353,7 +1371,9 @@ impl Desktop {
             return;
         }
         let shortcut = key.modifiers.platform
-            || (cfg!(target_os = "linux") && key.modifiers.control && key.modifiers.shift);
+            || (cfg!(any(target_os = "linux", target_os = "windows"))
+                && key.modifiers.control
+                && key.modifiers.shift);
         if shortcut && matches!(key.key.as_str(), "c" | "v") {
             if key.key == "c" {
                 self.copy_selection(cx);
@@ -1948,6 +1968,7 @@ impl Render for Desktop {
         theme::set_runtime_focus_ring(self.settings.focus_ring_enabled());
 
         let collapsed = sidebar_collapsed(window.viewport_size().width, self.sidebar_preference);
+        let setup_generation = self.visible_setup_generation();
         let mut root = div()
             .relative()
             .track_focus(&self.focus)
@@ -1957,7 +1978,7 @@ impl Render for Desktop {
                 "Workspace"
             })
             .tab_group()
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if this.tab == Tab::Terminal
                     && !this.palette_open
                     && !this.restored_open
@@ -1965,7 +1986,10 @@ impl Render for Desktop {
                         terminal_ui::tab_command(&event.keystroke, cfg!(target_os = "macos"))
                 {
                     // Auto-repeat must not close or open a row of tabs.
-                    if !event.is_held {
+                    if !event.is_held
+                        && (command != terminal_ui::TabCommand::Close
+                            || this.visible_setup_generation() == setup_generation)
+                    {
                         this.run_tab_command(command, window, cx);
                     }
                     window.prevent_default();

@@ -342,3 +342,6 @@ MRW_RUST_TEST_JUMP_PORT="$jump_port" \
 MRW_RUST_TEST_SSH_USER="$fixture_user" \
 SSH_AUTH_SOCK="$agent_sock" \
 cargo test --locked --package workspace-core --lib tests::loopback_ -- --ignored --nocapture
+
+MRW_RUST_TEST_SSH_PORT="$fixture_port" \
+cargo test --locked --package workspace-desktop loopback_first_trust_requires_review_and_reprobes_before_connect -- --ignored

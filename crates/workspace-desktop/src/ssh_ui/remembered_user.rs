@@ -295,6 +295,47 @@ mod tests {
     }
 
     #[test]
+    fn account_switch_and_opt_out_survive_reload_without_enabling_restore_login() {
+        use crate::ssh_ui::plan_initial_login;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.json");
+        let ep = endpoint("server.example.test", 2222);
+        let reload = || lookup_in(&load_from(&path), "saved", &ep);
+        assert!(!plan_initial_login(true, true, reload(), false).auto_connect);
+
+        for user in ["operator", "deploy"] {
+            let mut entries = load_from(&path);
+            upsert_in(
+                &mut entries,
+                RememberedUser {
+                    host_id: "saved".into(),
+                    address: ep.address().into(),
+                    port: ep.port(),
+                    username: user.into(),
+                },
+            )
+            .unwrap();
+            save_to(&path, &entries).unwrap();
+            let selected = plan_initial_login(true, true, reload(), false);
+            assert_eq!(selected.username, user);
+            assert!(selected.auto_connect && selected.remember_username);
+            let retry = plan_initial_login(false, true, reload(), false);
+            assert_eq!(retry.username, user);
+            assert!(!retry.auto_connect);
+            let restored = plan_initial_login(false, false, reload(), false);
+            assert!(restored.username.is_empty() && !restored.auto_connect);
+        }
+
+        let mut entries = load_from(&path);
+        assert_eq!(entries.len(), 1);
+        assert!(remove_in(&mut entries, "saved"));
+        save_to(&path, &entries).unwrap();
+        assert_eq!(reload(), None);
+        assert!(!plan_initial_login(true, true, reload(), false).auto_connect);
+    }
+
+    #[test]
     fn rejects_secret_fields_and_invalid_metadata() {
         for field in ["password", "passphrase", "secret", "private_key"] {
             let payload = format!(
