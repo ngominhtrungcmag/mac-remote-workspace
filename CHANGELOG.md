@@ -4,6 +4,13 @@
 
 - FreeRDP 3.33.1: upstream security and macOS audio/clipboard fixes. The build now includes VideoToolbox H.264 and macOS audio support, not yet enabled at runtime.
 
+## 1.2.0 — 2026-12-31 (Preview)
+
+- Pair two terminal tabs side by side or stacked. Drag the divider, maximize or restore a pane, or unsplit while keeping both tabs open. Pin and reorder tabs within their groups.
+- View saved host details offline from the host actions menu. Improve Vietnamese text editing and show both account names when a Files account switch needs confirmation.
+- Ignore stale SSH setup controls and reject malformed saved session metadata. Restored SSH tabs still require an explicit connection.
+- This preview keeps one split pair per run. Tab pins and split layout reset on quit. SSH setup handles one pending connection at a time, and SFTP transfers remain single-file.
+
 ## 1.1.0 — 2026-12-31 (Preview)
 
 - Find recent SSH hosts, use contextual actions, and filter the inventory independently of Quick Connect. Offline replay is under Developer Tools.
