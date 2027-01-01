@@ -17,6 +17,7 @@ use super::{
 };
 
 mod groups;
+mod pc_menu;
 mod rdp_files;
 use groups::{Group, GroupPicker};
 
@@ -70,6 +71,7 @@ pub(super) struct Screen {
     sort: SortOrder,
     sort_focus: Option<SortFocus>,
     sort_menu: Option<Subscription>,
+    pc_menu: Option<pc_menu::Menu>,
     selected: Option<String>,
     page: usize,
     scroll: ScrollHandle,
@@ -79,8 +81,7 @@ pub(super) struct Screen {
 impl Screen {
     pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
         let search = cx.new(|cx| {
-            Input::new("Search PCs by name, address or tag", String::new(), 320, cx)
-                .with_placeholder_vi("Tìm máy tính theo tên, địa chỉ hoặc thẻ")
+            Input::new("Search PCs", String::new(), 320, cx).with_placeholder_vi("Tìm máy tính")
         });
         cx.observe(&search, |desktop, search, cx| {
             desktop.library.set_query(&search.read(cx).value);
@@ -334,7 +335,11 @@ impl Screen {
             .relative()
             .flex()
             .child(
-                button("library-sort-trigger", title, open)
+                button("library-sort-trigger", "", open)
+                    .tooltip(move |_, cx| text_tooltip(title.clone(), cx))
+                    .max_w(px(122.))
+                    .px_2()
+                    .child(div().min_w_0().truncate().child(self.sort.label()))
                     .track_focus(&focus.trigger)
                     .h_8()
                     .py_0()
@@ -477,7 +482,14 @@ impl Screen {
                 sidebar_item(
                     "library-starred",
                     sidebar_group(
-                        div().child(ShellIcon::Star.sized(14., theme::prod())),
+                        div().child(ShellIcon::Star.sized(
+                            14.,
+                            if self.favorites_only {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            },
+                        )),
                         t("Starred", "Yêu thích"),
                         favorite_count.to_string(),
                         self.favorites_only,
@@ -501,7 +513,16 @@ impl Screen {
                     .count();
                 let active = self.environment == environment;
                 let icon = environment.map_or_else(
-                    || div().child(ShellIcon::Layers.sized(14., theme::muted())),
+                    || {
+                        div().child(ShellIcon::Layers.sized(
+                            14.,
+                            if active {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            },
+                        ))
+                    },
                     environment_dot,
                 );
                 sidebar_item(
@@ -577,7 +598,9 @@ impl Screen {
             .p(px(2.))
             .gap(px(2.))
             .child(
-                button("library-grid", "", !self.list)
+                button("library-grid", "", false)
+                    .when(!self.list, |item| item.bg(rgb(theme::selected())))
+                    .tooltip(|_, cx| text_tooltip(t("Grid", "Lưới"), cx))
                     .min_h(px(26.))
                     .h(px(26.))
                     .px_2()
@@ -586,7 +609,7 @@ impl Screen {
                     .child(ShellIcon::Grid.sized(
                         14.,
                         if !self.list {
-                            theme::button_selected_fg()
+                            theme::accent()
                         } else {
                             theme::muted()
                         },
@@ -597,7 +620,9 @@ impl Screen {
                     })),
             )
             .child(
-                button("library-list", "", self.list)
+                button("library-list", "", false)
+                    .when(self.list, |item| item.bg(rgb(theme::selected())))
+                    .tooltip(|_, cx| text_tooltip(t("List", "Danh sách"), cx))
                     .min_h(px(26.))
                     .h(px(26.))
                     .px_2()
@@ -606,7 +631,7 @@ impl Screen {
                     .child(ShellIcon::List.sized(
                         14.,
                         if self.list {
-                            theme::button_selected_fg()
+                            theme::accent()
                         } else {
                             theme::muted()
                         },
@@ -617,11 +642,11 @@ impl Screen {
                     })),
             );
 
-        let actions = div()
+        let filters = div()
             .flex()
-            .flex_wrap()
+            .flex_shrink_0()
             .items_center()
-            .gap_2()
+            .gap_1()
             .when_some(
                 self.group_picker
                     .as_ref()
@@ -632,24 +657,6 @@ impl Screen {
                 actions.child(self.sort_control(focus, cx))
             })
             .child(view_toggle);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let actions = actions.child(
-            button(
-                "library-quick-rdp",
-                t("Quick connect", "Kết nối nhanh"),
-                false,
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.select(super::Tab::Network, window, cx);
-                this.network.show_rdp(window, cx);
-            })),
-        );
-        let actions = actions.when(ready, |actions| {
-            actions.child(
-                button("library-add", t("+ Add PC", "+ Thêm máy tính"), true)
-                    .on_click(cx.listener(|this, _, window, cx| this.add_pc(window, cx))),
-            )
-        });
 
         let library = div()
             .flex()
@@ -660,7 +667,7 @@ impl Screen {
             .child(page_header(
                 t("Remote desktops", "Máy tính từ xa"),
                 subtitle,
-                actions,
+                div(),
             ))
             .when_some(self.search.as_ref(), |view, search| {
                 let has_text = !search.read(cx).value.is_empty();
@@ -668,51 +675,137 @@ impl Screen {
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_1()
                         .min_w_0()
-                        .child(ShellIcon::Search.sized(16., theme::muted()))
-                        .child(div().flex_1().min_w_0().child(search.clone()).on_key_down(
-                            cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                                let screen = &mut this.library;
-                                if event.keystroke.modifiers.modified()
-                                    || screen
-                                        .search
-                                        .as_ref()
-                                        .is_some_and(|input| input.read(cx).has_marked_text())
-                                {
-                                    return;
-                                }
-                                match event.keystroke.key.as_str() {
-                                    "escape" => screen.clear_search(window, cx),
-                                    "down" | "enter" => {
-                                        if screen.selected_host_id(&this.home).is_none() {
-                                            screen.move_selection(&this.home, 1);
-                                        }
-                                        if screen.selected.is_some()
-                                            && let Some(focus) = &screen.list_focus
+                        .whitespace_nowrap()
+                        .child(filters)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .relative()
+                                .child(search.clone())
+                                .id("pc-search-field")
+                                .tooltip(|_, cx| {
+                                    text_tooltip(
+                                        t(
+                                            "Search PCs by name, address or tag",
+                                            "Tìm theo tên, địa chỉ hoặc thẻ",
+                                        ),
+                                        cx,
+                                    )
+                                })
+                                .on_key_down(cx.listener(
+                                    |this, event: &gpui::KeyDownEvent, window, cx| {
+                                        let screen = &mut this.library;
+                                        if event.keystroke.modifiers.modified()
+                                            || screen.search.as_ref().is_some_and(|input| {
+                                                input.read(cx).has_marked_text()
+                                            })
                                         {
-                                            window.focus(focus);
+                                            return;
                                         }
-                                    }
-                                    _ => return,
-                                }
-                                cx.stop_propagation();
-                                window.prevent_default();
-                                cx.notify();
-                            }),
-                        ))
+                                        match event.keystroke.key.as_str() {
+                                            "escape" => screen.clear_search(window, cx),
+                                            "down" | "enter" => {
+                                                if screen.selected_host_id(&this.home).is_none() {
+                                                    screen.move_selection(&this.home, 1);
+                                                }
+                                                if screen.selected.is_some()
+                                                    && let Some(focus) = &screen.list_focus
+                                                {
+                                                    window.focus(focus);
+                                                }
+                                            }
+                                            _ => return,
+                                        }
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                        cx.notify();
+                                    },
+                                )),
+                        )
                         .when(has_text, |row| {
                             row.child(control(
                                 "library-clear-search",
-                                t("Clear search", "Xóa tìm kiếm"),
+                                "×",
                                 false,
                                 cx,
                                 Screen::clear_search,
                             ))
                         })
-                        .when(ready && !home.inventory_busy(), |row| {
-                            row.child(rdp_files::controls(&self.files, selected, cx))
+                        .when(ready && !home.inventory_busy() && !self.files.busy, |row| {
+                            row.child(
+                                div()
+                                    .relative()
+                                    .child(
+                                        button("library-files", "•••", false)
+                                            .px_2()
+                                            .py_0()
+                                            .tooltip(|_, cx| {
+                                                text_tooltip(
+                                                    t(
+                                                        "Import or export .rdp",
+                                                        "Nhập hoặc xuất .rdp",
+                                                    ),
+                                                    cx,
+                                                )
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.library.files.open = !this.library.files.open;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(self.files.open, |el| {
+                                        el.child(
+                                            div().absolute().top_full().right_0().child(
+                                                deferred(
+                                                    anchored()
+                                                        .anchor(gpui::Corner::TopRight)
+                                                        .offset(point(px(0.), px(4.)))
+                                                        .snap_to_window_with_margin(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .id("pc-file-menu")
+                                                                .occlude()
+                                                                .p_1()
+                                                                .rounded_md()
+                                                                .border_1()
+                                                                .border_color(rgb(theme::border()))
+                                                                .bg(rgb(theme::surface()))
+                                                                .shadow_md()
+                                                                .w(px(162.))
+                                                                .child(rdp_files::controls(
+                                                                    &self.files,
+                                                                    selected,
+                                                                    cx,
+                                                                )),
+                                                        ),
+                                                )
+                                                .with_priority(1),
+                                            ),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(ready, |row| {
+                            row.child(
+                                button("library-add", t("+ Add PC", "+ Thêm PC"), true)
+                                    .py_0()
+                                    .px_2()
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.add_pc(window, cx)),
+                                    ),
+                            )
                         }),
+                )
+            })
+            .when(self.files.busy, |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(theme::muted()))
+                        .child(t("Processing .rdp…", "Đang xử lý tệp .rdp…")),
                 )
             })
             .when_some(self.files.notice, |view, notice| {
@@ -916,6 +1009,13 @@ impl Screen {
             .child(
                 div()
                     .id("remote-desktop-library-scroll")
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if this.library.files.open && event.keystroke.key == "escape" {
+                            this.library.files.open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
                     .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0()
@@ -942,7 +1042,8 @@ impl Screen {
                     }),
             )
             .when(
-                self.sort_menu.is_some()
+                self.files.open
+                    || self.sort_menu.is_some()
                     || self.group_picker.as_ref().is_some_and(GroupPicker::is_open),
                 |view| {
                     view.child(
@@ -955,7 +1056,9 @@ impl Screen {
                             .left_0()
                             .block_mouse_except_scroll()
                             .on_any_mouse_down(cx.listener(|this, _, window, cx| {
-                                if this.library.sort_menu.is_some() {
+                                if this.library.files.open {
+                                    this.library.files.open = false;
+                                } else if this.library.sort_menu.is_some() {
                                     this.library.close_sort_menu(window);
                                 } else {
                                     this.library.close_group_picker(window);
@@ -966,6 +1069,12 @@ impl Screen {
                     )
                 },
             )
+            .when_some(self.pc_menu.as_ref(), |view, menu| {
+                view.on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                    this.dismiss_pc_menu(window, cx);
+                }))
+                .children(menu.view(items, home, self.files.busy, cx))
+            })
     }
 
     fn card(&self, pc: &Host, ready: bool, cx: &mut Context<Desktop>) -> Stateful<Div> {
@@ -1011,7 +1120,7 @@ impl Screen {
                 if let Some(focus) = &this.library.list_focus {
                     window.focus(focus);
                 }
-                if event.click_count() >= 2 && !this.home.inventory_busy() {
+                if ready && event.click_count() == 2 && !this.home.inventory_busy() {
                     if cfg!(target_os = "macos") {
                         this.launch_pc(&launch_id, cx);
                     } else {
@@ -1162,17 +1271,23 @@ impl Screen {
 
         div()
             .id(SharedString::from(pc.id.clone()))
+            .group("pc-card")
             .relative()
             .flex()
+            .when(cfg!(target_os = "macos"), |card| {
+                pc_menu::trigger(card, &pc.id, cx)
+            })
             .when(self.list, |card| card.w_full().items_center().gap_2())
             .when(!self.list, |card| card.flex_col().w(px(278.)).max_w_full())
             .rounded_md()
             .child(tile)
-            .when(!self.list && selected && ready, |card| {
+            .when(!self.list && ready, |card| {
                 card.child(
                     div()
                         .absolute()
                         .top(px(56.))
+                        .opacity(0.)
+                        .group_hover("pc-card", |style| style.opacity(1.))
                         .w_full()
                         .flex()
                         .justify_center()
@@ -1183,7 +1298,7 @@ impl Screen {
                                 &pc.id,
                                 cx,
                             )
-                            .block_mouse_except_scroll(),
+                            .tab_stop(false),
                         ),
                 )
             })
@@ -1196,6 +1311,9 @@ impl Screen {
                             .tab_index(0)
                             .cursor_pointer()
                             .block_mouse_except_scroll()
+                            .when(cfg!(target_os = "macos"), |star| {
+                                pc_menu::trigger(star, &pc.id, cx)
+                            })
                             .size(px(26.))
                             .rounded(px(4.))
                             .flex()
@@ -1386,6 +1504,28 @@ fn endpoint(pc: &Host) -> String {
         .unwrap_or_else(|_| pc.profile.address.clone())
 }
 
+#[cfg(target_os = "macos")]
+impl Desktop {
+    fn open_pc_settings(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.tab != super::Tab::Library
+            || self.home.has_overlay()
+            || self.home.load_state() != Load::Ready
+            || self.home.inventory_busy()
+            || self.library.files.busy
+        {
+            return;
+        }
+        let Some(host) = self.home.rdp_hosts().find(|host| host.id == id) else {
+            return;
+        };
+        if let Err(error) =
+            crate::rdp_window::open_settings(host.profile.address.clone(), host.profile.port, cx)
+        {
+            self.show_toast(error, cx);
+        }
+    }
+}
+
 fn connect_button(
     id: &'static str,
     label: &'static str,
@@ -1400,13 +1540,14 @@ fn connect_button(
         } else {
             t("Copy endpoint", "Sao chép địa chỉ")
         },
-        true,
+        id == "library-connect",
     )
     .on_click(cx.listener(move |this, _, window, cx| {
         cx.stop_propagation();
-        if this.home.inventory_busy() {
+        if this.home.inventory_busy() || this.home.load_state() != Load::Ready {
             return;
         }
+        this.library.select(&host_id);
         if window.viewport_size().width < px(INSPECTOR_BREAKPOINT) {
             this.library.details_open = true;
             this.library.scroll.set_offset(point(px(0.), px(0.)));
@@ -1433,7 +1574,7 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
         .p_4();
 
     let id = pc.id.clone();
-    let copy_id = pc.id.clone();
+    let copied = home.rdp_status(pc) == Some(t("RDP endpoint copied.", "Đã sao chép địa chỉ RDP."));
     let environment = pc.profile.environment;
     let (folders, tags) = groups::labels(&pc.profile.tags);
     panel
@@ -1508,13 +1649,54 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
                     .into_iter()
                     .filter(|(_, value)| !value.is_empty()),
             )
-            .map(|(label, value)| {
+            .enumerate()
+            .map(|(index, (label, value))| {
+                let copy_id = pc.id.clone();
                 div()
                     .border_t_1()
                     .border_color(rgb(theme::border()))
                     .pt_2()
                     .child(div().text_sm().text_color(rgb(theme::muted())).child(label))
-                    .child(div().text_sm().truncate().child(value))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().min_w_0().text_sm().truncate().child(value))
+                            .when(
+                                index == 0
+                                    && cfg!(target_os = "macos")
+                                    && home.load_state() == Load::Ready,
+                                |line| {
+                                    line.child(
+                                        button("library-copy", "", false)
+                                            .border_0()
+                                            .p_0()
+                                            .min_h(px(24.))
+                                            .size(px(24.))
+                                            .child(if copied {
+                                                ShellIcon::CheckCircle
+                                                    .sized(15., theme::status_success())
+                                            } else {
+                                                ShellIcon::Copy.sized(15., theme::muted())
+                                            })
+                                            .tooltip(move |_, cx| {
+                                                text_tooltip(
+                                                    if copied {
+                                                        t("Copied", "Đã sao chép")
+                                                    } else {
+                                                        t("Copy endpoint", "Sao chép địa chỉ")
+                                                    },
+                                                    cx,
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_pc_endpoint(&copy_id, cx)
+                                            })),
+                                    )
+                                },
+                            ),
+                    )
             }),
         )
         .when(home.load_state() == Load::Ready, |panel| {
@@ -1526,27 +1708,31 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
                     .child(button("library-edit", t("Edit", "Sửa"), false).on_click(
                         cx.listener(move |this, _, window, cx| this.edit_pc(&id, window, cx)),
                     ))
+                    .when(cfg!(target_os = "macos"), |row| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let settings_id = pc.id.clone();
+                            row.child(
+                                button("library-pc-settings", t("Settings", "Cài đặt"), false)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_pc_settings(&settings_id, cx)
+                                    })),
+                            )
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            row
+                        }
+                    })
                     .child(connect_button(
                         "library-connect",
                         t("Connect", "Kết nối"),
                         &pc.id,
                         cx,
-                    ))
-                    .when(cfg!(target_os = "macos"), |actions| {
-                        actions.child(
-                            button(
-                                "library-copy",
-                                t("Copy endpoint", "Sao chép địa chỉ"),
-                                false,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| this.copy_pc_endpoint(&copy_id, cx),
-                            )),
-                        )
-                    }),
+                    )),
             )
         })
-        .when_some(home.rdp_status(pc), |panel, message| {
+        .when_some(home.rdp_status(pc).filter(|_| !copied), |panel, message| {
             panel.child(
                 div()
                     .text_sm()

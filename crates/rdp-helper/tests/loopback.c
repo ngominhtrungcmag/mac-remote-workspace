@@ -15,7 +15,7 @@
 #include <openssl/ssl.h>
 
 static BYTE fixture[16];
-static BOOL got_key, got_pointer, sound;
+static BOOL got_key, got_pointer, got_left, got_right, sound;
 static int monitors;
 static BOOL resized;
 static UINT16 channel;
@@ -226,7 +226,9 @@ static BOOL key_event(rdpInput* i, UINT16 flags, UINT8 code) {
     return TRUE;
 }
 static BOOL pointer_event(rdpInput* i, UINT16 flags, UINT16 x, UINT16 y) {
-    if (x==(monitors==2 ? 1099 : 75) && y==64) got_pointer=TRUE;
+    if (flags==0x0588) got_left=TRUE;
+    if (flags==0x0478) got_right=TRUE;
+    if (flags==0x0800 && x==(monitors==2 ? 1099 : 75) && y==64) got_pointer=TRUE;
     return TRUE;
 }
 static BOOL activate(freerdp_peer* peer) {
@@ -306,7 +308,7 @@ int main(int argc, char** argv) {
         DWORD count=peer->GetEventHandles(peer,handles,32);
         if (!count || WaitForMultipleObjects(count,handles,FALSE,5000)==WAIT_FAILED ||
             !peer->CheckFileDescriptor(peer)) break;
-        if (got_key && got_pointer && (!monitors || resized) && (!share || share_done) && (!clipboard || clip_step==26)) return 0;
+        if (got_key && got_pointer && got_left && got_right && (!monitors || resized) && (!share || share_done) && (!clipboard || clip_step==26)) return 0;
     }
     return 7;
 }

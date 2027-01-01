@@ -57,28 +57,49 @@ impl RdpTabs {
             .flex()
             .flex_col()
             .gap_2()
-            .child(heading(t("Switch to a session", "Chuyển đến phiên")))
-            .child(t(
-                "Enter an address above or choose an open tab. Esc returns to your desktop.",
-                "Nhập địa chỉ ở trên hoặc chọn tab đang mở. Nhấn Esc để quay lại.",
-            ));
+            .child(heading(t("Open sessions", "Phiên đang mở")));
+        if self.sessions.iter().next().is_none() {
+            panel = panel.child(t("No open sessions.", "Không có phiên đang mở."));
+        }
         for (id, view) in self.sessions.iter() {
             let view = view.read(cx);
             let (status, color) = view.stage.indicator();
+            let active = self.sessions.selected() == Some(id);
+            let endpoint = view.endpoint.clone();
             panel = panel.child(
                 div()
                     .id(("quick-tab", id))
+                    .tab_index(0)
+                    .focus(|style| style.shadow(focus_ring()))
+                    .flex_shrink_0()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1()
                     .p_3()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(rgb(theme::surface()))
+                    .bg(rgb(if active {
+                        theme::selected()
+                    } else {
+                        theme::surface()
+                    }))
                     .hover(|s| s.bg(rgb(theme::selected())))
-                    .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
-                    .child(div().flex_1().truncate().child(view.endpoint.clone()))
-                    .child(status)
+                    .child(div().min_w_0().truncate().child(endpoint.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+                            .child(status)
+                            .child(if active {
+                                t("Current session · Return", "Phiên hiện tại · Quay lại")
+                            } else {
+                                t("Switch to session", "Chuyển đến phiên")
+                            }),
+                    )
+                    .tooltip(move |_, cx| text_tooltip(endpoint.clone(), cx))
                     .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx))),
             );
         }
@@ -90,16 +111,24 @@ impl RdpTabs {
                 };
                 let host = host.clone();
                 let port = *port;
+                let full_endpoint = endpoint.clone();
                 panel = panel.child(
                     div()
                         .id(("quick-closed", i))
+                        .tab_index(0)
+                        .focus(|style| style.shadow(focus_ring()))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .p_3()
                         .rounded_md()
                         .cursor_pointer()
                         .bg(rgb(theme::surface()))
                         .hover(|s| s.bg(rgb(theme::selected())))
-                        .truncate()
-                        .child(endpoint)
+                        .child(div().min_w_0().truncate().child(endpoint))
+                        .child(t("Reconnect", "Kết nối lại"))
+                        .tooltip(move |_, cx| text_tooltip(full_endpoint.clone(), cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_tab(host.clone(), port, window, cx)
                         })),
@@ -168,35 +197,56 @@ impl RdpTabs {
             .p_2()
             .gap_1()
             .bg(rgb(theme::surface()))
+            .child(heading(t("Quick Connect", "Kết nối nhanh")))
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(self.quick.input.clone()))
+                    .child(div().min_w_0().child(self.quick.input.clone()))
                     .child(
-                        button("quick-connect", t("Connect", "Kết nối"), true).on_click(
-                            cx.listener(|this, _, window, cx| this.submit_quick(window, cx)),
-                        ),
-                    )
-                    .when(!self.quick.closed.is_empty(), |row| {
-                        row.child(
-                            button("quick-reopen", t("Reopen", "Mở lại"), false)
-                                .tooltip(|_, cx| {
-                                    text_tooltip(
-                                        t("Reopen last tab · ⌘⇧T", "Mở lại tab vừa đóng · ⌘⇧T"),
-                                        cx,
-                                    )
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.reopen(window, cx)),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("quick-connect", t("Connect", "Kết nối"), true).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.submit_quick(window, cx)
+                                    }),
                                 ),
-                        )
-                    })
-                    .child(button("quick-cancel", t("Cancel", "Hủy"), false).on_click(
-                        cx.listener(|this, _, window, cx| this.dismiss_quick(window, cx)),
-                    )),
+                            )
+                            .when(!self.quick.closed.is_empty(), |row| {
+                                row.child(
+                                    button(
+                                        "quick-reopen",
+                                        t("Reconnect last closed", "Kết nối lại phiên vừa đóng"),
+                                        false,
+                                    )
+                                    .tooltip(|_, cx| {
+                                        text_tooltip(
+                                            t(
+                                                "Reconnect last closed session · ⌘⇧T",
+                                                "Kết nối lại phiên vừa đóng · ⌘⇧T",
+                                            ),
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.reopen(window, cx)),
+                                    ),
+                                )
+                            })
+                            .child(button("quick-cancel", t("Cancel", "Hủy"), false).on_click(
+                                cx.listener(|this, _, window, cx| this.dismiss_quick(window, cx)),
+                            )),
+                    ),
             )
+            .child(t(
+                "Enter to connect · Esc to return",
+                "Enter để kết nối · Esc để quay lại",
+            ))
             .when(self.quick.invalid, |row| {
                 row.child(div().text_color(rgb(theme::status_danger())).child(t(
                     "Enter a valid PC address and port (1–65535).",

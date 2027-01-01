@@ -8,7 +8,8 @@ use workspace_core::rdp::{
 
 #[derive(Default)]
 pub(super) struct State {
-    busy: bool,
+    pub(super) open: bool,
+    pub(super) busy: bool,
     pub(super) notice: Option<&'static str>,
 }
 
@@ -20,17 +21,29 @@ pub(super) fn controls(state: &State, selected: Option<&Host>, cx: &mut Context<
     }
     div()
         .flex()
-        .gap_2()
+        .flex_col()
+        .gap_1()
         .child(
             button("rdp-import", t("Import .rdp", "Nhập .rdp"), false)
-                .on_click(cx.listener(|this, _, window, cx| choose_import(this, window, cx))),
+                .border_0()
+                .justify_start()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.library.files.open = false;
+                    choose_import(this, window, cx);
+                    cx.notify();
+                })),
         )
         .when_some(selected, |row, pc| {
             let id = pc.id.clone();
             row.child(
-                button("rdp-export", t("Export .rdp", "Xuất .rdp"), false).on_click(
-                    cx.listener(move |this, _, window, cx| choose_export(this, &id, window, cx)),
-                ),
+                button("rdp-export", t("Export .rdp", "Xuất .rdp"), false)
+                    .border_0()
+                    .justify_start()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.library.files.open = false;
+                        choose_export(this, &id, window, cx);
+                        cx.notify();
+                    })),
             )
         })
 }
@@ -65,6 +78,7 @@ fn begin(this: &mut Desktop, cx: &mut Context<Desktop>) -> bool {
         return false;
     }
     this.library.files = State {
+        open: false,
         busy: true,
         notice: None,
     };

@@ -10,6 +10,7 @@ pub(super) struct Options {
     pub folder: Option<std::path::PathBuf>,
     picker: Option<Task<()>>,
     pub flags: u8,
+    channel_draft: Option<u8>,
     pub print_job: Option<Zeroizing<Vec<u8>>>,
     print_busy: bool,
     pub auto: bool,
@@ -20,14 +21,26 @@ pub(super) struct Options {
     pub dual: bool,
     pub clipboard: clipboard::Clipboard,
     open: bool,
+    pub(super) popover: bool,
+    devices_expanded: bool,
 }
 
 impl Options {
+    pub(super) fn dismiss_popover(&mut self) {
+        self.popover = false;
+        self.channel_draft = None;
+        self.confirming_mic = false;
+        self.devices_expanded = false;
+    }
+    fn toggle_channel(&mut self, bit: u8) {
+        let flags = self.channel_draft.unwrap_or(self.flags) ^ bit;
+        self.channel_draft = (flags != self.flags).then_some(flags);
+    }
     pub(super) fn microphone(&self) -> bool {
         self.flags & MICROPHONE != 0
     }
     pub(super) fn begin_connection(&mut self, consent: bool) {
-        self.confirming_mic = false;
+        self.dismiss_popover();
         self.flags &= !MICROPHONE;
         if consent {
             self.clear_retry();
@@ -39,7 +52,7 @@ impl Options {
         self.auto && !self.microphone() && self.folder.is_none()
     }
     pub(super) fn deactivate(&mut self) {
-        self.confirming_mic = false;
+        self.dismiss_popover();
         self.picker = None;
     }
     pub fn clear_retry(&mut self) {
@@ -60,6 +73,36 @@ impl Options {
         self.folder = None;
         self.picker = None;
     }
+}
+
+fn section(label: &'static str) -> Div {
+    div()
+        .pt_2()
+        .px_2()
+        .text_size(px(12.))
+        .text_color(rgb(theme::muted()))
+        .child(label)
+}
+
+fn switch(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+    button(id, label, false)
+        .w_full()
+        .justify_between()
+        .border_0()
+        .px_2()
+        .py_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w(px(32.))
+                .h(px(19.))
+                .p(px(2.))
+                .rounded_full()
+                .bg(rgb(if enabled { theme::BLUE } else { theme::muted() }))
+                .when(enabled, |track| track.justify_end())
+                .child(div().size(px(15.)).rounded_full().bg(rgb(0xffffff))),
+        )
 }
 
 fn retry_delay(stage: Stage, message: &str, attempt: u8) -> Option<u64> {
@@ -173,8 +216,9 @@ impl Desktop {
                     })));
             }
             let direct = self.options.folder.is_none() && self.gateway.route().is_none();
-            let mut row = bar.when(direct, |bar| {
-                let auto = button("rdp-auto",t("Auto reconnect","Tự kết nối lại"),self.options.auto)
+            let flags = self.options.channel_draft.unwrap_or(self.options.flags);
+            let mut row = bar.child(section(t("Connection", "Kết nối"))).when(direct, |bar| {
+                let auto = switch("rdp-auto",t("Auto reconnect","Tự kết nối lại"),self.options.auto)
                     .tooltip(|_,cx|text_tooltip(t(
                         "Keep credentials in memory for up to three network retries.",
                         "Giữ tài khoản trong bộ nhớ phiên để thử lại tối đa ba lần khi mất mạng."
@@ -196,6 +240,37 @@ impl Desktop {
                 ),
                 (PRINT_OPTION, "rdp-print", t("PDF printer", "Máy in PDF")),
             ] {
+                if bit == H264 {
+                    row = row.child(section(t("Display", "Hiển thị")));
+                }
+                if bit == PRINT_OPTION {
+                    // Both channels are negotiated before authentication. Keep them
+                    // available on explicit request without showing live controls.
+                    let expanded = self.options.devices_expanded;
+                    row = row.child(
+                        button(
+                            "rdp-device-options",
+                            if expanded {
+                                t("Printer & microphone ▴", "Máy in và mic ▴")
+                            } else if flags & PRINT_OPTION != 0 {
+                                t("PDF printer on · Microphone ▾", "Đã bật máy in PDF · Mic ▾")
+                            } else {
+                                t("Set up printer & microphone ▾", "Thiết lập máy in và mic ▾")
+                            },
+                            false,
+                        )
+                        .border_0()
+                        .px_2()
+                        .justify_start()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.options.devices_expanded = !this.options.devices_expanded;
+                            cx.notify();
+                        })),
+                    );
+                    if !expanded {
+                        continue;
+                    }
+                }
                 let hint = if bit == PRINT_OPTION {
                     t(
                         "Requires Microsoft Print to PDF. Review each job on this Mac (8 MiB maximum).",
@@ -213,33 +288,52 @@ impl Desktop {
                     )
                 };
                 row = row.child(
-                    button(id, label, self.options.flags & bit != 0)
+                    switch(id, label, flags & bit != 0)
                         .tooltip(move |_, cx| text_tooltip(hint, cx))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.stage != Stage::Login {
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.selected || this.stage != Stage::Login || !this.options.popover
+                            {
                                 return;
                             }
-                            this.options.flags ^= bit;
+                            this.options.toggle_channel(bit);
+                            cx.notify();
+                        })),
+                );
+            }
+            if self.options.channel_draft.is_some() {
+                return row.child(div().text_sm().text_color(rgb(theme::muted())).child(t(
+                    "Applying these changes reconnects once and clears the password. Esc discards them.",
+                    "Áp dụng thay đổi sẽ kết nối lại một lần và xóa mật khẩu đã nhập. Nhấn Esc để bỏ thay đổi.",
+                )))
+                .child(button("rdp-apply-channels", t("Apply and reconnect", "Áp dụng và kết nối lại"), true)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.selected && this.stage == Stage::Login && !this.accounts.busy()
+                            && let Some(flags) = this.options.channel_draft.take() {
+                            this.options.flags = flags;
                             this.take_password(cx).zeroize();
                             this.session = None;
                             this.reader = None;
                             this.start(window, cx);
-                        })),
-                );
-            }
-            row = row.child(
-                button("rdp-mic", t("Share microphone…", "Chia sẻ mic…"), false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        if this.selected && this.stage == Stage::Login && !this.options.microphone()
-                        {
-                            this.options.confirming_mic = true;
-                            cx.notify();
                         }
-                    }),
-                ),
-            );
+                    })));
+            }
+            row = row.when(self.options.devices_expanded, |row| {
+                row.child(
+                    switch("rdp-mic", t("Share microphone…", "Chia sẻ mic…"), false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if this.selected
+                                && this.stage == Stage::Login
+                                && !this.options.microphone()
+                            {
+                                this.options.confirming_mic = true;
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                )
+            });
             return row.child(
-                button(
+                switch(
                     "rdp-folder",
                     if self.options.folder.is_some() {
                         t("Remove share", "Bỏ chia sẻ")
@@ -367,7 +461,6 @@ impl Desktop {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.release(window, cx);
                 this.options.open = !this.options.open;
-                window.focus(&this.focus);
                 cx.notify();
             })),
         );
@@ -400,6 +493,7 @@ impl Desktop {
                             RemoteInput::Resize { width, height }
                         };
                         this.screens.requested = this.send(input, window, cx) && dual;
+                        this.options.dismiss_popover();
                         window.focus(&this.focus);
                         cx.notify();
                     },
@@ -417,6 +511,37 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn channel_edits_are_batched_and_discarded_on_dismissal() {
+        let mut options = Options {
+            flags: AUDIO,
+            ..Default::default()
+        };
+        options.toggle_channel(1);
+        options.toggle_channel(H264);
+        assert_eq!(options.flags, AUDIO);
+        assert_eq!(options.channel_draft, Some(AUDIO | 1 | H264));
+        options.dismiss_popover();
+        assert_eq!(options.channel_draft, None);
+        assert_eq!(options.flags, AUDIO);
+        options.toggle_channel(PRINT_OPTION);
+        options.toggle_channel(PRINT_OPTION);
+        assert_eq!(options.channel_draft, None);
+    }
+
+    #[test]
+    fn closing_options_discards_pending_consent_without_changing_channels() {
+        let mut options = Options {
+            popover: true,
+            confirming_mic: true,
+            devices_expanded: true,
+            flags: AUDIO,
+            ..Default::default()
+        };
+        options.dismiss_popover();
+        assert!(!options.popover && !options.confirming_mic && !options.devices_expanded);
+        assert_eq!(options.flags, AUDIO);
+    }
     #[test]
     fn mic_consent_expires_on_stop_or_a_new_connection() {
         let mut options = Options::default();

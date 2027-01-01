@@ -19,6 +19,16 @@ pub(super) struct Gateway {
 }
 
 impl Gateway {
+    pub(super) fn composing(&self, window: &Window, cx: &App) -> bool {
+        self.fields()
+            .into_iter()
+            .chain([&self.address])
+            .any(|field| {
+                let input = field.read(cx);
+                input.focus.is_focused(window) && input.has_marked_text()
+            })
+    }
+
     pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
         Self {
             route: None,
@@ -86,7 +96,7 @@ impl Gateway {
 }
 
 impl Stage {
-    fn can_configure_gateway(self) -> bool {
+    pub(super) fn can_configure_gateway(self) -> bool {
         matches!(
             self,
             Self::Connecting

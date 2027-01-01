@@ -12,6 +12,8 @@ use std::{
 use workspace_core::ai::AiTask;
 use workspace_core::terminal::{Color, Snapshot, Status, Terminal};
 
+mod rename;
+
 type Position = (usize, u16);
 #[derive(Default)]
 pub(super) struct Viewport {
@@ -20,8 +22,16 @@ pub(super) struct Viewport {
     anchor: Option<Position>,
     reported_buttons: u8,
     selection: Option<(Position, Position)>,
-    pub(super) pending: Option<String>,
+    pub(super) pending: Option<PendingPaste>,
+    paste_generation: u64,
     find: Option<Find>,
+    alias: Option<String>,
+    pub(super) rename: Option<gpui::Entity<super::home::Input>>,
+}
+
+pub(super) struct PendingPaste {
+    generation: u64,
+    text: String,
 }
 
 struct Find {
@@ -47,6 +57,14 @@ pub(super) fn find_shortcut(key: &gpui::Keystroke) -> bool {
 }
 
 impl Viewport {
+    fn queue_paste(&mut self, text: String) {
+        self.paste_generation = self.paste_generation.wrapping_add(1);
+        self.pending = Some(PendingPaste {
+            generation: self.paste_generation,
+            text,
+        });
+    }
+
     pub(super) fn clear_selection(&mut self) {
         self.anchor = None;
         self.selection = None;
@@ -90,6 +108,7 @@ pub(super) struct Tabs<T> {
     /// The first `pinned` sessions form a separately reorderable group.
     pinned: usize,
     selected: Option<u64>,
+    selection_epoch: u64,
     last: u64,
     pub(super) input: Rc<Cell<u64>>,
 }
@@ -100,6 +119,7 @@ impl<T> Default for Tabs<T> {
             items: Vec::new(),
             pinned: 0,
             selected: None,
+            selection_epoch: 0,
             last: 0,
             input: Rc::default(),
         }
@@ -114,6 +134,7 @@ impl<T> Tabs<T> {
     fn set_selected(&mut self, id: Option<u64>) {
         if self.selected != id {
             self.selected = id;
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
             self.invalidate_input();
         }
     }
@@ -230,11 +251,11 @@ impl<T> Tabs<T> {
     }
 
     pub(super) fn close_pane(&mut self, id: u64, panes: &mut Panes) -> Option<T> {
-        let partner = panes.pair(id).filter(|_| self.selected == Some(id));
+        let partner = panes.partner(id).filter(|_| self.selected == Some(id));
         let item = self.close(id)?;
         panes.remove(id);
-        if let Some((first, second, ..)) = partner {
-            self.select(if id == first { second } else { first });
+        if let Some(partner) = partner {
+            self.select(partner);
         }
         Some(item)
     }
@@ -333,11 +354,17 @@ impl Session {
         let state = self.state_label();
         let production = if self.production() { "PROD · " } else { "" };
         let output = if self.new_output { "● " } else { "" };
-        format!("{output}{production}{} · {state}", self.name())
+        let mut label = format!("{output}{production}{} · {state}", self.name());
+        if let Some(alias) = &self.view.alias {
+            label.push_str(" · ");
+            label.push_str(alias);
+        }
+        label
     }
 
     /// Call when the session stops being the visible one.
     pub(super) fn leave(&mut self) {
+        self.view.rename = None;
         self.seen = self.terminal.state().0;
         self.view.anchor = None;
         self.view.reported_buttons = 0;
@@ -482,12 +509,46 @@ fn inspector_metadata_rows(
     rows
 }
 
-/// A paste confirmation is only honoured while its own session is still selected.
-pub(super) fn take_pending_paste(tabs: &mut Tabs<Session>, id: u64) -> Option<String> {
-    if tabs.selected != Some(id) {
-        return None;
+/// A rendered prompt applies to one paste in one period of terminal selection.
+#[derive(Clone, Copy)]
+struct PastePrompt {
+    session: u64,
+    input_generation: u64,
+    paste_generation: u64,
+}
+
+impl PastePrompt {
+    fn current(tabs: &Tabs<Session>) -> Option<Self> {
+        Some(Self {
+            session: tabs.selected()?,
+            input_generation: tabs.input.get(),
+            paste_generation: tabs.current()?.view.pending.as_ref()?.generation,
+        })
     }
-    tabs.current_mut()?.view.pending.take()
+
+    fn element_id(&self) -> SharedString {
+        // GPUI keeps pressed-button state across renders by element ID.
+        format!(
+            "paste-prompt-{}-{}-{}",
+            self.session, self.input_generation, self.paste_generation
+        )
+        .into()
+    }
+
+    fn take(&self, tabs: &mut Tabs<Session>, accepts_input: bool) -> Option<String> {
+        if !accepts_input
+            || tabs.selected() != Some(self.session)
+            || tabs.input.get() != self.input_generation
+        {
+            return None;
+        }
+        let session = tabs.current_mut()?;
+        let pending = session.view.pending.as_ref()?;
+        if self.paste_generation != pending.generation || !session.terminal.accepts_input() {
+            return None;
+        }
+        session.view.pending.take().map(|pending| pending.text)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -699,12 +760,31 @@ impl Desktop {
             session.view.pending = None;
             session.error = None;
             match session.terminal.paste(&text, confirmed) {
-                Ok(false) => session.view.pending = Some(text),
+                Ok(false) => session.view.queue_paste(text),
                 Ok(true) => session.view.clear_selection(),
                 Err(e) => session.error = Some(e),
             }
         }
         cx.notify();
+    }
+
+    fn resolve_paste_prompt(
+        &mut self,
+        prompt: &PastePrompt,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let accepts_input = self.accepts_terminal_input();
+        let Some(payload) = prompt.take(&mut self.sessions, accepts_input) else {
+            return;
+        };
+        if confirmed {
+            self.paste_clipboard(payload, true, cx);
+        } else {
+            cx.notify();
+        }
+        window.focus(&self.terminal_focus);
     }
 
     fn report_terminal_button(
@@ -963,6 +1043,20 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
                                     .child("PROD"),
                             )
                         })
+                        .when_some(session.view.alias.as_ref(), |el, alias| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(tab_name_width(alias, 36., 104.)))
+                                    .child(ellipsis_text(
+                                        alias.clone(),
+                                        theme::accent(),
+                                        12.5,
+                                        FontWeight::SEMIBOLD,
+                                        false,
+                                    )),
+                            )
+                        })
                         .child(div().w(px(name_width)).flex_shrink_0().child(ellipsis_text(
                             name,
                             name_fg,
@@ -1083,6 +1177,7 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
             let Some(index) = ids.iter().position(|&i| i == id) else {
                 return bar;
             };
+            bar = bar.child(rename::action(id, cx));
             let pin = if index < desktop.sessions.pinned {
                 (
                     TabAction::Unpin,
@@ -1152,6 +1247,48 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
             }
             bar
         })
+        .when_some(
+            selected.filter(|&id| desktop.can_duplicate_terminal(id)),
+            |bar, id| {
+                // Clicking a toolbar button can blur the terminal. Only a change
+                // of selected session invalidates this particular action.
+                let epoch = desktop.sessions.selection_epoch;
+                let hint = if desktop
+                    .sessions
+                    .get(id)
+                    .is_some_and(|s| s.retry_host.is_some())
+                {
+                    theme::t(
+                        "Duplicate tab: review SSH connection",
+                        "Nhân đôi tab: kiểm tra kết nối SSH",
+                    )
+                } else {
+                    theme::t(
+                        "Duplicate tab: start a fresh local shell",
+                        "Nhân đôi tab: mở shell cục bộ mới",
+                    )
+                };
+                let shortcut = if cfg!(target_os = "macos") {
+                    "⌘D"
+                } else {
+                    "Ctrl+Shift+D"
+                };
+                bar.child(
+                    button("duplicate-terminal-tab", "", false)
+                        .w(px(32.))
+                        .min_h(px(32.))
+                        .px_0()
+                        .py_0()
+                        .child(ShellIcon::Copy.sized(15., theme::text()))
+                        .tooltip(move |_, cx| text_tooltip(format!("{hint} · {shortcut}"), cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.sessions.selection_epoch == epoch {
+                                this.duplicate_terminal(id, window, cx);
+                            }
+                        })),
+                )
+            },
+        )
         .child(
             button("new-local-tab", theme::t("+ Local", "+ Cục bộ"), false)
                 .min_h(px(32.))
@@ -1380,6 +1517,39 @@ fn pane_title(desktop: &Desktop, id: u64) -> String {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneCommand {
+    Switch,
+    ToggleMaximize,
+}
+
+fn terminal_shortcut(key: &gpui::Keystroke, mac: bool) -> Option<&str> {
+    let m = key.modifiers;
+    if m.alt || m.function || (m.platform, m.control, m.shift) != (mac, !mac, !mac) {
+        return None;
+    }
+    Some(key.key.as_str())
+}
+
+fn pane_command(key: &gpui::Keystroke, mac: bool) -> Option<PaneCommand> {
+    match terminal_shortcut(key, mac)? {
+        "j" => Some(PaneCommand::Switch),
+        "enter" => Some(PaneCommand::ToggleMaximize),
+        _ => None,
+    }
+}
+
+impl Desktop {
+    fn toggle_pane_size(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sessions.selected() == Some(id) && self.panes.partner(id).is_some() {
+            self.panes.toggle_maximize(id);
+            self.refresh_terminals(cx);
+            window.focus(&self.terminal_focus);
+            cx.notify();
+        }
+    }
+}
+
 fn pane_controls(mut bar: Div, desktop: &Desktop, id: u64, cx: &Context<Desktop>) -> Div {
     let pair = desktop.panes.pair(id);
     let Some(next) = desktop.sessions.cycle(false).filter(|next| *next != id) else {
@@ -1424,12 +1594,7 @@ fn pane_controls(mut bar: Div, desktop: &Desktop, id: u64, cx: &Context<Desktop>
         };
         bar.child(button("pane-maximize", label, false).on_click(cx.listener(
             move |this, _, window, cx| {
-                if this.sessions.selected() == Some(id) {
-                    this.panes.toggle_maximize(id);
-                    this.refresh_terminals(cx);
-                    window.focus(&this.terminal_focus);
-                    cx.notify();
-                }
+                this.toggle_pane_size(id, window, cx);
             },
         )))
         .child(
@@ -1551,9 +1716,14 @@ fn split_layout(
                 } else {
                     (point.y, event.bounds.size.height)
                 };
-                if span > px(DIVIDER) {
-                    this.panes
-                        .set_ratio((offset - px(DIVIDER / 2.)) / (span - px(DIVIDER)));
+                if span > px(DIVIDER)
+                    && this.terminal_can_take_focus()
+                    && this.panes.resize_visible(
+                        this.sessions.selected(),
+                        (first, second, axis),
+                        (offset - px(DIVIDER / 2.)) / (span - px(DIVIDER)),
+                    )
+                {
                     cx.notify();
                 }
             },
@@ -1562,6 +1732,27 @@ fn split_layout(
         .child(
             div()
                 .id("terminal-divider")
+                .tooltip(|_, cx| {
+                    text_tooltip(
+                        theme::t(
+                            "Double-click to balance panes",
+                            "Nhấp đúp để chia đều hai khung",
+                        ),
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    if event.click_count() == 2
+                        && this.terminal_can_take_focus()
+                        && this.panes.resize_visible(
+                            this.sessions.selected(),
+                            (first, second, axis),
+                            0.5,
+                        )
+                    {
+                        cx.notify();
+                    }
+                }))
                 .flex_none()
                 .rounded_md()
                 .bg(rgb(theme::border()))
@@ -1633,11 +1824,46 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .when(desktop.accepts_terminal_input(), |output| {
             output.key_context("TerminalInput")
         })
-        .on_key_down(cx.listener(move |this, event, window, cx| {
-            if this.sessions.selected() == Some(id) && this.terminal_focus.is_focused(window) {
-                this.terminal_key(event, window, cx);
-            }
-        }))
+        .on_key_down(
+            cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.sessions.selected() == Some(id)
+                    && this.terminal_focus.is_focused(window)
+                    && this.terminal_can_take_focus()
+                {
+                    if terminal_shortcut(&event.keystroke, cfg!(target_os = "macos")) == Some("d") {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if !event.is_held && this.can_duplicate_terminal(id) {
+                            this.duplicate_terminal(id, window, cx);
+                        }
+                        return;
+                    }
+                    if let Some(other) = this.panes.partner(id)
+                        && let Some(command) =
+                            pane_command(&event.keystroke, cfg!(target_os = "macos"))
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if !event.is_held
+                            && this.preedit.is_none()
+                            && this
+                                .sessions
+                                .current()
+                                .is_some_and(|s| s.view.pending.is_none())
+                        {
+                            match command {
+                                PaneCommand::Switch => this.switch_terminal(other, window, cx),
+                                PaneCommand::ToggleMaximize => {
+                                    this.toggle_pane_size(id, window, cx)
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    this.terminal_key(event, window, cx);
+                }
+            }),
+        )
         .overflow_hidden()
         .flex_1()
         .min_h_0()
@@ -1890,6 +2116,10 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .gap_2()
         .p_2()
         .child(terminal_tabs(desktop, cx))
+        .when_some(
+            session.and_then(|s| s.view.rename.as_ref()),
+            |panel, input| panel.child(rename::editor(id, input, cx)),
+        )
         .when(production, |panel| {
             panel.child(
                 div()
@@ -2214,9 +2444,10 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                             .child(div().text_color(rgb(color)).child(status.clone())),
                         )
                         .children(center_overlay)
-                        .when(session.is_some_and(|s| s.view.pending.is_some()), |el| {
+                        .when_some(PastePrompt::current(&desktop.sessions), |el, prompt| {
                             el.child(
                                 div()
+                                    .id(prompt.element_id())
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
@@ -2237,23 +2468,18 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                         )
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
-                                                if let Some(text) =
-                                                    take_pending_paste(&mut this.sessions, id)
-                                                {
-                                                    this.paste_clipboard(text, true, cx);
-                                                }
-                                                window.focus(&this.terminal_focus);
+                                                this.resolve_paste_prompt(
+                                                    &prompt, true, window, cx,
+                                                );
                                             }),
                                         ),
                                     )
                                     .child(
                                         button("paste-cancel", theme::t("Cancel", "Hủy"), false)
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                if let Some(session) = this.sessions.get_mut(id) {
-                                                    session.view.pending = None;
-                                                }
-                                                window.focus(&this.terminal_focus);
-                                                cx.notify();
+                                                this.resolve_paste_prompt(
+                                                    &prompt, false, window, cx,
+                                                );
                                             })),
                                     ),
                             )
@@ -2489,6 +2715,85 @@ fn find_bar(find: &Find, cx: &mut Context<Desktop>) -> Div {
         )
 }
 
+fn terminal_grid_size(
+    bounds: &Bounds<Pixels>,
+    line_height: Pixels,
+    cell_width: Pixels,
+) -> (u16, u16) {
+    // Partial cells do not fit. Terminal::resize applies the supported PTY limits.
+    (
+        (bounds.size.height / line_height) as u16,
+        (bounds.size.width / cell_width) as u16,
+    )
+}
+
+#[cfg(test)]
+mod terminal_grid_tests {
+    use super::terminal_grid_size;
+    use gpui::{Bounds, Pixels, point, px, size};
+
+    fn canvas(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    fn grid(bounds: Bounds<Pixels>) -> (u16, u16) {
+        terminal_grid_size(&bounds, px(20.), px(8.))
+    }
+
+    #[test]
+    fn side_by_side_panes_use_independent_canvas_widths() {
+        assert_eq!(grid(canvas(12., 44., 392., 440.)), (22, 49));
+        assert_eq!(grid(canvas(432., 44., 568., 440.)), (22, 71));
+        assert_eq!(grid(canvas(12., 44., 440., 440.)), (22, 55));
+        assert_eq!(grid(canvas(480., 44., 520., 440.)), (22, 65));
+    }
+
+    #[test]
+    fn stacked_panes_use_independent_canvas_heights() {
+        assert_eq!(grid(canvas(12., 44., 820., 300.)), (15, 102));
+        assert_eq!(grid(canvas(12., 396., 820., 500.)), (25, 102));
+        assert_eq!(grid(canvas(12., 44., 820., 360.)), (18, 102));
+        assert_eq!(grid(canvas(12., 456., 820., 440.)), (22, 102));
+    }
+
+    #[test]
+    fn restored_pane_uses_split_bounds_again() {
+        let split = canvas(432., 44., 568., 440.);
+        assert_eq!(grid(split), (22, 71));
+        assert_eq!(grid(canvas(12., 44., 988., 440.)), (22, 123));
+        assert_eq!(grid(split), (22, 71));
+    }
+
+    #[test]
+    fn canvas_origin_does_not_change_the_grid() {
+        assert_eq!(grid(canvas(0., 0., 392., 440.)), (22, 49));
+        assert_eq!(grid(canvas(432., 396., 392., 440.)), (22, 49));
+    }
+
+    #[test]
+    fn grid_counts_only_whole_cells_at_fractional_font_metrics() {
+        let line_height = px(19.5);
+        let cell_width = px(7.75);
+        let exact = canvas(12.25, 44.75, 310., 390.);
+        let below = canvas(12.25, 44.75, 309.75, 389.75);
+        assert_eq!(
+            terminal_grid_size(&exact, line_height, cell_width),
+            (20, 40)
+        );
+        assert_eq!(
+            terminal_grid_size(&below, line_height, cell_width),
+            (19, 39)
+        );
+    }
+
+    #[test]
+    fn grid_saturates_to_the_resize_argument_range() {
+        assert_eq!(grid(canvas(12., 44., 0., 7.)), (0, 0));
+        assert_eq!(grid(canvas(12., 44., 600_000., 20.)), (1, u16::MAX));
+        assert_eq!(grid(canvas(12., 44., 8., 1_400_000.)), (u16::MAX, 1));
+    }
+}
+
 fn terminal_contents(
     desktop: &Desktop,
     id: u64,
@@ -2684,10 +2989,8 @@ fn terminal_contents(
                     move |bounds, (), _, cx| {
                         if let Some(session) = view.read(cx).sessions.get(id) {
                             session.view.origin.set(bounds.origin);
-                            session.terminal.resize(
-                                (bounds.size.height / line_height) as u16,
-                                (bounds.size.width / cell_width) as u16,
-                            );
+                            let (rows, cols) = terminal_grid_size(&bounds, line_height, cell_width);
+                            session.terminal.resize(rows, cols);
                         }
                     },
                 )
@@ -2924,7 +3227,7 @@ impl InputHandler for RegisteredInput {
 mod tests {
     use super::{CloseTarget, TabAction, TabCommand, Tabs, close_target, tab_command};
     #[cfg(unix)]
-    use super::{Session, poll, retry_target, stop_all, take_pending_paste};
+    use super::{PastePrompt, Session, poll, retry_target, stop_all};
     #[cfg(unix)]
     use std::time::{Duration, Instant};
     #[cfg(unix)]
@@ -3002,7 +3305,13 @@ mod tests {
                     .is_some_and(|s| s.size == *size)
             })
         });
-        tabs.get_mut(a).unwrap().view.pending = Some("echo wrong".into());
+        tabs.select(a);
+        tabs.current_mut()
+            .unwrap()
+            .view
+            .queue_paste("echo wrong".into());
+        let prompt = PastePrompt::current(&tabs).unwrap();
+        tabs.select(b);
         let token = tabs.input.get();
         let pair = panes.pair(b);
         assert!(tabs.arrange_selected(b, TabAction::Pin));
@@ -3011,7 +3320,7 @@ mod tests {
         assert_eq!(tabs.selected(), Some(b));
         assert_eq!(tabs.input.get(), token);
         assert_eq!(panes.pair(b), pair);
-        assert!(take_pending_paste(&mut tabs, a).is_none());
+        assert!(prompt.take(&mut tabs, true).is_none());
         tabs.current()
             .unwrap()
             .terminal
@@ -3115,6 +3424,75 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_selection_survives_blur_but_not_a_round_trip() {
+        let mut tabs = Tabs::default();
+        let first = tabs.push((), true);
+        let second = tabs.push((), false);
+        let epoch = tabs.selection_epoch;
+        tabs.invalidate_input();
+        assert_eq!(tabs.selection_epoch, epoch);
+        tabs.select(second);
+        tabs.select(first);
+        assert_ne!(tabs.selection_epoch, epoch);
+    }
+
+    #[test]
+    fn duplicate_shortcut_leaves_eof_and_plain_typing_to_the_shell() {
+        for mac in [true, false] {
+            for (name, expected) in [
+                ("cmd-d", mac),
+                ("ctrl-shift-d", !mac),
+                ("ctrl-d", false),
+                ("alt-d", false),
+                ("d", false),
+                ("cmd-shift-d", false),
+            ] {
+                let key = gpui::Keystroke::parse(name).unwrap();
+                assert_eq!(
+                    super::terminal_shortcut(&key, mac) == Some("d"),
+                    expected,
+                    "{name}"
+                );
+                assert_eq!(tab_command(&key, mac), None);
+            }
+        }
+    }
+
+    #[test]
+    fn pane_shortcuts_do_not_shadow_shell_or_tab_commands() {
+        use super::{PaneCommand, pane_command};
+        for (mac, prefix) in [(true, "cmd"), (false, "ctrl-shift")] {
+            for (name, action) in [
+                ("j", PaneCommand::Switch),
+                ("enter", PaneCommand::ToggleMaximize),
+            ] {
+                let key = gpui::Keystroke::parse(&format!("{prefix}-{name}")).unwrap();
+                assert_eq!(pane_command(&key, mac), Some(action));
+                assert_eq!(pane_command(&key, !mac), None);
+                assert_eq!(tab_command(&key, mac), None);
+            }
+            for name in [
+                "enter",
+                "j",
+                "ctrl-j",
+                "alt-j",
+                "shift-enter",
+                "cmd-alt-j",
+                "cmd-shift-j",
+                "ctrl-shift-alt-enter",
+                "cmd-v",
+                "ctrl-shift-v",
+            ] {
+                assert_eq!(
+                    pane_command(&gpui::Keystroke::parse(name).unwrap(), mac),
+                    None,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tab_keys_leave_the_shell_its_control_and_alt_keys() {
         let key = |text: &str| gpui::Keystroke::parse(text).unwrap();
         assert_eq!(tab_command(&key("cmd-t"), true), Some(TabCommand::New));
@@ -3151,6 +3529,12 @@ mod tests {
     #[test]
     fn closing_one_session_leaves_the_others_running() {
         let (mut tabs, ids) = shells(3);
+        tabs.select(ids[1]);
+        tabs.current_mut()
+            .unwrap()
+            .view
+            .queue_paste("echo closed".into());
+        let prompt = PastePrompt::current(&tabs).unwrap();
         drop(tabs.close(ids[1]));
         for id in [ids[0], ids[2]] {
             assert!(tabs.get(id).unwrap().terminal.accepts_input());
@@ -3158,7 +3542,7 @@ mod tests {
         // Late results addressed to the closed session find nothing.
         assert!(tabs.get_mut(ids[1]).is_none());
         assert!(!tabs.select(ids[1]));
-        assert!(take_pending_paste(&mut tabs, ids[1]).is_none());
+        assert!(prompt.take(&mut tabs, true).is_none());
     }
 
     #[cfg(unix)]
@@ -3167,9 +3551,13 @@ mod tests {
         let (mut tabs, ids) = shells(2);
         let (a, b) = (ids[0], ids[1]);
         tabs.select(a);
-        tabs.current_mut().unwrap().view.pending = Some("echo pasted".into());
+        tabs.current_mut()
+            .unwrap()
+            .view
+            .queue_paste("echo pasted".into());
+        let old_prompt = PastePrompt::current(&tabs).unwrap();
         tabs.select(b);
-        assert!(take_pending_paste(&mut tabs, a).is_none());
+        assert!(old_prompt.take(&mut tabs, true).is_none());
         assert!(tabs.current().unwrap().view.pending.is_none());
         tabs.current()
             .unwrap()
@@ -3181,10 +3569,46 @@ mod tests {
         });
         assert!(!output(tabs.get(a).unwrap()).contains("only-42"));
         tabs.select(a);
+        assert!(old_prompt.take(&mut tabs, true).is_none());
+        let current_prompt = PastePrompt::current(&tabs).unwrap();
+        assert_ne!(old_prompt.element_id(), current_prompt.element_id());
         assert_eq!(
-            take_pending_paste(&mut tabs, a).as_deref(),
+            current_prompt.take(&mut tabs, true).as_deref(),
             Some("echo pasted")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_prompt_cannot_consume_an_identical_replacement_paste() {
+        let (mut tabs, _) = shells(1);
+        let text = "echo first\necho second";
+        tabs.current_mut().unwrap().view.queue_paste(text.into());
+        let old_prompt = PastePrompt::current(&tabs).unwrap();
+        tabs.current_mut().unwrap().view.queue_paste(text.into());
+        let current_prompt = PastePrompt::current(&tabs).unwrap();
+
+        assert_ne!(old_prompt.element_id(), current_prompt.element_id());
+        assert!(old_prompt.take(&mut tabs, true).is_none());
+        assert!(current_prompt.take(&mut tabs, false).is_none());
+        assert_eq!(current_prompt.take(&mut tabs, true).as_deref(), Some(text));
+        assert!(current_prompt.take(&mut tabs, true).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paste_prompt_rejects_a_pty_exit_before_the_ui_refreshes() {
+        let (mut tabs, _) = shells(1);
+        let session = tabs.current_mut().unwrap();
+        session.view.queue_paste("echo first\necho second".into());
+        session.terminal.send(b"exit\r").unwrap();
+        let prompt = PastePrompt::current(&tabs).unwrap();
+        wait("shell exits before polling", || {
+            !tabs.current().unwrap().terminal.accepts_input()
+        });
+
+        assert!(prompt.take(&mut tabs, true).is_none());
+        assert!(tabs.current().unwrap().view.pending.is_some());
     }
 
     #[cfg(unix)]
@@ -3253,8 +3677,17 @@ mod tests {
         };
         let session = tabs.get_mut(ids[0]).unwrap();
         session.retry_host = Some(host);
+        session.host = Some("db.test".into());
+        session.view.alias = Some("Migration".into());
         session.environment = Some(super::super::home::Environment::Production);
         assert!(session.label().contains("PROD"));
+        assert!(session.label().contains("Migration"));
+        assert!(session.label().contains(session.state_label()));
+        assert!(session.label().contains("db.test"));
+        assert_eq!(session.name(), "db.test");
+        session.leave();
+        assert_eq!(session.view.alias.as_deref(), Some("Migration"));
+        assert!(tabs.get(ids[1]).unwrap().view.alias.is_none());
         let target = retry_target(&tabs, ids[0]).unwrap();
         assert_eq!(
             (target.profile.address.as_str(), target.profile.port),

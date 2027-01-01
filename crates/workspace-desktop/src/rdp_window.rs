@@ -9,6 +9,7 @@ mod drop_files;
 mod gateway;
 mod info;
 mod preferences;
+pub(crate) use preferences::open_settings;
 mod quick;
 mod screens;
 mod tab_actions;
@@ -71,6 +72,7 @@ fn new_window(
                     preview_focus: cx.focus_handle().tab_stop(true),
                     scroll: ScrollHandle::new(),
                     detach_error: None,
+                    confirming: false,
                 };
                 let root = cx.weak_entity();
                 window.on_window_should_close(cx, move |window, cx| {
@@ -80,6 +82,14 @@ fn new_window(
                             .iter()
                             .any(|(_, d)| d.read(cx).preferences.writing())
                         {
+                            return false;
+                        }
+                        if this
+                            .sessions
+                            .iter()
+                            .any(|(_, pc)| pc.read(cx).stage == Stage::Live)
+                        {
+                            this.request_close(CloseTarget::Window, window, cx);
                             return false;
                         }
                         for (_, desktop) in this.sessions.iter() {
@@ -100,7 +110,16 @@ fn new_window(
 struct RdpWindow(WindowHandle<RdpTabs>);
 impl Global for RdpWindow {}
 
-struct CloseTab;
+#[derive(Clone, Copy)]
+enum CloseTab {
+    Close,
+    Disconnect,
+}
+#[derive(Clone, Copy)]
+enum CloseTarget {
+    Window,
+    Tab(u64, CloseTab),
+}
 impl EventEmitter<CloseTab> for Desktop {}
 struct ShowSessions;
 impl EventEmitter<ShowSessions> for Desktop {}
@@ -108,6 +127,7 @@ struct TogglePreviews;
 impl EventEmitter<TogglePreviews> for Desktop {}
 
 struct RdpTabs {
+    confirming: bool,
     quick: quick::Quick,
     sessions: Tabs<Entity<Desktop>>,
     previews: Rc<Cell<bool>>,
@@ -151,8 +171,9 @@ fn tab_shortcut(key: &Keystroke) -> Option<TabShortcut> {
     match (mods.shift, key.key.as_str()) {
         (false, "t") => Some(TabShortcut::New),
         (true, "t") => Some(TabShortcut::Reopen),
-        (true, "[") | (true, "{") => Some(TabShortcut::Cycle(true)),
-        (true, "]") | (true, "}") => Some(TabShortcut::Cycle(false)),
+        // GPUI folds Shift into punctuation on macOS.
+        (true, "[") | (_, "{") => Some(TabShortcut::Cycle(true)),
+        (true, "]") | (_, "}") => Some(TabShortcut::Cycle(false)),
         (true, "h") => Some(TabShortcut::Compact),
         (false, "w") => Some(TabShortcut::Close),
         (true, "p") => Some(TabShortcut::Previews),
@@ -181,6 +202,11 @@ impl RdpTabs {
         });
         if let Some(id) = existing {
             self.select(id, window, cx);
+            if let Some(pc) = self.sessions.get(id)
+                && pc.read(cx).ready_to_reconnect()
+            {
+                pc.update(cx, |pc, cx| pc.load_preferences(window, cx));
+            }
             return;
         }
         let previews = self.previews.clone();
@@ -204,8 +230,8 @@ impl RdpTabs {
         let close = cx.subscribe_in(
             &desktop,
             window,
-            move |this, _, _: &CloseTab, window, cx| {
-                this.close(id, window, cx);
+            move |this, _, action: &CloseTab, window, cx| {
+                this.request_close(CloseTarget::Tab(id, *action), window, cx);
             },
         );
         let sessions =
@@ -268,6 +294,96 @@ impl RdpTabs {
     }
 
     fn close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close(CloseTarget::Tab(id, CloseTab::Close), window, cx);
+    }
+
+    fn close_snapshot(&self, target: CloseTarget, cx: &App) -> Vec<(u64, u64, bool)> {
+        self.sessions
+            .iter()
+            .filter(|(id, _)| match target {
+                CloseTarget::Window => true,
+                CloseTarget::Tab(wanted, _) => *id == wanted,
+            })
+            .map(|(id, entity)| {
+                let pc = entity.read(cx);
+                (id, pc.generation.0, pc.stage == Stage::Live)
+            })
+            .collect()
+    }
+
+    fn request_close(&mut self, target: CloseTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming {
+            return;
+        }
+        let snapshot = self.close_snapshot(target, cx);
+        if !snapshot.iter().any(|(_, _, live)| *live) {
+            self.finish_close(target, window, cx);
+            return;
+        }
+        let detail = match target {
+            CloseTarget::Tab(id, _) => self.sessions.get(id).map(|pc| pc.read(cx).endpoint.clone()),
+            CloseTarget::Window => Some(
+                t(
+                    "All tabs in this window will close.",
+                    "Tất cả thẻ trong cửa sổ này sẽ đóng.",
+                )
+                .to_owned(),
+            ),
+        };
+        self.confirming = true;
+        if let Some(pc) = self.sessions.current() {
+            pc.update(cx, |pc, cx| pc.release(window, cx));
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            t(
+                "Disconnect from the remote desktop?",
+                "Ngắt kết nối máy tính từ xa?",
+            ),
+            detail.as_deref(),
+            &[
+                gpui::PromptButton::cancel(t("Cancel", "Hủy")),
+                gpui::PromptButton::ok(t("Disconnect", "Ngắt kết nối")),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let confirmed = answer.await == Ok(1);
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.confirming = false;
+                if confirmed && this.close_snapshot(target, cx) == snapshot {
+                    this.finish_close(target, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_close(&mut self, target: CloseTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let CloseTarget::Tab(id, action) = target else {
+            if self
+                .sessions
+                .iter()
+                .any(|(_, pc)| pc.read(cx).preferences.writing())
+            {
+                return;
+            }
+            for (_, desktop) in self.sessions.iter() {
+                desktop.update(cx, |desktop, cx| desktop.shutdown(window, cx));
+            }
+            window.remove_window();
+            return;
+        };
+        if matches!(action, CloseTab::Disconnect) {
+            if let Some(pc) = self.sessions.get(id)
+                && pc.read(cx).stage == Stage::Live
+            {
+                pc.update(cx, |pc, cx| {
+                    pc.stop(t("You disconnected.", "Bạn đã ngắt kết nối."), window, cx)
+                });
+            }
+            return;
+        }
         if self
             .sessions
             .get(id)
@@ -461,7 +577,9 @@ impl Render for RdpTabs {
                 if this.quick.open
                     && !this.quick.input.read(cx).has_marked_text()
                     && event.keystroke.modifiers == Modifiers::default()
-                    && matches!(event.keystroke.key.as_str(), "escape" | "enter")
+                    && (event.keystroke.key == "escape"
+                        || (event.keystroke.key == "enter"
+                            && this.quick.input.read(cx).focus.is_focused(window)))
                 {
                     cx.stop_propagation();
                     window.prevent_default();
@@ -492,6 +610,10 @@ impl Render for RdpTabs {
                     window.prevent_default();
                     if event.is_held {
                         return;
+                    }
+                    // Capture bypasses Desktop::key, even for actions that keep focus.
+                    if let Some(desktop) = this.sessions.current() {
+                        desktop.update(cx, |desktop, cx| desktop.release_keys(window, cx));
                     }
                     match shortcut {
                         TabShortcut::New => this.show_quick(window, cx),
@@ -786,6 +908,7 @@ struct Desktop {
     screens: screens::Screens,
     drops: drop_files::Drops,
     options: Options,
+    options_focus: FocusHandle,
     preferences: preferences::Editor,
     host: String,
     port: u16,
@@ -821,7 +944,19 @@ struct Desktop {
     view_only: bool,
     buttons: u16,
     pointer: (u16, u16),
-    wheel: f32,
+    wheel: [f32; 2],
+}
+
+// RDP encodes signed 120-unit wheel steps in the low nine bits. AppKit's
+// positive horizontal delta moves content right, i.e. scrolls the viewport left.
+fn wheel_steps(remainder: &mut f32, delta: f32, axis: u16) -> (u16, u32) {
+    let total = *remainder + delta;
+    *remainder = total.fract();
+    let ticks = (total as i32).clamp(-4, 4);
+    (
+        axis | if ticks > 0 { 0x78 } else { 0x188 },
+        ticks.unsigned_abs(),
+    )
 }
 
 fn allowed_input(view_only: bool, input: &RemoteInput) -> bool {
@@ -834,6 +969,12 @@ fn allowed_input(view_only: bool, input: &RemoteInput) -> bool {
 
 fn key_belongs_to_session(scan: Option<u16>, held: &[u16], down: bool, repeat: bool) -> bool {
     (down && !repeat) || scan.is_some_and(|code| held.contains(&code))
+}
+
+fn command_press(down: bool, repeat: bool) -> bool {
+    // Command shortcuts are complete taps. No outstanding scan belongs to a
+    // subsequent repeat or key-up, which may arrive in another desktop.
+    down && !repeat
 }
 
 fn windows_account<'a>(name: &'a str, domain: &'a str) -> Option<(&'a str, &'a str)> {
@@ -881,6 +1022,7 @@ impl Desktop {
         let focus_changed = cx.on_focus(&self.focus, window, |_, _, cx| cx.notify());
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if this.selected && !window.is_window_active() {
+                this.conceal_password(cx);
                 this.close_screen(cx);
                 this.suspend_clipboard(window, cx);
                 this.release(window, cx);
@@ -911,6 +1053,7 @@ impl Desktop {
             endpoint,
             screens: Default::default(),
             options: Options::default(),
+            options_focus: cx.focus_handle().tab_stop(true),
             drops: Default::default(),
             preferences: preferences::Editor::default(),
             accounts: accounts::LoginAccounts::default(),
@@ -938,7 +1081,7 @@ impl Desktop {
             view_only: false,
             buttons: 0,
             pointer: (0, 0),
-            wheel: 0.,
+            wheel: [0.; 2],
             resolution: RESOLUTIONS[0].1,
             fit: FitResolution::default(),
             username: cx
@@ -951,8 +1094,10 @@ impl Desktop {
                     cx,
                 )
             }),
-            password: cx
-                .new(|cx| Input::new_secret(t("Password", "Mật khẩu"), String::new(), 1024, cx)),
+            password: cx.new(|cx| {
+                Input::new_secret(t("Password", "Mật khẩu"), String::new(), 1024, cx)
+                    .with_password_toggle()
+            }),
             invalid: false,
         }
     }
@@ -974,6 +1119,7 @@ impl Desktop {
     }
 
     fn deactivate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conceal_password(cx);
         self.options.deactivate();
         self.close_screen(cx);
         self.drops.cancel();
@@ -1055,6 +1201,12 @@ impl Desktop {
                     t("No live picture", "Chưa có hình ảnh trực tiếp")
                 })
         }
+    }
+
+    fn ready_to_reconnect(&self) -> bool {
+        matches!(self.stage, Stage::Stopped(_))
+            && self.options.pending.is_none()
+            && self.preferences.can_connect()
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1143,12 +1295,15 @@ impl Desktop {
             } if self.stage.accepts_target_certificate()
                 && check_certificate(self.fingerprint.as_deref(), &hash) =>
             {
-                if self.fingerprint.is_none()
-                    && let Some(size) = resolution
-                {
-                    self.resolution = size;
+                if self.preferences.take_display_defaults() {
+                    let (resolution, mode) = self.preferences.initial_display(resolution, mode);
+                    if let Some(size) = resolution {
+                        self.resolution = size;
+                    }
+                    (self.fit.enabled, self.fit.retina) = mode;
+                } else {
+                    (self.fit.enabled, self.fit.retina) = mode;
                 }
-                (self.fit.enabled, self.fit.retina) = mode;
                 self.fingerprint = Some(hash);
                 if self.options.can_retry() && self.options.attempt > 0 {
                     if known && let Some(account) = self.options.account.clone() {
@@ -1162,6 +1317,7 @@ impl Desktop {
                 self.accounts.verified(known);
                 if known {
                     self.stage = Stage::Login;
+                    self.check_saved_account(cx);
                     if self.focus.contains_focused(window, cx) {
                         self.focus_tab(window, cx);
                     }
@@ -1172,6 +1328,7 @@ impl Desktop {
             Event::Connected if self.stage == Stage::SigningIn => {
                 self.options.attempt = 0;
                 self.stage = Stage::Live;
+                self.remember_mode();
                 self.info.connected();
                 self.save_connected_account(cx);
                 if self.focus.contains_focused(window, cx) {
@@ -1240,6 +1397,13 @@ impl Desktop {
         cx.notify();
     }
 
+    fn conceal_password(&self, cx: &mut App) {
+        self.password.update(cx, |field, cx| {
+            field.conceal();
+            cx.notify();
+        });
+    }
+
     fn take_password(&self, cx: &mut App) -> String {
         self.password.update(cx, |field, cx| {
             let value = std::mem::take(&mut field.value);
@@ -1250,17 +1414,37 @@ impl Desktop {
     }
 
     fn resolution_picker(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut choices = div().flex().gap_1().w_full();
+        let mut choices = div().flex().gap_1().w_full().child(
+            button(
+                "login-fit",
+                t("Fit to window", "Vừa cửa sổ"),
+                self.fit.enabled,
+            )
+            .flex_1()
+            .px_1()
+            .py_1()
+            .text_size(px(12.))
+            .whitespace_nowrap()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.selected && this.stage == Stage::Login {
+                    this.fit.enabled = true;
+                    cx.notify();
+                }
+            })),
+        );
         for (id, (width, height)) in RESOLUTIONS {
-            let selected = self.resolution == (width, height);
+            let selected = !self.fit.enabled && self.resolution == (width, height);
             choices = choices.child(
                 button(id, format!("{width} × {height}"), selected)
+                    .text_size(px(12.))
+                    .whitespace_nowrap()
                     .flex_1()
                     .px_1()
                     .py_1()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.selected && this.stage == Stage::Login {
                             this.resolution = (width, height);
+                            this.fit.enabled = false;
                             cx.notify();
                         }
                     })),
@@ -1282,9 +1466,7 @@ impl Desktop {
         if !self.selected || self.stage != Stage::Login || self.accounts.busy() {
             return;
         }
-        let (username, domain, password) = if let Some(account) = self.take_loaded_account() {
-            account
-        } else {
+        let (username, domain, password) = {
             if [&self.username, &self.password, &self.domain]
                 .iter()
                 .any(|field| field.read(cx).has_marked_text())
@@ -1312,6 +1494,18 @@ impl Desktop {
             }
         };
         self.capture_account(&username, &domain, &password);
+        self.submit_login(username, domain, password, window, cx);
+    }
+
+    fn submit_login(
+        &mut self,
+        username: String,
+        domain: String,
+        password: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.options.dismiss_popover();
         self.stage = Stage::SigningIn;
         window.focus(&self.focus);
         let login = Credentials {
@@ -1364,7 +1558,7 @@ impl Desktop {
         self.keyboard_menu = false;
         self.toolbar.reset_reveal();
         self.buttons = 0;
-        self.wheel = 0.;
+        self.wheel = [0.; 2];
         self.bounds.set(None);
         self.zoom = zoom::Zoom::default();
         for image in [self.frame.take(), self.preview_frame.take()]
@@ -1462,17 +1656,22 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.input_ready(window) || !self.focus.is_focused(window) || self.keyboard_menu {
+        if !self.input_ready(window)
+            || !self.focus.is_focused(window)
+            || self.keyboard_menu
+            || self.options.popover
+        {
             return;
         }
         if key.modifiers.platform {
-            self.release_keys(window, cx);
             if let Some(codes) = command_chord(&key.key, key.modifiers) {
                 cx.stop_propagation();
                 window.prevent_default();
-                if down && !repeat {
+                if command_press(down, repeat) {
                     self.chord(codes, window, cx);
                 }
+            } else if command_press(down, repeat) {
+                self.release_keys(window, cx);
             }
             return;
         }
@@ -1483,7 +1682,11 @@ impl Desktop {
         if !key_belongs_to_session(scan, &self.held, down, repeat) {
             return;
         }
-        self.modifiers(key.modifiers, window, cx);
+        // Only a new press can introduce modifiers. Releases and repeats can
+        // carry stale flags, especially after changing focus.
+        if down && !repeat {
+            self.modifiers(key.modifiers, window, cx);
+        }
         if let Some(scan) = scan {
             self.scan(scan, down, window, cx);
         } else if down
@@ -1526,7 +1729,7 @@ impl Desktop {
         for flag in [0x1000, 0x2000, 0x4000] {
             self.mouse_up(flag, window, cx);
         }
-        self.wheel = 0.;
+        self.wheel = [0.; 2];
     }
 
     fn mouse_up(&mut self, flag: u16, window: &mut Window, cx: &mut Context<Self>) {
@@ -1540,6 +1743,7 @@ impl Desktop {
     fn position(&self, point: Point<Pixels>, window: &Window) -> Option<(u16, u16)> {
         if !self.input_ready(window)
             || self.keyboard_menu
+            || self.options.popover
             || self.zoom.panning
             || (self.floating_toolbar_active(window) && self.toolbar.blocks_pointer(point))
         {
@@ -1713,13 +1917,15 @@ impl Desktop {
                         && this.focus.is_focused(window)
                         && let Some((x, y)) = this.position(event.position, window)
                     {
-                        this.wheel += event.delta.pixel_delta(px(32.)).y / px(32.);
-                        let ticks = (this.wheel as i32).clamp(-4, 4);
-                        this.wheel = this.wheel.fract();
-                        for _ in 0..ticks.unsigned_abs() {
-                            let flags = if ticks > 0 { 0x0278 } else { 0x0388 };
-                            if !this.send(RemoteInput::Mouse { flags, x, y }, window, cx) {
-                                break;
+                        let delta = event.delta.pixel_delta(px(32.));
+                        for (flags, count) in [
+                            wheel_steps(&mut this.wheel[0], delta.y / px(32.), 0x200),
+                            wheel_steps(&mut this.wheel[1], -delta.x / px(32.), 0x400),
+                        ] {
+                            for _ in 0..count {
+                                if !this.send(RemoteInput::Mouse { flags, x, y }, window, cx) {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1795,6 +2001,27 @@ fn command_chord(key: &str, mods: Modifiers) -> Option<&'static [u16]> {
         (true, "z") => &[0x1d, 0x2a, 0x2c],
         (false, "f") => &[0x1d, 0x21],
         (false, "s") => &[0x1d, 0x1f],
+        (false, "b") => &[0x1d, 0x30],
+        (false, "i") => &[0x1d, 0x17],
+        (false, "u") => &[0x1d, 0x16],
+        (false, "o") => &[0x1d, 0x18],
+        (false, "n") => &[0x1d, 0x31],
+        (false, "p") => &[0x1d, 0x19],
+        (false, "r") => &[0x1d, 0x13],
+        (false, "l") => &[0x1d, 0x26],
+        (true, "s") => &[0x1d, 0x2a, 0x1f],
+        (true, "v") => &[0x1d, 0x2a, 0x2f],
+        // Line boundaries (Home/End) and document boundaries (Ctrl+Home/End).
+        (false, "left") => &[0x147],
+        (false, "right") => &[0x14f],
+        (false, "up") => &[0x1d, 0x147],
+        (false, "down") => &[0x1d, 0x14f],
+        (true, "left") => &[0x2a, 0x147],
+        (true, "right") => &[0x2a, 0x14f],
+        (true, "up") => &[0x1d, 0x2a, 0x147],
+        (true, "down") => &[0x1d, 0x2a, 0x14f],
+        (false, "[") => &[0x38, 0x14b],
+        (false, "]") => &[0x38, 0x14d],
         _ => return None,
     })
 }
@@ -2085,6 +2312,38 @@ fn scan_code(key: &str) -> Option<u16> {
 }
 
 impl Desktop {
+    fn keyboard_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        button(
+            "rdp-keyboard",
+            t("Keyboard ▾", "Bàn phím ▾"),
+            self.keyboard_menu,
+        )
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(cx.listener(|this, _, window, cx| {
+            if !this.selected {
+                return;
+            }
+            let open = !this.keyboard_menu;
+            this.options.dismiss_popover();
+            window.focus(&this.focus);
+            this.release(window, cx);
+            this.keyboard_menu = open && this.input_ready(window);
+            this.schedule_toolbar_hide(window, cx);
+            cx.notify();
+        }))
+    }
+
+    fn toolbar_space(&self, width: Pixels) -> Pixels {
+        let mut available = width;
+        if self.options.microphone() {
+            available -= px(180.);
+        }
+        if self.options.print_job.is_some() {
+            available -= px(160.);
+        }
+        available
+    }
+
     fn toolbar_row(
         &self,
         window: &Window,
@@ -2093,13 +2352,13 @@ impl Desktop {
         width: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (status, color) = self.stage.indicator();
         let live = self.stage == Stage::Live;
         let stopped = matches!(self.stage, Stage::Stopped(_));
-        let received = frame_label(width, self.frame.as_ref().map(|frame| frame.size(0)));
+        let space = self.toolbar_space(width);
         let bar = div()
             .flex()
             .flex_wrap()
+            .whitespace_nowrap()
             .flex_shrink_0()
             .items_center()
             .gap_2()
@@ -2108,59 +2367,207 @@ impl Desktop {
             .bg(rgb(theme::surface()))
             .border_b_1()
             .border_color(rgb(theme::border()))
-            .child(div().text_color(rgb(theme::accent())).child("RDP"))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(self.endpoint.clone()),
+                    .text_size(px(12.))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(theme::selected()))
+                    .text_color(rgb(theme::accent()))
+                    .child("RDP"),
             )
-            .when_some(received, |bar, label| {
+            .when(self.options.microphone(), |bar| {
                 bar.child(
                     div()
-                        // Keep toolbar wrapping independent of the received resolution.
-                        .w(px(88.))
-                        .flex_shrink_0()
-                        .text_right()
-                        .whitespace_nowrap()
-                        .text_size(px(13.))
-                        .text_color(rgb(theme::muted()))
-                        .child(label),
+                        .text_color(rgb(theme::status_danger()))
+                        .child(t("Mic sharing requested", "Đã yêu cầu chia sẻ mic")),
                 )
             })
-            .when(live, |bar| {
-                bar.child(self.connection_info_button(status, color, cx))
+            .when(self.options.print_job.is_some(), |bar| {
+                bar.child(t("PDF · Session options", "PDF · Tùy chọn phiên"))
             })
-            .when(!live, |bar| {
-                bar.child(div().size(px(7.)).rounded_full().bg(rgb(color)))
-                    .child(status)
+            .when(live && self.view_only, |bar| {
+                bar.child(t("View only", "Chỉ xem"))
             })
-            .when_some(self.gateway_button(cx), |bar, control| bar.child(control))
-            .when(floating, |bar| self.fullscreen_controls(bar, cx))
+            .when(floating && space >= px(1080.), |bar| {
+                self.fullscreen_controls(bar, cx)
+            })
+            .when(live && !floating && space >= px(900.), |bar| {
+                bar.child(self.connection_info_button(
+                    t("Connected", "Đã kết nối"),
+                    theme::status_success(),
+                    cx,
+                ))
+            })
+            .child(div().flex_1().min_w_0())
+            .when(
+                live && self.frame.is_some() && !floating && space >= px(1050.),
+                |bar| bar.child(self.zoom_controls(cx)),
+            )
+            .when(
+                live && self.frame.is_some() && !self.view_only && space >= px(780.),
+                |bar| bar.child(self.keyboard_button(cx)),
+            )
+            .when(!live && space >= px(740.), |bar| {
+                bar.children(self.gateway_button(cx))
+            })
+            .when(live || fullscreen, |bar| {
+                bar.child(
+                    button(
+                        "rdp-fullscreen",
+                        if fullscreen {
+                            t("Exit full screen", "Thoát toàn màn hình")
+                        } else {
+                            t("Full screen", "Toàn màn hình")
+                        },
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.selected {
+                            return;
+                        }
+                        if this.stage == Stage::Live {
+                            this.release(window, cx);
+                        }
+                        window.toggle_fullscreen();
+                        if this.stage == Stage::Live {
+                            window.focus(&this.focus);
+                        }
+                    })),
+                )
+            })
+            .when(
+                (live || self.stage == Stage::Login) && !self.view_only,
+                |bar| {
+                    bar.child(
+                        button("rdp-share-files", t("Share files…", "Chia sẻ tệp…"), false)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_files(window, cx)),
+                            ),
+                    )
+                },
+            )
+            .when(
+                live || self.stage.can_configure_gateway() || self.options.microphone(),
+                |bar| {
+                    bar.child(
+                        button(
+                            "rdp-options",
+                            t("Session options ▾", "Tùy chọn phiên ▾"),
+                            self.options.popover,
+                        )
+                        .track_focus(&self.options_focus)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.release(window, cx);
+                            if this.options.popover {
+                                this.options.dismiss_popover();
+                            } else {
+                                this.options.popover = true;
+                            }
+                            window.focus(&this.options_focus);
+                            cx.notify();
+                        })),
+                    )
+                },
+            )
             .child(
                 button(
-                    "rdp-fullscreen",
-                    if fullscreen {
-                        t("Exit full screen", "Thoát toàn màn hình")
+                    "rdp-close",
+                    if live {
+                        t("Disconnect", "Ngắt kết nối")
+                    } else if stopped {
+                        t("Close", "Đóng")
                     } else {
-                        t("Full screen", "Toàn màn hình")
+                        t("Cancel", "Hủy")
                     },
                     false,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_click(cx.listener(|this, _, _, cx| {
                     if !this.selected {
                         return;
                     }
                     if this.stage == Stage::Live {
-                        this.release(window, cx);
-                    }
-                    window.toggle_fullscreen();
-                    if this.stage == Stage::Live {
-                        window.focus(&this.focus);
+                        cx.emit(CloseTab::Disconnect);
+                    } else {
+                        cx.emit(CloseTab::Close);
                     }
                 })),
-            )
+            );
+        if !self.options.popover {
+            return bar;
+        }
+        let menu = self.session_menu(window, floating, width, cx);
+        bar.relative().child(
+            div().absolute().right_4().top_full().child(
+                gpui::deferred(
+                    gpui::anchored()
+                        .anchor(gpui::Corner::TopRight)
+                        .offset(gpui::point(px(0.), px(4.)))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu),
+                )
+                .with_priority(3),
+            ),
+        )
+    }
+
+    fn session_menu(
+        &self,
+        window: &Window,
+        floating: bool,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let live = self.stage == Stage::Live;
+        let received = frame_label(width, self.frame.as_ref().map(|frame| frame.size(0)));
+        let space = self.toolbar_space(width);
+        let bar = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(space < px(740.), |bar| {
+                bar.children(self.gateway_button(cx))
+            })
+            .when(live, |bar| {
+                bar.child(
+                    button(
+                        "rdp-saved-preferences",
+                        t("PC settings…", "Cài đặt PC…"),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.selected || this.stage != Stage::Live {
+                            return;
+                        }
+                        this.options.dismiss_popover();
+                        this.release(window, cx);
+                        if let Err(error) = open_settings(this.host.clone(), this.port, cx) {
+                            let _ = window.prompt(
+                                gpui::PromptLevel::Warning,
+                                error,
+                                None,
+                                &[t("OK", "Đóng")],
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(floating && space < px(1080.), |bar| {
+                self.fullscreen_controls(bar, cx)
+            })
+            .when(live && !floating && space < px(900.), |bar| {
+                bar.child(self.connection_info_button(
+                    t("Connection info", "Thông tin kết nối"),
+                    theme::status_success(),
+                    cx,
+                ))
+            })
+            .when_some(received, |bar, size| {
+                bar.child(div().text_sm().text_color(rgb(theme::muted())).child(size))
+            })
             .when(live && self.frame.is_some(), |bar| {
                 bar.child(
                     button("rdp-view-only", t("View only", "Chỉ xem"), self.view_only)
@@ -2173,6 +2580,7 @@ impl Desktop {
                             this.close_screen(cx);
                             this.suspend_clipboard(window, cx);
                             this.view_only = !this.view_only;
+                            this.options.dismiss_popover();
                             this.fit.cancel_pending();
                             window.focus(&this.focus);
                             cx.notify();
@@ -2254,55 +2662,28 @@ impl Desktop {
                 };
                 bar.child(control)
             })
-            .when(live && self.frame.is_some() && !self.view_only, |bar| {
-                bar.child(
-                    button(
-                        "rdp-keyboard",
-                        t("Keyboard ▾", "Bàn phím ▾"),
-                        self.keyboard_menu,
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.selected {
-                            return;
-                        }
-                        let open = !this.keyboard_menu;
-                        window.focus(&this.focus);
-                        this.release(window, cx);
-                        this.keyboard_menu = open && this.input_ready(window);
-                        this.schedule_toolbar_hide(window, cx);
-                        cx.notify();
-                    })),
-                )
-            })
-            .child(
-                button(
-                    "rdp-close",
-                    if live {
-                        t("Disconnect", "Ngắt kết nối")
-                    } else if stopped {
-                        t("Close", "Đóng")
-                    } else {
-                        t("Cancel", "Hủy")
-                    },
-                    false,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if !this.selected {
-                        return;
-                    }
-                    if this.stage == Stage::Live {
-                        this.release(window, cx);
-                        this.stop(t("You disconnected.", "Bạn đã ngắt kết nối."), window, cx);
-                    } else {
-                        cx.emit(CloseTab);
-                    }
-                })),
+            .when(
+                live && self.frame.is_some() && !self.view_only && space < px(780.),
+                |bar| bar.child(self.keyboard_button(cx)),
             );
-        self.drop_options(bar, live, window, cx)
-            .when(live && self.frame.is_some(), |bar| {
-                bar.child(self.zoom_controls(cx))
-            })
+        let content = self.drop_options(bar, live, window, cx).when(
+            live && self.frame.is_some() && (floating || space < px(1050.)),
+            |bar| bar.child(self.zoom_controls(cx)),
+        );
+        div()
+            .id("session-popover")
+            .occlude()
+            .w(px(332.))
+            .max_h(window.viewport_size().height - px(140.))
+            .overflow_y_scroll()
+            .bg(rgb(theme::surface()))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .rounded_lg()
+            .shadow_md()
+            .p_2()
+            .whitespace_normal()
+            .child(content)
     }
 }
 
@@ -2320,6 +2701,7 @@ impl Render for Desktop {
         };
         let row = (!floating
             || self.toolbar.visible()
+            || self.options.popover
             || self.options.microphone()
             || self.options.print_job.is_some())
         .then(|| self.toolbar_row(window, window.is_fullscreen(), floating, bar_width, cx));
@@ -2355,7 +2737,18 @@ impl Render for Desktop {
                 .rounded_lg()
                 .bg(rgb(theme::surface()))
                 .border_1()
-                .border_color(rgb(theme::border()));
+                .border_color(rgb(theme::border()))
+                .child(
+                    div()
+                        .id("rdp-login-endpoint")
+                        .truncate()
+                        .tooltip({
+                            let endpoint = self.endpoint.clone();
+                            move |_, cx| text_tooltip(endpoint.clone(), cx)
+                        })
+                        .text_color(rgb(theme::accent()))
+                        .child(self.endpoint.clone()),
+                );
             let card = match self.stage {
                 Stage::PreferencesBlocked => self.blocked_preferences_card(card, cx),
                 Stage::Verify => {
@@ -2380,8 +2773,10 @@ impl Render for Desktop {
                         "Certificate verified. Enter your Windows account or DOMAIN\\username.",
                         "Đã xác minh chứng chỉ. Nhập tài khoản Windows hoặc MIỀN\\tên đăng nhập.",
                     ))
+                    .when(!self.accounts.busy(), |card| card.child(self.account_fields()))
+                    .child(self.account_controls(cx))
                     .when(!self.accounts.busy(), |card| {
-                        card.child(self.account_fields(cx))
+                        card
                             .child(self.resolution_picker(cx))
                             .when(self.invalid, |el| {
                                 el.child(div().text_color(rgb(theme::status_danger())).child(t(
@@ -2393,14 +2788,13 @@ impl Render for Desktop {
                                 button("rdp-connect", t("Connect", "Kết nối"), true)
                                     .on_click(cx.listener(|this, _, window, cx| this.login(window, cx))),
                             )
-                    })
-                    .child(self.account_controls(cx)),
+                    }),
                 Stage::Stopped(reason) if self.options.pending.is_some()=>card.child(heading(reason)).child(button("rdp-cancel-retry",t("Cancel retry","Hủy kết nối lại"),false).on_click(cx.listener(|this,_,window,cx|this.stop(t("Retry cancelled.","Đã hủy thử lại."),window,cx)))),
                 Stage::Stopped(reason) => card.child(heading(status)).child(reason).child(
-                    button("rdp-retry", t("Retry", "Thử lại"), true).on_click(cx.listener(
+                    button("rdp-retry", t("Reconnect", "Kết nối lại"), true).on_click(cx.listener(
                         |this, _, window, cx| {
-                            if matches!(this.stage, Stage::Stopped(_)) {
-                                this.start(window, cx);
+                            if this.ready_to_reconnect() {
+                                this.load_preferences(window, cx);
                             }
                         },
                     )),
@@ -2454,7 +2848,7 @@ impl Render for Desktop {
                 }
                 if !this.floating_toolbar_active(window) {
                     this.release(window, cx);
-                    this.info.focus_button(window);
+                    window.focus(&this.options_focus);
                 } else if this.keyboard_menu {
                     this.release(window, cx);
                     this.schedule_toolbar_hide(window, cx);
@@ -2467,15 +2861,33 @@ impl Render for Desktop {
                     return;
                 }
                 let key = &event.keystroke;
-                if this.pan_key(key, window, cx) {
+                if this.options.popover && key.key == "escape" && !key.modifiers.modified() {
+                    this.options.dismiss_popover();
+                    window.focus(&this.options_focus);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    cx.notify();
+                } else if this.options.popover {
+                    return;
+                } else if this.pan_key(key, window, cx) {
                     cx.stop_propagation();
                     window.prevent_default();
                 } else if this.stage != Stage::Live
                     && key.key == "escape"
                     && !key.modifiers.modified()
                 {
+                    if this.gateway.composing(window, cx)
+                        || [&this.username, &this.domain, &this.password]
+                            .into_iter()
+                            .any(|field| {
+                                let input = field.read(cx);
+                                input.focus.is_focused(window) && input.has_marked_text()
+                            })
+                    {
+                        return;
+                    }
                     if !event.is_held {
-                        cx.emit(CloseTab);
+                        cx.emit(CloseTab::Close);
                     }
                     window.prevent_default();
                     cx.stop_propagation();
@@ -2497,6 +2909,15 @@ impl Render for Desktop {
                     if !event.is_held {
                         this.dismiss_toolbar(window, cx);
                     }
+                } else if key.key == "enter"
+                    && !event.is_held
+                    && !key.modifiers.modified()
+                    && this.ready_to_reconnect()
+                    && this.focus.is_focused(window)
+                {
+                    this.load_preferences(window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
                 } else if key.key == "enter" && !event.is_held && this.gateway_enter(window, cx) {
                     cx.stop_propagation();
                     window.prevent_default();
@@ -2519,6 +2940,7 @@ impl Render for Desktop {
                     if this.input_ready(window)
                         && this.focus.is_focused(window)
                         && !this.keyboard_menu
+                        && !this.options.popover
                     {
                         this.modifiers(event.modifiers, window, cx);
                     }
@@ -2528,12 +2950,40 @@ impl Render for Desktop {
             .children(panel)
             .children(self.drop_notice())
             .when(live, |root| {
+                root.when(self.options.clipboard.auto, |root| {
+                    root.child(
+                        div()
+                            .px_4()
+                            .py_1()
+                            .text_size(px(12.))
+                            .bg(rgb(theme::surface()))
+                            .text_color(rgb(theme::prod()))
+                            .child(t("Automatic text sharing ↔", "Tự động chia sẻ văn bản ↔")),
+                    )
+                })
+            })
+            .when(live, |root| {
                 root.when_some(self.account_notice(), |root, notice| {
                     root.child(notice.px_4().py_1().bg(rgb(theme::surface())))
                 })
             })
             .child(body)
             .children(overlay)
+            .when(self.options.popover, |root| {
+                root.child(
+                    div()
+                        .id("dismiss-session-options")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                            this.options.dismiss_popover();
+                            window.focus(&this.options_focus);
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+            })
             .when(floating && self.keyboard_menu, |root| {
                 root.child(self.keyboard_overlay(true, cx))
             })
@@ -2644,6 +3094,17 @@ mod tests {
         assert!(key_belongs_to_session(scan, &[], true, false));
         assert!(key_belongs_to_session(None, &[], true, false));
         assert!(!key_belongs_to_session(None, &[], true, true));
+    }
+
+    #[test]
+    fn wheel_steps_accumulate_independently_and_bound_fast_gestures() {
+        let mut vertical = 0.;
+        let mut horizontal = 0.;
+        assert_eq!(wheel_steps(&mut vertical, 0.75, 0x200).1, 0);
+        assert_eq!(wheel_steps(&mut horizontal, -1.5, 0x400), (0x588, 1));
+        assert_eq!(wheel_steps(&mut vertical, 0.25, 0x200), (0x278, 1));
+        assert_eq!(wheel_steps(&mut horizontal, 1.5, 0x400), (0x478, 1));
+        assert_eq!(wheel_steps(&mut vertical, -18., 0x200), (0x388, 4));
     }
 
     #[test]
@@ -2825,7 +3286,9 @@ mod tests {
             ..Default::default()
         };
         let shifted = Modifiers { shift: true, ..cmd };
-        for key in ["c", "x", "v", "a", "z", "f", "s"] {
+        for key in [
+            "c", "x", "v", "a", "z", "f", "s", "b", "i", "u", "o", "n", "p", "r", "l",
+        ] {
             let expected = [0x1d, scan_code(key).unwrap()];
             assert_eq!(command_chord(key, cmd), Some(expected.as_slice()));
             for mods in [
@@ -2842,15 +3305,82 @@ mod tests {
             ] {
                 assert_eq!(command_chord(key, mods), None);
             }
-            if key != "z" {
+            if matches!(key, "z" | "s" | "v") {
+                assert_eq!(
+                    command_chord(key, shifted).unwrap(),
+                    &[0x1d, 0x2a, scan_code(key).unwrap()]
+                );
+            } else {
                 assert_eq!(command_chord(key, shifted), None);
             }
         }
-        assert_eq!(command_chord("z", shifted).unwrap(), &[0x1d, 0x2a, 0x2c]);
         for key in ["w", "q", "tab", "space", "k", "1", ",", "d", "e"] {
             assert_eq!(command_chord(key, cmd), None);
             assert_eq!(command_chord(key, shifted), None);
         }
+    }
+
+    #[test]
+    fn command_navigation_keeps_extended_codes_and_selection_order() {
+        for (binding, expected) in [
+            ("cmd-left", &[0x147][..]),
+            ("cmd-right", &[0x14f]),
+            ("cmd-up", &[0x1d, 0x147]),
+            ("cmd-down", &[0x1d, 0x14f]),
+            ("cmd-shift-left", &[0x2a, 0x147]),
+            ("cmd-shift-right", &[0x2a, 0x14f]),
+            ("cmd-shift-up", &[0x1d, 0x2a, 0x147]),
+            ("cmd-shift-down", &[0x1d, 0x2a, 0x14f]),
+            ("cmd-[", &[0x38, 0x14b]),
+            ("cmd-]", &[0x38, 0x14d]),
+        ] {
+            let key = Keystroke::parse(binding).unwrap();
+            assert_eq!(tab_shortcut(&key), None, "{binding}");
+            assert!(zoom::shortcut(&key).is_none());
+            assert_eq!(
+                command_chord(&key.key, key.modifiers),
+                Some(expected),
+                "{binding}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_commands_never_generate_remote_chords() {
+        for binding in [
+            "cmd-{",
+            "cmd-}",
+            "cmd-shift-[",
+            "cmd-shift-]",
+            "cmd-shift-p",
+            "cmd-shift-i",
+            "cmd-shift-d",
+            "cmd-shift-h",
+            "cmd-t",
+            "cmd-shift-t",
+            "cmd-1",
+            "cmd-w",
+            "cmd-=",
+            "cmd-0",
+        ] {
+            let key = Keystroke::parse(binding).unwrap();
+            assert!(
+                tab_shortcut(&key).is_some() || zoom::shortcut(&key).is_some(),
+                "{binding}"
+            );
+            assert_eq!(command_chord(&key.key, key.modifiers), None, "{binding}");
+        }
+        for binding in ["cmd-alt-left", "cmd-ctrl-up", "shift-right", "ctrl-down"] {
+            let key = Keystroke::parse(binding).unwrap();
+            assert_eq!(command_chord(&key.key, key.modifiers), None, "{binding}");
+        }
+    }
+
+    #[test]
+    fn command_taps_ignore_late_events_after_focus_changes() {
+        assert!(command_press(true, false));
+        assert!(!command_press(true, true));
+        assert!(!command_press(false, false));
     }
 
     #[test]

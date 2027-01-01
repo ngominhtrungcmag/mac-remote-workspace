@@ -538,6 +538,7 @@ pub(super) struct Screen {
     metadata: metadata_ui::State,
     error: Option<&'static str>,
     rdp_notice: Option<(String, i64, &'static str)>,
+    copy_feedback: Option<Task<()>>,
     ssh_import: Option<Vec<workspace_core::ssh_config::SshConfigEntry>>,
     ssh_import_selected: Vec<bool>,
     ssh_import_error: Option<String>,
@@ -594,6 +595,7 @@ impl Screen {
             metadata: metadata_ui::State::default(),
             error: None,
             rdp_notice: None,
+            copy_feedback: None,
             ssh_import: None,
             ssh_import_selected: Vec::new(),
             ssh_import_error: None,
@@ -1492,7 +1494,14 @@ impl Screen {
                 sidebar_item(
                     "home-starred",
                     sidebar_group(
-                        div().child(ShellIcon::Star.sized(14., theme::prod())),
+                        div().child(ShellIcon::Star.sized(
+                            14.,
+                            if self.filter.favorites_only {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            },
+                        )),
                         t("Starred", "Yêu thích"),
                         starred.to_string(),
                         self.filter.favorites_only,
@@ -1528,7 +1537,14 @@ impl Screen {
                 sidebar_item(
                     "all-environments",
                     sidebar_group(
-                        div().child(ShellIcon::Folder.sized(14., theme::text())),
+                        div().child(ShellIcon::Folder.sized(
+                            14.,
+                            if all_active {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            },
+                        )),
                         t("All environments", "Tất cả môi trường"),
                         total.to_string(),
                         all_active,
@@ -1547,8 +1563,8 @@ impl Screen {
             .children(Environment::ALL.into_iter().map(|environment| {
                 let (id, dot_color) = match environment {
                     Environment::Production => ("filter-production", theme::prod()),
-                    Environment::Staging => ("filter-staging", theme::accent()),
-                    Environment::Development => ("filter-development", theme::muted()),
+                    Environment::Staging => ("filter-staging", theme::cyan_accent()),
+                    Environment::Development => ("filter-development", theme::status_success()),
                 };
                 let active = self.filter.environment == Some(environment);
                 sidebar_item(
@@ -2627,7 +2643,9 @@ impl Screen {
         let Some(host) = self.rdp_hosts().find(|host| host.id == id) else {
             return;
         };
-        let message = match super::rdp_launch::endpoint(&host.profile.address, host.profile.port) {
+        let result = super::rdp_launch::endpoint(&host.profile.address, host.profile.port);
+        let copied = result.is_ok();
+        let message = match result {
             Ok(endpoint) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(endpoint));
                 t("RDP endpoint copied.", "Đã sao chép địa chỉ RDP.")
@@ -2635,6 +2653,24 @@ impl Screen {
             Err(error) => error.message(),
         };
         self.rdp_notice = Some((host.id.clone(), host.revision, message));
+        self.copy_feedback = copied.then(|| {
+            cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1800))
+                    .await;
+                let _ = view.update(cx, |desktop, cx| {
+                    if desktop
+                        .home
+                        .rdp_notice
+                        .as_ref()
+                        .is_some_and(|(_, _, text)| *text == message)
+                    {
+                        desktop.home.rdp_notice = None;
+                        cx.notify();
+                    }
+                });
+            })
+        });
         cx.notify();
     }
 

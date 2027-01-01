@@ -117,10 +117,6 @@ impl ConnectionInfo {
         self.reading.is_some()
     }
 
-    pub(super) fn focus_button(&self, window: &mut Window) {
-        window.focus(&self.button_focus);
-    }
-
     fn refresh(&mut self) {
         self.reading = self
             .traffic
@@ -186,6 +182,8 @@ fn address_fact(id: &'static str, name: &'static str, value: String) -> Stateful
 
 impl Desktop {
     fn toggle_connection_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.options.popover = false;
+        window.focus(&self.options_focus);
         if !self.selected || self.stage != Stage::Live {
             return;
         }

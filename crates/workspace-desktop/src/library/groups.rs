@@ -279,8 +279,8 @@ impl Screen {
             Group::Folder(name) | Group::Tag(name) => name.as_str(),
             _ => "",
         });
-        let title = format!("{}: {}", t("Group", "Nhóm"), self.group.label(name));
-        let tooltip = title.clone();
+        let title = self.group.label(name).to_owned();
+        let tooltip = format!("{}: {title}", t("Group", "Nhóm"));
         let color = if open {
             theme::button_selected_fg()
         } else {
@@ -295,8 +295,8 @@ impl Screen {
                     .track_focus(&picker.trigger)
                     .h_8()
                     .py_0()
-                    .max_w(px(216.))
-                    .gap_2()
+                    .max_w(px(122.))
+                    .px_2().gap_1()
                     .tooltip(move |_, cx| text_tooltip(tooltip.clone(), cx))
                     .child(self.group.icon(color))
                     .child(div().min_w_0().truncate().child(title))

@@ -16,6 +16,8 @@ pub(crate) struct Input {
     placeholder_vi: Option<&'static str>,
     limit: usize,
     secret: bool,
+    revealable: bool,
+    revealed: bool,
     selection: TextSelection,
     layout: Option<(ShapedLine, Point<Pixels>)>,
 }
@@ -156,6 +158,7 @@ impl TextSelection {
 
 impl Input {
     pub(crate) fn prefill(&mut self, value: String) {
+        self.revealed = false;
         self.value = value;
         self.layout = None;
         self.selection = TextSelection::at(self.value.len());
@@ -175,6 +178,8 @@ impl Input {
             placeholder_vi: None,
             limit,
             secret: false,
+            revealable: false,
+            revealed: false,
             layout: None,
         }
     }
@@ -207,6 +212,20 @@ impl Input {
         input
     }
 
+    pub(crate) fn with_password_toggle(mut self) -> Self {
+        self.revealable = self.secret;
+        self
+    }
+
+    pub(crate) fn conceal(&mut self) {
+        self.revealed = false;
+        self.layout = None;
+    }
+
+    fn masked(&self) -> bool {
+        self.secret && !self.revealed
+    }
+
     pub(crate) fn clear(&mut self) {
         self.prefill(String::new());
     }
@@ -222,11 +241,11 @@ impl Input {
     }
 
     fn display_offset(&self, value_byte_offset: usize) -> usize {
-        display_offset(&self.value, self.secret, value_byte_offset)
+        display_offset(&self.value, self.masked(), value_byte_offset)
     }
 
     fn value_offset_from_display(&self, display_byte_offset: usize) -> usize {
-        value_offset_from_display(&self.value, self.secret, display_byte_offset)
+        value_offset_from_display(&self.value, self.masked(), display_byte_offset)
     }
 
     fn index(&self, point: Point<Pixels>) -> usize {
@@ -460,11 +479,13 @@ impl Render for Input {
         div()
             .id(element_id)
             .track_focus(&self.focus)
+            .when(self.revealable, |field| field.relative())
             .cursor(CursorStyle::IBeam)
             .w_full()
             .min_w_0()
             .min_h_8()
             .px_2()
+            .when(self.revealable, |field| field.pr_10())
             .py_1()
             .border_1()
             .border_color(rgb(theme::border()))
@@ -498,6 +519,42 @@ impl Render for Input {
                 .w_full()
                 .h(px(22.)),
             )
+            .when(self.revealable, |field| {
+                let (icon, hint) = if self.revealed {
+                    (
+                        components::ShellIcon::EyeOff,
+                        theme::t("Hide password", "Ẩn mật khẩu"),
+                    )
+                } else {
+                    (
+                        components::ShellIcon::Eye,
+                        theme::t("Show password", "Hiện mật khẩu"),
+                    )
+                };
+                field.child(
+                    components::button("password-visibility", "", false)
+                        .absolute()
+                        .right_1()
+                        .top_0()
+                        .size(px(30.))
+                        .min_h(px(30.))
+                        .p_0()
+                        .border_0()
+                        .bg(rgb(theme::surface_elevated()))
+                        .child(icon.sized(17., theme::muted()))
+                        .tooltip(move |_, cx| components::text_tooltip(hint, cx))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.revealed = !this.revealed;
+                            this.layout = None;
+                            window.focus(&this.focus);
+                            cx.notify();
+                        })),
+                )
+            })
     }
 }
 
@@ -512,7 +569,7 @@ fn paint(
     let placeholder = field.value.is_empty();
     let value: SharedString = if placeholder {
         field.display_placeholder().into()
-    } else if field.secret {
+    } else if field.masked() {
         "•".repeat(field.value.chars().count()).into()
     } else {
         field.value.clone().into()

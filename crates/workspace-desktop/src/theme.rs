@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 // Workbench tokens follow the restrained dark chrome used by modern native
 // editors. Surfaces are flat and separated by a single-pixel hairline so the
 // terminal and file content remain the visual focus.
-pub(super) const BG: u32 = 0x0F1115;
+pub(super) const BG: u32 = 0x10151D;
 pub(super) const SURFACE: u32 = 0x15181D;
 pub(super) const BORDER: u32 = 0x2A2F38;
 pub(super) const TEXT: u32 = 0xE7EBF3;
@@ -11,13 +11,14 @@ pub(super) const MUTED: u32 = 0xB4BFCC;
 pub(super) const ACCENT: u32 = 0x74B7FF;
 
 // Light mode surface tokens (all >= 4.5:1 contrast with LIGHT_TEXT and LIGHT_MUTED).
-pub(super) const LIGHT_BG: u32 = 0xF5F7FA;
+pub(super) const LIGHT_BG: u32 = 0xF7F9FC;
+pub(super) const BLUE: u32 = 0x246BCE;
 pub(super) const LIGHT_SURFACE: u32 = 0xFFFFFF;
 pub(super) const LIGHT_SURFACE_ELEVATED: u32 = 0xEEF2F7;
 pub(super) const LIGHT_BORDER: u32 = 0xCBD5E1;
 pub(super) const LIGHT_TEXT: u32 = 0x0F172A;
 pub(super) const LIGHT_MUTED: u32 = 0x475569;
-pub(super) const LIGHT_SELECTED: u32 = 0xDBEAFE;
+pub(super) const LIGHT_SELECTED: u32 = 0xF0F6FF;
 pub(super) const LIGHT_TAB_SURFACE: u32 = 0xE2E8F0;
 pub(super) const LIGHT_MUTED_PILL_BG: u32 = 0xE2E8F0;
 pub(super) const LIGHT_PROD_ROW_BG: u32 = 0xFFFBEB;
@@ -121,7 +122,7 @@ pub(super) fn accent() -> u32 {
         raw
     } else {
         match raw {
-            ACCENT => 0x1D4ED8,
+            ACCENT => BLUE,
             CYAN_ACCENT => 0x0369A1,
             0x9B8AFB => 0x6D28D9,
             0x7F8FA6 => 0x334155,
@@ -183,7 +184,7 @@ pub(super) fn button_selected_hover() -> u32 {
 }
 
 pub(super) fn prod() -> u32 {
-    if is_dark() { PROD } else { 0x92400E }
+    if is_dark() { PROD } else { 0xB54708 }
 }
 
 pub(super) fn status_success() -> u32 {
@@ -354,7 +355,7 @@ mod tests {
             LIGHT_BG, LIGHT_BORDER, LIGHT_MUTED, LIGHT_MUTED_PILL_BG, LIGHT_SELECTED,
             LIGHT_SURFACE, LIGHT_SURFACE_ELEVATED, LIGHT_TAB_SURFACE, LIGHT_TEXT,
         };
-        let light_accents = [0x1D4ED8, 0x0369A1, 0x6D28D9, 0x334155, 0x0F766E];
+        let light_accents = [super::BLUE, 0x0369A1, 0x6D28D9, 0x334155, 0x0F766E];
         for background in [
             LIGHT_BG,
             LIGHT_SURFACE,
@@ -397,16 +398,16 @@ mod tests {
         }
         for (foreground, background) in [
             (0x166534, 0xDCFCE7),
-            (0x92400E, 0xFEF3C7),
+            (0xB54708, 0xFEF3C7),
             (0x991B1B, 0xFEE2E2),
             (0x0369A1, 0xE0F2FE),
-            (0x1D4ED8, LIGHT_SELECTED),
+            (super::BLUE, LIGHT_SELECTED),
             (LIGHT_TEXT, 0xDCFCE7),
             (LIGHT_TEXT, 0xFEF3C7),
             (LIGHT_TEXT, 0xFEE2E2),
             (LIGHT_TEXT, 0xE0F2FE),
             (LIGHT_TEXT, LIGHT_PROD_ROW_BG),
-            (0x92400E, LIGHT_PROD_ROW_BG),
+            (0xB54708, LIGHT_PROD_ROW_BG),
         ] {
             let fg_lum = relative_luminance(foreground);
             let bg_lum = relative_luminance(background);

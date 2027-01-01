@@ -330,3 +330,221 @@ fn ten_concurrent_local_ptys() {
         total.as_secs_f64()
     );
 }
+
+const ROUTE_RECORDS: usize = 192;
+const ROUTE_FIELDS: usize = 3;
+const ROUTE_BURST: usize = 32;
+
+fn route_field(id: usize, record: usize, field: usize) -> String {
+    format!("{id:02}-{record:03}-{field}:").repeat(6)
+}
+
+fn try_route_input(session: &Session, id: usize, input: &str) -> bool {
+    match session.terminal.send(input.as_bytes()) {
+        Ok(()) => true,
+        Err("Terminal input is busy. Try again.") => false,
+        Err(error) => panic!("session {id} rejected routing input: {error}"),
+    }
+}
+
+fn send_routing_burst(
+    sessions: &[Session],
+    first_id: usize,
+    start: usize,
+    end: usize,
+    deadline: Instant,
+) {
+    let mut next = vec![start; sessions.len()];
+    wait_for(deadline, "routing burst enqueue", || {
+        for (index, (session, record)) in sessions.iter().zip(&mut next).enumerate() {
+            let id = first_id + index;
+            assert_eq!(session.terminal.state().1, Status::Running, "session {id}");
+            // Limit each turn so a busy input queue cannot hold up another PTY.
+            for _ in 0..ROUTE_BURST {
+                if *record == end {
+                    break;
+                }
+                let [a, b, c] = std::array::from_fn(|field| route_field(id, *record, field));
+                let input = format!("{a} {b} {c}\r");
+                if !try_route_input(session, id, &input) {
+                    break;
+                }
+                *record += 1;
+            }
+        }
+        next.iter().all(|record| *record == end)
+    });
+}
+
+fn routing_size(id: usize) -> (u16, u16) {
+    (30 + id as u16, 90 + id as u16)
+}
+
+fn routing_checkpoint(sessions: &[Session], first_id: usize, phase: &str, deadline: Instant) {
+    // The control line shares the data queue, so the shell reports only after reading the burst.
+    let command = format!("size {phase}\r");
+    let mut pending = vec![true; sessions.len()];
+    wait_for(deadline, "routing checkpoint enqueue", || {
+        for (index, (session, pending)) in sessions.iter().zip(&mut pending).enumerate() {
+            if *pending {
+                *pending = !try_route_input(session, first_id + index, &command);
+            }
+        }
+        pending.iter().all(|pending| !pending)
+    });
+
+    wait_for(deadline, phase, || {
+        sessions.iter().enumerate().all(|(index, session)| {
+            let id = first_id + index;
+            let (rows, cols) = routing_size(id);
+            let expected = format!("rwgeom-{phase}:{rows} {cols}");
+            let view = session
+                .terminal
+                .snapshot(0)
+                .expect("read routing checkpoint");
+            assert_eq!(view.status, Status::Running, "session {id}");
+            view.size == (rows, cols) && view.lines.iter().any(|line| line.trim_end() == expected)
+        })
+    });
+}
+
+fn verify_routed_input(session: &Session, id: usize, records: usize, deadline: Instant) {
+    let mut fields = 0;
+    session.terminal.scroll(isize::MAX);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out auditing routed input in session {id}"
+        );
+        let view = session.terminal.snapshot(0).expect("read routed input");
+        let step = view.offset.min(view.lines.len());
+        let count = if step == 0 { view.lines.len() } else { step };
+        for line in view.lines.iter().take(count) {
+            if let Some(payload) = line.trim_end().strip_prefix("rwroute:") {
+                let record = fields / ROUTE_FIELDS;
+                let field = fields % ROUTE_FIELDS;
+                assert!(
+                    record < records && payload == route_field(id, record, field),
+                    "wrong, duplicate, or foreign data in session {id}, record {record}, field {field}"
+                );
+                fields += 1;
+            }
+        }
+        if step == 0 {
+            break;
+        }
+        session.terminal.scroll(-(step as isize));
+    }
+    assert_eq!(
+        fields,
+        records * ROUTE_FIELDS,
+        "routed fields in session {id}"
+    );
+}
+
+#[test]
+#[ignore = "opt-in: drives burst input through ten disposable local PTYs"]
+fn ten_concurrent_local_ptys_route_input_during_resize_and_close() {
+    let mut sessions = Sessions::default();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    for _ in 0..SESSIONS {
+        sessions.0.push(Session {
+            started: Instant::now(),
+            terminal: Terminal::start().expect("start local routing terminal"),
+            pid: None,
+        });
+    }
+    wait_for(deadline, "routing shell startup", || {
+        sessions
+            .0
+            .iter()
+            .enumerate()
+            .all(|(id, session)| match session.terminal.state().1 {
+                Status::Running => true,
+                Status::Starting => false,
+                other => panic!("unexpected startup status in session {id}: {other:?}"),
+            })
+    });
+
+    // A resize can interrupt macOS sh's printf and lose the remainder of the reply.
+    // Ignore WINCH in the fixture only; stty size still reads the kernel's PTY geometry.
+    // Echo is off, and each returned field fits on one screen row.
+    for session in &sessions.0 {
+        send(
+            session,
+            "trap '' WINCH; stty -echo; printf '\nrwpid:%s\n' \"$$\"; while read -r a b c; do \
+             if [ \"$a\" = size ]; then printf 'rwgeom-%s:%s\n' \"$b\" \"$(stty size)\"; \
+             else printf 'rwroute:%s\n' \"$a\" \"$b\" \"$c\"; fi; done\r",
+        );
+    }
+    wait_for(deadline, "routing shell identity", || {
+        for session in &mut sessions.0 {
+            if session.pid.is_none() {
+                let view = session
+                    .terminal
+                    .snapshot(0)
+                    .expect("read routing shell PID");
+                session.pid = view.lines.iter().find_map(|line| {
+                    line.trim_end()
+                        .strip_prefix("rwpid:")?
+                        .parse::<libc::pid_t>()
+                        .ok()
+                        .filter(|pid| *pid > 1)
+                });
+            }
+        }
+        sessions.0.iter().all(|session| session.pid.is_some())
+    });
+    for (id, session) in sessions.0.iter().enumerate() {
+        assert!(
+            sessions.0[..id].iter().all(|peer| session.pid != peer.pid),
+            "duplicate shell PID"
+        );
+    }
+
+    // Queue input on every PTY before resizing, then keep writing without waiting for output.
+    send_routing_burst(&sessions.0, 0, 0, ROUTE_BURST, deadline);
+    for (id, session) in sessions.0.iter().enumerate() {
+        let (rows, cols) = routing_size(id);
+        session.terminal.resize(rows, cols);
+    }
+    send_routing_burst(&sessions.0, 0, ROUTE_BURST, ROUTE_RECORDS, deadline);
+    wait_for(deadline, "routing display resize", || {
+        sessions.0.iter().enumerate().all(|(id, session)| {
+            session
+                .terminal
+                .snapshot(0)
+                .is_some_and(|view| view.size == routing_size(id))
+        })
+    });
+    routing_checkpoint(&sessions.0, 0, "before-close", deadline);
+
+    let (closed, survivors) = sessions.0.split_first().expect("ten routing sessions");
+    closed.terminal.stop();
+    wait_for(
+        deadline.min(Instant::now() + CLEANUP_LIMIT),
+        "stop one routing session",
+        || verify_closed(closed, Status::Stopped),
+    );
+    send_routing_burst(survivors, 1, ROUTE_RECORDS, 2 * ROUTE_RECORDS, deadline);
+    routing_checkpoint(survivors, 1, "after-close", deadline);
+
+    for session in survivors {
+        session.terminal.stop();
+    }
+    wait_for(
+        deadline.min(Instant::now() + CLEANUP_LIMIT),
+        "stop remaining routing sessions",
+        || {
+            survivors
+                .iter()
+                .all(|session| verify_closed(session, Status::Stopped))
+        },
+    );
+
+    // Audit after the workers stop so paging cannot race with incoming output.
+    verify_routed_input(closed, 0, ROUTE_RECORDS, deadline);
+    for (id, session) in sessions.0.iter().enumerate().skip(1) {
+        verify_routed_input(session, id, 2 * ROUTE_RECORDS, deadline);
+    }
+}

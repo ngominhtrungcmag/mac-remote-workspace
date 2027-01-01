@@ -212,6 +212,7 @@ pub(super) struct Connection {
     password: Entity<Input>,
     auth_mode: AuthMode,
     remember_username: bool,
+    session_only: bool,
     cancel_focus: FocusHandle,
     phase: Phase,
     message: Option<(String, bool)>,
@@ -391,6 +392,7 @@ impl Desktop {
             password,
             auth_mode: AuthMode::Agent,
             remember_username: initial.remember_username,
+            session_only: false,
             cancel_focus: cx.focus_handle().tab_stop(true),
             phase: Phase::Ready,
             message: route_error,
@@ -487,13 +489,10 @@ impl Desktop {
                 let port = endpoint.port();
                 let username = setup.username.read(cx).value.trim().to_owned();
                 let retry_host = setup.retry_host.clone();
+                let can_update_login = retry_host.revision != 0 && !setup.session_only;
                 setup.password.update(cx, |input, _| input.value.clear());
                 self.remember_ssh_session(label.clone(), address, port, username.clone(), cx);
-                match remember_action_on_success(
-                    retry_host.revision != 0,
-                    auth_mode,
-                    remember_opt_in,
-                ) {
+                match remember_action_on_success(can_update_login, auth_mode, remember_opt_in) {
                     RememberAction::Save => {
                         if remembered_user::save_for_host(&retry_host.id, &endpoint, &username)
                             .is_err()
@@ -729,6 +728,17 @@ impl Desktop {
 }
 
 impl Connection {
+    // A duplicate can be for a different account than the saved quick login.
+    // Keep the route tied to the saved host, but never update that preference.
+    pub(super) fn prefill_duplicate(&mut self, user: String, cx: &mut Context<Desktop>) {
+        self.session_only = true;
+        self.remember_username = false;
+        self.username.update(cx, |input, cx| {
+            input.prefill(user);
+            cx.notify();
+        });
+    }
+
     /// "This machine -> hop -> destination", from the options that will be used.
     fn route_line(&self, user: &str) -> String {
         let user = if ssh::validate_user(user).is_ok() {
@@ -825,7 +835,7 @@ impl Connection {
                         "Authentication uses identities in your SSH agent.",
                         "Xác thực bằng các khóa có sẵn trong tác nhân SSH của bạn.",
                     )))
-                    .when(self.retry_host.revision != 0, |view| {
+                    .when(self.retry_host.revision != 0 && !self.session_only, |view| {
                         let checked = self.remember_username;
                         let ring = focus_ring();
                         view.child(

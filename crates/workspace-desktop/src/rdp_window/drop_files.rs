@@ -70,7 +70,7 @@ impl Desktop {
         }
         let note =
             self.drops.note.or_else(|| {
-                (self.stage == Stage::Login && !self.view_only).then(|| t(
+                (self.stage == Stage::Live && !self.view_only).then(|| t(
                 "Drop Finder files here to share read-only. Approval and reconnect required.",
                 "Thả tệp Finder vào đây để chia sẻ chỉ đọc. Cần xác nhận và kết nối lại.",
             ))
@@ -84,18 +84,47 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.share_paths(drop.paths().to_vec(), window, cx);
+    }
+
+    pub(super) fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.generation.0;
+        let stage = self.stage;
+        let request = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(t("Review files", "Xem lại tệp").into()),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            if let Ok(Ok(Some(paths))) = request.await {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    if this.generation.is_current(generation) && this.stage == stage {
+                        this.share_paths(paths, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn share_paths(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !eligible(self.selected, self.stage, self.view_only) || self.drops.task.is_some() {
             return;
         }
         self.release(window, cx);
-        if !(1..=MAX_DROP_FILES).contains(&drop.paths().len()) {
+        if !(1..=MAX_DROP_FILES).contains(&paths.len()) {
             self.drops.note = Some(invalid_drop());
             cx.notify();
             return;
         }
         let generation = self.generation.0;
         let stage = self.stage;
-        let paths = drop.paths().to_vec();
         self.drops.note = Some(t("Checking files…", "Đang kiểm tra tệp…"));
         let inspect = cx
             .background_executor()

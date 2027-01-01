@@ -276,7 +276,7 @@ impl Desktop {
         if route == ScrollRoute::Remote {
             return false;
         }
-        self.wheel = 0.;
+        self.wheel = [0.; 2];
         cx.stop_propagation();
         window.prevent_default();
         if route == ScrollRoute::Zoom
@@ -431,6 +431,7 @@ impl Desktop {
                         this.release(window, cx);
                         if this.stage == Stage::Live {
                             this.zoom.panning = !this.zoom.panning;
+                            this.options.dismiss_popover();
                             window.focus(&this.focus);
                             cx.notify();
                         }

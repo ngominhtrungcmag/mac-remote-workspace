@@ -93,6 +93,12 @@ impl CredentialStore {
         platform::read(&self.service, reference)
     }
 
+    /// Check for a matching item without requesting password data.
+    pub fn contains(&self, reference: &str) -> Result<bool, Error> {
+        validate_reference(reference)?;
+        platform::contains(&self.service, reference)
+    }
+
     pub fn delete(&self, reference: &str) -> Result<(), Error> {
         validate_reference(reference)?;
         platform::delete(&self.service, reference)
@@ -130,6 +136,9 @@ mod platform {
         Err(Error::Unsupported)
     }
     pub(super) fn read(_: &str, _: &str) -> Result<Secret, Error> {
+        Err(Error::Unsupported)
+    }
+    pub(super) fn contains(_: &str, _: &str) -> Result<bool, Error> {
         Err(Error::Unsupported)
     }
     pub(super) fn delete(_: &str, _: &str) -> Result<(), Error> {
@@ -306,6 +315,24 @@ mod platform {
         }
     }
 
+    pub(super) fn contains(service: &str, reference: &str) -> Result<bool, Error> {
+        unsafe {
+            let service = cf_string(service)?;
+            let account = cf_account(service, reference)?;
+            let query = query(service, account, false);
+            let status = if query.is_null() {
+                -1
+            } else {
+                SecItemCopyMatching(query, ptr::null_mut())
+            };
+            release_all(query, service, account, ptr::null());
+            match status {
+                ERR_SEC_ITEM_NOT_FOUND => Ok(false),
+                _ => map_status(status).map(|()| true),
+            }
+        }
+    }
+
     pub(super) fn delete(service: &str, reference: &str) -> Result<(), Error> {
         unsafe {
             let service = cf_string(service)?;
@@ -405,6 +432,7 @@ mod tests {
             Err(Error::InvalidService)
         );
         let store = CredentialStore::new("org.example.workspace").unwrap();
+        assert_eq!(store.contains("bad\0ref"), Err(Error::InvalidReference));
         assert_eq!(
             store.save("bad\0ref", b"secret"),
             Err(Error::InvalidReference)

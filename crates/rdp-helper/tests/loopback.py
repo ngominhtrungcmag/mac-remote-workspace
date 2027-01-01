@@ -189,6 +189,8 @@ def run(size=None, invalid=False, monitors=0, bad_resize=None, bad_layout=None, 
                             get_text(b'',image=True)
                         client.stdin.write(b'X')
                         print('Unicode, watch, explicit DIB and timeout checks' if clipboard else 'Clipboard disabled',flush=True)
+                        for flags in (0x0588, 0x0478):
+                            client.stdin.write(struct.pack('<cHHH', b'M', flags, offset+75, 64))
                         client.stdin.write(struct.pack('<cHHcHHH',b'K',0,0x1e,b'M',0x800,offset+75,64))
                         client.stdin.flush()
                         assert peer.wait(timeout=5)==0
@@ -199,7 +201,7 @@ def run(size=None, invalid=False, monitors=0, bad_resize=None, bad_layout=None, 
                             status=client.stdout.read(2)
                             assert status==b'E\x06',status
                             print('Abrupt transport loss classified for retry')
-                        print('Keyboard and pointer received')
+                        print('Keyboard, pointer and horizontal scroll received')
                     finally:
                         peer.kill()
             finally:

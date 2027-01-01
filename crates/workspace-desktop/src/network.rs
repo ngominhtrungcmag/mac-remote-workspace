@@ -291,14 +291,6 @@ impl Screen {
         }
     }
 
-    pub(super) fn show_rdp(&mut self, window: &mut gpui::Window, cx: &mut Context<Desktop>) {
-        self.section = Section::RdpLauncher;
-        if let Some(host) = &self.rdp_host {
-            window.focus(&host.read(cx).focus);
-        }
-        cx.notify();
-    }
-
     fn rdp_action(&mut self, action: RdpAction, cx: &mut Context<Desktop>) {
         let Some((host, port)) = self.rdp_host.as_ref().zip(self.rdp_port.as_ref()) else {
             return;

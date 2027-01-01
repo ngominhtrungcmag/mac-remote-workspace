@@ -101,13 +101,32 @@ pub(super) fn button(
     selected: bool,
 ) -> Stateful<Div> {
     let label = label.into();
-    let selected_fg = theme::button_selected_fg();
+    let primary_blue = selected
+        && matches!(id, "library-add" | "library-connect" | "rdp-connect")
+        && matches!(theme::accent(), theme::ACCENT | theme::BLUE);
+    let selected_fg = if primary_blue {
+        0xffffff
+    } else {
+        theme::button_selected_fg()
+    };
     let (foreground, background, hover, active) = if selected {
         (
             selected_fg,
-            theme::accent(),
-            theme::button_selected_hover(),
-            theme::muted(),
+            if primary_blue {
+                theme::BLUE
+            } else {
+                theme::accent()
+            },
+            if primary_blue {
+                0x205FBA
+            } else {
+                theme::button_selected_hover()
+            },
+            if primary_blue {
+                0x1E40AF
+            } else {
+                theme::button_selected_hover()
+            },
         )
     } else {
         (
@@ -139,7 +158,7 @@ pub(super) fn button(
         .font_weight(FontWeight::MEDIUM)
         .border_1()
         .border_color(rgb(if selected {
-            theme::accent()
+            background
         } else {
             theme::border()
         }))
@@ -332,6 +351,8 @@ pub(super) enum ShellIcon {
     Accessibility,
     Info,
     Copy,
+    Eye,
+    EyeOff,
     Key,
     Refresh,
     Server,
@@ -360,7 +381,7 @@ impl AssetSource for ShellAssets {
 }
 
 impl ShellIcon {
-    const ALL: [Self; 34] = [
+    const ALL: [Self; 36] = [
         Self::Terminal,
         Self::Pc,
         Self::Transfer,
@@ -390,6 +411,8 @@ impl ShellIcon {
         Self::Accessibility,
         Self::Info,
         Self::Copy,
+        Self::Eye,
+        Self::EyeOff,
         Self::Key,
         Self::Refresh,
         Self::Server,
@@ -457,6 +480,12 @@ impl ShellIcon {
                 r#"<circle cx="12" cy="5" r="2"/><path d="M5 9h14m-7 0v6m0 0-3 6m3-6 3 6"/>"#
             }
             Self::Info => r#"<circle cx="12" cy="12" r="9"/><path d="M12 16v-4m0-4h.01"/>"#,
+            Self::Eye => {
+                r#"<path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/>"#
+            }
+            Self::EyeOff => {
+                r#"<path d="M3 3l18 18M9 5Q16 3 22 12l-3 4M5 8l-3 4Q9 22 16 18M10 10a3 3 0 0 0 4 4"/>"#
+            }
             Self::Copy => {
                 r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#
             }
@@ -589,9 +618,8 @@ pub(super) fn sidebar_item(
             theme::surface()
         }))
         .when(selected, |row| {
-            row.border_l_2()
-                .border_color(rgb(theme::shell_accent()))
-                .pl(px(8.))
+            row.text_color(rgb(theme::shell_accent()))
+                .font_weight(FontWeight::MEDIUM)
         })
         .hover(move |style| style.bg(rgb(hover_bg)))
         .active(move |style| style.bg(rgb(active_bg)))
@@ -1042,14 +1070,8 @@ mod tests {
                 selected,
             );
             assert!(group.style().justify_content.is_some());
-            assert_eq!(
-                row.style().border_widths.left,
-                selected.then(|| px(2.).into())
-            );
-            assert_eq!(
-                row.style().border_color,
-                selected.then(|| rgb(theme::shell_accent()).into())
-            );
+            assert_eq!(row.style().border_widths.left, None);
+            assert_eq!(row.style().border_color, None);
             assert_eq!(tab.style().border_widths.bottom, Some(px(2.).into()));
             assert_eq!(
                 tab.style().border_color,

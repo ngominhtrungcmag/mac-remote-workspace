@@ -420,6 +420,7 @@ impl Desktop {
                 ), cx)
             });
         row = row.child(sync.on_click(cx.listener(|this, _, window, cx| {
+            this.options.dismiss_popover();
             window.focus(&this.focus);
             if !this.clipboard_ready(window) {
                 return;
@@ -480,6 +481,7 @@ impl Desktop {
         ] {
             row = row.child(button(id, label, false).on_click(cx.listener(
                 move |this, _, window, cx| {
+                    this.options.dismiss_popover();
                     window.focus(&this.focus);
                     if !this.clipboard_ready(window)
                         || this.options.clipboard.conversion.is_some()

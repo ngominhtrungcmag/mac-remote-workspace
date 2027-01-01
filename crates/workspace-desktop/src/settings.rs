@@ -207,7 +207,7 @@ impl Default for Screen {
             terminal_font_size: DEFAULT_FONT_SIZE,
             font_size_busy: false,
             font_size_error: None,
-            accent_index: 0,
+            accent_index: 1,
             a11y_enhancements: true,
             a11y_voiceover_labels: true,
             a11y_focus_ring: true,
@@ -956,6 +956,62 @@ impl Screen {
                         t("Open Settings", "Mở Cài đặt"),
                         "⌘,",
                         t("Workspace", "Không gian làm việc"),
+                    ],
+                    [
+                        t("New / close terminal tab", "Mở / đóng tab Terminal"),
+                        if cfg!(target_os = "macos") {
+                            "⌘T / ⌘W"
+                        } else {
+                            "Ctrl+Shift+T / Ctrl+Shift+W"
+                        },
+                        t("Terminal", "Terminal"),
+                    ],
+                    [
+                        t("Duplicate terminal tab", "Nhân đôi tab Terminal"),
+                        if cfg!(target_os = "macos") {
+                            "⌘D"
+                        } else {
+                            "Ctrl+Shift+D"
+                        },
+                        t("Terminal", "Terminal"),
+                    ],
+                    [
+                        t("Select terminal tab 1–9", "Chọn tab Terminal 1–9"),
+                        if cfg!(target_os = "macos") {
+                            "⌘1–9"
+                        } else {
+                            "Ctrl+Shift+1–9"
+                        },
+                        t("Terminal", "Terminal"),
+                    ],
+                    [
+                        t(
+                            "Next / previous terminal tab",
+                            "Tab Terminal tiếp theo / trước",
+                        ),
+                        "Ctrl+Tab / Ctrl+Shift+Tab",
+                        t("Terminal", "Terminal"),
+                    ],
+                    [
+                        t("Switch terminal pane", "Chuyển khung Terminal"),
+                        if cfg!(target_os = "macos") {
+                            "⌘J"
+                        } else {
+                            "Ctrl+Shift+J"
+                        },
+                        t("Split Terminal", "Terminal chia khung"),
+                    ],
+                    [
+                        t(
+                            "Maximize / restore terminal pane",
+                            "Phóng to / khôi phục khung Terminal",
+                        ),
+                        if cfg!(target_os = "macos") {
+                            "⌘Enter"
+                        } else {
+                            "Ctrl+Shift+Enter"
+                        },
+                        t("Split Terminal", "Terminal chia khung"),
                     ],
                     [
                         t("Leave Terminal focus", "Thoát tiêu điểm Terminal"),
@@ -1931,7 +1987,7 @@ fn read_preferences(path: &Path) -> io::Result<Preferences> {
     let mut prefs = Preferences {
         theme_mode: ThemeMode::Dark,
         language: Language::default(),
-        accent_index: 0,
+        accent_index: 1,
         a11y_enhancements: true,
         a11y_voiceover_labels: true,
         a11y_focus_ring: true,

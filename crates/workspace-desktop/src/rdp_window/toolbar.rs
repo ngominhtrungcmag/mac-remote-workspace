@@ -89,6 +89,7 @@ impl Desktop {
             return;
         }
         self.toolbar.floating = floating;
+        self.options.dismiss_popover();
         self.toolbar.reset_reveal();
         self.keyboard_menu = false;
         if !floating && self.selected && self.toolbar.has_focus(window, cx) {
@@ -122,11 +123,12 @@ impl Desktop {
         }
         self.toolbar.hide = None;
         self.toolbar.reveal.shown = !self.toolbar.reveal.pinned;
-        self.info.focus_button(window);
+        window.focus(&self.options_focus);
         cx.notify();
     }
 
     pub(super) fn dismiss_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.options.dismiss_popover();
         self.toolbar.hide = None;
         self.toolbar.reveal.clear();
         self.info.hide();

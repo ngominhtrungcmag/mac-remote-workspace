@@ -31,6 +31,16 @@ impl Panes {
             return;
         }
 
+        if let Some(split) = self
+            .split
+            .as_mut()
+            .filter(|split| split.first == first && split.second == second)
+        {
+            split.axis = axis;
+            split.maximized = false;
+            return;
+        }
+
         self.split = Some(Split {
             first,
             second,
@@ -56,7 +66,27 @@ impl Panes {
         }
     }
 
-    pub(crate) fn set_ratio(&mut self, ratio: f32) {
+    pub(crate) fn resize_visible(
+        &mut self,
+        selected: Option<u64>,
+        divider: (u64, u64, Axis),
+        ratio: f32,
+    ) -> bool {
+        let Some(split) = self.split.as_mut() else {
+            return false;
+        };
+        if split.maximized
+            || !selected.is_some_and(|id| split.contains(id))
+            || divider != (split.first, split.second, split.axis)
+            || !ratio.is_finite()
+        {
+            return false;
+        }
+        self.set_ratio(ratio);
+        true
+    }
+
+    fn set_ratio(&mut self, ratio: f32) {
         if !ratio.is_finite() {
             return;
         }
@@ -69,6 +99,15 @@ impl Panes {
     pub(crate) fn pair(&self, focused: u64) -> Option<(u64, u64, Axis, f32)> {
         let split = self.focused_split(focused)?;
         Some((split.first, split.second, split.axis, split.ratio))
+    }
+
+    pub(crate) fn partner(&self, focused: u64) -> Option<u64> {
+        let split = self.focused_split(focused)?;
+        Some(if split.first == focused {
+            split.second
+        } else {
+            split.first
+        })
     }
 
     pub(crate) fn maximized(&self, focused: u64) -> bool {
@@ -114,6 +153,66 @@ mod tests {
         panes.toggle_maximize(2);
         assert!(!panes.maximized(1));
         assert_eq!(panes.pair(1), Some((1, 2, Axis::Vertical, 0.6)));
+    }
+
+    #[test]
+    fn partner_follows_members_in_both_axes_even_when_maximized() {
+        let mut panes = Panes::default();
+        assert_eq!(panes.partner(1), None);
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            panes.split(1, 2, axis);
+            assert_eq!(panes.partner(1), Some(2));
+            assert_eq!(panes.partner(2), Some(1));
+            assert_eq!(panes.partner(3), None);
+            panes.toggle_maximize(1);
+            assert_eq!(panes.partner(1), Some(2));
+            assert_eq!(panes.partner(2), Some(1));
+            panes.remove(3);
+            assert_eq!(panes.partner(1), Some(2));
+            panes.remove(2);
+            assert_eq!(panes.partner(1), None);
+            assert_eq!(panes.partner(2), None);
+        }
+    }
+
+    #[test]
+    fn changing_axis_preserves_ratio_and_restores_maximized_pair() {
+        let mut panes = Panes::default();
+        panes.split(1, 2, Axis::Horizontal);
+        panes.set_ratio(0.7);
+        panes.toggle_maximize(1);
+        panes.split(1, 2, Axis::Vertical);
+        assert_eq!(panes.pair(1), Some((1, 2, Axis::Vertical, 0.7)));
+        assert!(!panes.maximized(1));
+        panes.toggle_maximize(2);
+        panes.split(1, 2, Axis::Horizontal);
+        assert_eq!(panes.pair(2), Some((1, 2, Axis::Horizontal, 0.7)));
+        assert!(!panes.maximized(2));
+
+        panes.toggle_maximize(1);
+        panes.split(2, 1, Axis::Vertical);
+        assert_eq!(panes.pair(1), Some((2, 1, Axis::Vertical, 0.5)));
+        assert!(!panes.maximized(1));
+    }
+
+    #[test]
+    fn divider_events_only_resize_the_current_visible_pair() {
+        let mut panes = Panes::default();
+        let divider = (1, 2, Axis::Horizontal);
+        panes.split(1, 2, Axis::Horizontal);
+        assert!(panes.resize_visible(Some(1), divider, 0.7));
+        for selected in [None, Some(3)] {
+            assert!(!panes.resize_visible(selected, divider, 0.5));
+        }
+        panes.toggle_maximize(2);
+        assert!(!panes.resize_visible(Some(2), divider, 0.5));
+        panes.split(1, 2, Axis::Vertical);
+        assert!(!panes.resize_visible(Some(1), divider, 0.5));
+        assert_eq!(panes.pair(2).unwrap().3, 0.7);
+        assert!(panes.resize_visible(Some(2), (1, 2, Axis::Vertical), 0.5));
+        assert_eq!(panes.pair(1).unwrap().3, 0.5);
+        panes.split(1, 3, Axis::Horizontal);
+        assert!(!panes.resize_visible(Some(1), divider, 0.6));
     }
 
     #[test]

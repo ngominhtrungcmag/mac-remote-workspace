@@ -97,11 +97,11 @@ impl Account {
 #[derive(Default)]
 pub(super) struct LoginAccounts {
     pinned: bool,
+    saved: bool,
     remember: bool,
     generation: u64,
     operation: Option<u64>,
     saving: bool,
-    loaded: Option<Account>,
     pending_save: Option<(AccountKey, Account)>,
     notice: Option<(&'static str, bool)>,
 }
@@ -121,7 +121,7 @@ impl LoginAccounts {
     }
 
     fn begin(&mut self) -> Option<u64> {
-        if !self.pinned || self.operation.is_some() || self.saving {
+        if !self.pinned || !self.saved || self.operation.is_some() || self.saving {
             return None;
         }
         self.operation = Some(self.generation);
@@ -139,6 +139,10 @@ impl LoginAccounts {
 
     pub(super) fn busy(&self) -> bool {
         self.operation == Some(self.generation)
+    }
+
+    fn can_sign_in(&self, selected: bool, active: bool) -> bool {
+        self.pinned && self.saved && !self.busy() && selected && active
     }
 
     fn capture(&mut self, key: AccountKey, username: &str, domain: &str, password: &str) {
@@ -184,6 +188,59 @@ fn error_message(error: Error) -> &'static str {
 }
 
 impl Desktop {
+    pub(super) fn check_saved_account(&self, cx: &mut Context<Self>) {
+        let Some(key) = self.account_key() else {
+            return;
+        };
+        let generation = self.accounts.generation;
+        let query = cx
+            .background_executor()
+            .spawn(async move { CredentialStore::new(SERVICE)?.contains(&key.0) });
+        cx.spawn(async move |view, cx| {
+            let result = query.await;
+            let _ = view.update(cx, |this, cx| {
+                if this.stage == Stage::Login
+                    && this.accounts.generation == generation
+                    && this.accounts.pinned
+                {
+                    match result {
+                        Ok(saved) => this.accounts.saved = saved,
+                        Err(error) => this.accounts.notice = Some((error_message(error), true)),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_account_delete(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.accounts.generation;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            t(
+                "Delete saved Windows account from Keychain?",
+                "Xóa tài khoản Windows đã lưu khỏi Keychain?",
+            ),
+            Some(&self.endpoint),
+            &[
+                gpui::PromptButton::cancel(t("Cancel", "Hủy")),
+                gpui::PromptButton::ok(t("Delete saved", "Xóa tài khoản đã lưu")),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if answer.await == Ok(1) {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    if this.selected && this.accounts.generation == generation {
+                        this.saved_account_action(Action::Delete, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn account_key(&self) -> Option<AccountKey> {
         AccountKey::new(&self.host, self.port, self.fingerprint.as_deref()?)
     }
@@ -194,16 +251,6 @@ impl Desktop {
         {
             self.accounts.capture(key, username, domain, password);
         }
-    }
-
-    pub(super) fn take_loaded_account(&mut self) -> Option<(String, String, String)> {
-        let mut account = self.accounts.loaded.take()?;
-        let password = std::mem::take(&mut *account.password);
-        Some((
-            std::mem::take(&mut *account.username),
-            std::mem::take(&mut *account.domain),
-            password,
-        ))
     }
 
     // The session reports Connected only after pinning the certificate and authenticating.
@@ -244,7 +291,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stage != Stage::Login {
+        if !self.selected || self.stage != Stage::Login || !self.accounts.saved {
             return;
         }
         let Some(key) = self.account_key() else {
@@ -272,21 +319,38 @@ impl Desktop {
                     return;
                 }
                 this.accounts.notice = Some(match result {
-                    Ok(Some(account)) => {
+                    Ok(Some(mut account)) => {
+                        if !this
+                            .accounts
+                            .can_sign_in(this.selected, window.is_window_active())
+                            || this.owner.get() != window.window_handle()
+                            || !this.focus.is_focused(window)
+                        {
+                            this.accounts.notice = Some((
+                                t(
+                                    "Sign-in paused. Select the saved account again.",
+                                    "Đã tạm dừng đăng nhập. Hãy chọn lại tài khoản đã lưu.",
+                                ),
+                                false,
+                            ));
+                            cx.notify();
+                            return;
+                        }
                         // The saved password never reaches an editable text input or IME.
                         this.take_password(cx).zeroize();
-                        this.accounts.loaded = Some(account);
                         this.invalid = false;
-                        (
-                            t(
-                                "Account loaded. Connect when ready.",
-                                "Đã nạp tài khoản. Chọn Kết nối khi sẵn sàng.",
-                            ),
-                            false,
-                        )
+                        this.accounts.remember = false;
+                        this.submit_login(
+                            std::mem::take(&mut *account.username),
+                            std::mem::take(&mut *account.domain),
+                            std::mem::take(&mut *account.password),
+                            window,
+                            cx,
+                        );
+                        return;
                     }
                     Ok(None) => {
-                        this.accounts.loaded = None;
+                        this.accounts.saved = false;
                         this.accounts.remember = false;
                         if this.selected {
                             window.focus(&this.username.read(cx).focus);
@@ -300,7 +364,10 @@ impl Desktop {
                         )
                     }
                     Err(error) => {
-                        if this.accounts.loaded.is_none() && this.selected {
+                        if error == Error::NotFound {
+                            this.accounts.saved = false;
+                        }
+                        if this.selected {
                             window.focus(&this.username.read(cx).focus);
                         }
                         (error_message(error), true)
@@ -313,65 +380,55 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn account_fields(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let fields = div().flex().flex_col().gap_2();
-        let Some(account) = &self.accounts.loaded else {
-            return fields
-                .child(self.username.clone())
-                .child(self.domain.clone())
-                .child(self.password.clone());
-        };
-        let label = if account.domain.is_empty() {
-            account.username.as_str().to_owned()
-        } else {
-            format!("{}\\{}", account.domain.as_str(), account.username.as_str())
-        };
-        fields.child(div().truncate().child(label)).child(
-            button(
-                "rdp-enter-account",
-                t("Enter manually", "Nhập thủ công"),
-                false,
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                if this.stage == Stage::Login && !this.accounts.busy() {
-                    this.accounts.loaded = None;
-                    this.accounts.notice = None;
-                    window.focus(&this.username.read(cx).focus);
-                    cx.notify();
-                }
-            })),
-        )
+    pub(super) fn account_fields(&self) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.username.clone())
+            .child(self.domain.clone())
+            .child(self.password.clone())
     }
 
     pub(super) fn account_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
         if self.accounts.operation.is_some() || self.accounts.saving {
             return div().child(t("Accessing Keychain…", "Đang truy cập Keychain…"));
         }
-        let remember = if self.accounts.remember { "☑" } else { "☐" };
         div()
             .flex()
             .flex_col()
             .gap_1()
             .text_size(px(13.))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        button(
-                            "rdp-remember-account",
-                            format!(
-                                "{remember} {}",
-                                t(
-                                    "Save in Keychain after sign-in",
-                                    "Lưu vào Keychain sau khi đăng nhập"
-                                )
-                            ),
-                            self.accounts.remember,
+                div().flex().items_center().justify_between().child(
+                    button("rdp-remember-account", "", false)
+                        .border_0()
+                        .p_0()
+                        .gap_2()
+                        .min_h(px(26.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(15.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(if self.accounts.remember {
+                                    theme::accent()
+                                } else {
+                                    theme::muted()
+                                }))
+                                .when(self.accounts.remember, |box_| {
+                                    box_.bg(rgb(theme::accent()))
+                                        .text_color(rgb(theme::button_selected_fg()))
+                                        .child("✓")
+                                }),
                         )
-                        .px_2()
-                        .py_1()
+                        .child(t(
+                            "Save in Keychain after sign-in",
+                            "Lưu vào Keychain sau khi đăng nhập",
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.stage == Stage::Login
                                 && this.accounts.operation.is_none()
@@ -381,16 +438,27 @@ impl Desktop {
                                 cx.notify();
                             }
                         })),
-                    )
-                    .when(self.accounts.pinned, |row| {
-                        row.child(
+                ),
+            )
+            .when(self.accounts.saved, |controls| {
+                controls.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
                             button(
                                 "rdp-load-account",
-                                t("Use saved", "Dùng tài khoản đã lưu"),
+                                t(
+                                    "Connect with saved account",
+                                    "Kết nối bằng tài khoản đã lưu",
+                                ),
                                 false,
                             )
-                            .px_2()
-                            .py_1()
+                            .border_0()
+                            .p_0()
+                            .min_h(px(26.))
+                            .text_color(rgb(theme::accent()))
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.saved_account_action(Action::Load, window, cx)
@@ -403,16 +471,16 @@ impl Desktop {
                                 t("Delete saved", "Xóa tài khoản đã lưu"),
                                 false,
                             )
-                            .px_2()
-                            .py_1()
+                            .border_0()
+                            .p_0()
+                            .min_h(px(26.))
+                            .text_color(rgb(theme::status_danger()))
                             .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.saved_account_action(Action::Delete, window, cx)
-                                },
+                                |this, _, window, cx| this.confirm_account_delete(window, cx),
                             )),
-                        )
-                    }),
-            )
+                        ),
+                )
+            })
             .when_some(self.account_notice(), |row, notice| row.child(notice))
     }
 
@@ -495,17 +563,30 @@ mod tests {
         login.reset(); // Failed authentication clears the unsaved account.
         assert!(login.pending_save.is_none() && !login.remember);
         login.verified(true);
+        assert!(
+            login.begin().is_none(),
+            "certificate trust is not a saved credential"
+        );
+        login.saved = true;
         let previous = login.begin().unwrap();
         assert!(login.begin().is_none());
         login.reset();
+        assert!(!login.saved);
         login.verified(true);
+        login.saved = true;
         assert!(!login.busy());
         assert!(login.begin().is_none());
         assert!(!login.finish(previous));
         let current = login.begin().unwrap();
+        assert!(!login.can_sign_in(true, true));
         assert!(!login.finish(previous));
         assert!(login.busy());
         assert!(login.finish(current));
+        assert!(!login.can_sign_in(false, true));
+        assert!(!login.can_sign_in(true, false));
+        assert!(login.can_sign_in(true, true));
+        login.verified(false);
+        assert!(!login.can_sign_in(true, true));
         assert!(!login.busy());
     }
 }

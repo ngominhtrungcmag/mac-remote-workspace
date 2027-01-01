@@ -2,6 +2,7 @@
 mod accessibility;
 mod ai_ui;
 mod components;
+mod duplicate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod files;
 #[cfg(target_os = "windows")]
@@ -487,6 +488,7 @@ struct Desktop {
     focus: FocusHandle,
     route_focus: [FocusHandle; Tab::COUNT],
     terminal_focus: FocusHandle,
+    repeat_owner: Option<(u64, String)>,
     sessions: terminal_ui::Tabs<terminal_ui::Session>,
     panes: panes::Panes,
     /// Workers of closed tabs, awaited on quit.
@@ -509,6 +511,34 @@ struct Desktop {
     smoke_paint: Option<Sender<()>>,
     frame_index: usize,
     playback: Option<Task<()>>,
+}
+
+fn terminal_unobscured(palette_open: bool, restored_open: bool) -> bool {
+    !palette_open && !restored_open
+}
+
+// A key can keep repeating across a pane switch without a new key-down.
+fn owns_terminal_repeat(
+    owner: &mut Option<(u64, String)>,
+    token: u64,
+    key: &str,
+    held: bool,
+) -> bool {
+    if !held {
+        *owner = Some((token, key.to_owned()));
+        return true;
+    }
+    owner
+        .as_ref()
+        .is_some_and(|(generation, pressed)| *generation == token && pressed == key)
+}
+
+fn foreground_attachment(show: bool, selected: Option<u64>, unobscured: bool) -> bool {
+    unobscured && (show || selected.is_none())
+}
+
+fn terminal_ime_allowed(focused: bool, accepts_input: bool, pending_paste: bool) -> bool {
+    focused && accepts_input && !pending_paste
 }
 
 impl Desktop {
@@ -671,6 +701,7 @@ impl Desktop {
             focus,
             route_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             terminal_focus,
+            repeat_owner: None,
             sessions: Default::default(),
             panes: Default::default(),
             retiring: Vec::new(),
@@ -1048,7 +1079,7 @@ impl Desktop {
         self.preedit = None;
         self.invalidate_terminal_input();
         self.refresh_terminals(cx);
-        if self.tab == Tab::Terminal && !self.ssh_visible() {
+        if self.terminal_can_take_focus() {
             window.focus(&self.terminal_focus);
         }
         cx.notify();
@@ -1145,7 +1176,9 @@ impl Desktop {
         self.retiring.push(Box::new(session.terminal.activity()));
         if was_selected {
             self.show_selected(window, cx);
-        } else if self.tab == Tab::Terminal {
+        } else if self.tab == Tab::Terminal
+            && terminal_unobscured(self.palette_open, self.restored_open)
+        {
             // The clicked close button is gone; without a focus, tab keys and typing are lost.
             window.focus(if self.ssh_visible() {
                 &self.focus
@@ -1249,7 +1282,12 @@ impl Desktop {
         if self.closing {
             return;
         }
-        let show = show || self.sessions.selected().is_none();
+        // Tabs::push selects the first session even when an overlay keeps focus.
+        let show = foreground_attachment(
+            show,
+            self.sessions.selected(),
+            terminal_unobscured(self.palette_open, self.restored_open),
+        );
         if show && let Some(previous) = self.sessions.current_mut() {
             previous.leave();
         }
@@ -1366,6 +1404,17 @@ impl Desktop {
     }
 
     fn terminal_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let token = self.terminal_input_token();
+        if !owns_terminal_repeat(
+            &mut self.repeat_owner,
+            token,
+            &event.keystroke.key,
+            event.is_held,
+        ) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.preedit.is_some()
             && event.keystroke.key == "escape"
             && !event.keystroke.modifiers.modified()
@@ -1439,9 +1488,14 @@ impl Desktop {
         cx.stop_propagation();
     }
 
-    fn accepts_terminal_input(&self) -> bool {
+    fn terminal_can_take_focus(&self) -> bool {
         self.tab == Tab::Terminal
             && !self.ssh_visible()
+            && terminal_unobscured(self.palette_open, self.restored_open)
+    }
+
+    fn accepts_terminal_input(&self) -> bool {
+        self.terminal_can_take_focus()
             && self.sessions.current().is_some_and(|session| {
                 !session.stopping
                     && session
@@ -1449,6 +1503,16 @@ impl Desktop {
                         .as_ref()
                         .is_some_and(|state| state.status == Status::Running)
             })
+    }
+
+    fn accepts_terminal_ime(&self, window: &Window) -> bool {
+        terminal_ime_allowed(
+            self.terminal_focus.is_focused(window),
+            self.accepts_terminal_input(),
+            self.sessions
+                .current()
+                .is_some_and(|s| s.view.pending.is_some()),
+        )
     }
 
     fn send_terminal_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
@@ -1904,12 +1968,7 @@ impl EntityInputHandler for Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.terminal_focus.is_focused(window)
-            || !self.accepts_terminal_input()
-            || self
-                .sessions
-                .current()
-                .is_some_and(|s| s.view.pending.is_some())
+        if !self.accepts_terminal_ime(window)
             || text.is_empty()
             || text.chars().any(char::is_control)
         {
@@ -1931,10 +1990,7 @@ impl EntityInputHandler for Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.terminal_focus.is_focused(window)
-            || !self.accepts_terminal_input()
-            || text.is_empty()
-        {
+        if !self.accepts_terminal_ime(window) || text.is_empty() {
             self.unmark_text(window, cx);
             return;
         }
@@ -2022,11 +2078,7 @@ impl Render for Desktop {
                     cx.stop_propagation();
                     return;
                 }
-                if this.tab == Tab::Terminal
-                    && this.accepts_terminal_input()
-                    && !this.palette_open
-                    && !this.restored_open
-                {
+                if this.accepts_terminal_input() {
                     return;
                 }
                 let key = event.keystroke.key.as_str();
@@ -2323,9 +2375,14 @@ impl Render for Desktop {
                                     .gap(px(6.))
                                     .child(ShellIcon::History.sized(14., sessions_fg))
                                     .child(self.localized("Sessions", "Phiên"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.palette_open = false;
                                         this.restored_open = !this.restored_open;
+                                        if this.restored_open {
+                                            this.invalidate_terminal_input();
+                                            this.preedit = None;
+                                            window.focus(&this.route_focus[this.tab as usize]);
+                                        }
                                         cx.notify();
                                     }))
                             }),
@@ -3851,6 +3908,55 @@ mod tests {
         home, is_explicit_quick_connect, list_key_action, load_snippets_from, palette_step, px,
         save_snippets_to, sidebar_collapsed,
     };
+
+    #[test]
+    fn held_keys_require_a_fresh_press_after_focus_changes() {
+        let mut owner = None;
+        let mut press =
+            |token, key, held| super::owns_terminal_repeat(&mut owner, token, key, held);
+        assert!(!press(1, "backspace", true));
+        assert!(press(1, "backspace", false));
+        assert!(press(1, "backspace", true));
+        assert!(!press(2, "backspace", true));
+        assert!(press(2, "left", false));
+        assert!(!press(2, "backspace", true));
+        assert!(!press(3, "left", true));
+        assert!(press(3, "left", false));
+        assert!(press(3, "left", true));
+    }
+
+    #[test]
+    fn ssh_completion_keeps_overlay_focus_and_existing_selection() {
+        for (palette, restored) in [(true, false), (false, true)] {
+            let clear = super::terminal_unobscured(palette, restored);
+            assert!(!clear);
+            for existing in [false, true] {
+                let mut tabs = super::terminal_ui::Tabs::default();
+                let previous = existing.then(|| tabs.push("original", true));
+                let show = super::foreground_attachment(!palette, tabs.selected(), clear);
+                assert!(!show);
+                let incoming = tabs.push("connected", show);
+                assert_eq!(tabs.selected(), previous.or(Some(incoming)));
+            }
+        }
+    }
+
+    #[test]
+    fn unobscured_attachment_preserves_foreground_and_background_behavior() {
+        let clear = super::terminal_unobscured(false, false);
+        assert!(super::foreground_attachment(false, None, clear));
+        assert!(super::foreground_attachment(true, Some(1), clear));
+        assert!(!super::foreground_attachment(false, Some(1), clear));
+    }
+
+    #[test]
+    fn terminal_ime_marks_and_commits_require_focus_and_no_pending_paste() {
+        use super::terminal_ime_allowed;
+        assert!(!terminal_ime_allowed(true, true, true));
+        assert!(!terminal_ime_allowed(false, true, false));
+        assert!(!terminal_ime_allowed(true, false, false));
+        assert!(terminal_ime_allowed(true, true, false));
+    }
 
     #[test]
     fn snippets_reject_item_101_without_replacing_existing_file() {
