@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{Context, Div, Stateful, Window, div, prelude::*, rgb};
+use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, rgb};
 use serde::{Deserialize, Serialize};
 use workspace_core::rdp::CertificateFingerprint;
 
@@ -524,57 +524,182 @@ impl Desktop {
         if self.preferences.writing {
             return div().child(t("Updating PC settings…", "Đang cập nhật cài đặt của PC…"));
         }
-        let mut channels = div().flex().flex_wrap().gap_2();
-        for (bit, id, label) in [
+        let mut channels = div().flex().flex_col().gap_2();
+        for (bit, id, label, subtitle) in [
             (
                 AUDIO,
                 "rdp-prefs-audio",
                 t("Play PC audio on Mac", "Phát âm thanh PC trên Mac"),
+                t(
+                    "Stream remote Windows audio to this Mac.",
+                    "Phát âm thanh từ Windows từ xa trên máy Mac này.",
+                ),
             ),
-            (H264, "rdp-prefs-h264", t("Request H.264", "Yêu cầu H.264")),
+            (
+                H264,
+                "rdp-prefs-h264",
+                t("Request H.264", "Yêu cầu H.264"),
+                t(
+                    "Use hardware-accelerated video encoding when supported.",
+                    "Dùng mã hóa video tăng tốc phần cứng khi máy chủ hỗ trợ.",
+                ),
+            ),
             (
                 ADAPTIVE_QUALITY,
                 "rdp-prefs-adaptive",
                 t("Adaptive quality", "Chất lượng tự động"),
+                t(
+                    "Let supported servers adjust quality using RDP network measurements.",
+                    "Cho phép máy chủ hỗ trợ điều chỉnh chất lượng theo số đo mạng RDP.",
+                ),
             ),
         ] {
+            let active = self.preferences.draft_channels & bit != 0;
             channels = channels.child(
-                button(id, label, self.preferences.draft_channels & bit != 0).on_click(
-                    cx.listener(move |this, _, _, cx| {
+                div()
+                    .id(id)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_lg()
+                    .bg(rgb(theme::bg()))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    }))
+                    .hover(|style| style.bg(rgb(theme::selected())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         if this.stage == Stage::GatewaySetup && !this.preferences.writing {
                             this.preferences.draft_channels ^= bit;
                             cx.notify();
                         }
-                    }),
-                ),
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .h(px(20.))
+                            .p_0p5()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .when(active, |track| track.justify_end().bg(rgb(theme::accent())))
+                            .when(!active, |track| {
+                                track
+                                    .justify_start()
+                                    .bg(rgb(theme::surface()))
+                                    .border_1()
+                                    .border_color(rgb(theme::border()))
+                            })
+                            .child(div().size(px(14.)).rounded_full().bg(rgb(if active {
+                                0xFFFFFF
+                            } else {
+                                theme::muted()
+                            }))),
+                    ),
             );
         }
         div().flex().flex_col().gap_3()
             .child(channels)
-            .child(div().text_color(rgb(theme::muted())).child(if self.preferences.saved {
-                t(
-                    "This PC has saved settings. Applying changes to this tab leaves them unchanged.",
-                    "PC này có cài đặt đã lưu. Áp dụng thay đổi cho thẻ này sẽ giữ nguyên các cài đặt đó.",
-                )
-            } else {
-                t(
-                    "Save the gateway, audio and display settings for this PC on this Mac.",
-                    "Lưu cổng kết nối, âm thanh và cài đặt hiển thị của PC này trên máy Mac này.",
-                )
-            }))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::muted()))
+                    .child(if self.preferences.saved {
+                        t(
+                            "This PC has saved settings. Applying changes to this tab leaves them unchanged.",
+                            "PC này có cài đặt đã lưu. Áp dụng thay đổi cho thẻ này sẽ giữ nguyên các cài đặt đó.",
+                        )
+                    } else {
+                        t(
+                            "Save the gateway, audio and display settings for this PC on this Mac.",
+                            "Lưu cổng kết nối, âm thanh và cài đặt hiển thị của PC này trên máy Mac này.",
+                        )
+                    }),
+            )
             .when_some(self.preference_notice(), |row, notice| row.child(notice))
-            .child(div().flex().flex_wrap().gap_2()
-                .when(self.preferences.saved, |row| row.child(self.reset_preferences_button(cx)))
-                .child(button("rdp-prefs-cancel", t("Keep current settings", "Giữ cài đặt hiện tại"), false)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.stage == Stage::GatewaySetup {
-                            this.start(window, cx);
-                        }
-                    })))
-                .child(button("rdp-prefs-once", t("Use in this tab", "Dùng trong thẻ này"), false)
-                    .on_click(cx.listener(|this, _, window, cx| this.apply_gateway(false, window, cx))))
-                .child(button("rdp-prefs-save", t("Save and reconnect", "Lưu và kết nối lại"), true)
-                    .on_click(cx.listener(|this, _, window, cx| this.apply_gateway(true, window, cx)))))
+            .child(
+                div()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(rgb(theme::border()))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(self.preferences.saved, |row| {
+                                row.child(self.reset_preferences_button(cx))
+                            })
+                            .child(
+                                button(
+                                    "rdp-prefs-cancel",
+                                    t("Keep current settings", "Giữ cài đặt hiện tại"),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.stage == Stage::GatewaySetup {
+                                        this.start(window, cx);
+                                    }
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "rdp-prefs-once",
+                                    t("Use in this tab", "Dùng trong thẻ này"),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_gateway(false, window, cx)
+                                })),
+                            )
+                            .child(
+                                button(
+                                    "rdp-prefs-save",
+                                    t("Save and reconnect", "Lưu và kết nối lại"),
+                                    true,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_gateway(true, window, cx)
+                                })),
+                            ),
+                    ),
+            )
     }
 }
 

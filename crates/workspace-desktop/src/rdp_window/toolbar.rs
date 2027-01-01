@@ -4,7 +4,7 @@ use gpui::{DispatchPhase, MouseExitEvent, MouseMoveEvent};
 const AUTO_HIDE_DELAY: Duration = Duration::from_millis(450);
 
 pub(super) fn floating_width(viewport_width: Pixels) -> Pixels {
-    (viewport_width - px(32.)).clamp(px(0.), px(1160.))
+    (viewport_width - px(32.)).clamp(px(0.), px(760.))
 }
 
 #[derive(Default)]
@@ -203,8 +203,8 @@ impl Desktop {
                 .flex_col()
                 .w(width)
                 .overflow_hidden()
-                .rounded_md()
-                .shadow_md()
+                .rounded_xl()
+                .shadow_lg()
                 .border_1()
                 .border_color(rgb(theme::border()))
                 .bg(rgb(theme::surface()))
@@ -222,8 +222,8 @@ impl Desktop {
                 .children(self.connection_info(cx))
         } else {
             div()
-                .w(px(160.))
-                .h(px(16.))
+                .w(px(140.))
+                .h(px(12.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -240,8 +240,8 @@ impl Desktop {
                 )
                 .child(
                     div()
-                        .w(px(32.))
-                        .h(px(3.))
+                        .w(px(24.))
+                        .h(px(2.))
                         .rounded_full()
                         .bg(rgb(theme::muted())),
                 )

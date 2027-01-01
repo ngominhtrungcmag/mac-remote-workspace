@@ -448,11 +448,14 @@ impl Render for RdpTabs {
                 .sessions
                 .current()
                 .is_some_and(|d| d.read(cx).floating_toolbar_active(window));
-        let compact = self.quick.compact
-            && self
-                .sessions
-                .current()
-                .is_some_and(|d| d.read(cx).stage == Stage::Live);
+        let live = self
+            .sessions
+            .current()
+            .is_some_and(|d| d.read(cx).stage == Stage::Live);
+        let compact = self.quick.compact && live;
+        let show_tab_strip = !compact
+            && (!floating || previews)
+            && (self.sessions.iter().count() > 1 || live || previews || self.quick.open);
         let owner = cx.entity_id();
         let strip = div()
             .id("rdp-tab-strip")
@@ -664,14 +667,15 @@ impl Render for RdpTabs {
             }))
             // The fullscreen toolbar offers session switching. Preview mode still
             // draws the strip so snapshots remain available on demand.
-            .when(!compact && (!floating || previews), |root| {
+            .when(show_tab_strip, |root| {
                 root.child(
                     div()
                         .flex()
                         .flex_shrink_0()
                         .items_start()
                         .gap_2()
-                        .p_2()
+                        .px_2()
+                        .py_1()
                         .bg(rgb(theme::tab_surface()))
                         .border_b_1()
                         .border_color(rgb(theme::border()))
@@ -2360,22 +2364,32 @@ impl Desktop {
             .flex_wrap()
             .whitespace_nowrap()
             .flex_shrink_0()
+            .min_h(px(40.))
             .items_center()
             .gap_2()
-            .px_4()
-            .py_2()
+            .px_3()
+            .py_1()
             .bg(rgb(theme::surface()))
             .border_b_1()
             .border_color(rgb(theme::border()))
             .child(
                 div()
-                    .text_size(px(12.))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
                     .bg(rgb(theme::selected()))
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::accent()))
                     .child("RDP"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(self.endpoint.clone()),
             )
             .when(self.options.microphone(), |bar| {
                 bar.child(
@@ -2400,7 +2414,6 @@ impl Desktop {
                     cx,
                 ))
             })
-            .child(div().flex_1().min_w_0())
             .when(
                 live && self.frame.is_some() && !floating && space >= px(1050.),
                 |bar| bar.child(self.zoom_controls(cx)),
@@ -2731,10 +2744,10 @@ impl Render for Desktop {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .w(px(550.))
+                .gap_4()
+                .w(px(440.))
                 .p_6()
-                .rounded_lg()
+                .rounded_xl()
                 .bg(rgb(theme::surface()))
                 .border_1()
                 .border_color(rgb(theme::border()))
@@ -2742,36 +2755,81 @@ impl Render for Desktop {
                     div()
                         .id("rdp-login-endpoint")
                         .truncate()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .tooltip({
                             let endpoint = self.endpoint.clone();
                             move |_, cx| text_tooltip(endpoint.clone(), cx)
                         })
-                        .text_color(rgb(theme::accent()))
-                        .child(self.endpoint.clone()),
+                        .text_color(rgb(theme::muted()))
+                        .child(format!("RDP · {}", self.endpoint)),
                 );
+            let header = |title: &'static str, subtitle: Option<&str>| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(heading(title))
+                    .when_some(subtitle, |el, sub| {
+                        el.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(theme::muted()))
+                                .child(sub.to_owned()),
+                        )
+                    })
+            };
             let card = match self.stage {
                 Stage::PreferencesBlocked => self.blocked_preferences_card(card, cx),
                 Stage::Verify => {
                     let hash = self.fingerprint.as_deref().unwrap_or_default();
-                    let (first, second) = hash.split_at_checked(47).unwrap_or_default();
-                    card.child(heading(t("Verify the server certificate", "Xác minh chứng chỉ máy chủ")))
-                        .child(t("Compare this SHA-256 fingerprint with your administrator’s copy. Signing in saves the fingerprint and blocks future changes.", "Đối chiếu dấu vân tay SHA-256 với quản trị viên. Khi đăng nhập, ứng dụng sẽ lưu dấu vân tay và chặn kết nối nếu chứng chỉ thay đổi."))
-                        .child(div().flex().flex_col().gap_1().p_3().bg(rgb(theme::bg())).rounded_md().font_family("Menlo").text_size(px(14.)).child(first.to_owned()).child(second.trim_start_matches(':').to_owned()))
-                        .child(button("rdp-verify", t("Fingerprint matches · Continue", "Dấu vân tay khớp · Tiếp tục"), true).on_click(cx.listener(|this, _, window, cx| {
-                            if this.selected && this.stage == Stage::Verify {
-                                this.stage = Stage::Login;
-                                window.focus(&this.username.read(cx).focus);
-                                cx.notify();
-                            }
-                        })))
+                    let (first, second) = hash.split_at_checked(48).unwrap_or((hash, ""));
+                    card.child(header(
+                        t("Verify the server certificate", "Xác minh chứng chỉ máy chủ"),
+                        Some(t(
+                            "Compare this SHA-256 fingerprint with your administrator’s copy. Signing in saves the fingerprint and blocks future changes.",
+                            "Đối chiếu dấu vân tay SHA-256 với quản trị viên. Khi đăng nhập, ứng dụng sẽ lưu dấu vân tay và chặn kết nối nếu chứng chỉ thay đổi.",
+                        )),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .bg(rgb(theme::bg()))
+                            .border_1()
+                            .border_color(rgb(theme::border()))
+                            .rounded_lg()
+                            .font_family("Menlo")
+                            .text_size(px(13.))
+                            .child(first.to_owned())
+                            .when(!second.is_empty(), |block| block.child(second.to_owned())),
+                    )
+                    .child(
+                        div().flex().justify_end().child(
+                            button(
+                                "rdp-verify",
+                                t("Fingerprint matches · Continue", "Dấu vân tay khớp · Tiếp tục"),
+                                true,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.selected && this.stage == Stage::Verify {
+                                    this.stage = Stage::Login;
+                                    window.focus(&this.username.read(cx).focus);
+                                    cx.notify();
+                                }
+                            })),
+                        ),
+                    )
                 }
                 Stage::Login => card
-                    .gap_2()
-                    .py_4()
-                    .child(heading(t("Sign in to Windows", "Đăng nhập Windows")))
-                    .child(t(
-                        "Certificate verified. Enter your Windows account or DOMAIN\\username.",
-                        "Đã xác minh chứng chỉ. Nhập tài khoản Windows hoặc MIỀN\\tên đăng nhập.",
+                    .child(header(
+                        t("Sign in to Windows", "Đăng nhập Windows"),
+                        Some(t(
+                            "Enter your Windows account or DOMAIN\\username.",
+                            "Nhập tài khoản Windows hoặc MIỀN\\tên đăng nhập.",
+                        )),
                     ))
                     .when(!self.accounts.busy(), |card| card.child(self.account_fields()))
                     .child(self.account_controls(cx))
@@ -2779,36 +2837,94 @@ impl Render for Desktop {
                         card
                             .child(self.resolution_picker(cx))
                             .when(self.invalid, |el| {
-                                el.child(div().text_color(rgb(theme::status_danger())).child(t(
-                                    "Check your username and password. Specify the domain only once.",
-                                    "Kiểm tra tài khoản và mật khẩu. Chỉ nhập miền ở một nơi.",
-                                )))
+                                el.child(
+                                    div()
+                                        .p_2p5()
+                                        .rounded_md()
+                                        .bg(rgb(theme::bg()))
+                                        .border_1()
+                                        .border_color(rgb(theme::status_danger()))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::status_danger()))
+                                        .child(t(
+                                            "Check your username and password. Specify the domain only once.",
+                                            "Kiểm tra tài khoản và mật khẩu. Chỉ nhập miền ở một nơi.",
+                                        )),
+                                )
                             })
                             .child(
-                                button("rdp-connect", t("Connect", "Kết nối"), true)
-                                    .on_click(cx.listener(|this, _, window, cx| this.login(window, cx))),
+                                div().flex().justify_end().child(
+                                    button("rdp-connect", t("Connect", "Kết nối"), true)
+                                        .on_click(cx.listener(|this, _, window, cx| this.login(window, cx))),
+                                ),
                             )
                     }),
-                Stage::Stopped(reason) if self.options.pending.is_some()=>card.child(heading(reason)).child(button("rdp-cancel-retry",t("Cancel retry","Hủy kết nối lại"),false).on_click(cx.listener(|this,_,window,cx|this.stop(t("Retry cancelled.","Đã hủy thử lại."),window,cx)))),
-                Stage::Stopped(reason) => card.child(heading(status)).child(reason).child(
-                    button("rdp-retry", t("Reconnect", "Kết nối lại"), true).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            if this.ready_to_reconnect() {
-                                this.load_preferences(window, cx);
-                            }
-                        },
+                Stage::Stopped(reason) if self.options.pending.is_some() => card
+                    .child(header(reason, None))
+                    .child(
+                        div().flex().justify_end().child(
+                            button(
+                                "rdp-cancel-retry",
+                                t("Cancel retry", "Hủy kết nối lại"),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.stop(t("Retry cancelled.", "Đã hủy thử lại."), window, cx)
+                            })),
+                        ),
+                    ),
+                Stage::Stopped(reason) => card
+                    .child(header(status, Some(reason)))
+                    .child(
+                        div().flex().justify_end().child(
+                            button("rdp-retry", t("Reconnect", "Kết nối lại"), true).on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    if this.ready_to_reconnect() {
+                                        this.load_preferences(window, cx);
+                                    }
+                                },
+                            )),
+                        ),
+                    ),
+                Stage::Live => card.child(header(
+                    t("Waiting for the desktop…", "Đang chờ màn hình từ xa…"),
+                    Some(t(
+                        "Preparing the remote display surface.",
+                        "Đang chuẩn bị bề mặt hiển thị từ xa.",
                     )),
-                ),
-                Stage::Live => card.child(heading(t(
-                    "Waiting for the desktop…",
-                    "Đang chờ màn hình từ xa…",
-                ))),
+                )),
                 Stage::GatewaySetup
                 | Stage::GatewayConnecting
                 | Stage::GatewayVerify
                 | Stage::GatewayLogin
                 | Stage::GatewaySigningIn => self.gateway_card(card, cx),
-                _ => card.child(heading(status)),
+                _ => card
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(8.)).rounded_full().bg(rgb(theme::accent())))
+                            .child(heading(status)),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(rgb(theme::border()))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button("rdp-connecting-cancel", t("Cancel", "Hủy"), false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.selected {
+                                            cx.emit(CloseTab::Close);
+                                        }
+                                    })),
+                            ),
+                    ),
             };
             body = body.child(
                 div()
