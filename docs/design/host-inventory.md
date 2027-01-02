@@ -1,0 +1,14 @@
+# Host inventory: responsive scanning
+
+This slice implements the daily host list/grid workflow in #10 (FR-001, FR-002, FR-015; NFR-007; TC-001/002/013). It does not change transports, authentication, saved connection options, import or delete confirmation.
+
+- Choose **Name**, **Environment**, or **Recent SSH** to order the visible filtered hosts. Name is alphabetical with deterministic ties; environment goes Development, Staging, Production; Recent SSH puts exact previously used SSH endpoints first and all others in name order. This is history, **not** a live status probe. The existing Recent SSH filter keeps its historical default order until explicitly changed. Selection remains by host ID.
+- When a side inspector would leave less than 640 logical px for the list, it stays closed. Use **More** (also reachable by Tab/Enter and right-click) for Quick details, SSH sign-in options, Files/SFTP, tunnel and management actions. On wide windows the selected host still has the side inspector. Compact inventory retains revision-bound RDP copy/launch feedback with the exact host and endpoint. Connecting and deletion retain their existing handlers.
+- Narrow lists give the name and address their own stacked lines, with environment, protocol and actions on the next band. Wide lists retain aligned columns. The full text is available from tooltips and saved-host Quick details; IPv6 address and port use bracket notation. Selected rows emphasize Connect; other rows keep a quieter, visible control with hover emphasis. Production stays explicitly labeled and marked even while selected.
+- The table/grid remains virtualized. Sort keys are computed once per visible host per ordering pass, not inside a comparator.
+
+## Reproduce and review
+
+The normal workspace currently enforces a 960×620 window minimum. The pure layout tests additionally budget a future 720px-wide viewport without pretending that the current app supports resizing below its minimum. Test both sidebar modes at an available 960×620, 1280×800 and 1440×900, light/dark; use an isolated OS profile and only synthetic hosts. Check 1,000 and 10,000 profiles, long Vietnamese and English names, IPv6 endpoints and all environments. Test arrows, Enter, double-click, Tab/Shift-Tab to More, right-click, and Escape. Test switching sort while a row is selected, and selecting a Production row; no control should silently change a connection or infer status from previous sessions. Check VoiceOver names on macOS.
+
+The automated tests cover logical width budgets, row height, IPv6 display, stable sorts at 1k/10k and exact SSH endpoint history (not RDP or other ports). Native screenshot and accessibility verification remain separate. Persisted list density, draggable columns, optional account column and a separately scoped active-session cockpit remain follow-up work under #10; there is no invented account or connection state in the inventory.
