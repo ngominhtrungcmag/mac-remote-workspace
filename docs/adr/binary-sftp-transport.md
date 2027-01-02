@@ -2,6 +2,8 @@
 
 **Status:** Proposed; documentation feasibility assessment, not production approval  
 **Date:** 2026-11-25  
+
+**Rust/GPUI follow-up:** [bounded v3 codec feasibility and synthetic comparison](../implementation/SFTP-BINARY-SPIKE.md). No backend is enabled.
 **Decision:** Prefer a binary SFTP client over the system OpenSSH subsystem; keep Citadel as the first library alternative and SwiftSFTP as a conditional fallback.
 
 ## Context and scope
