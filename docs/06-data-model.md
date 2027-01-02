@@ -100,3 +100,21 @@ In **Settings → Workspaces**, create and rename stable local workspace IDs, re
 The typed Rust catalog uses a separate private `workspaces.sqlite3` sidecar, schema v1 with transactional revision checks. Upgrading existing installations leaves every inventory profile unassigned until explicitly selected for a move. Memberships use only exact inventory UUIDs, never name/address lookups. On macOS/Linux moves recheck the reviewed profile revisions using the existing inventory service before saving; workspace catalog revisions are checked transactionally on every mutation. Deleted profiles remain unavailable references until explicitly forgotten; no automatic reassignment. Stable workspace numbers are local to a catalog document and are not a cross-device merge identity.
 
 The export is a versioned JSON metadata document containing only workspace/order/archive/selection/filter metadata and stable profile ID references. It has no host-record endpoint fields, Keychain references, key material, passwords, trusted-host keys, commands or session state. Names and saved search strings are user-entered metadata: review them before sharing an export. Export uses a user-chosen unused filename; the codec round-trips known schema values and rejects unknown schemas/fields. Restoring exported memberships requires the same saved profile IDs, not endpoint/name matching. Import/merge UI, main inventory workspace filtering, and consistent terminal/files/diagnostics workspace badges are future #9 integration work; do not interpret Settings catalog selection as a completed cross-view context switch. No release or native screenshot is claimed.
+
+## 10. Rust local host notes (FR-002 / FR-014 / FR-015, SEC-T07)
+
+Inventory schema v4 adds `host_notes(host_id PRIMARY KEY REFERENCES hosts(id)
+ON DELETE CASCADE, body TEXT)`. The migration is transactional; existing
+profiles gain no notes. Notes have a 480 UTF-8 byte limit and accept single-line
+plain text without control characters. Saves validate the reviewed full host
+snapshot and revision inside an immediate transaction, incrementing the host
+revision with any note mutation. Profile ID and revision are not inferred from
+name or address. Endpoint/protocol changes with a note are blocked until the
+note is explicitly cleared; rename and metadata edits preserve it.
+
+The table is separate from the normal Host read model, so existing connection,
+metadata export and workspace catalog contexts do not contain note text.
+The same note follows the same saved profile across its workspace memberships,
+not across inferred account identities. No network access or new privileges
+are introduced. Local file permissions follow the existing inventory service;
+notes are plain metadata, not encrypted secrets or secure deletion guarantees.

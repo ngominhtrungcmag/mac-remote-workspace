@@ -629,7 +629,6 @@ impl Desktop {
         let view = cx.weak_entity();
         let close_shutdown = shutdown.clone();
         window.on_window_should_close(cx, move |window, cx| {
-            close_shutdown.cancel.close();
             let terminal_stopping = view
                 .update(cx, |this, cx| this.begin_quit(&close_shutdown, window, cx))
                 .unwrap_or(false);
@@ -733,8 +732,9 @@ impl Desktop {
         desktop
     }
 
-    /// Stop every session before quitting. True when the quit is deferred until
-    /// they have exited; GPUI's own quit observers only get 100 ms.
+    /// Stop every session before quitting. True when an unsaved note blocks
+    /// quit or when quit is deferred until sessions exit. GPUI's own quit
+    /// observers only get 100 ms.
     fn begin_quit(
         &mut self,
         shutdown: &Rc<ReplayShutdown>,
@@ -744,6 +744,13 @@ impl Desktop {
         if self.closing {
             return true;
         }
+        // A dirty note must be explicitly saved or discarded before quitting.
+        if self.home.note_open()
+            && self.home.dismiss_overlay(window, cx) == home::DismissOutcome::KeptOpen
+        {
+            return true;
+        }
+        shutdown.cancel.close();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.ssh.take();
         self.network.reset_ai();
@@ -770,6 +777,13 @@ impl Desktop {
         if self.smoke_paint.is_some() {
             return;
         }
+        if self.tab == Tab::Home
+            && tab != Tab::Home
+            && self.home.note_open()
+            && self.home.dismiss_overlay(window, cx) == home::DismissOutcome::KeptOpen
+        {
+            return;
+        }
         if self.tab == Tab::Replay && tab != Tab::Replay {
             self.playback = None;
         }
@@ -789,6 +803,9 @@ impl Desktop {
     }
 
     fn search_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.note_open() {
+            return;
+        }
         self.home.close_menus();
         if self.smoke_paint.is_some() {
             return;

@@ -75,13 +75,17 @@ pub(super) enum HostAction {
     CopyRdpEndpoint,
     QuickDetails,
     ToggleFavorite,
+    Note,
     Edit,
     Delete,
 }
 
 impl HostAction {
     pub(super) fn is_management(self) -> bool {
-        matches!(self, Self::ToggleFavorite | Self::Edit | Self::Delete)
+        matches!(
+            self,
+            Self::ToggleFavorite | Self::Note | Self::Edit | Self::Delete
+        )
     }
 
     pub(super) fn is_destructive(self) -> bool {
@@ -97,6 +101,7 @@ impl HostAction {
             Self::CopyRdpEndpoint => "host-action-copy-rdp",
             Self::QuickDetails => "host-action-quick-details",
             Self::ToggleFavorite => "host-action-favorite",
+            Self::Note => "host-action-note",
             Self::Edit => "host-action-edit",
             Self::Delete => "host-action-delete",
         }
@@ -109,7 +114,7 @@ pub(super) fn contextual_host_actions(
     inventory_busy: bool,
     load_ready: bool,
 ) -> Vec<HostAction> {
-    let mut actions = Vec::with_capacity(7);
+    let mut actions = Vec::with_capacity(8);
     if load_ready {
         actions.push(HostAction::QuickDetails);
         if host.profile.protocol == Protocol::Rdp {
@@ -123,6 +128,7 @@ pub(super) fn contextual_host_actions(
     }
     if !inventory_busy {
         actions.push(HostAction::ToggleFavorite);
+        actions.push(HostAction::Note);
         actions.push(HostAction::Edit);
         actions.push(HostAction::Delete);
     }
@@ -178,6 +184,13 @@ pub(super) fn host_action_label(action: HostAction, host: &Host, vi: bool) -> &'
             (false, true) => "Gắn sao",
             (false, false) => "Star host",
         },
+        HostAction::Note => {
+            if vi {
+                "Ghi chú máy chủ"
+            } else {
+                "Host note"
+            }
+        }
         HostAction::Edit => {
             if vi {
                 "Sửa máy chủ"
@@ -207,6 +220,7 @@ pub(super) fn host_action_icon(action: HostAction, host: &Host) -> ShellIcon {
         HostAction::CopyRdpEndpoint => ShellIcon::Copy,
         HostAction::QuickDetails => ShellIcon::Info,
         HostAction::ToggleFavorite => ShellIcon::Star,
+        HostAction::Note => ShellIcon::File,
         HostAction::Edit => ShellIcon::Settings,
         HostAction::Delete => ShellIcon::Close,
     }
@@ -394,6 +408,7 @@ mod tests {
                 HostAction::OpenFilesSftp,
                 HostAction::AddTunnel,
                 HostAction::ToggleFavorite,
+                HostAction::Note,
                 HostAction::Edit,
                 HostAction::Delete,
             ]
@@ -404,6 +419,7 @@ mod tests {
                 HostAction::QuickDetails,
                 HostAction::CopyRdpEndpoint,
                 HostAction::ToggleFavorite,
+                HostAction::Note,
                 HostAction::Edit,
                 HostAction::Delete,
             ]

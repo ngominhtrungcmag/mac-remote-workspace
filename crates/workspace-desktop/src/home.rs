@@ -3,6 +3,7 @@ mod input;
 mod inventory;
 mod metadata;
 mod metadata_ui;
+mod notes_ui;
 mod store;
 
 use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
@@ -534,6 +535,7 @@ pub(super) struct Screen {
     grid_cols: Cell<usize>,
     pending_query: Task<()>,
     editor: Option<Editor>,
+    note_editor: Option<notes_ui::Editor>,
     deleting: Option<Host>,
     cancel_delete: FocusHandle,
     saving: bool,
@@ -592,6 +594,7 @@ impl Screen {
             search,
             pending_query: Task::ready(()),
             editor: None,
+            note_editor: None,
             deleting: None,
             cancel_delete: cx.focus_handle().tab_stop(true),
             saving: false,
@@ -1023,7 +1026,8 @@ impl Screen {
     }
 
     pub(super) fn has_overlay(&self) -> bool {
-        self.host_menu.is_some()
+        self.note_editor.is_some()
+            || self.host_menu.is_some()
             || self.toolbar_more_open
             || self.quick_details_host.is_some()
             || self.ssh_import.is_some()
@@ -1037,6 +1041,9 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) -> DismissOutcome {
+        if self.note_editor.is_some() {
+            return self.dismiss_note(window, cx);
+        }
         if self.close_quick_details(window, cx) {
             return DismissOutcome::Dismissed;
         }
@@ -1114,6 +1121,10 @@ impl Screen {
     pub(super) fn has_marked_text(&self, cx: &Context<Desktop>) -> bool {
         self.search_has_marked_text(cx)
             || self
+                .note_editor
+                .as_ref()
+                .is_some_and(|editor| editor.has_marked_text(cx))
+            || self
                 .editor
                 .as_ref()
                 .is_some_and(|editor| editor.has_marked_text(cx))
@@ -1178,11 +1189,18 @@ impl Screen {
     }
 
     pub(super) fn inventory_busy(&self) -> bool {
-        self.saving || self.metadata.review.is_some() || self.load != Load::Ready
+        self.saving
+            || self.note_editor.is_some()
+            || self.metadata.review.is_some()
+            || self.load != Load::Ready
     }
 
     pub(super) fn reload(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
-        if !self.saving && self.metadata.review.is_none() && self.load != Load::Loading {
+        if !self.saving
+            && self.note_editor.is_none()
+            && self.metadata.review.is_none()
+            && self.load != Load::Loading
+        {
             self.load = Load::Loading;
             self.error = None;
             Self::load_hosts(window, cx);
@@ -1660,7 +1678,8 @@ impl Screen {
             .iter()
             .filter(|&&index| self.hosts[index].profile.environment == Environment::Production)
             .count();
-        let editing = self.editor.is_some() || self.deleting.is_some();
+        let editing =
+            self.editor.is_some() || self.deleting.is_some() || self.note_editor.is_some();
         let layout = inventory::Layout::for_viewport(
             viewport_width,
             compact,
@@ -2818,6 +2837,9 @@ impl Screen {
 
     fn inspector(&self, cx: &mut Context<Desktop>) -> Div {
         let panel = panel().flex_grow().flex_basis(px(240.)).min_w_0();
+        if let Some(editor) = &self.note_editor {
+            return notes_ui::view(panel, editor, cx);
+        }
         if let Some(editor) = &self.editor {
             return self.editor_view(panel, editor, cx);
         }
@@ -2835,6 +2857,10 @@ impl Screen {
                         host.profile.name, host.profile.address, host.profile.port
                     )
                 })
+                .child(note(t(
+                    "The local host note, if any, will also be removed.",
+                    "Ghi chú cục bộ của máy chủ (nếu có) cũng sẽ bị xóa.",
+                )))
                 .children(self.error.map(field_error))
                 .child(self.commit_buttons(
                     t("Delete host", "Xóa máy chủ"),
@@ -3062,6 +3088,16 @@ impl Screen {
                                 move |home, window, cx| home.set_favorite(&id, favorite, window, cx)
                             },
                         ))
+                        .child({
+                            let id = host.id.clone();
+                            action(
+                                "open-host-note",
+                                t("Host note", "Ghi chú máy chủ"),
+                                false,
+                                cx,
+                                move |home, window, cx| home.open_note(&id, window, cx),
+                            )
+                        })
                         .child(action(
                             "edit-host",
                             t("Edit host", "Sửa máy chủ"),
@@ -3791,6 +3827,7 @@ fn execute_host_action(
         HostAction::AddTunnel => desktop.open_tunnel_for_host(host, window, cx),
         HostAction::CopyRdpEndpoint => desktop.home.copy_pc_endpoint(&host.id, cx),
         HostAction::QuickDetails => desktop.home.open_quick_details(&host.id, window, cx),
+        HostAction::Note => desktop.home.open_note(&host.id, window, cx),
         HostAction::ToggleFavorite => desktop.home.toggle_favorite(&host.id, window, cx),
         HostAction::Edit => desktop.home.edit_host(&host.id, window, cx),
         HostAction::Delete => {

@@ -79,3 +79,26 @@ Run these checks only if the relevant capability becomes available; they do not 
 - [ ] **Printer:** Explicitly redirect a test printer and print a harmless page; disable sharing and verify it is unavailable remotely and access ends on disconnect.
 - [ ] **RemoteApp:** Launch an authorized test application and check window, input and closure behavior; reject an invalid or unauthorized application without launching other commands.
 - [ ] **Network-adaptive quality:** Vary bandwidth and latency on a disposable connection; check quality adapts and recovers without losing input or bypassing certificate and authentication checks.
+
+## Host notes (source-build)
+
+In **All hosts**, select a saved host and choose **Host note** in the inspector;
+on narrower windows the same action is in the host's context menu. The editor
+shows the reviewed profile name, environment, protocol and endpoint. Enter a
+short operational reminder, review the full text, then select **Save note**.
+Nothing is saved automatically. Closing, navigating away or quitting with an
+unsaved edit requires an explicit discard; clearing an existing note requires
+separate confirmation. A note changed elsewhere cannot be overwritten from a
+stale editor: close it, reload the inventory and reopen the note.
+
+Notes are plain text (one line, up to 480 UTF-8 bytes), stored locally and
+attached to one saved inventory UUID. Two profiles for the same endpoint have
+separate notes; a shared profile has the same note in all its workspace
+memberships. This is not a per-login or credential store. Do not enter passwords,
+tokens, keys or confidential information. Notes are not part of inventory JSON
+exports, AI context, command history or remote operations. Rename and tag edits
+preserve notes; changing the protocol, address or port requires explicitly
+clearing the existing note first. Deleting a host removes its note in the same
+transaction. Multiline notes are deferred pending a native multiline input and
+IME/accessibility verification. This source feature is not a claim about the
+older preview archive.

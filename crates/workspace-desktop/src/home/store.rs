@@ -11,8 +11,11 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use super::{Environment, Protocol};
 
+#[path = "store/notes.rs"]
+pub(super) mod notes;
+
 const APP_ID: i64 = 0x4d525749;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 pub(super) const MAX_HOSTS: i64 = 20_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +257,9 @@ fn open(path: &Path) -> Result<Connection, Failure> {
         )
         .map_err(|_| OPEN_ERROR)?;
     }
+    if version < 4 {
+        notes::migrate(&tx)?;
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|_| OPEN_ERROR)?;
@@ -487,6 +493,9 @@ fn update_profile(
     profile: &Profile,
     favorite: Option<bool>,
 ) -> Result<(), Failure> {
+    // Notes belong to the saved connection profile, never a different endpoint.
+    // Preserve the note until the user explicitly clears it.
+    notes::guard_rebind(connection, id, revision, profile)?;
     let changed = connection
         .execute(
             "UPDATE hosts SET name=?1, address=?2, port=?3, protocol=?4, environment=?5,
@@ -718,7 +727,7 @@ mod tests {
         let path = root.path().join("private").join("inventory.sqlite3");
         let (hosts, _) = write(&path, Change::Insert(sample())).unwrap();
         let connection = Connection::open(&path).unwrap();
-        connection.execute_batch("ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; PRAGMA user_version=2;").unwrap();
+        connection.execute_batch("DROP TABLE host_notes; ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; PRAGMA user_version=2;").unwrap();
         drop(connection);
         assert_eq!(load(&path).unwrap(), hosts);
         assert_eq!(
@@ -795,7 +804,7 @@ mod tests {
 
         let connection = open(&path).unwrap();
         connection
-            .execute_batch("ALTER TABLE hosts DROP COLUMN favorite; ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; PRAGMA user_version=1;")
+            .execute_batch("DROP TABLE host_notes; ALTER TABLE hosts DROP COLUMN favorite; ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; PRAGMA user_version=1;")
             .unwrap();
         drop(connection);
 

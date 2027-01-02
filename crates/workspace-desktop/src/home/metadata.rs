@@ -232,6 +232,23 @@ mod tests {
     }
 
     #[test]
+    fn local_host_note_is_not_in_inventory_export() {
+        let root = tempfile::tempdir().unwrap();
+        let source = database(root.path(), "source");
+        let file = root.path().join("inventory.json");
+        let host = insert(&source, "Fixture", "192.0.2.10");
+        store::notes::save(&source, &host, "note-canary-never-export").unwrap();
+        assert_eq!(export_at(&source, &file).unwrap(), 1);
+        assert!(
+            !fs::read_to_string(&file)
+                .unwrap()
+                .contains("note-canary-never-export")
+        );
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert!(json["hosts"][0].get("note").is_none());
+    }
+
+    #[test]
     fn round_trip_preserves_allowlisted_fields_and_does_not_overwrite_export() {
         let root = tempfile::tempdir().unwrap();
         let source = database(root.path(), "source");
