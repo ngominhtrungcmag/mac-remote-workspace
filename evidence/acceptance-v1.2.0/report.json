@@ -1,0 +1,132 @@
+{
+  "schema": 1,
+  "tag": "v1.2.0",
+  "commit": "86599a0e7b794f5be9bfc94fcb5558f3e60afeb1",
+  "synthetic_only": true,
+  "targets": {
+    "macos-arm64": {
+      "artifact_sha256": null,
+      "scope": "not-tested",
+      "checks": {
+        "signed-install": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "onboarding-import": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "ssh-trust": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "ssh-sessions": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "sftp-integrity": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "tunnel-teardown": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "reconnect-recovery": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "mixed-workload-2h": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "migration-rollback": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "rdp-interoperability": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "agent-approval": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "accessibility": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "dependency-review": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "crash-recovery": {
+          "status": "not-tested",
+          "evidence": null
+        }
+      }
+    },
+    "macos-x86_64": {
+      "artifact_sha256": null,
+      "scope": "not-tested",
+      "checks": {
+        "signed-install": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "onboarding-import": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "ssh-trust": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "ssh-sessions": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "sftp-integrity": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "tunnel-teardown": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "reconnect-recovery": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "mixed-workload-2h": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "migration-rollback": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "rdp-interoperability": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "agent-approval": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "accessibility": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "dependency-review": {
+          "status": "not-tested",
+          "evidence": null
+        },
+        "crash-recovery": {
+          "status": "not-tested",
+          "evidence": null
+        }
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     NextControl, PreviousControl,
-    components::{ShellIcon, button, field_error, form_field, section_card},
+    components::{ShellIcon, button, disabled_button, field_error, form_field, section_card},
     rdp_window::RESOLUTIONS,
     theme::{self, t},
 };
@@ -538,11 +538,11 @@ impl Settings {
         cx: &Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        let control = button(id, label, selected);
         if enabled {
-            control.on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+            button(id, label, selected)
+                .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
         } else {
-            control.tab_stop(false).cursor_default().opacity(0.55)
+            disabled_button(id, label)
         }
     }
 }
