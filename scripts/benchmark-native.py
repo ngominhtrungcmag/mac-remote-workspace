@@ -125,7 +125,11 @@ def target_valid(target):
     need(type(target["ram_mib"]) is int and 0 < target["ram_mib"] <= 10_000_000, "Invalid RAM")
     need(target["display"] in ("appkit", "x11", "wayland", "win32", "none"), "Invalid display")
     need(target["scale"] in ("1x", "2x", "other", "none"), "Invalid scale")
-    need(match(VIEWPORT, target["viewport"]), "Invalid logical viewport")
+    if target["display"] == "none":
+        need(target["scale"] == "none" and target["viewport"] == "none",
+             "Headless source evidence cannot claim a display scale or viewport")
+    else:
+        need(target["scale"] != "none" and match(VIEWPORT, target["viewport"]), "Invalid native display geometry")
     need(target["launch_cache"] in ("cold", "warm", "uncontrolled"), "Invalid launch cache condition")
 
 
@@ -515,7 +519,7 @@ def main():
     create.add_argument("--ram-mib", required=True, type=int)
     create.add_argument("--display", required=True)
     create.add_argument("--scale", required=True)
-    create.add_argument("--viewport", default="1220x780")
+    create.add_argument("--viewport", help="observed logical window dimensions; omit for headless source fixtures")
     create.add_argument("--launch-cache", choices=("cold", "warm", "uncontrolled"), default="uncontrolled",
                         help="native inventory launch cache; separate cold/warm reports")
     fixture = sub.add_parser("inventory-fixture", help="print deterministic metadata-only import JSON")
@@ -545,7 +549,7 @@ def main():
             target = current_machine() | {
                 "tag": args.tag, "commit": args.commit, "artifact_sha256": args.artifact_sha256,
                 "binary_sha256": args.binary_sha256, "machine_class": args.machine_class,
-                "ram_mib": args.ram_mib, "display": args.display, "scale": args.scale, "viewport": args.viewport,
+                "ram_mib": args.ram_mib, "display": args.display, "scale": args.scale, "viewport": args.viewport or "none",
                 "launch_cache": args.launch_cache,
             }
             print(json.dumps(template(target), indent=2, allow_nan=False))

@@ -132,6 +132,14 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "samples"):
             bench.validate(report)
 
+    def test_headless_fixture_does_not_invent_a_viewport(self):
+        machine = target() | {"display": "none", "scale": "none", "viewport": "none"}
+        self.assertEqual(bench.template(machine)["target"]["viewport"], "none")
+        with self.assertRaisesRegex(ValueError, "Headless"):
+            bench.template(machine | {"viewport": "1220x780"})
+        with self.assertRaisesRegex(ValueError, "geometry"):
+            bench.template(machine | {"display": "appkit"})
+
     def test_cache_conditions_cannot_be_mixed(self):
         report, baseline, budgets = complete_native()
         report["target"]["launch_cache"] = "warm"
