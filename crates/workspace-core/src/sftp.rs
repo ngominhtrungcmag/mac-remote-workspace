@@ -2,6 +2,8 @@
 
 #![allow(unsafe_code, reason = "OpenSSH child process group cleanup")]
 
+pub mod plan;
+
 use crate::{ssh, tunnel::ProxyJumpChain};
 
 use std::{
@@ -66,6 +68,7 @@ impl<'a> BatchDeadline<'a> {
     }
 }
 const MAX_REMOTE_PATH_BYTES: usize = 4096;
+const MAX_QUEUE: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Endpoint {
@@ -181,6 +184,7 @@ pub struct SftpClient {
     agent_socket: Option<OsString>,
     cancelled: Arc<AtomicBool>,
     inherited_cancellation: Option<Arc<AtomicBool>>,
+    review_cancellation: Option<Arc<AtomicBool>>,
     timeout: Duration,
     download_idle_timeout: Duration,
     progress: Option<ProgressTarget>,
@@ -212,6 +216,7 @@ impl SftpClient {
             agent_socket: std::env::var_os("SSH_AUTH_SOCK"),
             cancelled: Arc::new(AtomicBool::new(false)),
             inherited_cancellation: None,
+            review_cancellation: None,
             timeout: DEFAULT_TIMEOUT,
             download_idle_timeout: DOWNLOAD_IDLE_TIMEOUT,
             progress: None,
@@ -246,6 +251,34 @@ impl SftpClient {
         self
     }
 
+    /// Compare the already-open client's immutable route to fresh metadata.
+    /// This reads no private key, makes no network request, and does not grant trust.
+    pub fn matches_metadata_route(
+        &self,
+        endpoint: &Endpoint,
+        user: &str,
+        identity: Option<&Path>,
+        chain: Option<&ProxyJumpChain>,
+    ) -> bool {
+        let actual = self.proxy_route.as_ref().map(|(_, route)| route);
+        let equal_hops = match (actual, chain) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.hops().len() == b.hops().len()
+                    && a.hops()
+                        .iter()
+                        .zip(b.hops())
+                        .all(|(x, y)| x.host == y.host && x.port == y.port && x.user == y.user)
+            }
+            _ => false,
+        };
+        self.endpoint == *endpoint
+            && self.user == user
+            && self.identity_file.as_deref() == identity
+            && equal_hops
+            && !self.is_cancelled()
+    }
+
     pub fn cancellation(&self) -> Arc<AtomicBool> {
         self.cancelled.clone()
     }
@@ -257,6 +290,10 @@ impl SftpClient {
         self.cancelled.load(Ordering::Acquire)
             || self
                 .inherited_cancellation
+                .as_ref()
+                .is_some_and(|token| token.load(Ordering::Acquire))
+            || self
+                .review_cancellation
                 .as_ref()
                 .is_some_and(|token| token.load(Ordering::Acquire))
     }
@@ -416,6 +453,7 @@ impl SftpClient {
             agent_socket: self.agent_socket.clone(),
             cancelled: cancellation,
             inherited_cancellation: Some(self.cancelled.clone()),
+            review_cancellation: self.review_cancellation.clone(),
             timeout: self.timeout,
             download_idle_timeout: self.download_idle_timeout,
             progress: None,
@@ -429,6 +467,7 @@ impl SftpClient {
     fn independent(&self, timeout: Duration) -> Self {
         let mut client = self.with_cancellation(Arc::default());
         client.inherited_cancellation = None;
+        client.review_cancellation = None;
         client.timeout = timeout;
         client
     }
@@ -613,6 +652,7 @@ pub struct TransferQueue {
     jobs: Arc<Mutex<Vec<TransferSnapshot>>>,
     cancellations: Arc<Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>>,
     running: Arc<AtomicBool>,
+    reviewed_ids: Mutex<std::collections::HashSet<u64>>,
 }
 
 impl Default for TransferQueue {
@@ -628,6 +668,7 @@ impl TransferQueue {
             jobs: Arc::new(Mutex::new(Vec::new())),
             cancellations: Arc::new(Mutex::new(std::collections::HashMap::new())),
             running: Arc::new(AtomicBool::new(false)),
+            reviewed_ids: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -662,6 +703,174 @@ impl TransferQueue {
         self.enqueue(client, TransferKind::Upload, local, remote, policy)
     }
 
+    /// Submit one consumed review as an atomic no-clobber batch. The caller's
+    /// guard is a local immutable connection/saved-route check, never a remote
+    /// command. It is checked before reserving and before each worker starts,
+    /// and again after private staging, before sending any remote upload.
+    pub fn enqueue_reviewed_uploads(
+        &self,
+        client: Arc<SftpClient>,
+        batch: plan::ReviewedBatch,
+        review_cancellation: Arc<AtomicBool>,
+        guard: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<u64>, Error> {
+        if batch.scope.endpoint != client.endpoint
+            || batch.scope.username != client.user
+            || client.is_cancelled()
+            || review_cancellation.load(Ordering::Acquire)
+            || !guard()
+        {
+            return Err(Error::Cancelled);
+        }
+        if batch.jobs.is_empty() || batch.jobs.len() > plan::MAX_PLAN_ITEMS {
+            return Err(Error::InvalidPath);
+        }
+        let mut rows = Vec::with_capacity(batch.jobs.len());
+        for item in batch.jobs {
+            let source = item.source().to_str().ok_or(Error::Local)?.to_owned();
+            let destination = mutable_remote_path(&item.destination)?;
+            if destination != item.destination {
+                return Err(Error::InvalidPath);
+            }
+            rows.push((item, source, destination));
+        }
+        let count = rows.len();
+        let mut jobs = self.jobs.lock().expect("transfer queue lock poisoned");
+        if jobs
+            .len()
+            .checked_add(count)
+            .is_none_or(|total| total > MAX_QUEUE)
+        {
+            return Err(Error::OutputLimit);
+        }
+        // All enqueue paths hold the jobs lock while reserving IDs.
+        let first = self.next_id.load(Ordering::Relaxed);
+        let next = first.checked_add(count as u64).ok_or(Error::OutputLimit)?;
+        self.next_id.store(next, Ordering::Relaxed);
+        let mut cancellations = self
+            .cancellations
+            .lock()
+            .expect("transfer queue lock poisoned");
+        let mut reviewed_ids = self
+            .reviewed_ids
+            .lock()
+            .expect("transfer queue lock poisoned");
+        let mut work = Vec::with_capacity(count);
+        let mut ids = Vec::with_capacity(count);
+        for (offset, (item, source, destination)) in rows.into_iter().enumerate() {
+            let id = first + offset as u64;
+            let token = Arc::new(AtomicBool::new(false));
+            jobs.push(TransferSnapshot {
+                id,
+                kind: TransferKind::Upload,
+                source,
+                destination,
+                status: TransferStatus::Queued,
+                bytes_transferred: None,
+                total_bytes: Some(item.size()),
+            });
+            cancellations.insert(id, token.clone());
+            work.push((id, item, token));
+            reviewed_ids.insert(id);
+            ids.push(id);
+        }
+        drop(reviewed_ids);
+        drop(cancellations);
+        drop(jobs);
+        let snapshots = self.jobs.clone();
+        let tokens = self.cancellations.clone();
+        let running = self.running.clone();
+        let spawned = thread::Builder::new()
+            .name("reviewed-upload-batch".into())
+            .spawn(move || {
+                for (id, item, token) in work {
+                    let canceled = || {
+                        token.load(Ordering::Acquire)
+                            || review_cancellation.load(Ordering::Acquire)
+                            || client.is_cancelled()
+                    };
+                    // Preserve existing one-subprocess queue concurrency. One
+                    // batch owns one worker rather than a waiting thread per file.
+                    let acquired = loop {
+                        if canceled() {
+                            break false;
+                        }
+                        if !running.swap(true, Ordering::AcqRel) {
+                            break true;
+                        }
+                        thread::sleep(Duration::from_millis(30));
+                    };
+                    let result = if !acquired || canceled() || !guard() {
+                        Err(Error::Cancelled)
+                    } else {
+                        update_transfer(&snapshots, id, TransferStatus::Running);
+                        // Copy actual reviewed bytes first. Local copy progress
+                        // is not remote progress and is intentionally not shown.
+                        item.local.stage(canceled).and_then(|stage| {
+                            if canceled() || !guard() {
+                                return Err(Error::Cancelled);
+                            }
+                            let mut operation = client.with_cancellation(token.clone());
+                            operation.review_cancellation = Some(review_cancellation.clone());
+                            operation.progress = Some(ProgressTarget {
+                                jobs: snapshots.clone(),
+                                id,
+                            });
+                            operation.upload(
+                                stage.path(),
+                                &item.destination,
+                                ConflictPolicy::Reject,
+                            )
+                        })
+                    };
+                    let status = match result {
+                        Ok(()) => TransferStatus::Succeeded,
+                        Err(Error::Cancelled) => TransferStatus::Cancelled,
+                        Err(error) => TransferStatus::Failed(error),
+                    };
+                    update_snapshot(&snapshots, id, |row| {
+                        row.status = status;
+                        if status == TransferStatus::Succeeded {
+                            row.bytes_transferred = Some(item.size());
+                            row.total_bytes = Some(item.size());
+                        }
+                    });
+                    if acquired {
+                        running.store(false, Ordering::Release);
+                    }
+                    tokens
+                        .lock()
+                        .expect("transfer queue lock poisoned")
+                        .remove(&id);
+                }
+            });
+        if spawned.is_err() {
+            {
+                let mut tokens = self
+                    .cancellations
+                    .lock()
+                    .expect("transfer queue lock poisoned");
+                for id in &ids {
+                    tokens.remove(id);
+                }
+            }
+            for id in &ids {
+                update_transfer(&self.jobs, *id, TransferStatus::Failed(Error::Local));
+            }
+            return Err(Error::Local);
+        }
+        Ok(ids)
+    }
+
+    /// Reviewed batches never expose a replace/replay capability, including
+    /// the interval before their IDs have been delivered back to the UI.
+    pub fn is_reviewed(&self, id: u64) -> bool {
+        self.reviewed_ids
+            .lock()
+            .expect("transfer queue lock poisoned")
+            .contains(&id)
+    }
+
     pub fn cancel(&self, id: u64) -> bool {
         let Some(token) = self
             .cancellations
@@ -684,7 +893,6 @@ impl TransferQueue {
         destination: String,
         policy: ConflictPolicy,
     ) -> Result<u64, Error> {
-        const MAX_QUEUE: usize = 256;
         let mut jobs = self.jobs.lock().expect("transfer queue lock poisoned");
         if jobs.len() >= MAX_QUEUE {
             return Err(Error::OutputLimit);

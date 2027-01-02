@@ -1,5 +1,6 @@
 mod local;
 mod review;
+mod upload_plan;
 
 use gpui::{
     App, Context, Div, FontWeight, PathPromptOptions, SharedString, Stateful, Window, div,
@@ -344,6 +345,7 @@ pub(super) struct Screen {
     remote_selected: Option<RemoteEntry>,
     safety_dialog: Option<SafetyDialog>,
     transfer_queue: Arc<TransferQueue>,
+    upload_plan: upload_plan::State,
     queue_refreshing: bool,
     local_filter: Option<gpui::Entity<Input>>,
     remote_filter: Option<gpui::Entity<Input>>,
@@ -437,6 +439,7 @@ impl Screen {
 
     fn reset_remote_session_for_host(&mut self, target: HostTarget) {
         self.session_user = None;
+        self.invalidate_upload_scope();
         self.host_generation = self.host_generation.wrapping_add(1);
         // Drop the browser's SftpClient handle without cancelling it so already-queued
         // transfers for the previous host keep running cleanly against that host.
@@ -509,6 +512,7 @@ impl Screen {
 
     fn disconnect_sftp(&mut self, cx: &mut Context<Desktop>) {
         self.session_user = None;
+        self.invalidate_upload_scope();
         self.host_generation = self.host_generation.wrapping_add(1);
         self.sftp = None;
         self.remote_entries = None;
@@ -566,7 +570,7 @@ impl Screen {
     }
 
     pub(super) fn has_safety_dialog(&self) -> bool {
-        self.safety_dialog.is_some()
+        self.safety_dialog.is_some() || self.upload_plan.open
     }
 
     pub(super) fn dismiss_safety_dialog(&mut self, cx: &mut Context<Desktop>) -> bool {
@@ -578,6 +582,9 @@ impl Screen {
     }
 
     fn dismiss_safety_dialog_state(&mut self) -> bool {
+        if self.upload_plan.dismiss(&self.transfer_queue) {
+            return true;
+        }
         if self.safety_dialog.take().is_some() {
             self.pending_overwrite = None;
             self.rename_input = None;
@@ -609,7 +616,7 @@ impl Screen {
     }
 
     fn detect_collision_for_prompt(&mut self, snapshots: &[sftp::TransferSnapshot]) -> bool {
-        if self.safety_dialog.is_some() {
+        if self.safety_dialog.is_some() || self.upload_plan.open {
             return false;
         }
         for transfer in snapshots {
@@ -617,6 +624,7 @@ impl Screen {
                 transfer.status,
                 TransferStatus::Failed(sftp::Error::Collision)
             ) && !self.prompted_collisions.contains(&transfer.id)
+                && !self.transfer_queue.is_reviewed(transfer.id)
             {
                 self.prompted_collisions.insert(transfer.id);
                 let context = self.transfer_contexts.get(&transfer.id).cloned();
@@ -887,6 +895,7 @@ impl Screen {
             remote_selected: None,
             safety_dialog: None,
             transfer_queue: Arc::new(TransferQueue::new()),
+            upload_plan: upload_plan::State::default(),
             queue_refreshing: false,
             local_filter: {
                 let input = cx.new(|cx| {
@@ -984,6 +993,7 @@ impl Screen {
                 })
             })
             .unwrap_or_else(|| HostTarget::from_endpoint(&endpoint.address, endpoint.port));
+        self.invalidate_upload_scope();
         self.host_generation = self.host_generation.wrapping_add(1);
         let generation = self.host_generation;
         self.active_host = Some(target);
@@ -1062,6 +1072,9 @@ impl Screen {
                 return;
             }
         };
+        if self.remote_path != path {
+            self.invalidate_upload_scope();
+        }
         let generation = self.host_generation;
         self.remote_path = path.clone();
         if let Some(input) = &self.sftp_path {
@@ -1832,10 +1845,12 @@ impl Screen {
                     }),
             )
             .children(self.safety_modal(cx))
+            .children(self.upload_plan_modal(cx))
     }
 
     fn browser(&self, hosts: &[Host], cx: &mut Context<Desktop>) -> Div {
         let can_upload = self.sftp.is_some() && !self.remote_loading;
+        let can_plan_upload = self.can_plan_upload();
         let can_download =
             self.sftp.is_some() && self.remote_selected.is_some() && !self.remote_loading;
         let transfer_actions = div()
@@ -1860,6 +1875,21 @@ impl Screen {
                         .when(!can_upload, |btn| btn.opacity(0.45).cursor_default())
                         .when(can_upload, |btn| {
                             btn.on_click(cx.listener(|this, _, _, cx| this.files.upload_local(cx)))
+                        }),
+                    )
+                    .child(
+                        button(
+                            "files-plan-upload",
+                            t("Plan uploads…", "Lập kế hoạch tải lên…"),
+                            false,
+                        )
+                        .min_h(px(28.))
+                        .py_1()
+                        .when(!can_plan_upload, |btn| btn.opacity(0.45).cursor_default())
+                        .when(can_plan_upload, |btn| {
+                            btn.on_click(
+                                cx.listener(|this, _, _, cx| this.files.choose_upload_plan(cx)),
+                            )
                         }),
                     )
                     .child(
@@ -2898,6 +2928,7 @@ impl Screen {
                         )),
                 ),
         );
+        queue = queue.children(self.upload_batch_progress(&snapshots, cx));
         let visible = snapshots
             .into_iter()
             .filter(|transfer| match self.queue_filter {
@@ -3703,6 +3734,7 @@ fn stale_mutation_message() -> Div {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        self.invalidate_upload_scope();
         self.cancel_active_transfers();
     }
 }
