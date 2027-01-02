@@ -148,6 +148,11 @@ impl<T> Tabs<T> {
         self.last
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn selection_epoch(&self) -> u64 {
+        self.selection_epoch
+    }
+
     pub(super) fn selected(&self) -> Option<u64> {
         self.selected
     }
@@ -2166,6 +2171,11 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                 }),
                         ),
                 )
+                .map(|bar| {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    let bar = bar.child(super::session_dock::toggle(desktop, cx));
+                    bar
+                })
                 .child(lifecycle_pill(state))
                 .child({
                     let subtitle = remote.map_or_else(
@@ -2299,6 +2309,19 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         )),
                     )
                 })
+                .child(
+                    button(
+                        "terminal-agent-center",
+                        theme::t("Agent review", "Kiểm tra Agent"),
+                        desktop.terminal_ai.center_open(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.sessions.selected().unwrap_or_default() == id {
+                            this.terminal_ai.toggle_center();
+                            cx.notify();
+                        }
+                    })),
+                )
                 .when(remote.is_some(), |bar| {
                     bar.child(
                         button(
@@ -2315,9 +2338,10 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 .map(|bar| pane_controls(bar, desktop, id, cx))
                 .child(control),
         )
-        .when(desktop.terminal_ai.open(), |panel| {
-            panel.child(desktop.ai_panel(cx))
-        })
+        .when(
+            desktop.terminal_ai.open() || desktop.terminal_ai.center_open(),
+            |panel| panel.child(desktop.ai_panel(cx)),
+        )
         .when(state == LifecycleState::Interrupted, |panel| {
             panel.child(
                 div()

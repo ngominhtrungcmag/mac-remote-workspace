@@ -1,6 +1,8 @@
 mod local;
 mod review;
 
+use super::session_dock::FilesPin;
+
 use gpui::{
     App, Context, Div, FontWeight, PathPromptOptions, SharedString, Stateful, Window, div,
     prelude::*, px, rgb,
@@ -88,23 +90,40 @@ impl HostTarget {
     }
 }
 
+fn remote_plan(
+    hosts: Result<Vec<Host>, &'static str>,
+    id: Option<&str>,
+    endpoint: &workspace_core::ssh::Endpoint,
+    user: &str,
+    pin: Option<&FilesPin>,
+) -> Result<route::Plan, &'static str> {
+    let hosts = hosts?;
+    if let Some(pin) = pin {
+        pin.validate(&hosts, id, endpoint.address(), endpoint.port(), user)?;
+    }
+    route::plan(Ok(hosts), id, id.is_some(), endpoint, user)
+}
+
 /// Blocking: resolves the saved route, requires every key already trusted, lists.
 fn open_remote(
     id: Option<String>,
     endpoint: sftp::Endpoint,
     user: &str,
     path: &str,
+    pin: Option<FilesPin>,
 ) -> Result<(Arc<SftpClient>, Vec<RemoteEntry>), String> {
     let fail = |error| route::explain(error).to_owned();
     let store = super::home::ssh_trust_directory().map_err(fail)?;
     let target =
         workspace_core::ssh::Endpoint::new(&endpoint.address, endpoint.port).map_err(fail)?;
-    let plan = route::plan(
+    // The worker re-reads the same snapshot it validates and plans against,
+    // before any trust probe or SFTP process.
+    let plan = remote_plan(
         super::home::saved_hosts(),
         id.as_deref(),
-        id.is_some(),
         &target,
         user,
+        pin.as_ref(),
     )
     .map_err(fail)?;
     let chain = route::trusted(route::verify(
@@ -331,6 +350,8 @@ pub(super) struct Screen {
     active_host: Option<HostTarget>,
     /// The saved host this screen was last opened for; picks its route.
     host_id: Option<String>,
+    /// In-memory context for a separate dock-initiated connection.
+    dock_pin: Option<FilesPin>,
     session_user: Option<String>,
     transfer_hosts: HashMap<u64, HostTarget>,
     transfer_contexts: HashMap<u64, TransferContext>,
@@ -436,6 +457,7 @@ impl Screen {
     }
 
     fn reset_remote_session_for_host(&mut self, target: HostTarget) {
+        self.dock_pin = None;
         self.session_user = None;
         self.host_generation = self.host_generation.wrapping_add(1);
         // Drop the browser's SftpClient handle without cancelling it so already-queued
@@ -528,6 +550,30 @@ impl Screen {
             });
         }
         cx.notify();
+    }
+
+    /// Never silently reuse or dismantle an existing independent SFTP
+    /// connection or transfer. The user can finish/disconnect in Files first.
+    pub(super) fn can_prepare_dock(&self) -> bool {
+        self.sftp.is_none()
+            && self.remote_entries.is_none()
+            && !self.remote_loading
+            && self.safety_dialog.is_none()
+            && self.active_transfer_count() == 0
+    }
+
+    pub(super) fn prepare_dock(&mut self, pin: FilesPin, cx: &mut Context<Desktop>) -> bool {
+        if !self.can_prepare_dock() {
+            return false;
+        }
+        // A successful preflight guarantees no active client or transfer.
+        // Apply the exact target directly rather than asking the ordinary
+        // prefill path (which may leave an unrelated dialog or target intact).
+        let target = HostTarget::from_host(&pin.host);
+        self.apply_host_switch(target, Some(pin.host.id.clone()), Some(&pin.user), cx);
+        self.dock_pin = Some(pin);
+        cx.notify();
+        true
     }
 
     pub(super) fn prefill_from_host(
@@ -874,6 +920,7 @@ impl Screen {
             host_generation: 0,
             active_host: None,
             host_id: None,
+            dock_pin: None,
             session_user: None,
             transfer_hosts: HashMap::new(),
             transfer_contexts: HashMap::new(),
@@ -953,6 +1000,19 @@ impl Screen {
             );
             return;
         }
+        if let Some(pin) = &self.dock_pin
+            && let Err(error) = pin.validate(
+                inventory,
+                self.host_id.as_deref(),
+                &endpoint.address,
+                endpoint.port,
+                &user,
+            )
+        {
+            self.remote_error = Some(error.into());
+            cx.notify();
+            return;
+        }
         if self.active_host.as_ref().is_some_and(|active| {
             !active.same_endpoint(&HostTarget::from_endpoint(&endpoint.address, endpoint.port))
         }) {
@@ -994,11 +1054,12 @@ impl Screen {
         self.remote_error = None;
         self.remote_notice = None;
         let id = self.host_id.clone();
+        let pin = self.dock_pin.clone();
         let requested_path = path.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { open_remote(id, endpoint, &user, &path) })
+                .spawn(async move { open_remote(id, endpoint, &user, &path, pin) })
                 .await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
@@ -1762,6 +1823,51 @@ impl Screen {
                         .child(sftp_pill),
                 )),
             )
+            .when_some(self.dock_pin.as_ref(), |page, pin| {
+                let rendered_pin = pin.clone();
+                page.child(
+                    div().px_5().pt_2().child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(callout_box(
+                                ShellIcon::Lock,
+                                theme::cyan_accent(),
+                                theme::info_bg(),
+                                theme::border(),
+                                format!(
+                                    "{} · {}",
+                                    t("Pinned SSH target", "Đích SSH đã ghim"),
+                                    pin.target()
+                                ),
+                                pin.route_label(),
+                            )))
+                            .when(self.can_prepare_dock(), |bar| {
+                                bar.child(
+                                    button(
+                                        "files-independent-setup",
+                                        t("Use independent setup", "Dùng thiết lập độc lập"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if this.tab == super::Tab::Files
+                                                && this.files.can_prepare_dock()
+                                                && this.files.dock_pin.as_ref()
+                                                    == Some(&rendered_pin)
+                                            {
+                                                this.files.dock_pin = None;
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                )
+                            }),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -4085,6 +4191,100 @@ fn remote_parent_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_worker_rejects_changed_saved_route_before_transport_plan() {
+        use super::super::home::{ConnectionOptions, Profile};
+        let mut host = Host {
+            id: "fixture".into(),
+            revision: 1,
+            favorite: false,
+            profile: Profile {
+                name: "fixture".into(),
+                address: "db.example.test".into(),
+                port: 2222,
+                protocol: Protocol::Ssh,
+                environment: Environment::Production,
+                tags: String::new(),
+            },
+            options: ConnectionOptions::default(),
+        };
+        host.options.proxy_jump = Some("jump-a.example.test".into());
+        let endpoint = workspace_core::ssh::Endpoint::new("db.example.test", 2222).unwrap();
+        let pin = FilesPin {
+            host: host.clone(),
+            user: "deploy".into(),
+        };
+        assert!(
+            remote_plan(
+                Ok(vec![host.clone()]),
+                Some("fixture"),
+                &endpoint,
+                "deploy",
+                Some(&pin)
+            )
+            .is_ok()
+        );
+        let mut changed = host;
+        changed.options.proxy_jump = Some("jump-b.example.test".into());
+        // Independent user-configured Files setup could still resolve the changed route.
+        assert!(
+            remote_plan(
+                Ok(vec![changed.clone()]),
+                Some("fixture"),
+                &endpoint,
+                "deploy",
+                None
+            )
+            .is_ok()
+        );
+        // A pinned dock never silently adopts it.
+        assert!(
+            remote_plan(
+                Ok(vec![changed.clone()]),
+                Some("fixture"),
+                &endpoint,
+                "deploy",
+                Some(&pin)
+            )
+            .is_err()
+        );
+        assert!(
+            remote_plan(
+                Ok(vec![changed]),
+                Some("fixture"),
+                &endpoint,
+                "ops",
+                Some(&pin)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dock_cannot_replace_an_existing_remote_listing_or_pending_load() {
+        let mut screen = Screen::default();
+        assert!(screen.can_prepare_dock());
+        screen.remote_loading = true;
+        assert!(!screen.can_prepare_dock());
+        screen.remote_loading = false;
+        screen.remote_entries = Some(Vec::new());
+        assert!(!screen.can_prepare_dock());
+        screen.remote_entries = None;
+        assert!(screen.can_prepare_dock());
+        // Metadata-only client: no process or remote request.
+        screen.sftp = Some(Arc::new(
+            SftpClient::new(
+                sftp::Endpoint::new("other.example.test", 22).unwrap(),
+                "other-account",
+                "/nonexistent/fixture-known-hosts",
+            )
+            .unwrap(),
+        ));
+        assert!(!screen.can_prepare_dock());
+        screen.sftp = None;
+        assert!(screen.can_prepare_dock());
+    }
 
     #[test]
     fn switching_panes_changes_active_pane() {
