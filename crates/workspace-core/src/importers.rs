@@ -85,12 +85,13 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -136,21 +137,20 @@ pub fn parse_putty_reg(content: &str) -> Result<Vec<ImportedHost>, ImportError> 
                 .as_deref()
                 .map(|p| p.eq_ignore_ascii_case("ssh"))
                 .unwrap_or(true);
-            if is_ssh {
-                if let (Some(name), Some(host)) = (validate_name(&raw_name), hostname.take()) {
-                    if Endpoint::new(&host, *port).is_ok() {
-                        let valid_user = user.take().filter(|u| validate_user(u).is_ok());
-                        hosts.push(ImportedHost {
-                            name,
-                            hostname: host,
-                            port: *port,
-                            user: valid_user,
-                            protocol: ImportedProtocol::Ssh,
-                            source: ImportSource::Putty,
-                            warnings: std::mem::take(warnings),
-                        });
-                    }
-                }
+            if is_ssh
+                && let (Some(name), Some(host)) = (validate_name(&raw_name), hostname.take())
+                && Endpoint::new(&host, *port).is_ok()
+            {
+                let valid_user = user.take().filter(|u| validate_user(u).is_ok());
+                hosts.push(ImportedHost {
+                    name,
+                    hostname: host,
+                    port: *port,
+                    user: valid_user,
+                    protocol: ImportedProtocol::Ssh,
+                    source: ImportSource::Putty,
+                    warnings: std::mem::take(warnings),
+                });
             }
         }
         *hostname = None;
@@ -176,10 +176,10 @@ pub fn parse_putty_reg(content: &str) -> Result<Vec<ImportedHost>, ImportError> 
                 &mut protocol,
                 &mut warnings,
             );
-            if let Some(rest) = line.strip_prefix(PREFIX).and_then(|s| s.strip_suffix(']')) {
-                if !rest.eq_ignore_ascii_case("Default%20Settings") {
-                    current_name = Some(percent_decode(rest));
-                }
+            if let Some(rest) = line.strip_prefix(PREFIX).and_then(|s| s.strip_suffix(']'))
+                && !rest.eq_ignore_ascii_case("Default%20Settings")
+            {
+                current_name = Some(percent_decode(rest));
             }
             continue;
         }
@@ -211,14 +211,12 @@ pub fn parse_putty_reg(content: &str) -> Result<Vec<ImportedHost>, ImportError> 
                 }
             }
             "PortNumber" => {
-                if let Some(hex) = val.strip_prefix("dword:") {
-                    if let Ok(parsed) = u32::from_str_radix(hex.trim(), 16) {
-                        if let Ok(p) = u16::try_from(parsed) {
-                            if p > 0 {
-                                port = p;
-                            }
-                        }
-                    }
+                if let Some(hex) = val.strip_prefix("dword:")
+                    && let Ok(parsed) = u32::from_str_radix(hex.trim(), 16)
+                    && let Ok(p) = u16::try_from(parsed)
+                    && p > 0
+                {
+                    port = p;
                 }
             }
             "PublicKeyFile" => {
