@@ -9,6 +9,7 @@ use std::sync::{
 use gpui::{Context, Div, Entity, FocusHandle, FontWeight, Task, Window, div, prelude::*, px, rgb};
 use workspace_core::{
     ssh::{self, Endpoint, HostKey},
+    ssh_effective::{self, Authentication, TerminalPolicy},
     terminal::Terminal,
     tunnel::ProxyJumpChain,
 };
@@ -211,6 +212,7 @@ pub(super) struct Connection {
     pub(super) username: Entity<Input>,
     password: Entity<Input>,
     auth_mode: AuthMode,
+    effective_open: bool,
     remember_username: bool,
     session_only: bool,
     cancel_focus: FocusHandle,
@@ -391,6 +393,7 @@ impl Desktop {
             username,
             password,
             auth_mode: AuthMode::Agent,
+            effective_open: false,
             remember_username: initial.remember_username,
             session_only: false,
             cancel_focus: cx.focus_handle().tab_stop(true),
@@ -571,6 +574,8 @@ impl Desktop {
             Ok(Checked::Stopped(route::Verdict::Trusted(_))) => setup.phase = Phase::Ready,
             Ok(Checked::RouteChanged(options)) => {
                 setup.retry_host.options = options;
+                setup.password.update(cx, |input, _| input.clear());
+                setup.effective_open = true;
                 setup.phase = Phase::Ready;
                 setup.message = Some((
                     theme::t(
@@ -582,6 +587,7 @@ impl Desktop {
                 ));
             }
             Err(error) => {
+                setup.password.update(cx, |input, _| input.clear());
                 setup.phase = Phase::Ready;
                 setup.message = Some((error, true));
             }
@@ -778,6 +784,84 @@ impl Connection {
         line
     }
 
+    /// A metadata-only view of the actual generated destination directives.
+    /// Does not resolve aliases, inspect keys, load external config or start a
+    /// connection. A fresh route and strict host-key check are still required.
+    fn effective_options(&self) -> Div {
+        let options = &self.retry_host.options;
+        let policy = TerminalPolicy::new(
+            options.identity_path.is_some(),
+            self.auth_mode == AuthMode::Password,
+            options.keepalive,
+        );
+        let auth = match policy.authentication {
+            Authentication::Agent => theme::t("Local agent", "Tác nhân cục bộ"),
+            Authentication::AgentThenPassword => theme::t(
+                "Local agent, then one password prompt",
+                "Tác nhân cục bộ, rồi một lần nhập mật khẩu",
+            ),
+            Authentication::SelectedKey => theme::t(
+                "Selected identity only (agent may sign for that key)",
+                "Chỉ khóa đã chọn (tác nhân có thể ký cho khóa đó)",
+            ),
+            Authentication::SelectedKeyPassphrase => theme::t(
+                "Selected identity only; one key passphrase",
+                "Chỉ khóa đã chọn; một lần nhập passphrase",
+            ),
+        };
+        let source = if self.retry_host.revision != 0 {
+            theme::t("Saved profile metadata", "Thông tin hồ sơ đã lưu")
+        } else {
+            theme::t("Current connection metadata", "Thông tin kết nối hiện tại")
+        };
+        let config = if options.proxy_jump.is_some() {
+            theme::t(
+                "Private app-generated jump config (not created yet)",
+                "Cấu hình chặng riêng do ứng dụng tạo (chưa tạo)",
+            )
+        } else {
+            "/dev/null"
+        };
+        let mut preview = div()
+            .w_full()
+            .min_w_0()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::bg()))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(key_value_row(theme::t("Source", "Nguồn"), source, false))
+            .child(key_value_row("-F", config, true))
+            .child(key_value_row(theme::t("Authentication", "Xác thực"), auth, false))
+            .child(div().text_size(px(12.)).text_color(rgb(theme::muted())).child(theme::t(
+                "The route above and these destination flags come from the app, not a live OpenSSH resolution. User/system SSH config, Include, Match, ProxyCommand and imported agent forwarding are not executed or applied. Original import source paths are not retained.",
+                "Tuyến bên trên và các tùy chọn đích này do ứng dụng tạo, không phải cấu hình OpenSSH đã phân giải. Không chạy hay áp dụng cấu hình SSH cá nhân/hệ thống, Include, Match, ProxyCommand và chuyển tiếp tác nhân đã nhập. Không lưu đường dẫn nguồn nhập ban đầu.",
+            )));
+        if let Some(path) = &options.identity_path {
+            preview = preview.child(match ssh_effective::identity_path_for_preview(path) {
+                Ok(path) => key_value_row("-i (saved path)", path.to_owned(), true),
+                Err(error) => field_error(error),
+            }).child(div().text_size(px(12.)).text_color(rgb(theme::muted())).child(theme::t(
+                "Key path and file permissions must pass validation before connecting. Preview never reads private keys.",
+                "Đường dẫn và quyền tệp khóa phải được xác thực trước khi kết nối. Xem trước không đọc khóa bí mật.",
+            )));
+        }
+        preview
+            .when(options.proxy_jump.is_some(), |view| {
+                view.child(div().text_size(px(12.)).text_color(rgb(theme::muted())).child(theme::t(
+                    "Jump hops use local agent authentication and separate strict pins; destination-only options do not configure hop identities or keepalive.",
+                    "Các chặng dùng tác nhân cục bộ và khóa máy chủ riêng biệt; tùy chọn đích không cấu hình khóa hoặc keepalive cho các chặng.",
+                )))
+            })
+            .children(policy.directives().into_iter().map(|option| {
+                let (label, value) = option.split_once('=').expect("literal OpenSSH directive");
+                key_value_row(label, value, true)
+            }))
+    }
+
     pub(super) fn view(&self, cx: &mut Context<Desktop>) -> Div {
         let generation = self.guard.generation;
         let options = &self.retry_host.options;
@@ -814,12 +898,17 @@ impl Connection {
                         ).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(setup) = this.current_setup(generation) {
                                 setup.auth_mode = AuthMode::Agent;
+                                setup.password.update(cx, |input, _| input.clear());
                                 cx.notify();
                             }
                         })))
                         .child(button(
                             "ssh-auth-password",
-                            theme::t("One-shot password", "Mật khẩu một lần"),
+                            if options.identity_path.is_some() {
+                                theme::t("One-shot key passphrase", "Passphrase khóa một lần")
+                            } else {
+                                theme::t("One-shot password", "Mật khẩu một lần")
+                            },
                             self.auth_mode == AuthMode::Password,
                         ).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(setup) = this.current_setup(generation) {
@@ -831,15 +920,15 @@ impl Connection {
                 .when(self.auth_mode == AuthMode::Password, |view| {
                     view.child(self.password.clone()).child(
                         div().text_color(rgb(theme::muted())).child(theme::t(
-                            "Password is used once and is never saved.",
-                            "Mật khẩu chỉ dùng một lần và không bao giờ được lưu.",
+                            "Password or key passphrase is used once and is never saved.",
+                            "Mật khẩu hoặc passphrase khóa chỉ dùng một lần và không được lưu.",
                         )),
                     )
                 })
                 .when(self.auth_mode == AuthMode::Agent, |view| {
                     view.child(div().text_color(rgb(theme::muted())).child(theme::t(
-                        "Authentication uses identities in your SSH agent.",
-                        "Xác thực bằng các khóa có sẵn trong tác nhân SSH của bạn.",
+                        "Authentication uses the selected key, if set, or identities available in your SSH agent.",
+                        "Xác thực dùng khóa đã chọn, nếu có, hoặc các khóa có sẵn trong tác nhân SSH.",
                     )))
                     .when(self.retry_host.revision != 0 && !self.session_only, |view| {
                         let checked = self.remember_username;
@@ -1239,6 +1328,28 @@ impl Connection {
                     .text_color(rgb(theme::muted()))
                     .child(note)
             }))
+            .when(matches!(self.phase, Phase::Ready), |view| {
+                view.child(div().w_full().min_w_0().flex().flex_col().gap_2()
+                    .child(div().text_size(px(12.)).text_color(rgb(theme::muted())).child(theme::t(
+                        "Keyboard-interactive authentication, OTP and multi-prompt MFA are not supported. If required, cancel and use an approved client or an administrator-supported key/agent method. No automatic credential retries.",
+                        "Chưa hỗ trợ xác thực keyboard-interactive, OTP và MFA nhiều lượt. Nếu cần, hãy hủy và dùng ứng dụng SSH được phê duyệt hoặc phương thức khóa/tác nhân do quản trị viên hỗ trợ. Không tự thử lại thông tin xác thực.",
+                    )))
+                    .child(button(
+                        "ssh-effective-options",
+                        if self.effective_open {
+                            theme::t("Hide effective SSH options", "Ẩn tùy chọn SSH hiệu lực")
+                        } else {
+                            theme::t("Review effective SSH options", "Xem tùy chọn SSH hiệu lực")
+                        },
+                        false,
+                    ).on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(setup) = this.current_setup(generation) {
+                            setup.effective_open = !setup.effective_open;
+                            cx.notify();
+                        }
+                    })))
+                    .when(self.effective_open, |view| view.child(self.effective_options())))
+            })
             .child(content)
             .children(self.message.clone().map(|(message, error)| {
                 if error {

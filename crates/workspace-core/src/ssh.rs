@@ -31,7 +31,10 @@ use std::{
 use portable_pty::CommandBuilder;
 use sha2::{Digest, Sha256};
 
-use crate::{ssh_keepalive::Keepalive, terminal::Terminal, tunnel::ProxyJumpChain};
+use crate::{
+    ssh_effective::TerminalPolicy, ssh_keepalive::Keepalive, terminal::Terminal,
+    tunnel::ProxyJumpChain,
+};
 
 const ASKPASS_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY_TYPE: &str = "ssh-ed25519";
@@ -458,52 +461,13 @@ fn ssh_command_with_options(
     command.arg("-F");
     command.arg(route.map_or(Path::new("/dev/null"), |route| &route.config));
     command.args(["-tt", "-e", "none"]);
-    for option in [
-        if askpass {
-            "BatchMode=no"
-        } else {
-            "BatchMode=yes"
-        },
-        "CanonicalizeHostname=no",
-        "CheckHostIP=no",
-        "ClearAllForwardings=yes",
-        "ConnectionAttempts=1",
-        "ConnectTimeout=6",
-        "ControlMaster=no",
-        "ControlPath=none",
-        "ForwardAgent=no",
-        "ForwardX11=no",
-        "GlobalKnownHostsFile=none",
-        "GSSAPIAuthentication=no",
-        "HostKeyAlgorithms=ssh-ed25519",
-        "HostbasedAuthentication=no",
-        "IdentityAgent=SSH_AUTH_SOCK",
-        "IdentityFile=none",
-        "KbdInteractiveAuthentication=no",
-        if askpass && identity_file.is_none() {
-            "PasswordAuthentication=yes"
-        } else {
-            "PasswordAuthentication=no"
-        },
-        "PermitLocalCommand=no",
-        if askpass && identity_file.is_none() {
-            "PreferredAuthentications=publickey,password"
-        } else {
-            "PreferredAuthentications=publickey"
-        },
-        "ServerAliveCountMax=2",
-        keepalive.openssh_interval(),
-        "StrictHostKeyChecking=yes",
-        "UpdateHostKeys=no",
-        "UserKnownHostsFile=./known_hosts",
-        "VerifyHostKeyDNS=no",
-    ] {
+    let policy = TerminalPolicy::new(identity_file.is_some(), askpass, keepalive);
+    for option in policy.directives() {
         command.args(["-o", option]);
     }
     if let Some(identity_file) = identity_file {
         command.arg("-i");
         command.arg(identity_file);
-        command.args(["-o", "IdentitiesOnly=yes"]);
     }
     if let Some(route) = route {
         command.args(["-J", &route.argument]);
@@ -811,29 +775,39 @@ fn prepare_askpass(home: &Path, secret: &[u8]) -> Result<(PathBuf, AskpassSecret
         return Err("Could not create the SSH credential channel.");
     }
     let script = home.join("askpass.sh");
-    fs::write(&script, "#!/bin/sh\nexec /bin/cat \"$HOME/askpass.fifo\"\n")
+    fs::write(&script, "#!/bin/sh\n[ \"${SSH_ASKPASS_PROMPT-}\" != confirm ] || exit 1\numask 077\n/bin/mkdir \"$HOME/askpass.used\" 2>/dev/null || exit 1\n/bin/cat \"$HOME/askpass.fifo\" || exit 1\n[ -d \"$HOME/askpass.sent\" ]\n")
         .map_err(|_| "Could not create the SSH credential helper.")?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
         .map_err(|_| "Could not protect the SSH credential helper.")?;
     Ok((fifo, AskpassSecret(secret.to_vec())))
 }
 
+/// Revoke the channel after the one permitted use, timeout or cancellation.
+/// The private transport directory is also removed by the terminal owner.
+struct RevokeAskpass<'a>(&'a Path);
+
+impl Drop for RevokeAskpass<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0);
+    }
+}
+
 fn write_askpass(fifo: &Path, secret: AskpassSecret, cancelled: &AtomicBool, timeout: Duration) {
+    let _revoke = RevokeAskpass(fifo);
     let deadline = Instant::now() + timeout;
     let active = || !cancelled.load(Ordering::Acquire) && Instant::now() < deadline;
     let pause = || thread::sleep(Duration::from_millis(10));
+    // An already waiting reader must see EOF on expiry/cancellation; try
+    // opening once even then, but do not write a credential unless active.
     let mut writer = loop {
-        if !active() {
-            return;
-        }
         match fs::OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(fifo)
         {
             Ok(file) if file.metadata().is_ok_and(|meta| meta.file_type().is_fifo()) => break file,
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => pause(),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) && active() => pause(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && active() => continue,
             // Terminal drops its private home on a natural exit (ENOENT).
             _ => return,
         }
@@ -852,6 +826,13 @@ fn write_askpass(fifo: &Path, secret: AskpassSecret, cancelled: &AtomicBool, tim
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         }
+    }
+    // The helper checks this non-secret marker after EOF. A cancelled,
+    // expired, or incomplete handoff must not report successful askpass.
+    if remaining.is_empty() && active() {
+        let _ = fs::DirBuilder::new()
+            .mode(0o700)
+            .create(fifo.with_file_name("askpass.sent"));
     }
 }
 
@@ -1433,6 +1414,219 @@ mod tests {
             command.get_env("SSH_ASKPASS_REQUIRE"),
             Some("never".as_ref())
         );
+    }
+
+    #[test]
+    fn system_openssh_reads_only_generated_authentication_options() {
+        let home = tempfile::tempdir().unwrap();
+        let key = home.path().join("selected key");
+        fs::write(&key, b"synthetic-key-file-not-read").unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        fs::create_dir(&ssh_dir).unwrap();
+        let marker = home.path().join("must-not-exist");
+        // Even when a config exists in the test HOME, -F /dev/null excludes
+        // it. This command never executes a Match rule or connects to a host.
+        fs::write(
+            ssh_dir.join("config"),
+            format!(
+                "Match exec \"touch {}\"\n    ForwardAgent yes\nHost *\n    IdentityFile /unwanted\n",
+                marker.display()
+            ),
+        ).unwrap();
+        let endpoint = Endpoint::new("example.test", 2200).unwrap();
+        for (selected, askpass) in [(false, false), (false, true), (true, false), (true, true)] {
+            let command = ssh_command_with_options(
+                &endpoint,
+                "operator",
+                home.path(),
+                askpass,
+                selected.then_some(key.as_path()),
+                None,
+                Keepalive::Relaxed,
+            );
+            let args = command.get_argv();
+            let actual = args
+                .windows(2)
+                .filter(|pair| pair[0] == "-o")
+                .map(|pair| pair[1].to_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                TerminalPolicy::new(selected, askpass, Keepalive::Relaxed)
+                    .directives()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(&args[..3], ["/usr/bin/ssh", "-F", "/dev/null"]);
+            let result = Command::new("/usr/bin/ssh")
+                .env_clear()
+                .env("HOME", home.path())
+                .env("LANG", "C")
+                .current_dir(home.path())
+                .arg("-G")
+                .args(&args[1..])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "generated options rejected by system OpenSSH"
+            );
+            let output = String::from_utf8(result.stdout).unwrap();
+            for expected in [
+                "forwardagent no",
+                "kbdinteractiveauthentication no",
+                "numberofpasswordprompts 1",
+                "serveraliveinterval 60",
+                "stricthostkeychecking true",
+                if selected {
+                    "identitiesonly yes"
+                } else {
+                    "identitiesonly no"
+                },
+                if askpass && !selected {
+                    "passwordauthentication yes"
+                } else {
+                    "passwordauthentication no"
+                },
+            ] {
+                // OpenSSH versions print either "true" or "yes" for strict.
+                assert!(
+                    output.lines().any(|line| line == expected
+                        || (expected == "stricthostkeychecking true"
+                            && line == "stricthostkeychecking yes")),
+                    "{expected}"
+                );
+            }
+            let identities = output
+                .lines()
+                .filter_map(|line| line.strip_prefix("identityfile "))
+                .collect::<Vec<_>>();
+            assert!(identities.contains(&"none"));
+            assert_eq!(identities.len(), if selected { 2 } else { 1 });
+            if selected {
+                assert!(identities.contains(&key.to_str().unwrap()));
+            }
+            assert!(!marker.exists());
+        }
+    }
+
+    fn start_askpass_helper(home: &Path, confirm: bool) -> Child {
+        let mut helper = Command::new(home.join("askpass.sh"));
+        helper
+            .env_clear()
+            .env("HOME", home)
+            .arg("Untrusted prompt text is never interpreted")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if confirm {
+            helper.env("SSH_ASKPASS_PROMPT", "confirm");
+        }
+        helper.spawn().unwrap()
+    }
+
+    fn finish_askpass_helper(mut helper: Child) -> std::process::Output {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if helper.try_wait().unwrap().is_some() {
+                return helper.wait_with_output().unwrap();
+            }
+            if Instant::now() >= deadline {
+                // SAFETY: this disposable helper is still owned/unwaited
+                // and was started as its own process group.
+                unsafe { libc::kill(-(helper.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = helper.wait();
+                panic!("askpass helper did not exit");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn askpass_rejects_confirm_and_second_invocation_even_before_first_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let (fifo, secret) = prepare_askpass(home.path(), b"synthetic-credential").unwrap();
+        let confirmation = finish_askpass_helper(start_askpass_helper(home.path(), true));
+        assert!(!confirmation.status.success() && confirmation.stdout.is_empty());
+        assert!(!home.path().join("askpass.used").exists());
+
+        let first = start_askpass_helper(home.path(), false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !home.path().join("askpass.used").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "first helper did not claim the channel"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let second = finish_askpass_helper(start_askpass_helper(home.path(), false));
+        assert!(!second.status.success() && second.stdout.is_empty());
+        // The first reader has exclusive access; the second cannot consume
+        // any credential even during the original handoff.
+        write_askpass(
+            &fifo,
+            secret,
+            &AtomicBool::new(false),
+            Duration::from_secs(2),
+        );
+        let first = finish_askpass_helper(first);
+        assert!(first.status.success() && first.stdout == b"synthetic-credential");
+        assert!(!fifo.exists());
+        let repeated = finish_askpass_helper(start_askpass_helper(home.path(), false));
+        assert!(!repeated.status.success() && repeated.stdout.is_empty());
+    }
+
+    #[test]
+    fn cancelled_askpass_cannot_report_an_empty_success() {
+        let home = tempfile::tempdir().unwrap();
+        let (fifo, secret) = prepare_askpass(home.path(), b"synthetic-credential").unwrap();
+        let reader = start_askpass_helper(home.path(), false);
+        // Hold a disposable writer with no credential bytes to prove the
+        // real helper has already opened the FIFO before cancellation.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let held = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(&fifo)
+            {
+                Ok(file) => break file,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("fixture FIFO error: {error}"),
+            }
+        };
+        write_askpass(
+            &fifo,
+            secret,
+            &AtomicBool::new(true),
+            Duration::from_secs(2),
+        );
+        assert!(!fifo.exists());
+        drop(held);
+        let result = finish_askpass_helper(reader);
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(!home.path().join("askpass.sent").exists());
+    }
+
+    #[test]
+    fn late_askpass_after_timeout_or_cancel_cannot_read_a_secret() {
+        for cancelled in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let (fifo, secret) = prepare_askpass(home.path(), b"synthetic-credential").unwrap();
+            write_askpass(
+                &fifo,
+                secret,
+                &AtomicBool::new(cancelled),
+                Duration::from_millis(20),
+            );
+            assert!(!fifo.exists());
+            let output = finish_askpass_helper(start_askpass_helper(home.path(), false));
+            assert!(!output.status.success() && output.stdout.is_empty());
+        }
     }
 
     #[test]
