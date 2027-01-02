@@ -1233,10 +1233,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drops.begin(&share);
         if !self.preferences.can_connect() {
             return;
         }
+        self.drops.begin(&share);
+        self.info.clear();
         self.accounts.reset();
         self.options.pending = None;
         self.gateway.clear_credentials(cx);
@@ -1311,6 +1312,7 @@ impl Desktop {
                 self.fingerprint = Some(hash);
                 if self.options.can_retry() && self.options.attempt > 0 {
                     if known && let Some(account) = self.options.account.clone() {
+                        self.info.signing_in(&account.username, &account.domain);
                         self.stage = Stage::SigningIn;
                         self.send(RemoteInput::Approve(account), window, cx);
                         cx.notify();
@@ -1360,6 +1362,7 @@ impl Desktop {
                     && self.options.flags & PRINT_OPTION != 0
                     && self.options.print_job.is_none() =>
             {
+                self.info.observed_print_event();
                 self.options.print_job = Some(job);
             }
             event @ (Event::Clipboard(_)
@@ -1367,6 +1370,9 @@ impl Desktop {
             | Event::ClipboardChanged(_))
                 if self.stage == Stage::Live =>
             {
+                if self.options.flags & 1 != 0 && matches!(&event, Event::ClipboardChanged(_)) {
+                    self.info.observed_clipboard_change();
+                }
                 self.clipboard_event(event, window, cx)
             }
             Event::Error(message) => return self.handle_failure(message, window, cx),
@@ -1509,6 +1515,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.info.signing_in(&username, &domain);
         self.options.dismiss_popover();
         self.stage = Stage::SigningIn;
         window.focus(&self.focus);
@@ -2407,12 +2414,8 @@ impl Desktop {
             .when(floating && space >= px(1080.), |bar| {
                 self.fullscreen_controls(bar, cx)
             })
-            .when(live && !floating && space >= px(900.), |bar| {
-                bar.child(self.connection_info_button(
-                    t("Connected", "Đã kết nối"),
-                    theme::status_success(),
-                    cx,
-                ))
+            .when(self.capabilities_available(), |bar| {
+                bar.child(self.connection_info_button(cx))
             })
             .when(
                 live && self.frame.is_some() && !floating && space >= px(1050.),
@@ -2572,13 +2575,6 @@ impl Desktop {
             .when(floating && space < px(1080.), |bar| {
                 self.fullscreen_controls(bar, cx)
             })
-            .when(live && !floating && space < px(900.), |bar| {
-                bar.child(self.connection_info_button(
-                    t("Connection info", "Thông tin kết nối"),
-                    theme::status_success(),
-                    cx,
-                ))
-            })
             .when_some(received, |bar, size| {
                 bar.child(div().text_sm().text_color(rgb(theme::muted())).child(size))
             })
@@ -2724,7 +2720,7 @@ impl Render for Desktop {
         } else {
             (row, None)
         };
-        let panel = (!floating).then(|| self.connection_info(cx)).flatten();
+        let panel = self.connection_info(window, cx);
         let mut body = div()
             .on_drop(cx.listener(Self::drop_files))
             .flex()
@@ -2986,6 +2982,18 @@ impl Render for Desktop {
                     cx.notify();
                 } else if this.options.popover {
                     // Leave other keys to the open popover; do not forward them remotely.
+                } else if this.info.is_visible()
+                    && key.key == "escape"
+                    && !key.modifiers.modified()
+                    && !this.focus.is_focused(window)
+                    && !this.gateway.composing(window, cx)
+                    && ![&this.username, &this.domain, &this.password]
+                        .iter()
+                        .any(|field| field.read(cx).has_marked_text())
+                {
+                    this.close_connection_info(window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
                 } else if this.pan_key(key, window, cx) {
                     cx.stop_propagation();
                     window.prevent_default();

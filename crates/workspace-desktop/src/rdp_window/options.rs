@@ -218,7 +218,11 @@ impl Desktop {
             }
             let direct = self.options.folder.is_none() && self.gateway.route().is_none();
             let flags = self.options.channel_draft.unwrap_or(self.options.flags);
-            let mut row = bar.child(section(t("Connection", "Kết nối"))).when(direct, |bar| {
+            let mut row = bar.child(section(t("Connection", "Kết nối")))
+                .child(div().px_2().text_size(px(12.)).text_color(rgb(theme::muted())).child(t(
+                    "Clipboard, microphone, printer and sharing are opt-in for this connection and clear on disconnect.",
+                    "Bộ nhớ tạm, mic, máy in và chia sẻ cần bật riêng cho kết nối này và được bỏ khi ngắt kết nối.")))
+                .when(direct, |bar| {
                 let auto = switch("rdp-auto",t("Auto reconnect","Tự kết nối lại"),self.options.auto)
                     .tooltip(|_,cx|text_tooltip(t(
                         "Keep credentials in memory for up to three network retries.",
@@ -272,10 +276,15 @@ impl Desktop {
                         continue;
                     }
                 }
-                let hint = if bit == PRINT_OPTION {
+                let hint = if bit == 1 {
                     t(
-                        "Requires Microsoft Print to PDF. Review each job on this Mac (8 MiB maximum).",
-                        "Cần Microsoft Print to PDF. Xác nhận từng tài liệu trên Mac (tối đa 8 MiB).",
+                        "Per-connection clipboard. Reconnect before sign-in; automatic text requires separate consent.",
+                        "Bộ nhớ tạm riêng cho mỗi kết nối. Kết nối lại trước đăng nhập; tự đồng bộ chữ cần xác nhận riêng.",
+                    )
+                } else if bit == PRINT_OPTION {
+                    t(
+                        "Per-connection printer. Requires Microsoft Print to PDF. Review each job locally (8 MiB maximum).",
+                        "Máy in riêng cho mỗi kết nối. Cần Microsoft Print to PDF. Xác nhận từng tài liệu cục bộ (tối đa 8 MiB).",
                     )
                 } else if bit == ADAPTIVE_QUALITY {
                     t(
@@ -582,6 +591,25 @@ mod tests {
         options.reset();
         assert_eq!(options.flags, 10);
     }
+    #[test]
+    fn disconnect_clears_one_time_resources_but_retains_audio_display_preferences() {
+        let mut options = Options {
+            flags: 1 | AUDIO | H264 | MICROPHONE | PRINT_OPTION | ADAPTIVE_QUALITY,
+            folder: Some(std::path::PathBuf::from("/synthetic/share")),
+            dual: true,
+            print_job: Some(Zeroizing::new(b"%PDF-".to_vec())),
+            ..Default::default()
+        };
+        options.clipboard.auto = true;
+        options.reset();
+        assert_eq!(options.flags, AUDIO | H264 | ADAPTIVE_QUALITY);
+        assert!(options.folder.is_none());
+        assert!(!options.dual && !options.clipboard.auto && !options.microphone());
+        assert!(
+            options.print_job.is_none() && options.account.is_none() && options.pending.is_none()
+        );
+    }
+
     #[test]
     fn only_transient_transport_failures_can_retry() {
         assert_eq!(retry_delay(Stage::Live, LOST, 0), Some(2));

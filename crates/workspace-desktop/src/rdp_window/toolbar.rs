@@ -76,7 +76,11 @@ impl FullscreenToolbar {
 
 impl Desktop {
     pub(super) fn floating_toolbar_active(&self, window: &Window) -> bool {
-        self.selected && self.stage == Stage::Live && self.frame.is_some() && window.is_fullscreen()
+        self.selected
+            && self.stage == Stage::Live
+            && self.frame.is_some()
+            && window.is_fullscreen()
+            && !self.info.is_visible()
     }
 
     pub(super) fn sync_toolbar_mode(
