@@ -77,4 +77,3 @@ Run these checks only if the relevant capability becomes available; they do not 
 - [ ] **Printer:** Explicitly redirect a test printer and print a harmless page; disable sharing and verify it is unavailable remotely and access ends on disconnect.
 - [ ] **RemoteApp:** Launch an authorized test application and check window, input and closure behavior; reject an invalid or unauthorized application without launching other commands.
 - [ ] **Network-adaptive quality:** Vary bandwidth and latency on a disposable connection; check quality adapts and recovers without losing input or bypassing certificate and authentication checks.
-
