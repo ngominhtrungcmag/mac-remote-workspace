@@ -31,6 +31,7 @@ def dep(name, target=None, kind=None, features=(), defaults=True):
 DEPENDENCIES = {
     CORE: {
         dep("portable-pty"), dep("sha2"), dep("tempfile"), dep("vt100"),
+        dep("roxmltree"),  # Explicit metadata export preview; no DTD/external resolver.
         dep("libc", "cfg(unix)"),
         dep("windows-sys", "cfg(windows)", features=("Win32_System_SystemInformation",)),
     },

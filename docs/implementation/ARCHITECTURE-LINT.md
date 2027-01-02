@@ -48,3 +48,17 @@ These guardrails are not a sandbox or proof against malicious source changes, dy
 ## Local evidence for #41
 
 Linux development: fast architecture gate and 13 Python/compiler regression fixtures passed, including the actual dependency-free desktop scope test. Cargo metadata and formatting passed; targeted workspace-core Clippy all-targets passed with warnings denied, 30 AI policy tests, 7 trust tests, 7 tunnel tests and 9 SSH unit tests passed (loopback tests excluded). The full desktop/rdp-helper Cargo build, native GPUI UI interaction, real disposable SSH/SFTP server, macOS/Windows native FFI and signing/notarization were not run for this change; CI must establish their available coverage. No production connections or commands were made.
+
+
+## Explicit migration preview dependency (#19)
+
+The narrowly reviewed direct dependency is `workspace-core -> roxmltree =0.21.1`
+(normal dependency, default features, all targets, locked registry). The same
+version was already in Cargo.lock transitively. Using the existing parser
+is preferable to implementing XML tokenization and entity expansion locally.
+The preview disables DTDs, does not configure an entity resolver, bounds source
+bytes and XML node/group counts, and discards credentials and trust fields.
+No file or process access is granted. The graph fixture checks that the edge is
+accepted only at the reviewed owner, kind and feature shape. The core tests
+cover internal/external DTD rejection and encrypted/oversized documents. See
+[Migration preview foundation](IMPORT-PREVIEW.md) for current integration limits.

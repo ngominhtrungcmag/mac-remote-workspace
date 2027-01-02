@@ -9,6 +9,8 @@ workspace = true
 
 [dependencies]
 portable-pty = "=0.9.0"
+# Already locked in the workspace; a bounded, non-resolving XML parser for explicit mRemoteNG exports.
+roxmltree = "=0.21.1"
 sha2 = "=0.10.9"
 tempfile = "=3.27.0"
 vt100 = "=0.16.2"
