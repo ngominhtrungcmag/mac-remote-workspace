@@ -1020,3 +1020,104 @@ fn sensitive_start(text: &str) -> Option<usize> {
     }
     marker
 }
+
+/// Loopback-only configuration for a local Ollama instance (`127.0.0.1`, `::1`, or `localhost`).
+///
+/// Never connects to remote hosts and never authorizes command execution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalOllamaConfig {
+    pub host: String,
+    pub port: u16,
+    pub model: String,
+}
+
+impl LocalOllamaConfig {
+    pub fn new(host: &str, port: u16, model: &str) -> Result<Self, &'static str> {
+        let h = host.trim();
+        let is_loopback = h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1";
+        if !is_loopback || port == 0 {
+            return Err("Local LLM endpoint must be a loopback address with a valid port.");
+        }
+        let m = model.trim();
+        if m.is_empty() || m.len() > 128 || m.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("Enter a valid local LLM model name.");
+        }
+        Ok(Self {
+            host: h.to_owned(),
+            port,
+            model: m.to_owned(),
+        })
+    }
+
+    pub const fn capabilities(&self) -> AiCapabilities {
+        AiCapabilities::new(ProviderKind::Local, true, true)
+    }
+
+    pub fn build_generate_payload(&self, prompt: &str) -> Result<String, &'static str> {
+        if prompt.len() > DEFAULT_MAX_INPUT_BYTES {
+            return Err("Prompt exceeds maximum input size.");
+        }
+        if sensitive_start(prompt).is_some() {
+            return Err("Prompt contains sensitive markers and was blocked.");
+        }
+        let escaped_model = escape_json_str(&self.model);
+        let escaped_prompt = escape_json_str(prompt);
+        Ok(format!(
+            r#"{{"model":"{escaped_model}","prompt":"{escaped_prompt}","stream":false}}"#
+        ))
+    }
+
+    pub fn parse_generate_response(body: &str) -> Result<String, &'static str> {
+        if body.len() > MAX_AI_FRAME_BYTES {
+            return Err("Local LLM response exceeds maximum frame size.");
+        }
+        let key = "\"response\"";
+        let pos = body.find(key).ok_or("Missing response field.")?;
+        let rest = body[pos + key.len()..]
+            .trim_start()
+            .strip_prefix(':')
+            .ok_or("Malformed JSON response.")?
+            .trim_start()
+            .strip_prefix('"')
+            .ok_or("Expected string response.")?;
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in rest.chars() {
+            if out.len() >= DEFAULT_MAX_OUTPUT_BYTES {
+                break;
+            }
+            if escaped {
+                match ch {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    c => out.push(c),
+                }
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => return Ok(out),
+                c => out.push(c),
+            }
+        }
+        Err("Unterminated response string.")
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}

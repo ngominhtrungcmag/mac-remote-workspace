@@ -1381,20 +1381,85 @@ mod tests {
         });
     }
 
+    // The tty can echo the next command while the shell is still running the
+    // preceding command. Its output then shares the next prompt's row. Match
+    // an actual output marker, not its echoed command (e.g. "echo changed").
+    fn has_local_shell_output(snapshot: &Snapshot, marker: &str) -> bool {
+        snapshot.lines.iter().any(|line| {
+            let line = line.trim();
+            line == marker
+                || line
+                    .strip_prefix(SHELL_PROMPT.trim_end())
+                    .is_some_and(|output| output.trim() == marker)
+        })
+    }
+
+    fn at_local_prompt(snapshot: &Snapshot) -> bool {
+        snapshot
+            .lines
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|line| line.trim() == SHELL_PROMPT.trim_end())
+    }
+
     #[test]
     fn delayed_result_from_changed_or_closed_session_is_discarded() {
         let first = Terminal::start().unwrap();
         wait_for(&first, |s| s.status == Status::Running);
         first.send(b"echo stale-result\r").unwrap();
-        let result = first.search("stale-result".into(), 0)().unwrap();
-        first.send(b"echo changed\r").unwrap();
+        // Capture a real search hit, after the command and its prompt have
+        // reached the parser. Previously this could search an empty screen.
         wait_for(&first, |s| {
-            s.lines.iter().any(|line| line.trim() == "changed")
+            has_local_shell_output(s, "stale-result") && at_local_prompt(s)
         });
+        let result = first.search("stale-result".into(), 0)().unwrap();
+        assert!(result.hit.is_some());
+        assert!(result.count > 0);
+        first.send(b"echo changed\r").unwrap();
+        wait_for(&first, |s| has_local_shell_output(s, "changed"));
         assert!(first.reveal(&result).is_none());
         first.stop();
-        wait_for(&first, |s| !s.status.active());
+        assert_eq!(
+            wait_for(&first, |s| !s.status.active()).status,
+            Status::Stopped
+        );
         assert!(first.reveal(&result).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_typeahead_delivers_output_and_natural_exit_without_dropping_input() {
+        let terminal = Terminal::start().unwrap();
+        wait_for(&terminal, |s| s.status == Status::Running);
+        // Keep the first command in read until we explicitly release it.
+        // Neither output marker exists as a contiguous string in the input,
+        // so echoing input alone cannot satisfy these checks.
+        terminal
+            .send(b"printf '%s%s\\n' gather- ready; read gate; printf '%s%s\\n' stale- result\r")
+            .unwrap();
+        wait_for(&terminal, |s| has_local_shell_output(s, "gather-ready"));
+        let result = terminal.search("gather-ready".into(), 0)().unwrap();
+        assert!(result.hit.is_some());
+        terminal
+            .send(b"release\rprintf '%s%s\\n' chan ged\r")
+            .unwrap();
+        let updated = wait_for(&terminal, |s| {
+            has_local_shell_output(s, "stale-result")
+                && has_local_shell_output(s, "changed")
+                && at_local_prompt(s)
+        });
+        assert_eq!(updated.status, Status::Running);
+        assert!(terminal.reveal(&result).is_none());
+        // In particular Linux typeahead can display "workspace> changed",
+        // rather than a standalone "changed" row. The parser is correct:
+        // it must preserve what the PTY actually wrote.
+        terminal.send(b"exit\r").unwrap();
+        assert_eq!(
+            wait_for(&terminal, |s| !s.status.active()).status,
+            Status::Exited(0)
+        );
+        assert!(terminal.send(b"not executed\r").is_err());
     }
 
     #[test]
