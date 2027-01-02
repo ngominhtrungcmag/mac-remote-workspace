@@ -68,5 +68,7 @@ pub mod tunnel;
 pub mod vault;
 pub mod windows;
 
+pub mod workspaces;
+
 #[cfg(test)]
 mod trust;

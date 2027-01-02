@@ -1,3 +1,5 @@
+mod workspaces;
+
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -28,6 +30,7 @@ enum Section {
     #[default]
     Appearance,
     Terminal,
+    Workspaces,
     KeyboardShortcuts,
     Security,
     Activity,
@@ -39,6 +42,7 @@ enum Section {
 const SECTIONS: &[(&str, Section, ShellIcon)] = &[
     ("appearance", Section::Appearance, ShellIcon::Settings),
     ("terminal", Section::Terminal, ShellIcon::Terminal),
+    ("workspaces", Section::Workspaces, ShellIcon::Layers),
     ("shortcuts", Section::KeyboardShortcuts, ShellIcon::Command),
     ("security", Section::Security, ShellIcon::Lock),
     ("activity", Section::Activity, ShellIcon::Activity),
@@ -85,6 +89,7 @@ impl Section {
         match self {
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
+            Self::Workspaces => "Workspaces",
             Self::KeyboardShortcuts => "Keyboard Shortcuts",
             Self::Security => "Security",
             Self::Activity => "Activity",
@@ -98,6 +103,7 @@ impl Section {
         match self {
             Self::Appearance => t("Appearance", "Giao diện"),
             Self::Terminal => t("Terminal", "Terminal"),
+            Self::Workspaces => t("Workspaces", "Không gian"),
             Self::KeyboardShortcuts => t("Shortcuts", "Phím tắt"),
             Self::Security => t("Security", "Bảo mật"),
             Self::Activity => t("Activity", "Hoạt động"),
@@ -171,6 +177,7 @@ pub(super) struct ActivityEntry {
 
 pub(super) struct Screen {
     section: Section,
+    workspace_catalog: workspaces::Screen,
     theme_mode: ThemeMode,
     language: Language,
     terminal_font_size: u8,
@@ -202,6 +209,7 @@ impl Default for Screen {
     fn default() -> Self {
         Self {
             section: Section::default(),
+            workspace_catalog: Default::default(),
             theme_mode: ThemeMode::Dark,
             language: Language::default(),
             terminal_font_size: DEFAULT_FONT_SIZE,
@@ -302,6 +310,7 @@ impl Screen {
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             input
         });
+        screen.workspace_catalog = workspaces::Screen::new(cx);
         screen.credential_label = Some(cx.new(|cx| {
             home::Input::new("Credential label", String::new(), 120, cx)
                 .with_placeholder_vi("Nhãn thông tin đăng nhập")
@@ -1839,6 +1848,13 @@ impl Screen {
                     "Kiểu chữ terminal và hành vi phiên PTY",
                 ),
                 self.terminal_tab(cx),
+            ),
+            Section::Workspaces => (
+                t(
+                    "Local customer and project grouping",
+                    "Nhóm khách hàng và dự án cục bộ",
+                ),
+                self.workspace_catalog.view(home, cx),
             ),
             Section::KeyboardShortcuts => (
                 t(
