@@ -1,3 +1,4 @@
+mod cwd_sync_ui;
 mod local;
 mod navigation;
 mod review;
@@ -349,6 +350,7 @@ pub(super) struct Screen {
     transfer_queue: Arc<TransferQueue>,
     upload_plan: upload_plan::State,
     navigation: navigation::State,
+    cwd_sync: cwd_sync_ui::State,
     queue_refreshing: bool,
     local_filter: Option<gpui::Entity<Input>>,
     remote_filter: Option<gpui::Entity<Input>>,
@@ -449,6 +451,7 @@ impl Screen {
         self.session_user = None;
         self.invalidate_upload_scope();
         self.navigation.clear_remote();
+        self.cwd_sync.clear();
         self.host_generation = self.host_generation.wrapping_add(1);
         // Drop the browser's SftpClient handle without cancelling it so already-queued
         // transfers for the previous host keep running cleanly against that host.
@@ -523,6 +526,7 @@ impl Screen {
         self.session_user = None;
         self.invalidate_upload_scope();
         self.navigation.clear_remote();
+        self.cwd_sync.clear();
         self.host_generation = self.host_generation.wrapping_add(1);
         self.sftp = None;
         self.remote_entries = None;
@@ -907,6 +911,7 @@ impl Screen {
             transfer_queue: Arc::new(TransferQueue::new()),
             upload_plan: upload_plan::State::default(),
             navigation: navigation::State::default(),
+            cwd_sync: cwd_sync_ui::State::default(),
             queue_refreshing: false,
             local_filter: {
                 let input = cx.new(|cx| {
@@ -1031,6 +1036,7 @@ impl Screen {
             .unwrap_or_else(|| HostTarget::from_endpoint(&endpoint.address, endpoint.port));
         self.invalidate_upload_scope();
         self.navigation.clear_remote();
+        self.cwd_sync.clear();
         self.host_generation = self.host_generation.wrapping_add(1);
         let generation = self.host_generation;
         self.active_host = Some(target);
@@ -1103,6 +1109,7 @@ impl Screen {
         if self.remote_path != path {
             self.invalidate_upload_scope();
         }
+        self.cwd_sync.clear();
         self.remote_loading = true;
         self.remote_error = None;
         self.navigation.retry = None;
@@ -2002,6 +2009,7 @@ impl Screen {
                 container.child(self.local_controls(cx))
             })
             .child(transfer_actions)
+            .child(self.cwd_sync_controls(cx))
             .child(BrowserPanes {
                 active: self.pane,
                 switch: div()
