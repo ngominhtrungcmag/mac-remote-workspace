@@ -19,6 +19,7 @@ The D01–D16 working documents below preserve the original requirement IDs and 
 - [D02 — Software requirements](02-srs.md)
 - [D03 — User journeys and states](03-user-journeys.md)
 - [D04 — UX/UI](04-ux-ui.md)
+- [Native control and status review](design/native-controls.md)
 - [Terminal Atlas visual design boards](design/terminal-atlas/README.md)
 
 ## Architecture and security
