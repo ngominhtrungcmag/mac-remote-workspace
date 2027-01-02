@@ -1,3 +1,7 @@
+mod tunnel_profiles;
+
+use tunnel_profiles::SavedTunnel;
+
 use std::sync::{Arc, atomic::AtomicBool};
 
 use gpui::{Context, Div, Entity, FontWeight, Task, div, prelude::*, px, rgb};
@@ -74,31 +78,32 @@ fn tunnel_plan(
 }
 
 /// Blocking: resolves the saved route and requires every key already trusted.
-fn start_tunnel(
-    id: Option<String>,
-    host: &str,
-    port: u16,
-    user: &str,
-    forward: &LocalForward,
-    cancelled: Arc<AtomicBool>,
-) -> Result<SshTunnel, String> {
+fn start_tunnel(profile: SavedTunnel, cancelled: Arc<AtomicBool>) -> Result<SshTunnel, String> {
     let fail = |error| route::explain(error).to_owned();
+    tunnel_profiles::verify_saved(&profile).map_err(fail)?;
+    let hosts = super::home::saved_hosts().map_err(fail)?;
+    profile.validate_current(&hosts).map_err(fail)?;
     let store = super::home::ssh_trust_directory().map_err(fail)?;
-    let endpoint = workspace_core::ssh::Endpoint::new(host, port).map_err(fail)?;
-    let plan =
-        tunnel_plan(super::home::saved_hosts(), id.as_deref(), &endpoint, user).map_err(fail)?;
+    let endpoint = workspace_core::ssh::Endpoint::new(&profile.host, profile.port).map_err(fail)?;
+    let plan = tunnel_plan(Ok(hosts), profile.host_id(), &endpoint, &profile.user).map_err(fail)?;
+    let forward = profile.forward().map_err(fail)?;
     let chain = route::trusted(route::verify(
         &endpoint,
-        user,
+        &profile.user,
         plan.chain,
         route::probe(&store, &cancelled),
     ))?;
+    // Never use a changed or removed metadata row after trust review.
+    tunnel_profiles::verify_saved(&profile).map_err(fail)?;
+    profile
+        .validate_current(&super::home::saved_hosts().map_err(fail)?)
+        .map_err(fail)?;
     SshTunnel::start_with_options(
         &store,
         endpoint.address(),
-        port,
-        user,
-        forward,
+        profile.port,
+        &profile.user,
+        &forward,
         plan.identity.as_deref(),
         chain.as_ref(),
         cancelled,
@@ -136,13 +141,16 @@ pub(super) struct Screen {
     rdp_port: Option<Entity<Input>>,
     rdp_status: Option<RdpStatus>,
     // SSH Tunnels
+    tunnel_name: Option<Entity<Input>>,
     tunnel_local_port: Option<Entity<Input>>,
     tunnel_ssh_host: Option<Entity<Input>>,
     tunnel_ssh_port: Option<Entity<Input>>,
     tunnel_ssh_user: Option<Entity<Input>>,
     tunnel_target_host: Option<Entity<Input>>,
     tunnel_target_port: Option<Entity<Input>>,
-    tunnels: Vec<LocalForward>,
+    tunnels: Vec<SavedTunnel>,
+    tunnel_profile_busy: bool,
+    tunnel_review: Option<SavedTunnel>,
     tunnel_running: Vec<bool>,
     tunnel_processes: Vec<Option<SshTunnel>>,
     tunnel_starting: Vec<bool>,
@@ -248,6 +256,7 @@ impl Screen {
             })
             .detach();
         }
+        Self::load_tunnel_profiles(cx);
         Self {
             section: Section::default(),
             show_failure: false,
@@ -256,6 +265,10 @@ impl Screen {
             rdp_host: Some(rdp_host),
             rdp_port: Some(rdp_port),
             rdp_status: None,
+            tunnel_name: Some(cx.new(|cx| {
+                Input::new("Database tunnel", String::new(), 120, cx)
+                    .with_placeholder_vi("Đường hầm cơ sở dữ liệu")
+            })),
             tunnel_local_port: Some(cx.new(|cx| Input::new("15432", "15432".into(), 5, cx))),
             tunnel_ssh_host: Some(cx.new(|cx| {
                 Input::new("SSH host", String::new(), 253, cx).with_placeholder_vi("máy-chủ-ssh")
@@ -269,6 +282,8 @@ impl Screen {
             ),
             tunnel_target_port: Some(cx.new(|cx| Input::new("5432", "5432".into(), 5, cx))),
             tunnels: Vec::new(),
+            tunnel_profile_busy: true,
+            tunnel_review: None,
             tunnel_running: Vec::new(),
             tunnel_processes: Vec::new(),
             tunnel_starting: Vec::new(),
@@ -316,35 +331,141 @@ impl Screen {
         cx.notify();
     }
 
+    fn append_tunnel(&mut self, profile: SavedTunnel) {
+        self.tunnels.push(profile);
+        self.tunnel_running.push(false);
+        self.tunnel_processes.push(None);
+        self.tunnel_starting.push(false);
+        self.tunnel_cancelled.push(None);
+        self.tunnel_tasks.push(None);
+    }
+
+    fn can_reload_tunnels(&self) -> bool {
+        !self.tunnel_profile_busy
+            && !self.tunnel_starting.iter().any(|v| *v)
+            && !self.tunnel_processes.iter().any(|process| {
+                process
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.status(), SshTunnelStatus::Running))
+            })
+    }
+
+    fn load_tunnel_profiles(cx: &mut Context<Desktop>) {
+        let task = cx
+            .background_executor()
+            .spawn(async { tunnel_profiles::load() });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |desktop, cx| {
+                let network = &mut desktop.network;
+                network.tunnel_profile_busy = false;
+                match result {
+                    Ok(profiles) => {
+                        network.stop_tunnels();
+                        network.tunnel_review = None;
+                        network.tunnels.clear();
+                        network.tunnel_running.clear();
+                        network.tunnel_processes.clear();
+                        network.tunnel_starting.clear();
+                        network.tunnel_cancelled.clear();
+                        network.tunnel_tasks.clear();
+                        for profile in profiles {
+                            network.append_tunnel(profile);
+                        }
+                        network.tunnel_error = None;
+                    }
+                    Err(error) => network.tunnel_error = Some(error.to_owned()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reload_tunnels(&mut self, cx: &mut Context<Desktop>) {
+        if self.can_reload_tunnels() {
+            self.tunnel_profile_busy = true;
+            Self::load_tunnel_profiles(cx);
+            cx.notify();
+        }
+    }
+
     fn add_tunnel(&mut self, cx: &mut Context<Desktop>) {
-        let local_port = self
-            .tunnel_local_port
-            .as_ref()
-            .and_then(|i| i.read(cx).value.trim().parse::<u16>().ok())
-            .unwrap_or(0);
-        let host = self
-            .tunnel_target_host
-            .as_ref()
-            .map(|i| i.read(cx).value.trim().to_owned())
-            .unwrap_or_default();
-        let target_port = self
-            .tunnel_target_port
-            .as_ref()
-            .and_then(|i| i.read(cx).value.trim().parse::<u16>().ok())
-            .unwrap_or(0);
-        match ForwardTarget::new(&host, target_port)
-            .and_then(|target| LocalForward::new(local_port, target))
+        if self.tunnel_profile_busy {
+            return;
+        }
+        let text = |input: &Option<Entity<Input>>| {
+            input
+                .as_ref()
+                .map(|i| i.read(cx).value.trim().to_owned())
+                .unwrap_or_default()
+        };
+        let port = |input: &Option<Entity<Input>>| text(input).parse::<u16>().unwrap_or(0);
+        let name = text(&self.tunnel_name);
+        let host = text(&self.tunnel_ssh_host);
+        let user = text(&self.tunnel_ssh_user);
+        let ssh_port = port(&self.tunnel_ssh_port);
+        let local_port = port(&self.tunnel_local_port);
+        let target_host = text(&self.tunnel_target_host);
+        let target_port = port(&self.tunnel_target_port);
+        let id = self.tunnel_host_id.clone();
+        self.tunnel_profile_busy = true;
+        self.tunnel_error = None;
+        let task = cx.background_executor().spawn(async move {
+            let endpoint = workspace_core::ssh::Endpoint::new(&host, ssh_port)?;
+            let forward =
+                LocalForward::new(local_port, ForwardTarget::new(&target_host, target_port)?)?;
+            let hosts = super::home::saved_hosts()?;
+            let profile =
+                SavedTunnel::capture(&name, id.as_deref(), &endpoint, &user, &forward, &hosts)?;
+            tunnel_profiles::insert(&profile)?;
+            Ok::<_, &'static str>(profile)
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |desktop, cx| {
+                let network = &mut desktop.network;
+                network.tunnel_profile_busy = false;
+                match result {
+                    Ok(profile) => network.append_tunnel(profile),
+                    Err(error) => network.tunnel_error = Some(error.to_owned()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn review_or_toggle_tunnel(&mut self, index: usize, cx: &mut Context<Desktop>) {
+        if index >= self.tunnels.len() {
+            return;
+        }
+        if self.tunnel_starting.get(index).copied().unwrap_or(false)
+            || self
+                .tunnel_processes
+                .get(index)
+                .and_then(Option::as_ref)
+                .is_some_and(|process| matches!(process.status(), SshTunnelStatus::Running))
         {
-            Ok(forward) => {
-                self.tunnels.push(forward);
-                self.tunnel_running.push(false);
-                self.tunnel_processes.push(None);
-                self.tunnel_starting.push(false);
-                self.tunnel_cancelled.push(None);
-                self.tunnel_tasks.push(None);
-                self.tunnel_error = None;
-            }
-            Err(err) => self.tunnel_error = Some(err.to_owned()),
+            self.toggle_tunnel(index, cx);
+            return;
+        }
+        if self.tunnel_profile_busy {
+            return;
+        }
+        self.tunnel_review = self.tunnels.get(index).cloned();
+        cx.notify();
+    }
+
+    fn confirm_tunnel_review(&mut self, cx: &mut Context<Desktop>) {
+        if self.tunnel_profile_busy {
+            return;
+        }
+        if let Some(profile) = self.tunnel_review.take()
+            && let Some(index) = self.tunnels.iter().position(|row| row == &profile)
+        {
+            self.toggle_tunnel(index, cx);
         }
         cx.notify();
     }
@@ -369,62 +490,49 @@ impl Screen {
                 cx.notify();
                 return;
             }
-            // A failed or already stopped child is no longer a live tunnel.
-            // Drop its handle so the same button can start a fresh attempt.
             self.tunnel_processes[index] = None;
             self.tunnel_running[index] = false;
         }
         if self.tunnel_starting.get(index).copied().unwrap_or(false) {
+            if let Some(cancelled) = self.tunnel_cancelled[index].as_ref() {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+            }
             return;
         }
-        let Some(forward) = self.tunnels.get(index).cloned() else {
+        if self.tunnel_profile_busy {
+            return;
+        }
+        let Some(profile) = self.tunnels.get(index).cloned() else {
             return;
         };
-        let host = self
-            .tunnel_ssh_host
-            .as_ref()
-            .map(|input| input.read(cx).value.trim().to_owned())
-            .unwrap_or_default();
-        let ssh_user = self
-            .tunnel_ssh_user
-            .as_ref()
-            .map(|input| input.read(cx).value.trim().to_owned())
-            .unwrap_or_default();
-        let ssh_port = self
-            .tunnel_ssh_port
-            .as_ref()
-            .and_then(|input| input.read(cx).value.trim().parse::<u16>().ok())
-            .unwrap_or(0);
         let cancelled = Arc::new(AtomicBool::new(false));
         let request = cancelled.clone();
         self.tunnel_starting[index] = true;
         self.tunnel_cancelled[index] = Some(cancelled.clone());
         self.tunnel_error = None;
-        let id = self.tunnel_host_id.clone();
-        let task = cx.background_executor().spawn(async move {
-            start_tunnel(id, &host, ssh_port, &ssh_user, &forward, cancelled)
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { start_tunnel(profile, cancelled) });
         self.tunnel_tasks[index] = Some(cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |desktop, cx| {
                 let network = &mut desktop.network;
-                if index >= network.tunnels.len()
-                    || !network
-                        .tunnel_cancelled
-                        .get(index)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|current| Arc::ptr_eq(current, &request))
-                {
+                // A deleted earlier row may shift the original index.
+                let Some(index) = network.pending_tunnel_index(&request) else {
                     return;
-                }
+                };
                 network.tunnel_starting[index] = false;
                 network.tunnel_cancelled[index] = None;
                 network.tunnel_tasks[index] = None;
                 match result {
-                    Ok(tunnel) => {
+                    Ok(tunnel) if !request.load(std::sync::atomic::Ordering::Acquire) => {
                         network.tunnel_running[index] = true;
                         network.tunnel_processes[index] = Some(tunnel);
                         network.tunnel_error = None;
+                    }
+                    Ok(tunnel) => {
+                        tunnel.stop();
+                        network.tunnel_running[index] = false;
                     }
                     Err(error) => {
                         network.tunnel_running[index] = false;
@@ -437,37 +545,79 @@ impl Screen {
         cx.notify();
     }
 
+    fn pending_tunnel_index(&self, request: &Arc<AtomicBool>) -> Option<usize> {
+        self.tunnel_cancelled.iter().position(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, request))
+        })
+    }
+
     fn remove_tunnel(&mut self, index: usize, cx: &mut Context<Desktop>) {
-        if index >= self.tunnels.len() {
+        if self.tunnel_profile_busy || index >= self.tunnels.len() {
             return;
         }
         if let Some(cancelled) = self.tunnel_cancelled.get(index).and_then(Option::as_ref) {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
-        if let Some(tunnel) = self.tunnel_processes.get(index).and_then(Option::as_ref) {
+        if let Some(tunnel) = self.tunnel_processes[index].take() {
             tunnel.stop();
         }
-        self.tunnels.remove(index);
-        self.tunnel_running.remove(index);
-        self.tunnel_processes.remove(index);
-        self.tunnel_starting.remove(index);
-        self.tunnel_cancelled.remove(index);
-        self.tunnel_tasks.remove(index);
+        self.tunnel_running[index] = false;
+        self.tunnel_profile_busy = true;
+        let profile = self.tunnels[index].clone();
+        if self.tunnel_review.as_ref() == Some(&profile) {
+            self.tunnel_review = None;
+        }
+        let remove = profile.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { tunnel_profiles::remove(&remove) });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |desktop, cx| {
+                let network = &mut desktop.network;
+                network.tunnel_profile_busy = false;
+                match result {
+                    Ok(()) => {
+                        if let Some(index) = network.tunnels.iter().position(|row| row == &profile)
+                        {
+                            network.tunnels.remove(index);
+                            network.tunnel_running.remove(index);
+                            network.tunnel_processes.remove(index);
+                            network.tunnel_starting.remove(index);
+                            network.tunnel_cancelled.remove(index);
+                            network.tunnel_tasks.remove(index);
+                        }
+                        network.tunnel_error = None;
+                    }
+                    Err(error) => network.tunnel_error = Some(error.to_owned()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     pub(super) fn stop_tunnels(&mut self) {
+        self.tunnel_review = None;
         for tunnel in self.tunnel_processes.iter().flatten() {
             tunnel.stop();
         }
         for cancelled in self.tunnel_cancelled.iter().flatten() {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
-        self.tunnel_processes.clear();
-        self.tunnel_running.clear();
-        self.tunnel_starting.clear();
-        self.tunnel_cancelled.clear();
-        self.tunnel_tasks.clear();
+        // Persisted rows remain available, but never restore active state.
+        for value in &mut self.tunnel_processes {
+            *value = None;
+        }
+        self.tunnel_running.fill(false);
+        self.tunnel_starting.fill(false);
+        self.tunnel_cancelled.fill(None);
+        for value in &mut self.tunnel_tasks {
+            *value = None;
+        }
     }
 
     fn add_jump_hop(&mut self, cx: &mut Context<Desktop>) {
@@ -815,6 +965,19 @@ impl Screen {
             .child(
                 div()
                     .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::muted()))
+                            .child(t("Rule name", "Tên quy tắc")),
+                    )
+                    .children(self.tunnel_name.clone()),
+            )
+            .child(
+                div()
+                    .flex()
                     .flex_wrap()
                     .items_end()
                     .gap_2()
@@ -862,6 +1025,27 @@ impl Screen {
                             .children(self.tunnel_ssh_user.clone()),
                     ),
             )
+            .when(self.tunnel_host_id.is_some(), |form| {
+                form.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(t("Selected saved SSH profile", "Máy chủ SSH đã chọn"))
+                        .child(
+                            button_sm(
+                                "clear-tunnel-profile",
+                                t("Clear selection", "Bỏ chọn"),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.network.clear_tunnel_host();
+                                cx.notify();
+                            })),
+                        ),
+                )
+            })
             .child(div().h(px(1.)).bg(rgb(theme::border())))
             .child(
                 div()
@@ -913,22 +1097,38 @@ impl Screen {
                             .children(self.tunnel_target_port.clone()),
                     )
                     .child(
-                        button(
-                            "add-ssh-tunnel",
-                            t("+ Add tunnel", "+ Thêm đường hầm"),
-                            true,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.network.add_tunnel(cx))),
+                        button("add-ssh-tunnel", t("Save rule", "Lưu quy tắc"), true)
+                            .on_click(cx.listener(|this, _, _, cx| this.network.add_tunnel(cx))),
                     ),
             );
         root = root.child(section_card(
             t("New loopback forward", "Tạo chuyển tiếp cổng loopback"),
             Some(t(
-                "Tunnels bind strictly to 127.0.0.1 and require a verified SSH host key.",
-                "Đường hầm chỉ lắng nghe trên 127.0.0.1 và yêu cầu khóa máy chủ SSH đã xác minh.",
+                "Saved rules do not connect automatically. Local forwarding only; Dynamic and Remote modes are unavailable.",
+                "Quy tắc đã lưu không tự động kết nối. Chỉ chuyển tiếp cục bộ; Dynamic và Remote chưa khả dụng.",
             )),
             form_body,
         ));
+        root = root.child(
+            div()
+                .flex()
+                .justify_between()
+                .items_center()
+                .child(t(
+                    "Saved rules · explicit Start",
+                    "Quy tắc đã lưu · Bật thủ công",
+                ))
+                .child(
+                    button_sm("reload-tunnel-rules", t("Reload", "Tải lại"), false)
+                        .on_click(cx.listener(|this, _, _, cx| this.network.reload_tunnels(cx))),
+                ),
+        );
+        if self.tunnel_profile_busy {
+            root = root.child(div().text_color(rgb(theme::muted())).child(t(
+                "Loading or saving tunnel rules…",
+                "Đang tải hoặc lưu quy tắc…",
+            )));
+        }
         if let Some(err) = &self.tunnel_error {
             root = root.child(callout_box(
                 ShellIcon::AlertTriangle,
@@ -940,7 +1140,46 @@ impl Screen {
             ));
         }
 
-        if self.tunnels.is_empty() {
+        if let Some(profile) = &self.tunnel_review {
+            let review =
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(profile.name.clone())
+                    .child(format!(
+                        "127.0.0.1:{} → {}:{}",
+                        profile.local_port, profile.target_host, profile.target_port
+                    ))
+                    .child(route::machine(&profile.user, &profile.host, profile.port))
+                    .child(profile.route_label())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                button_sm(
+                                    "confirm-tunnel-start",
+                                    t("Start reviewed rule", "Bật quy tắc đã xem"),
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.network.confirm_tunnel_review(cx),
+                                )),
+                            )
+                            .child(
+                                button_sm("cancel-tunnel-start", t("Cancel", "Hủy"), false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.network.tunnel_review = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            root = root.child(section_card(t("Review SSH route and listener", "Xem tuyến SSH và cổng lắng nghe"),
+                Some(t("The saved SSH key and current route must still match. No listener is opened until Start.", "Khóa SSH đã lưu và tuyến hiện tại phải khớp. Không mở cổng trước khi bấm Bật.")), review));
+        }
+        if self.tunnels.is_empty() && !self.tunnel_profile_busy {
             root = root.child(empty_state(
                 ShellIcon::Network,
                 t("No SSH tunnels configured", "Chưa có đường hầm SSH nào"),
@@ -1020,7 +1259,26 @@ impl Screen {
                                 .truncate()
                                 .font_family(MONO)
                                 .text_size(px(12.))
-                                .child(format!("{}:{}", tunnel.target.host, tunnel.target.port)),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(tunnel.name.clone()),
+                                        )
+                                        .child(format!(
+                                            "{}:{}",
+                                            tunnel.target_host, tunnel.target_port
+                                        ))
+                                        .child(format!(
+                                            "{} · {}",
+                                            route::machine(&tunnel.user, &tunnel.host, tunnel.port),
+                                            tunnel.route_label()
+                                        )),
+                                ),
                         )
                         .child(div().w(px(120.)).flex_shrink_0().child(status_pill(
                             None,
@@ -1060,22 +1318,22 @@ impl Screen {
                                     button_sm(
                                         "toggle-tunnel",
                                         if failed {
-                                            t("Retry", "Thử lại")
+                                            t("Review", "Xem")
                                         } else if running {
                                             t("Stop", "Dừng")
                                         } else if starting {
-                                            t("Starting…", "Đang bật…")
+                                            t("Cancel", "Hủy")
                                         } else {
-                                            t("Start", "Bật")
+                                            t("Review", "Xem")
                                         },
                                         false,
                                     )
                                     .id(("toggle-tunnel", index))
                                     .when(
-                                        !starting,
+                                        !self.tunnel_profile_busy || running || starting,
                                         |button| {
                                             button.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.network.toggle_tunnel(index, cx);
+                                                this.network.review_or_toggle_tunnel(index, cx);
                                             }))
                                         },
                                     ),
@@ -1961,6 +2219,42 @@ mod tests {
             .is_err()
         );
         assert!(screen.tunnels.is_empty() && screen.tunnel_processes.is_empty());
+    }
+
+    #[test]
+    fn stopped_rule_rows_remain_and_pending_callbacks_cannot_reanimate_them() {
+        let mut screen = Screen::default();
+        let profile = |local_port| {
+            SavedTunnel::capture(
+                "Fixture rule",
+                None,
+                &workspace_core::ssh::Endpoint::new("fixture.example.test", 22).unwrap(),
+                "qa",
+                &LocalForward::new(
+                    local_port,
+                    ForwardTarget::new("db.example.test", 5432).unwrap(),
+                )
+                .unwrap(),
+                &[],
+            )
+            .unwrap()
+        };
+        screen.append_tunnel(profile(15432));
+        screen.append_tunnel(profile(15433));
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        screen.tunnel_cancelled[0] = Some(first.clone());
+        screen.tunnel_cancelled[1] = Some(second.clone());
+        screen.tunnel_starting.fill(true);
+        assert_eq!(screen.pending_tunnel_index(&second), Some(1));
+        screen.stop_tunnels();
+        assert_eq!(screen.tunnels.len(), 2);
+        assert_eq!(screen.tunnel_processes.len(), 2);
+        assert!(screen.tunnel_running.iter().all(|running| !running));
+        assert!(screen.tunnel_starting.iter().all(|starting| !starting));
+        assert!(first.load(std::sync::atomic::Ordering::Acquire));
+        assert!(second.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(screen.pending_tunnel_index(&second), None);
     }
 
     #[test]
