@@ -1,6 +1,7 @@
 mod local;
 mod navigation;
 mod review;
+mod text_proposal;
 mod upload_plan;
 
 use gpui::{
@@ -349,6 +350,7 @@ pub(super) struct Screen {
     transfer_queue: Arc<TransferQueue>,
     upload_plan: upload_plan::State,
     navigation: navigation::State,
+    text_proposal: text_proposal::State,
     queue_refreshing: bool,
     local_filter: Option<gpui::Entity<Input>>,
     remote_filter: Option<gpui::Entity<Input>>,
@@ -449,6 +451,7 @@ impl Screen {
         self.session_user = None;
         self.invalidate_upload_scope();
         self.navigation.clear_remote();
+        self.text_proposal.dismiss();
         self.host_generation = self.host_generation.wrapping_add(1);
         // Drop the browser's SftpClient handle without cancelling it so already-queued
         // transfers for the previous host keep running cleanly against that host.
@@ -523,6 +526,7 @@ impl Screen {
         self.session_user = None;
         self.invalidate_upload_scope();
         self.navigation.clear_remote();
+        self.text_proposal.dismiss();
         self.host_generation = self.host_generation.wrapping_add(1);
         self.sftp = None;
         self.remote_entries = None;
@@ -580,7 +584,7 @@ impl Screen {
     }
 
     pub(super) fn has_safety_dialog(&self) -> bool {
-        self.safety_dialog.is_some() || self.upload_plan.open
+        self.safety_dialog.is_some() || self.upload_plan.open || self.text_proposal.open
     }
 
     pub(super) fn dismiss_safety_dialog(&mut self, cx: &mut Context<Desktop>) -> bool {
@@ -592,6 +596,9 @@ impl Screen {
     }
 
     fn dismiss_safety_dialog_state(&mut self) -> bool {
+        if self.text_proposal.dismiss() {
+            return true;
+        }
         if self.upload_plan.dismiss(&self.transfer_queue) {
             return true;
         }
@@ -626,7 +633,7 @@ impl Screen {
     }
 
     fn detect_collision_for_prompt(&mut self, snapshots: &[sftp::TransferSnapshot]) -> bool {
-        if self.safety_dialog.is_some() || self.upload_plan.open {
+        if self.has_safety_dialog() {
             return false;
         }
         for transfer in snapshots {
@@ -859,6 +866,7 @@ impl Screen {
             &self.local_filter,
             &self.remote_filter,
             &self.rename_input,
+            &self.text_proposal.edit,
         ]
         .into_iter()
         .flatten()
@@ -907,6 +915,7 @@ impl Screen {
             transfer_queue: Arc::new(TransferQueue::new()),
             upload_plan: upload_plan::State::default(),
             navigation: navigation::State::default(),
+            text_proposal: text_proposal::State::default(),
             queue_refreshing: false,
             local_filter: {
                 let input = cx.new(|cx| {
@@ -924,6 +933,7 @@ impl Screen {
                 cx.observe(&input, |this, _, cx| {
                     this.files.remote_selected = None;
                     this.files.navigation.deselect();
+                    this.files.text_proposal.dismiss();
                     cx.notify();
                 })
                 .detach();
@@ -1031,6 +1041,7 @@ impl Screen {
             .unwrap_or_else(|| HostTarget::from_endpoint(&endpoint.address, endpoint.port));
         self.invalidate_upload_scope();
         self.navigation.clear_remote();
+        self.text_proposal.dismiss();
         self.host_generation = self.host_generation.wrapping_add(1);
         let generation = self.host_generation;
         self.active_host = Some(target);
@@ -1909,6 +1920,7 @@ impl Screen {
             )
             .children(self.safety_modal(cx))
             .children(self.upload_plan_modal(cx))
+            .children(self.text_proposal_modal(cx))
     }
 
     fn browser(&self, hosts: &[Host], cx: &mut Context<Desktop>) -> Div {
