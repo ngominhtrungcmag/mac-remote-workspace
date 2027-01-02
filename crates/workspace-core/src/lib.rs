@@ -60,6 +60,7 @@ pub mod ssh {
     }
 }
 pub mod ssh_config;
+pub mod ssh_keepalive;
 pub mod terminal;
 pub mod tunnel;
 pub mod vault;

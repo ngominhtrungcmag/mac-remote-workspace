@@ -31,7 +31,7 @@ use std::{
 use portable_pty::CommandBuilder;
 use sha2::{Digest, Sha256};
 
-use crate::{terminal::Terminal, tunnel::ProxyJumpChain};
+use crate::{ssh_keepalive::Keepalive, terminal::Terminal, tunnel::ProxyJumpChain};
 
 const ASKPASS_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY_TYPE: &str = "ssh-ed25519";
@@ -323,6 +323,41 @@ pub fn connect_with_secret_and_options(
     jumps: Option<&ProxyJumpChain>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Terminal, &'static str> {
+    connect_with_policy(
+        store,
+        endpoint,
+        user,
+        secret,
+        SessionOptions {
+            identity_file,
+            jumps,
+            keepalive: Keepalive::default(),
+        },
+        cancelled,
+    )
+}
+
+/// All transport options needed to start one manually requested destination session.
+#[derive(Default)]
+pub struct SessionOptions<'a> {
+    pub identity_file: Option<&'a Path>,
+    pub jumps: Option<&'a ProxyJumpChain>,
+    pub keepalive: Keepalive,
+}
+
+pub fn connect_with_policy(
+    store: &Path,
+    endpoint: &Endpoint,
+    user: &str,
+    secret: Option<&[u8]>,
+    options: SessionOptions<'_>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Terminal, &'static str> {
+    let SessionOptions {
+        identity_file,
+        jumps,
+        keepalive,
+    } = options;
     validate_user(user)?;
     let identity_file = identity_file.map(validate_identity_file).transpose()?;
     if let Some(secret) = secret
@@ -367,6 +402,7 @@ pub fn connect_with_secret_and_options(
         askpass.is_some(),
         identity_file.as_deref(),
         route.as_ref(),
+        keepalive,
     );
     if let Some(agent) = agent {
         command.env("SSH_AUTH_SOCK", agent);
@@ -384,7 +420,15 @@ pub fn connect_with_secret_and_options(
 
 #[cfg(test)]
 fn ssh_command(endpoint: &Endpoint, user: &str, home: &Path, askpass: bool) -> CommandBuilder {
-    ssh_command_with_options(endpoint, user, home, askpass, None, None)
+    ssh_command_with_options(
+        endpoint,
+        user,
+        home,
+        askpass,
+        None,
+        None,
+        Keepalive::default(),
+    )
 }
 
 fn ssh_command_with_options(
@@ -394,6 +438,7 @@ fn ssh_command_with_options(
     askpass: bool,
     identity_file: Option<&Path>,
     route: Option<&JumpRoute>,
+    keepalive: Keepalive,
 ) -> CommandBuilder {
     let mut command = CommandBuilder::new("/usr/bin/ssh");
     command.env_clear();
@@ -447,7 +492,7 @@ fn ssh_command_with_options(
             "PreferredAuthentications=publickey"
         },
         "ServerAliveCountMax=2",
-        "ServerAliveInterval=15",
+        keepalive.openssh_interval(),
         "StrictHostKeyChecking=yes",
         "UpdateHostKeys=no",
         "UserKnownHostsFile=./known_hosts",
@@ -1164,6 +1209,80 @@ mod tests {
     }
 
     #[test]
+    fn keepalive_changes_only_one_strict_transport_option() {
+        let endpoint = Endpoint::new("127.0.0.1", 2200).unwrap();
+        let home = Path::new("/synthetic");
+        let build = |keepalive| {
+            ssh_command_with_options(&endpoint, "operator", home, false, None, None, keepalive)
+        };
+        let baseline = build(Keepalive::Standard);
+        for keepalive in Keepalive::ALL {
+            let actual = build(keepalive);
+            let mut expected = baseline.get_argv().to_vec();
+            let index = expected
+                .iter()
+                .position(|arg| arg == "ServerAliveInterval=15")
+                .unwrap();
+            expected[index] = keepalive.openssh_interval().into();
+            assert_eq!(actual.get_argv(), &expected);
+            assert_eq!(
+                actual
+                    .get_argv()
+                    .iter()
+                    .filter(|arg| arg.to_string_lossy().starts_with("ServerAliveInterval="))
+                    .count(),
+                1
+            );
+            for invariant in [
+                "ServerAliveCountMax=2",
+                "ConnectionAttempts=1",
+                "StrictHostKeyChecking=yes",
+                "ControlMaster=no",
+                "ForwardAgent=no",
+            ] {
+                assert!(actual.get_argv().iter().any(|arg| arg == invariant));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the fixed system OpenSSH executable, config only (no network)"]
+    fn system_openssh_interprets_keepalive_presets() {
+        let endpoint = Endpoint::new("127.0.0.1", 2200).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        for keepalive in Keepalive::ALL {
+            let built = ssh_command_with_options(
+                &endpoint,
+                "operator",
+                home.path(),
+                false,
+                None,
+                None,
+                keepalive,
+            );
+            let output = Command::new("/usr/bin/ssh")
+                .env_clear()
+                .env("LANG", "C")
+                .current_dir(home.path())
+                .arg("-G")
+                .args(&built.get_argv()[1..])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let config = String::from_utf8(output.stdout).unwrap();
+            assert!(config.lines().any(
+                |line| line == format!("serveraliveinterval {}", keepalive.interval_seconds())
+            ));
+            assert!(config.lines().any(|line| line == "serveralivecountmax 2"));
+            assert!(config.lines().any(|line| line == "connectionattempts 1"));
+            assert!(config.lines().any(|line| matches!(
+                line,
+                "stricthostkeychecking true" | "stricthostkeychecking yes"
+            )));
+        }
+    }
+
+    #[test]
     fn uses_only_managed_strict_pins_and_local_agent() {
         let endpoint = Endpoint::new("localhost", 2200).unwrap();
         let command = ssh_command(&endpoint, "operator", Path::new("/example"), false);
@@ -1621,6 +1740,78 @@ mod tests {
         fs::write(&overly_broad, b"placeholder").unwrap();
         fs::set_permissions(&overly_broad, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(direct().with_identity_file(&overly_broad).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires run-ssh-fixture.sh's disposable sshd and agent"]
+    fn loopback_keepalive_presets_keep_explicit_trust_and_manual_input() {
+        let agent = PathBuf::from(env::var_os("SSH_AUTH_SOCK").unwrap());
+        let fixture = agent.parent().unwrap();
+        assert!(
+            fixture
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mrw-native-ssh-fixture.")
+        );
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            env::var("MRW_RUST_TEST_SSH_PORT").unwrap().parse().unwrap(),
+        )
+        .unwrap();
+        let user = env::var("MRW_RUST_TEST_SSH_USER").unwrap();
+        let parent = tempfile::tempdir_in(fixture).unwrap();
+        let store = parent.path().join("host-keys");
+        for keepalive in Keepalive::ALL {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let start = || {
+                connect_with_policy(
+                    &store,
+                    &endpoint,
+                    &user,
+                    None,
+                    SessionOptions {
+                        keepalive,
+                        ..SessionOptions::default()
+                    },
+                    cancelled.clone(),
+                )
+            };
+            if !store.exists() {
+                assert!(matches!(start(), Err(ACCEPT_FIRST)));
+                let HostTrust::Unknown(candidate) = probe(&store, &endpoint).unwrap() else {
+                    panic!("expected disposable first-use trust");
+                };
+                accept(&store, &candidate).unwrap();
+            }
+            let terminal = start().unwrap();
+            let marker = format!("mrw-keepalive-{}", keepalive.interval_seconds());
+            terminal
+                .send(format!("echo {marker}\r").as_bytes())
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !terminal
+                .snapshot(0)
+                .unwrap()
+                .lines
+                .iter()
+                .any(|line| line.trim() == marker)
+            {
+                assert!(
+                    terminal.is_active() && Instant::now() < deadline,
+                    "disposable shell did not answer"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            terminal.stop();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while terminal.is_active() {
+                assert!(Instant::now() < deadline, "disposable session did not stop");
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(terminal.send(b"must-not-be-replayed\r").is_err());
+            drop(terminal);
+        }
     }
 
     #[test]

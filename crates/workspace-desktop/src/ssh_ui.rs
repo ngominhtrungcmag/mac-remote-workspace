@@ -19,7 +19,7 @@ use super::{
         ShellIcon, button, callout_box, ellipsis_text, field_error, focus_ring, heading,
         key_value_row, text_tooltip,
     },
-    home::{ConnectionOptions, Host, Input, saved_hosts, ssh_trust_directory},
+    home::{ConnectionOptions, Host, Input, keepalive_label, saved_hosts, ssh_trust_directory},
     route,
     terminal_ui::Session,
     theme,
@@ -574,8 +574,8 @@ impl Desktop {
                 setup.phase = Phase::Ready;
                 setup.message = Some((
                     theme::t(
-                        "The saved route changed. Review it, then connect again.",
-                        "Tuyến đã lưu vừa thay đổi. Hãy xem lại rồi kết nối lại.",
+                        "The saved connection options changed. Review them, then connect again.",
+                        "Tùy chọn kết nối đã thay đổi. Hãy xem lại rồi kết nối lại.",
                     )
                     .into(),
                     true,
@@ -624,13 +624,16 @@ impl Desktop {
                             .map_err(|(name, error)| format!("{name}: {}", route::explain(error)))
                     },
                     |identity, chain| {
-                        ssh::connect_with_secret_and_options(
+                        ssh::connect_with_policy(
                             &store,
                             &endpoint,
                             &user,
                             secret.as_deref(),
-                            identity.as_deref(),
-                            chain.as_ref(),
+                            ssh::SessionOptions {
+                                identity_file: identity.as_deref(),
+                                jumps: chain.as_ref(),
+                                keepalive: shown.keepalive,
+                            },
                             cancelled.clone(),
                         )
                         .map_err(fail)
@@ -699,13 +702,16 @@ impl Desktop {
                             .map_err(|(name, error)| format!("{name}: {}", route::explain(error)))
                     },
                     |identity, chain| {
-                        ssh::connect_with_secret_and_options(
+                        ssh::connect_with_policy(
                             &store,
                             &endpoint,
                             &user,
                             secret.as_deref(),
-                            identity.as_deref(),
-                            chain.as_ref(),
+                            ssh::SessionOptions {
+                                identity_file: identity.as_deref(),
+                                jumps: chain.as_ref(),
+                                keepalive: shown.keepalive,
+                            },
                             cancelled.clone(),
                         )
                         .map_err(fail)
@@ -1220,6 +1226,11 @@ impl Connection {
                         ellipsis_text(line, theme::text(), 12., FontWeight::NORMAL, true)
                     })),
             )
+            .child(key_value_row(
+                theme::t("SSH keepalive", "SSH keepalive"),
+                keepalive_label(options.keepalive),
+                false,
+            ))
             .children(notes.into_iter().map(|note| {
                 div()
                     .w_full()
@@ -1454,6 +1465,7 @@ mod tests {
             options: ConnectionOptions {
                 proxy_jump: Some("old".into()),
                 identity_path: None,
+                keepalive: Default::default(),
             },
         };
         let shown =
@@ -1512,6 +1524,29 @@ mod tests {
     }
 
     #[test]
+    fn changed_keepalive_requires_review_before_any_trust_or_auth() {
+        let shown = ConnectionOptions::default();
+        let changed = ConnectionOptions {
+            keepalive: workspace_core::ssh_keepalive::Keepalive::Off,
+            ..shown.clone()
+        };
+        let outcome = verify_and_connect::<()>(
+            &shown,
+            || {
+                Ok(route::Plan {
+                    options: changed.clone(),
+                    identity: None,
+                    chain: None,
+                })
+            },
+            |_| panic!("must not probe until the changed policy is shown"),
+            |_, _| panic!("must not authenticate with a changed policy"),
+        )
+        .unwrap();
+        assert!(matches!(outcome, Checked::RouteChanged(options) if options == changed));
+    }
+
+    #[test]
     fn cancellation_after_trusted_hop_stops_destination_probe_before_auth() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("trust");
@@ -1521,6 +1556,7 @@ mod tests {
         let shown = ConnectionOptions {
             proxy_jump: Some("127.0.0.1:2223".into()),
             identity_path: None,
+            keepalive: Default::default(),
         };
         let result = verify_and_connect::<()>(
             &shown,

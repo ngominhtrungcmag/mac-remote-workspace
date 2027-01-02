@@ -16,6 +16,14 @@
 
 **Do not:** auto-accept unknown host, fallback sang thuật toán yếu không cảnh báo, log auth material, đặt password vào command-line args, retry failed authentication vô hạn.
 
+### Saved-profile SSH keepalive (US-010, FR-008, TC-006, SEC-T03)
+
+For a saved SSH host, open **Edit → Advanced → SSH keepalive** and choose **15s (default)**, **60s**, or **Off**. The destination's encrypted OpenSSH ServerAliveInterval follows the selected value (0 disables it). ServerAliveCountMax=2 and ConnectionAttempts=1 are unchanged. These are probe intervals, not guaranteed outage times or a promise to survive OS sleep. Off does not disable TCP's separate OS-managed keepalive or independent SFTP/tunnel/ProxyJump helper settings.
+
+Inventory migration v4 preserves existing hosts with the previous default of 15 seconds. This non-secret local preference is validated and saved transactionally; metadata-only JSON export keeps its existing format and does not carry SSH connection options. New SSH config imports start with the default. Sign-in displays the selected value. If saved connection settings change during setup, the user reviews them before any further trust/authentication step. After interruption, manually retry through the existing setup: no automatic retries, command replay or password persistence were introduced by this change.
+
+**Validation scope:** typed-value, migration, strict argv and config-only OpenSSH regressions; this does not complete the full #23 recovery acceptance. Actual laptop sleep/wake, transport interruption/auth error remedies, PTY/window/tunnel ownership over repeated cancel/retry and native UI still require disposable-server and macOS acceptance. No release artifact is claimed.
+
 ### Terminal
 
 The native UI owns terminal presentation while `NativeSSHTransport` owns the OpenSSH process and PTY. Input Unicode/IME, large paste, OSC sequences, terminal hyperlinks and clipboard behavior need tests, including OSC 52, URL opening and escape injection. Render remote output as text, never as executable markup. Resize the local PTY so the OpenSSH client sends the size change to the remote terminal.
