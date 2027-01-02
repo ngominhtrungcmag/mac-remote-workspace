@@ -29,15 +29,12 @@ pub fn parse(input: &str) -> Result<QuickConnect, &'static str> {
         let close = endpoint.find(']').ok_or("Invalid bracketed host.")?;
         let host = &endpoint[1..close];
         let suffix = &endpoint[close + 1..];
-        let port = suffix.strip_prefix(':').unwrap_or("");
-        (
-            host,
-            if port.is_empty() {
-                22
-            } else {
-                parse_port(port)?
-            },
-        )
+        if suffix.is_empty() {
+            (host, 22)
+        } else {
+            let port = suffix.strip_prefix(':').ok_or("Invalid bracketed host.")?;
+            (host, parse_port(port)?)
+        }
     } else if let Some((host, port)) = endpoint.rsplit_once(':') {
         if host.contains(':') {
             return Err("IPv6 addresses must use brackets.");
@@ -100,5 +97,8 @@ mod tests {
         assert!(parse("ops;id@host:22").is_err());
         assert!(parse("2001:db8::1:22").is_err());
         assert!(parse("host:0").is_err());
+        assert!(parse("[2001:db8::1]junk").is_err());
+        assert!(parse("[2001:db8::1]:").is_err());
+        assert_eq!(parse("[2001:db8::1]").unwrap().port, 22);
     }
 }
