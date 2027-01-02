@@ -1,5 +1,6 @@
 use super::Desktop;
-use gpui::{Context, Div, div, prelude::*};
+use gpui::{Context, Div};
+use workspace_core::platform_support::Workflow;
 
 pub(super) struct Screen;
 
@@ -34,6 +35,6 @@ impl Screen {
         false
     }
     pub(super) fn view(&self, _hosts: &[super::home::Host], _cx: &mut Context<Desktop>) -> Div {
-        div().child("File transfers are unavailable on Windows.")
+        super::platform_ui::unavailable_page(super::theme::t("Files", "Tệp"), &[Workflow::Sftp])
     }
 }

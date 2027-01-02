@@ -37,7 +37,7 @@ Compare your archive's SHA-256 hash with its entry in [SHA256SUMS.txt](https://g
 
 Linux and Windows builds are portable previews. Leave `rdp-helper` (or `rdp-helper.exe`) next to the app. Linux needs an X11 or Wayland desktop, a Vulkan driver, and the runtime libraries for FreeType, XCB, and XKB (on Ubuntu: `libfreetype6 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1`; Mesa drivers are available as `mesa-vulkan-drivers`). Install `openssh-client` to use SSH and SFTP on Linux.
 
-macOS previews are ad-hoc signed, with no Apple Developer ID certificate or Apple notarization. Gatekeeper may block them on first launch. Updates are manual.
+macOS previews are ad-hoc signed, with no Apple Developer ID certificate or Apple notarization. Gatekeeper may block them on first launch. Updates are manual. The [platform support contract](docs/implementation/PLATFORM-SUPPORT.md) distinguishes released previews, current-main workflows, missing backends and native acceptance gates, with install/uninstall guidance.
 
 ## First connection in three steps
 
@@ -64,6 +64,7 @@ open '.build/NativeApp/Remote Workspace.app'
 ## More documentation
 
 - [Current source-build capabilities and limitations](docs/user-source-preview.md) (including native RDP and offline developer diagnostics)
+- [Platform support and install/uninstall contract](docs/implementation/PLATFORM-SUPPORT.md)
 - [Migration and comparison guide](docs/user-migration.md)
 - [Product roadmap](docs/12-roadmap-backlog.md) · [Launch evidence checklist](docs/adoption-release-checklist.md)
 

@@ -453,6 +453,19 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn unsupported_system_vault_has_no_plaintext_fallback() {
+        // Valid fixture input reaches the platform stub and fails closed.
+        let store = CredentialStore::new("org.example.workspace.fixture").unwrap();
+        let reference = "fixture-only";
+        assert_eq!(store.save(reference, b"fixture"), Err(Error::Unsupported));
+        assert_eq!(store.upsert(reference, b"fixture"), Err(Error::Unsupported));
+        assert_eq!(store.read(reference), Err(Error::Unsupported));
+        assert_eq!(store.contains(reference), Err(Error::Unsupported));
+        assert_eq!(store.delete(reference), Err(Error::Unsupported));
+    }
+
     #[test]
     fn secret_clears_on_drop_and_exposes_only_bytes() {
         let secret = Secret(vec![1, 2, 3]);

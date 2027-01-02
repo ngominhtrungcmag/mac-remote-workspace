@@ -1,5 +1,6 @@
 use super::Desktop;
-use gpui::{Context, Div, div, prelude::*};
+use gpui::{Context, Div};
+use workspace_core::platform_support::Workflow;
 
 pub(super) struct Screen;
 
@@ -17,6 +18,15 @@ impl Screen {
     }
     pub(super) fn reset_ai(&mut self) {}
     pub(super) fn view(&self, _cx: &mut Context<Desktop>) -> Div {
-        div().child("SSH tunnels and serial connections are unavailable on Windows.")
+        super::platform_ui::unavailable_page(
+            super::theme::t("Network", "Mạng"),
+            &[
+                Workflow::Tunnel,
+                Workflow::ProxyJump,
+                Workflow::EmbeddedRdp,
+                Workflow::Serial,
+                Workflow::Diagnostics,
+            ],
+        )
     }
 }
