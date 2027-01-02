@@ -38,6 +38,25 @@ Each layout slot includes the stable saved profile identifier, revision, last SS
 
 The version-1 layout is a local private JSON file separate from metadata exports, not a portable workspace/backup format. Live terminal detachment, more than one pair, native IME/focus and full two-SSH-session restart acceptance remain outside this slice. Do not mark #11 complete solely from the serialization or generic tab/pane tests.
 
+### Shell integration / command marker spike (#22, FR-007, FR-008, SEC-T01, NFR-004)
+
+**Release capability: disabled / not available in the application.** This is a local Bash/Zsh protocol and memory-only history model, not a deployed shell hook. No connected or remote shell is modified; no startup/profile files, PTY output callbacks, SSH/tmux hooks, AI approval paths, or persistence are installed. Normal terminal input and scrollback remain unchanged.
+
+The experimental sideband frame grammar is UTF-8, tab-separated, newline-terminated. A separate local source must negotiate a fresh 128-bit correlation token (32 lowercase hexadecimal digits), matching shell, and exact monotonically increasing command sequence starting at 1.
+
+```text
+MRW-SHELL/1<TAB>token<TAB>hello<TAB>bash|zsh
+MRW-SHELL/1<TAB>token<TAB>begin<TAB>sequence<TAB>cwd_hex|-
+MRW-SHELL/1<TAB>token<TAB>end<TAB>sequence<TAB>exit_0_to_255
+MRW-SHELL/1<TAB>token<TAB>suspend<TAB>nested|tmux|unsupported
+```
+
+- The directory field is a lowercase hex encoding of a bounded UTF-8 absolute POSIX path, or `-` when not reported. It is untrusted display/search metadata, **never** a path to open, a shell command, or permission to operate. Control characters and misleading direction/line controls are rejected.
+- History is disabled until explicit opt-in. Only a matching begin/end pair records a *reported* exit status and an approximation of elapsed time from local monotonic marker receipt. No inference from prompt text, no proof of a nested process/remote command result, no marker-based agent authorization. Duplicate/out-of-order, wrong-token, malformed/oversized, ambiguous or unsupported frames stop recording; closing the source discards an incomplete command. A fresh explicit opt-in is required to resume.
+- Bounded memory only: at most 2,200 bytes per frame, 1,024 bytes per directory, and 200 completed markers (including bookmarks). Search local directory, sequence and reported status; copy a descriptive summary or create a transient single-line preview from **separately user-selected text**. The model does not capture command lines, keystrokes, authentication secrets, terminal output or clipboard, append Enter, send input, reconnect, or write files. Clear purges history and disables recording; bookmarks never execute commands.
+- A session token correlates markers; it is **not authentication**. A child command, nested SSH/tmux or arbitrary local process must not be able to write a trusted integration sideband. Untrusted terminal/OSC output is never an input to this parser. Real interactive shell hooks, source isolation against local descendants, live UI/navigation and optional persistent history require a separate security/UX acceptance gate before enablement.
+- Test: `cargo test --locked -p workspace-core --test shell_history -- --nocapture`. The disposable Bash/Zsh fixture executes four controlled commands in an actual PTY using an isolated test home and separate synthetic marker file; it deliberately forges valid-looking frames and OSC/auth-like text in terminal output. Tests verify nonzero status, directory transition, distinct monotonic begin/end receipt, malformed/replayed/oversized frames, nested/tmux suspension, summary/preview and memory cap. It is a fixture wrapper only, **not** proof of production marker-source isolation or full interactive Bash/Zsh hook behavior. A missing local interpreter is explicitly noted; full native and cross-platform acceptance remain open.
+
 
 ### Authentication priority
 
