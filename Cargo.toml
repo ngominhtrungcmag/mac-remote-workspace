@@ -8,3 +8,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 workspace-core = { path = "crates/workspace-core" }
+
+[workspace.lints.rust]
+# Native FFI exceptions are explicit, reviewed and linted by scripts/check-architecture.py.
+unsafe_code = "deny"

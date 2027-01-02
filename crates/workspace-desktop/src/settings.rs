@@ -552,10 +552,8 @@ impl Screen {
                 }
                 Ok::<_, String>(references)
             })();
-            for byte in &mut secret {
-                // Keep the one-shot value out of the task allocation after Keychain accepts it.
-                unsafe { std::ptr::write_volatile(byte, 0) };
-            }
+            // Keep the one-shot value out of the task allocation after Keychain accepts it.
+            zeroize::Zeroize::zeroize(&mut secret);
             drop(secret);
             result
         });

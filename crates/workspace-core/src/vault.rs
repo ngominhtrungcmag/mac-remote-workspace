@@ -2,6 +2,8 @@
 //!
 //! The public API never writes a secret to SQLite, logs, argv, or an environment variable.
 
+#![allow(unsafe_code, reason = "Keychain FFI and existing secret zeroization")]
+
 use std::fmt;
 
 const MAX_REFERENCE: usize = 256;
@@ -126,7 +128,6 @@ fn validate_text(value: &str, max: usize) -> Result<(), ()> {
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
-    #![allow(unsafe_op_in_unsafe_fn)]
     use super::{Error, Secret};
 
     pub(super) fn save(_: &str, _: &str, _: &[u8]) -> Result<(), Error> {
@@ -148,7 +149,10 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    #![allow(unsafe_op_in_unsafe_fn)]
+    #![allow(
+        unsafe_op_in_unsafe_fn,
+        reason = "Existing macOS Security and Core Foundation FFI adapter"
+    )]
     use super::{Error, Secret};
     use std::{ffi::c_void, ptr};
 

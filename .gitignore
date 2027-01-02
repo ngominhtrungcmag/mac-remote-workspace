@@ -28,3 +28,5 @@ CLAUDE.md
 GEMINI.md
 *.whl
 *.tar.gz
+
+__pycache__/

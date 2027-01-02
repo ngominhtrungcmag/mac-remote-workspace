@@ -1,5 +1,7 @@
 //! macOS bridge to the optional, release-bundled Sparkle updater.
 
+#![allow(unsafe_code, reason = "Objective-C Sparkle bridge")]
+
 use std::rc::Rc;
 use std::time::Duration;
 

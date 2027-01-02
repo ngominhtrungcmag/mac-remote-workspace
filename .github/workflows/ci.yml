@@ -56,6 +56,12 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup override set stable
           rustc -Vv
+      - name: Architecture and compiler lint policy (macOS/Linux)
+        if: runner.os != 'Windows'
+        run: python3 scripts/check-quality.py --architecture-only
+      - name: Architecture and compiler lint policy (Windows)
+        if: runner.os == 'Windows'
+        run: python scripts/check-quality.py --architecture-only
       - name: Install Linux build and display dependencies
         if: runner.os == 'Linux'
         run: |

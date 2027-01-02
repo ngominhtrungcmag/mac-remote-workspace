@@ -1,5 +1,10 @@
 //! An explicitly started PTY, with bounded in-memory I/O.
 
+#![allow(
+    unsafe_code,
+    reason = "PTY, serial device and process lifecycle adapters"
+)]
+
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},

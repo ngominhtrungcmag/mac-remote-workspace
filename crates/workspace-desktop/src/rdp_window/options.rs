@@ -166,6 +166,7 @@ impl Desktop {
         }
     }
 
+    #[allow(unsafe_code, reason = "Main-thread PDF print review bridge")]
     pub(super) fn options_bar(
         &self,
         bar: gpui::Div,

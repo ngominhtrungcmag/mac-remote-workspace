@@ -1,5 +1,10 @@
 //! Direct SSH through the system OpenSSH client and a Rust-managed host-key store.
 
+#![allow(
+    unsafe_code,
+    reason = "OpenSSH FIFO secret handling, child cleanup and nonblocking I/O"
+)]
+
 use std::{
     env,
     ffi::CString,

@@ -26,6 +26,10 @@ impl OnDeviceProvider {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(
+    unsafe_code,
+    reason = "Signed on-device helper process I/O and cleanup"
+)]
 mod mac {
     use super::*;
     use crate::ai::{

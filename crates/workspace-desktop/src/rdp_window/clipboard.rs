@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 
 // GPUI doesn't expose changeCount and its generic reader copies arbitrary images
 // even when asking for text. Only request one bounded representation, on the UI thread.
+#[allow(unsafe_code, reason = "Bounded main-thread macOS pasteboard bridge")]
 mod pasteboard {
     use std::ffi::{c_char, c_void};
     type Id = *mut c_void;
