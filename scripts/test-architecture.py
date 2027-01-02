@@ -68,6 +68,11 @@ class GraphTests(unittest.TestCase):
         crypto["uses_default_features"] = True
         self.assertTrue(any("unreviewed dependency" in error for error in self.check()))
 
+    def test_core_json_is_only_reviewed_for_raw_value_parsing(self):
+        dependency = next(dep for dep in self.package(architecture.CORE)["dependencies"] if dep["name"] == "serde_json")
+        dependency["features"].append("unbounded_depth")
+        self.assertTrue(any("unreviewed dependency" in error for error in self.check()))
+
     def test_wrong_source_for_approved_crate_and_wrong_helper_path_are_rejected(self):
         dependency = next(dep for dep in self.package(architecture.CORE)["dependencies"] if dep["name"] == "sha2")
         dependency["source"] = "git+https://example.test/sha"
