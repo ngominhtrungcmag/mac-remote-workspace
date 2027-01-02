@@ -66,6 +66,7 @@ pub mod ssh_config;
 pub mod terminal;
 pub mod tunnel;
 pub mod vault;
+pub mod vnc;
 pub mod windows;
 
 #[cfg(test)]
