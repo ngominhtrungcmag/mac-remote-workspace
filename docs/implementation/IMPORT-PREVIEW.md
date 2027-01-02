@@ -1,7 +1,6 @@
 # Migration preview foundation (#19)
 
-Status: **core preview available for integration; not a shipping multi-format
-desktop wizard yet**. FR-014 / UJ-05 / BR-08; test scope TC-012.
+Status: **native Home inventory preview and restricted, add-only commit path implemented; native visual/hardware smoke and account-aware migration remain open**. FR-014 / UJ-05 / BR-08; test scope TC-012.
 
 `workspace_core::importers::preview::preview(bytes)` detects an explicitly
 selected export. `preview_as(format, bytes)` accepts an explicitly chosen
@@ -41,19 +40,45 @@ latest supplied inventory and skips repeated identities by default. Malformed
 selection or a selected blocked row fails. Cancel is simply dropping the
 in-memory preview/plan. No database changes are made by planning.
 
-## Remaining native integration
+## Native Home inventory integration
 
-- Pick an explicit file using the platform dialog, read bounded bytes in a
-  background task, present the format/fields, invalid rows and selection,
-  and provide localized human-readable warnings/status.
-- Integrate with the existing transactional store import boundary, matching
-  protocol/endpoint/account/route (not display label). Revalidate against
-  current inventory in the same transaction. Add selectable, reviewed
-  metadata merge/copy policies and backup/undo. Never silently update a key,
-  credential reference, trust decision, or route.
-- Verify preview/cancel/commit with 100+ rows in the native UI and actual SQLite
-  rollback/backup tests. Re-enter credentials using existing local facilities.
-  Existing OpenSSH/JSON/RDP UX remains unchanged until this integration. Existing read-only PuTTY/MobaXterm functions are kept as compatibility projections over the same parser; new store code must use the explicit preview/plan.
+Use Home → More → **Import from another client…** and select an explicit
+export file. A background task bounds the file read and opens the inventory
+read-only. The preview shows format, each candidate's protocol, endpoint,
+account/route/group metadata, and field-level warning summaries/full tooltip details.
+The row list is virtualized; selection includes only safe, non-duplicate rows.
+Users can clear or adjust selection and must explicitly choose the target
+environment before the Add action. Cancellation invalidates pending preview
+results without writing the database; no connection is opened.
+
+The current host schema stores metadata and optional ProxyJump routes, but
+not durable account/domain identities. Rows with a specified account/domain
+or a private-key path reference are visible **but blocked from Add** rather
+than silently losing those fields. Account-unspecified hosts are added
+unconfigured for later review. Group paths are encoded as one flat folder
+tag only when that representation is unambiguous; hierarchy is not claimed.
+Explicit validated ProxyJump route metadata is retained; trust decisions and
+credentials are never imported. Existing records are conservatively treated
+as potential duplicates when their account cannot be compared, and the
+wizard has no overwrite or blind merge action.
+
+The Add operation checks the **complete selected-file preview inventory
+snapshot inside the existing immediate SQLite transaction**, so any concurrent
+inventory edit (including an endpoint inserted under a different record ID)
+causes the entire batch to be rejected for re-preview. Exact canonical route
+identity is used for selected rows; ambiguity is skipped rather than guessed.
+Existing OpenSSH/JSON/RDP entry points retain their prior behavior.
+
+## Still required for full issue acceptance
+
+- Account-aware integration (#9) and safe review/relink for imported private
+  key references; represent all supported account/domain/route identities
+  before enabling Add on those rows.
+- Explicit, reviewed metadata merge/copy and backup/undo path. The current
+  wizard supports transactional add/skip only, never overwrite.
+- Native UI run, accessibility and visual checks with 100+ rows on macOS;
+  verify explicit file picker and keyboard interactions. No native screenshot
+  or release bundle was produced for this change.
 
 ## Verification
 
@@ -70,3 +95,12 @@ selection, UTF-16, DTD/external-entity rejection, encrypted input, size/node/dep
 and warning caps. These tests never use a real host, private key, registry or
 credential store. No native GPUI wizard, macOS release bundle or SQLite commit
 path is represented as validated by these tests.
+
+
+Desktop adapter verification uses the real store and migration modules with
+private temporary SQLite databases; fixtures cover file-read bounds, read-only
+preview/cancel, unsafe account/key/domain rows, nested RDP groups, explicit
+environment and routes, 142-row selection/reimport (including distinct
+case-sensitive jump users), and a concurrent same-endpoint/different-ID change
+that rolls back the whole batch. A lightweight module harness can run these
+tests without linking GPUI; that is not a native visual acceptance test.

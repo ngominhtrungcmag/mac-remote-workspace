@@ -527,11 +527,34 @@ pub(super) fn import_batch(
     rows: Vec<ImportRow>,
     policy: ConflictPolicy,
 ) -> Result<(Vec<Host>, ImportResult), Failure> {
+    import_batch_inner(path, rows, policy, None)
+}
+
+/// Adds reviewed migrations only if *all* inventory metadata matches the
+/// preview snapshot. Checking inside the immediate transaction also detects a
+/// differently named host with the same endpoint inserted by another window.
+pub(super) fn import_batch_from_snapshot(
+    path: &Path,
+    rows: Vec<ImportRow>,
+    expected_inventory: &[Host],
+) -> Result<(Vec<Host>, ImportResult), Failure> {
+    import_batch_inner(path, rows, ConflictPolicy::Skip, Some(expected_inventory))
+}
+
+fn import_batch_inner(
+    path: &Path,
+    rows: Vec<ImportRow>,
+    policy: ConflictPolicy,
+    expected_inventory: Option<&[Host]>,
+) -> Result<(Vec<Host>, ImportResult), Failure> {
     let mut connection = open(path)?;
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| WRITE_ERROR)?;
     let current = read(&tx)?;
+    if expected_inventory.is_some_and(|expected| expected != current.as_slice()) {
+        return Err("The inventory changed after preview. Preview the import again.");
+    }
     let current_by_id: HashMap<_, _> = current
         .iter()
         .map(|host| (host.id.as_str(), host))

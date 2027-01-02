@@ -254,6 +254,7 @@ pub(super) fn quick_detail_rows(profile: &Profile, vi: bool) -> [(&'static str, 
 pub(super) enum ToolbarMenuAction {
     Reload,
     ImportSshConfig,
+    ImportClient,
     ImportJson,
     ExportJson,
 }
@@ -263,6 +264,7 @@ impl ToolbarMenuAction {
         match self {
             Self::Reload => "reload-hosts",
             Self::ImportSshConfig => "import-ssh-config",
+            Self::ImportClient => "import-client-export",
             Self::ImportJson => "import-hosts",
             Self::ExportJson => "export-hosts",
         }
@@ -272,6 +274,7 @@ impl ToolbarMenuAction {
         match self {
             Self::Reload => ShellIcon::Refresh,
             Self::ImportSshConfig => ShellIcon::Terminal,
+            Self::ImportClient => ShellIcon::Upload,
             Self::ImportJson => ShellIcon::Upload,
             Self::ExportJson => ShellIcon::Download,
         }
@@ -283,6 +286,8 @@ impl ToolbarMenuAction {
             (Self::Reload, false) => "Reload inventory",
             (Self::ImportSshConfig, true) => "Nhập ~/.ssh/config…",
             (Self::ImportSshConfig, false) => "Import ~/.ssh/config…",
+            (Self::ImportClient, false) => "Import from another client…",
+            (Self::ImportClient, true) => "Nhập từ ứng dụng khác…",
             (Self::ImportJson, true) => "Nhập JSON…",
             (Self::ImportJson, false) => "Import JSON…",
             (Self::ExportJson, true) => "Xuất JSON…",
@@ -304,6 +309,7 @@ pub(super) fn toolbar_menu_actions(
     let mut actions = vec![ToolbarMenuAction::Reload];
     if load == Load::Ready {
         actions.push(ToolbarMenuAction::ImportSshConfig);
+        actions.push(ToolbarMenuAction::ImportClient);
         actions.push(ToolbarMenuAction::ImportJson);
         actions.push(ToolbarMenuAction::ExportJson);
     }
@@ -500,6 +506,7 @@ mod tests {
             vec![
                 ToolbarMenuAction::Reload,
                 ToolbarMenuAction::ImportSshConfig,
+                ToolbarMenuAction::ImportClient,
                 ToolbarMenuAction::ImportJson,
                 ToolbarMenuAction::ExportJson,
             ]
