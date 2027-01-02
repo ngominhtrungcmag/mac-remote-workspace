@@ -148,6 +148,11 @@ impl<T> Tabs<T> {
         self.last
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn selection_epoch(&self) -> u64 {
+        self.selection_epoch
+    }
+
     pub(super) fn selected(&self) -> Option<u64> {
         self.selected
     }
@@ -2166,6 +2171,11 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                                 }),
                         ),
                 )
+                .map(|bar| {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    let bar = bar.child(super::session_dock::toggle(desktop, cx));
+                    bar
+                })
                 .child(lifecycle_pill(state))
                 .child({
                     let subtitle = remote.map_or_else(

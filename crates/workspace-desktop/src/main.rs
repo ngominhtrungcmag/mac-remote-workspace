@@ -3,6 +3,11 @@ mod accessibility;
 mod ai_ui;
 mod components;
 mod duplicate;
+
+// The contextual dock shares the SSH transport support boundary.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod session_dock;
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod files;
 #[cfg(target_os = "windows")]
@@ -2422,11 +2427,17 @@ impl Render for Desktop {
                                     } else {
                                         let term = terminal_ui::view(self, window, cx);
                                         if self.session_side_panel_open {
+                                            let bottom = session_dock::bottom_layout(
+                                                f32::from(window.viewport_size().width),
+                                                collapsed,
+                                            );
                                             div()
                                                 .flex()
-                                                .flex_row()
                                                 .flex_1()
                                                 .min_h_0()
+                                                .min_w_0()
+                                                .when(bottom, |el| el.flex_col())
+                                                .when(!bottom, |el| el.flex_row())
                                                 .child(
                                                     div()
                                                         .flex()
@@ -2436,7 +2447,7 @@ impl Render for Desktop {
                                                         .min_h_0()
                                                         .child(term),
                                                 )
-                                                .child(self.session_side_panel(cx))
+                                                .child(session_dock::view(self, bottom, cx))
                                         } else {
                                             term
                                         }
@@ -2757,88 +2768,6 @@ impl Desktop {
                 .palette_snippet_params
                 .iter()
                 .any(|(_, input)| input.read(cx).has_marked_text())
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn session_side_panel(&self, cx: &mut Context<Self>) -> Div {
-        let title = self.localized("Session Panel", "Bảng công cụ phiên");
-        let close_label = self.localized("Close", "Đóng");
-        let files_label = self.localized("Open Files (SFTP)", "Mở Tệp (SFTP)");
-        let network_label = self.localized("Network & Tunnels", "Mạng & Tunnel");
-        div()
-            .w(px(260.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .border_l_1()
-            .border_color(rgb(theme::border()))
-            .bg(rgb(theme::surface()))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::text()))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id("close-session-side-panel")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_xs()
-                            .text_color(rgb(theme::muted()))
-                            .hover(|style| style.bg(rgb(theme::surface())))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session_side_panel_open = false;
-                                cx.notify();
-                            }))
-                            .child(close_label),
-                    ),
-            )
-            .child(
-                div()
-                    .id("side-panel-open-files")
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .text_xs()
-                    .text_color(rgb(theme::text()))
-                    .hover(|style| style.bg(rgb(theme::surface())))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tab = Tab::Files;
-                        cx.notify();
-                    }))
-                    .child(files_label),
-            )
-            .child(
-                div()
-                    .id("side-panel-open-network")
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .text_xs()
-                    .text_color(rgb(theme::text()))
-                    .hover(|style| style.bg(rgb(theme::surface())))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tab = Tab::Network;
-                        cx.notify();
-                    }))
-                    .child(network_label),
-            )
     }
 
     fn palette_items(&self, cx: &Context<Self>) -> Vec<PaletteItem> {
