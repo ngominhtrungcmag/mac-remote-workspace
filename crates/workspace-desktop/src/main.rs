@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod accessibility;
 mod ai_ui;
+mod component_gallery;
 mod components;
 mod duplicate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3909,6 +3910,14 @@ fn main() {
     Application::new()
         .with_assets(components::ShellAssets)
         .run(move |cx: &mut App| {
+            // Separate offline process: never mount Desktop, inventory, credentials or transports.
+            if let Some(mode) = std::env::args_os().find_map(|arg| match arg.to_str() {
+                Some("--component-gallery-light") => Some(false),
+                Some("--component-gallery-dark") => Some(true),
+                _ => None,
+            }) {
+                return component_gallery::open(cx, mode);
+            }
             #[cfg(test)]
             if let Some(arg) = std::env::args_os()
                 .find(|arg| arg == "--trust-fixture" || arg == "--mismatch-fixture")
