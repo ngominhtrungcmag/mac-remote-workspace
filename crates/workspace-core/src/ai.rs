@@ -5,6 +5,7 @@
 
 use crate::diagnostics::Report;
 
+pub mod broker;
 pub mod delegation;
 mod on_device;
 pub mod task_runtime;

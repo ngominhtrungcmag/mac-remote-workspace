@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 pub const TASK_PROTOCOL_VERSION: u8 = 1;
 const MAX_PLAN_STEPS: usize = 32;
+const MAX_OFFERED_CLASSES: usize = 16;
 const MAX_FRAMES_PER_TURN: u16 = 64;
 const MAX_EVENTS: usize = 1024;
 const MAX_PROVIDER_TURNS: u16 = 128;
@@ -43,7 +44,7 @@ impl Offer {
             && self.cancellation
             && self.usage_reports
             && !self.operations.is_empty()
-            && self.operations.len() <= 6
+            && self.operations.len() <= MAX_OFFERED_CLASSES
             && self
                 .operations
                 .iter()
@@ -193,6 +194,7 @@ pub enum Error {
     ProviderUnavailable,
     AuthenticationRequired,
     ProviderFailed,
+    DispatchRejected,
     Policy(Denial),
 }
 
@@ -729,6 +731,13 @@ impl TaskRuntime {
     pub fn manual_takeover(&mut self) {
         self.grant.manual_takeover();
         self.terminate(Phase::TakenOver, None);
+    }
+
+    /// Reject invalid application dispatch admission; no new permissions.
+    pub(super) fn reject_dispatch(&mut self) {
+        if !self.phase.terminal() {
+            let _: Result<(), Error> = self.fail(Error::DispatchRejected);
+        }
     }
 
     /// Application-owned worker loss/restart notification. Never reconnect or

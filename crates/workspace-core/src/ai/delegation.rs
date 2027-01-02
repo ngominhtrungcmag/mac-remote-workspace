@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::time::{Duration, Instant};
 
 const MAX_GRANT_DURATION: Duration = Duration::from_secs(30 * 60);
@@ -141,9 +141,60 @@ impl fmt::Debug for ServiceName {
     }
 }
 
+/// App-selected log source and exact bounded time window. Opaque source IDs
+/// are scoped to the grant's host/account, never provider-supplied paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LogWindow {
+    source: NonZeroU64,
+    start: u64,
+    end: u64,
+    max_lines: u16,
+}
+
+impl LogWindow {
+    pub fn new(source: NonZeroU64, start: u64, end: u64, max_lines: u16) -> Result<Self, Denial> {
+        if end <= start || end - start > 3600 || !(1..=200).contains(&max_lines) {
+            return Err(Denial::InvalidArgument);
+        }
+        Ok(Self {
+            source,
+            start,
+            end,
+            max_lines,
+        })
+    }
+
+    pub fn source(self) -> NonZeroU64 {
+        self.source
+    }
+    pub fn start(self) -> u64 {
+        self.start
+    }
+    pub fn end(self) -> u64 {
+        self.end
+    }
+    pub fn max_lines(self) -> u16 {
+        self.max_lines
+    }
+
+    fn allows(self, requested: Self) -> bool {
+        self.source == requested.source
+            && self.start == requested.start
+            && self.end == requested.end
+            && requested.max_lines <= self.max_lines
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperationClass {
     ObserveSession,
+    ObserveDns,
+    ObserveTcp,
+    ObserveDisk,
+    ObserveMemory,
+    ObserveService,
+    ObserveLogWindow,
+    ObserveFileMetadata,
     ListDirectory,
     ReadFile,
     EnsureScratchDirectory,
@@ -173,6 +224,23 @@ impl OperationClass {
 #[derive(Clone, Eq, PartialEq)]
 pub enum Action {
     ObserveSession,
+    ObserveDns,
+    ObserveTcp {
+        port: NonZeroU16,
+    },
+    ObserveDisk {
+        mount: NonZeroU64,
+    },
+    ObserveMemory,
+    ObserveService {
+        service: ServiceName,
+    },
+    ObserveLogWindow {
+        window: LogWindow,
+    },
+    ObserveFileMetadata {
+        path: RemotePath,
+    },
     ListDirectory {
         path: RemotePath,
     },
@@ -199,6 +267,13 @@ impl Action {
     pub fn class(&self) -> OperationClass {
         match self {
             Self::ObserveSession => OperationClass::ObserveSession,
+            Self::ObserveDns => OperationClass::ObserveDns,
+            Self::ObserveTcp { .. } => OperationClass::ObserveTcp,
+            Self::ObserveDisk { .. } => OperationClass::ObserveDisk,
+            Self::ObserveMemory => OperationClass::ObserveMemory,
+            Self::ObserveService { .. } => OperationClass::ObserveService,
+            Self::ObserveLogWindow { .. } => OperationClass::ObserveLogWindow,
+            Self::ObserveFileMetadata { .. } => OperationClass::ObserveFileMetadata,
             Self::ListDirectory { .. } => OperationClass::ListDirectory,
             Self::ReadFile { .. } => OperationClass::ReadFile,
             Self::EnsureScratchDirectory { .. } => OperationClass::EnsureScratchDirectory,
@@ -217,6 +292,13 @@ impl fmt::Debug for Action {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rule {
     ObserveSession,
+    ObserveDns,
+    ObserveTcpExact(NonZeroU16),
+    ObserveDiskExact(NonZeroU64),
+    ObserveMemory,
+    ObserveServiceExact(ServiceName),
+    ObserveLogExact(LogWindow),
+    ObserveFileMetadataExact(RemotePath),
     ListUnder(RemotePath),
     ReadUnder { root: RemotePath, max_bytes: u32 },
     ScratchUnder(RemotePath),
@@ -244,6 +326,24 @@ impl Rule {
     fn allows(&self, action: &Action) -> bool {
         match (self, action) {
             (Self::ObserveSession, Action::ObserveSession) => true,
+            (Self::ObserveDns, Action::ObserveDns) => true,
+            (Self::ObserveTcpExact(port), Action::ObserveTcp { port: requested }) => {
+                port == requested
+            }
+            (Self::ObserveDiskExact(mount), Action::ObserveDisk { mount: requested }) => {
+                mount == requested
+            }
+            (Self::ObserveMemory, Action::ObserveMemory) => true,
+            (Self::ObserveServiceExact(service), Action::ObserveService { service: requested }) => {
+                service == requested
+            }
+            (Self::ObserveLogExact(window), Action::ObserveLogWindow { window: requested }) => {
+                window.allows(*requested)
+            }
+            (
+                Self::ObserveFileMetadataExact(path),
+                Action::ObserveFileMetadata { path: requested },
+            ) => path == requested,
             (Self::ListUnder(root), Action::ListDirectory { path }) => path.within(root),
             (
                 Self::ReadUnder { root, max_bytes },
@@ -307,7 +407,7 @@ pub struct Request {
 /// Models cannot fabricate a challenge by setting its private fields:
 /// ```compile_fail
 /// use workspace_core::ai::delegation::{Challenge, Request};
-/// use std::num::NonZeroU64;
+/// use std::num::{NonZeroU16, NonZeroU64};
 /// fn forge(request: Request) -> Challenge {
 ///     Challenge { run: NonZeroU64::new(1).unwrap(), request, approval_required: false }
 /// }
