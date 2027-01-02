@@ -412,14 +412,12 @@ fn render_row(
                             move |desktop, event: &gpui::KeyDownEvent, _, cx| {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space")
                                     && !event.keystroke.modifiers.modified()
-                                {
-                                    if let Some(value) =
+                                    && let Some(value) =
                                         desktop.home.migration.selected.get_mut(index)
-                                    {
-                                        *value = !*value;
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
+                                {
+                                    *value = !*value;
+                                    cx.stop_propagation();
+                                    cx.notify();
                                 }
                             },
                         ))
