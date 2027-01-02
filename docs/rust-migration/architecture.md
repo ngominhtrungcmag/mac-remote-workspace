@@ -91,3 +91,10 @@ Mỗi bước giữ một ứng dụng có thể chạy và một đường quay
 ## Xác nhận milestone offline
 
 Trên Mac arm64 ở trên, fmt, metadata có lock, check, Clippy với `-D warnings`, 17 test workspace và release build có lock đều qua với Cargo offline. Test IPC kiểm tra process thiếu, exit khác 0, output thiếu/thừa, frame sai và timeout. `codesign --verify --deep --strict` xác nhận bundle ad hoc. Helper trong bundle xuất đúng bốn frame và giá trị pixel đánh dấu khi chạy với môi trường rỗng. Bằng chứng GUI, Windows/Linux, Intel, phiên RDP thật và notarization vẫn chờ xác nhận.
+
+
+### Per-device local shell preferences (#20; FR-007, FR-015, SEC-T01)
+
+Settings → Terminal → Local shell lets users explicitly save the default system shell or supported installed fixed-path Bash/Zsh on Unix, and a chosen absolute starting folder. Windows keeps its supported system cmd.exe and permits the folder setting. The existing default is unchanged: Unix uses /bin/sh -i and Windows uses cmd.exe /D, in a disposable working folder with isolated HOME. The optional folder is validated/canonicalized before a manual start and passed as the PTY command's cwd, never shell source or a generated cd command. Bash/Zsh use controlled non-user startup settings; the app does not inherit the user's environment or dotfiles. System-level shell startup behavior is outside this boundary.
+
+The local preference document is private, versioned, and contains only a shell identifier and optional folder path. Saving performs no PTY spawn. A missing shell or deleted/inaccessible folder fails with an actionable error, rather than silently starting a different shell or folder. Existing sessions, SSH, and the existing explicitly confirmed snippet fallback keep their original context; no reconnect, input replay, or command execution is added. This slice does not implement toolbar/shortcut reassignment, vertical tabs, or native GUI acceptance for #20. Linux tests exercise installed /bin/sh, /bin/bash, /bin/zsh, literal folders, monitor disabling and cleanup; macOS/Windows native verification remains separate.

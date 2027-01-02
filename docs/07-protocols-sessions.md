@@ -16,9 +16,47 @@
 
 **Do not:** auto-accept unknown host, fallback sang thuật toán yếu không cảnh báo, log auth material, đặt password vào command-line args, retry failed authentication vô hạn.
 
+### Saved-profile SSH keepalive (US-010, FR-008, TC-006, SEC-T03)
+
+For a saved SSH host, open **Edit → Advanced → SSH keepalive** and choose **15s (default)**, **60s**, or **Off**. The destination's encrypted OpenSSH ServerAliveInterval follows the selected value (0 disables it). ServerAliveCountMax=2 and ConnectionAttempts=1 are unchanged. These are probe intervals, not guaranteed outage times or a promise to survive OS sleep. Off does not disable TCP's separate OS-managed keepalive or independent SFTP/tunnel/ProxyJump helper settings.
+
+Inventory migration v4 preserves existing hosts with the previous default of 15 seconds. This non-secret local preference is validated and saved transactionally; metadata-only JSON export keeps its existing format and does not carry SSH connection options. New SSH config imports start with the default. Sign-in displays the selected value. If saved connection settings change during setup, the user reviews them before any further trust/authentication step. After interruption, manually retry through the existing setup: no automatic retries, command replay or password persistence were introduced by this change.
+
+**Validation scope:** typed-value, migration, strict argv and config-only OpenSSH regressions; this does not complete the full #23 recovery acceptance. Actual laptop sleep/wake, transport interruption/auth error remedies, PTY/window/tunnel ownership over repeated cancel/retry and native UI still require disposable-server and macOS acceptance. No release artifact is claimed.
+
 ### Terminal
 
 The native UI owns terminal presentation while `NativeSSHTransport` owns the OpenSSH process and PTY. Input Unicode/IME, large paste, OSC sequences, terminal hyperlinks and clipboard behavior need tests, including OSC 52, URL opening and escape injection. Render remote output as text, never as executable markup. Resize the local PTY so the OpenSSH client sends the size change to the remote terminal.
+
+See the [terminal appearance profile, compatibility matrix and hostile-control tests](terminal-compatibility.md) for the measured Rust/GPUI source-build behavior. Unsupported OSC/clipboard/link/image controls are not active features.
+
+### Disconnected saved SSH layouts (FR-012 / FR-007, US-014 / US-010, SEC-T07)
+
+On a normal quit, Remote Workspace records saved-inventory SSH tabs in their display order and pin groups, and at most one split pair with axis and divider ratio. On startup the restored-session panel presents only disconnected metadata, not terminals. Quick Connect, local, and serial tabs are not saved in this layout; endpoint-only recent connection history remains in its existing separate file. Closing/discarding a restored slot removes its split membership.
+
+Each layout slot includes the stable saved profile identifier, revision, last SSH username, environment, endpoint, and a validated ProxyJump description for review. Matching requires the current exact saved profile/route/revision, not just an address. Removed or edited profiles are marked unavailable; open/review the inventory entry instead of silently choosing another profile. The layout contains no private-key path or bytes, passwords, credential references, transcript, buffers, or connected flag. Future/invalid schema files are not overwritten. No connection, login, command, or input is replayed during restore. Review opens manual sign-in; after the user explicitly connects, the saved pin/order and split are reapplied as partners arrive, without switching focus or replacing an existing live split. Unconnected slots remain eligible for the next restart.
+
+The version-1 layout is a local private JSON file separate from metadata exports, not a portable workspace/backup format. Live terminal detachment, more than one pair, native IME/focus and full two-SSH-session restart acceptance remain outside this slice. Do not mark #11 complete solely from the serialization or generic tab/pane tests.
+
+### Shell integration / command marker spike (#22, FR-007, FR-008, SEC-T01, NFR-004)
+
+**Release capability: disabled / not available in the application.** This is a local Bash/Zsh protocol and memory-only history model, not a deployed shell hook. No connected or remote shell is modified; no startup/profile files, PTY output callbacks, SSH/tmux hooks, AI approval paths, or persistence are installed. Normal terminal input and scrollback remain unchanged.
+
+The experimental sideband frame grammar is UTF-8, tab-separated, newline-terminated. A separate local source must negotiate a fresh 128-bit correlation token (32 lowercase hexadecimal digits), matching shell, and exact monotonically increasing command sequence starting at 1.
+
+```text
+MRW-SHELL/1<TAB>token<TAB>hello<TAB>bash|zsh
+MRW-SHELL/1<TAB>token<TAB>begin<TAB>sequence<TAB>cwd_hex|-
+MRW-SHELL/1<TAB>token<TAB>end<TAB>sequence<TAB>exit_0_to_255
+MRW-SHELL/1<TAB>token<TAB>suspend<TAB>nested|tmux|unsupported
+```
+
+- The directory field is a lowercase hex encoding of a bounded UTF-8 absolute POSIX path, or `-` when not reported. It is untrusted display/search metadata, **never** a path to open, a shell command, or permission to operate. Control characters and misleading direction/line controls are rejected.
+- History is disabled until explicit opt-in. Only a matching begin/end pair records a *reported* exit status and an approximation of elapsed time from local monotonic marker receipt. No inference from prompt text, no proof of a nested process/remote command result, no marker-based agent authorization. Duplicate/out-of-order, wrong-token, malformed/oversized, ambiguous or unsupported frames stop recording; closing the source discards an incomplete command. A fresh explicit opt-in is required to resume.
+- Bounded memory only: at most 2,200 bytes per frame, 1,024 bytes per directory, and 200 completed markers (including bookmarks). Search local directory, sequence and reported status; copy a descriptive summary or create a transient single-line preview from **separately user-selected text**. The model does not capture command lines, keystrokes, authentication secrets, terminal output or clipboard, append Enter, send input, reconnect, or write files. Clear purges history and disables recording; bookmarks never execute commands.
+- A session token correlates markers; it is **not authentication**. A child command, nested SSH/tmux or arbitrary local process must not be able to write a trusted integration sideband. Untrusted terminal/OSC output is never an input to this parser. Real interactive shell hooks, source isolation against local descendants, live UI/navigation and optional persistent history require a separate security/UX acceptance gate before enablement.
+- Test: `cargo test --locked -p workspace-core --test shell_history -- --nocapture`. The disposable Bash/Zsh fixture executes four controlled commands in an actual PTY using an isolated test home and separate synthetic marker file; it deliberately forges valid-looking frames and OSC/auth-like text in terminal output. Tests verify nonzero status, directory transition, distinct monotonic begin/end receipt, malformed/replayed/oversized frames, nested/tmux suspension, summary/preview and memory cap. It is a fixture wrapper only, **not** proof of production marker-source isolation or full interactive Bash/Zsh hook behavior. A missing local interpreter is explicitly noted; full native and cross-platform acceptance remain open.
+
 
 ### Authentication priority
 
@@ -26,6 +64,14 @@ The native UI owns terminal presentation while `NativeSSHTransport` owns the Ope
 - SSH Agent identity path tránh sao chép key secret; cần xác nhận identity nào được dùng.
 - Password authentication sử dụng Keychain; interactive keyboard-interactive auth chỉ hỗ trợ khi spike/test đảm bảo.
 - Keychain locked/prompt rejected => `CREDENTIAL_UNAVAILABLE` hoặc `CREDENTIAL_ACCESS_DENIED`, không ngầm retry.
+
+**Current terminal authentication capability / effective options (FR-005, FR-006, FR-022, FR-027; #24):**
+- In **Sign-in options → Review effective SSH options**, the destination route, saved identity path, and authentication/keepalive directives are calculated from the same typed policy used to construct OpenSSH arguments. It is a metadata-only view, not `ssh -G` against arbitrary configuration. It opens no key file or network connection, and the actual route and key path are validated again before connecting. The original import source path is not stored.
+- The direct client uses `-F /dev/null`; ProxyJump uses a private generated strict configuration with separately checked host pins. User/system SSH config, Include, Match/exec, imported ProxyCommand, certificates directives and agent-forwarding directives are not applied. ProxyJump hops use the local agent; destination-only identity and keepalive settings do not affect the hops.
+- No selected key: public-key authentication through the local agent; one-shot password mode tries public-key first and can request a single fallback password prompt. With a selected key: `IdentitiesOnly=yes` and the selected `-i` path; one-shot mode supplies its passphrase, not a fallback server password. `ForwardAgent=no`, `KbdInteractiveAuthentication=no`, `StrictHostKeyChecking=yes` and `NumberOfPasswordPrompts=1` remain explicit. The FIFO helper rejects confirmation prompts and repeat invocations; its channel is removed after handoff, expiry, or cancellation and only a completed handoff reports success.
+- Multi-prompt keyboard-interactive/password+OTP, hardware security keys, SSH user certificates, and PPK conversion are **not verified/supported enterprise workflows** here. Do not submit OTP into the password field; cancel and use an approved client directly or an administrator-supported agent/key method. No automatic credential retry. Selected keys and agent authentication still rely on OpenSSH's supported algorithms; no claims about certificate/FIDO compatibility without disposable fixtures.
+- Synthetic tests exercise the four authentication selections, explicit identity and keepalive flags using fixed `ssh -G -F /dev/null` (no network), literal path validation without reading keys, and actual one-shot helper concurrency/late invocation. Full password+OTP and certificate login fixtures, native UI, and multi-platform acceptance remain open.
+
 
 ## 2. SFTP design
 

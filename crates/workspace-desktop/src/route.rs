@@ -70,8 +70,8 @@ pub(super) fn options_for(
     };
     if matches.any(|host| host.options != first.options) {
         return Err(t(
-            "Several saved hosts use this address with different routes. Open one from the host list.",
-            "Nhiều máy chủ đã lưu dùng địa chỉ này với tuyến khác nhau. Hãy mở từ danh sách máy chủ.",
+            "Several saved hosts use this address with different SSH settings. Open one from the host list.",
+            "Nhiều máy chủ đã lưu dùng địa chỉ này với tùy chọn SSH khác nhau. Hãy mở từ danh sách máy chủ.",
         ));
     }
     Ok(first.options.clone())
@@ -278,6 +278,7 @@ mod tests {
             options: ConnectionOptions {
                 identity_path: None,
                 proxy_jump: proxy_jump.map(str::to_owned),
+                keepalive: Default::default(),
             },
         }
     }
@@ -296,6 +297,21 @@ mod tests {
         let mut missing_key = host("a", None);
         missing_key.options.identity_path = Some("/nonexistent/key".into());
         assert!(plan(Ok(vec![missing_key]), None, false, &target(), "me").is_err());
+    }
+
+    #[test]
+    fn keepalive_follows_saved_profile_and_ambiguous_quick_connect_fails_closed() {
+        let standard = host("a", None);
+        let mut off = host("b", None);
+        off.options.keepalive = workspace_core::ssh_keepalive::Keepalive::Off;
+        let hosts = [standard, off];
+        assert_eq!(
+            options_for(&hosts, Some("b"), true, &target())
+                .unwrap()
+                .keepalive,
+            workspace_core::ssh_keepalive::Keepalive::Off
+        );
+        assert!(options_for(&hosts, None, false, &target()).is_err());
     }
 
     #[test]

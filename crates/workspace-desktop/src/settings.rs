@@ -1,10 +1,16 @@
+mod local_shell;
+pub(super) mod terminal_appearance;
+
 use std::{
-    fs::{self, File},
-    io::{self, Read, Write},
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::io::Read;
 
 use gpui::{
     AppContext, Context, Div, FontWeight, InteractiveElement, ParentElement, Stateful,
@@ -108,8 +114,6 @@ impl Section {
     }
 }
 
-const FONT_SIZES: [(&str, u8); 5] = [("12", 12), ("14", 14), ("16", 16), ("18", 18), ("20", 20)];
-const DEFAULT_FONT_SIZE: u8 = 14;
 const ACCENT_SWATCHES: [(&str, u32); 5] = [
     ("Cyan", CYAN_ACCENT),
     ("Blue", ACCENT),
@@ -171,11 +175,10 @@ pub(super) struct ActivityEntry {
 
 pub(super) struct Screen {
     section: Section,
+    local_shell: local_shell::Screen,
     theme_mode: ThemeMode,
     language: Language,
-    terminal_font_size: u8,
-    font_size_busy: bool,
-    font_size_error: Option<&'static str>,
+    terminal_appearance: terminal_appearance::Screen,
     accent_index: usize,
     a11y_enhancements: bool,
     a11y_voiceover_labels: bool,
@@ -202,11 +205,10 @@ impl Default for Screen {
     fn default() -> Self {
         Self {
             section: Section::default(),
+            local_shell: Default::default(),
             theme_mode: ThemeMode::Dark,
             language: Language::default(),
-            terminal_font_size: DEFAULT_FONT_SIZE,
-            font_size_busy: false,
-            font_size_error: None,
+            terminal_appearance: terminal_appearance::Screen::default(),
             accent_index: 1,
             a11y_enhancements: true,
             a11y_voiceover_labels: true,
@@ -234,26 +236,17 @@ impl Default for Screen {
 impl Screen {
     pub(super) fn load(cx: &mut Context<Desktop>) -> Self {
         let task = cx.background_executor().spawn(async {
-            let font_size = font_size_path().and_then(|path| read_font_size(&path));
             let prefs = preferences_path()
                 .ok()
                 .and_then(|path| read_preferences(&path).ok());
             let known_hosts = read_known_hosts_from_store();
             let credential_references = read_credential_metadata();
-            (font_size, prefs, known_hosts, credential_references)
+            (prefs, known_hosts, credential_references)
         });
         cx.spawn(async move |view, cx| {
-            let (font_result, prefs, known_hosts_result, credential_result) = task.await;
+            let (prefs, known_hosts_result, credential_result) = task.await;
             let _ = view.update(cx, |view, cx| {
                 let settings = &mut view.settings;
-                settings.font_size_busy = false;
-                match font_result {
-                    Ok(size) => settings.terminal_font_size = size,
-                    Err(_) => {
-                        settings.font_size_error =
-                            Some("Couldn’t load the saved size. Choose a size to save it again.");
-                    }
-                }
                 if let Some(prefs) = prefs {
                     settings.theme_mode = prefs.theme_mode;
                     settings.language = prefs.language;
@@ -291,7 +284,7 @@ impl Screen {
         })
         .detach();
         let mut screen = Self {
-            font_size_busy: true,
+            terminal_appearance: terminal_appearance::Screen::new(cx),
             ..Self::default()
         };
         screen.known_hosts_search = Some({
@@ -302,6 +295,7 @@ impl Screen {
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             input
         });
+        screen.local_shell = local_shell::Screen::new(cx);
         screen.credential_label = Some(cx.new(|cx| {
             home::Input::new("Credential label", String::new(), 120, cx)
                 .with_placeholder_vi("Nhãn thông tin đăng nhập")
@@ -311,6 +305,12 @@ impl Screen {
                 .with_placeholder_vi("Bí mật (lưu vào Keychain)")
         }));
         screen
+    }
+
+    pub(super) fn local_shell_options(
+        &self,
+    ) -> Result<workspace_core::terminal::LocalShellOptions, &'static str> {
+        self.local_shell.options()
     }
 
     pub(super) fn theme_mode(&self) -> ThemeMode {
@@ -348,7 +348,23 @@ impl Screen {
     }
 
     pub(super) fn terminal_font_size(&self) -> f32 {
-        f32::from(self.terminal_font_size)
+        self.terminal_appearance.font_size()
+    }
+
+    pub(super) fn terminal_font_family(&self) -> &'static str {
+        self.terminal_appearance.font_family()
+    }
+
+    pub(super) fn terminal_colors(&self) -> terminal_appearance::Colors {
+        self.terminal_appearance.colors()
+    }
+
+    pub(super) fn terminal_cursor(&self) -> terminal_appearance::CursorStyle {
+        self.terminal_appearance.cursor()
+    }
+
+    pub(super) fn terminal_scrollback(&self) -> workspace_core::terminal::ScrollbackLimit {
+        self.terminal_appearance.scrollback()
     }
 
     pub(super) fn record_activity(
@@ -634,47 +650,6 @@ impl Screen {
         .detach();
     }
 
-    fn set_terminal_font_size(&mut self, size: u8, cx: &mut Context<Desktop>) {
-        if self.font_size_busy
-            || (self.terminal_font_size == size && self.font_size_error.is_none())
-        {
-            return;
-        }
-        self.font_size_busy = true;
-        self.font_size_error = None;
-        cx.notify();
-        let task = cx
-            .background_executor()
-            .spawn(async move { write_font_size(&font_size_path()?, size) });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |view, cx| {
-                let settings = &mut view.settings;
-                settings.font_size_busy = false;
-                match result {
-                    Ok(()) => settings.terminal_font_size = size,
-                    Err(_) => {
-                        settings.font_size_error =
-                            Some("Couldn’t save the terminal font size. Choose a size to retry.")
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    #[allow(dead_code)]
-    fn step_terminal_font_size(&mut self, delta: isize, cx: &mut Context<Desktop>) {
-        let current_idx = FONT_SIZES
-            .iter()
-            .position(|(_, size)| *size == self.terminal_font_size)
-            .unwrap_or(1);
-        let next_idx = (current_idx as isize + delta).clamp(0, (FONT_SIZES.len() - 1) as isize);
-        let next_size = FONT_SIZES[next_idx as usize].1;
-        self.set_terminal_font_size(next_size, cx);
-    }
-
     fn appearance(&self, cx: &mut Context<Desktop>) -> Div {
         let theme_status = match self.theme_mode {
             ThemeMode::Dark => t("Dark theme is active", "Đang dùng giao diện tối"),
@@ -826,56 +801,17 @@ impl Screen {
             .child(theme_card)
     }
 
-    fn terminal_tab(&self, cx: &mut Context<Desktop>) -> Div {
-        section_card(
-            t("Terminal typography", "Kiểu chữ Terminal"),
-            Some(t(
-                "Font size is persisted locally and applied to SSH and local PTY sessions.",
-                "Cỡ chữ được lưu cục bộ và áp dụng cho cả phiên SSH lẫn terminal cục bộ.",
-            )),
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(preference(
-                    t("Font family", "Phông chữ"),
-                    div().font_family(MONO).child(MONO),
-                ))
-                .child(preference(
-                    t("Font size", "Cỡ chữ"),
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .children(FONT_SIZES.map(|(label, size)| {
-                            button(label, label, self.terminal_font_size == size).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.settings.set_terminal_font_size(size, cx)
-                                }),
-                            )
-                        })),
-                ))
-                .child(preference(
-                    t("Preview", "Xem trước"),
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(theme::border()))
-                        .bg(rgb(theme::bg()))
-                        .font_family(MONO)
-                        .text_size(px(self.terminal_font_size()))
-                        .line_height(px(self.terminal_font_size() + 6.))
-                        .child("ops@prod-api-01:~$ systemctl status nginx"),
-                ))
-                .when(self.font_size_busy, |panel| {
-                    panel.child(note(t("Updating font size…", "Đang lưu cỡ chữ…")))
-                })
-                .when_some(self.font_size_error, |panel, message| {
-                    panel.child(field_error(message))
-                }),
-        )
+    fn terminal_tab(
+        &self,
+        active_scrollback: Option<workspace_core::terminal::ScrollbackLimit>,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.terminal_appearance.view(active_scrollback, cx))
+            .child(self.local_shell.view(cx))
     }
 
     fn shortcuts_tab(&self) -> Div {
@@ -1822,6 +1758,7 @@ impl Screen {
     pub(super) fn view(
         &self,
         home: &home::Screen,
+        active_scrollback: Option<workspace_core::terminal::ScrollbackLimit>,
         #[cfg(target_os = "macos")] updater: &super::updater::Updater,
         cx: &mut Context<Desktop>,
     ) -> Div {
@@ -1838,7 +1775,7 @@ impl Screen {
                     "Terminal typography and PTY session behavior",
                     "Kiểu chữ terminal và hành vi phiên PTY",
                 ),
-                self.terminal_tab(cx),
+                self.terminal_tab(active_scrollback, cx),
             ),
             Section::KeyboardShortcuts => (
                 t(
@@ -1919,47 +1856,6 @@ impl Screen {
                     .p_5()
                     .child(div().flex().flex_col().gap_4().child(content)),
             )
-    }
-}
-
-fn font_size_path() -> io::Result<PathBuf> {
-    dirs::config_dir()
-        .map(|dir| dir.join("Remote Workspace Rust").join("terminal-font-size"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Settings directory unavailable"))
-}
-
-fn read_font_size(path: &Path) -> io::Result<u8> {
-    if !font_size_file_exists(path)? {
-        return Ok(DEFAULT_FONT_SIZE);
-    }
-    let mut value = String::new();
-    File::open(path)?.take(4).read_to_string(&mut value)?;
-    FONT_SIZES
-        .into_iter()
-        .find_map(|(label, size)| (value.strip_suffix('\n') == Some(label)).then_some(size))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid terminal font size"))
-}
-
-fn write_font_size(path: &Path, size: u8) -> io::Result<()> {
-    let directory = path.parent().expect("settings path has a parent");
-    fs::create_dir_all(directory)?;
-    font_size_file_exists(path)?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    writeln!(file, "{size}")?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
-    Ok(())
-}
-
-fn font_size_file_exists(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(true),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unexpected file type for terminal font size",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
     }
 }
 
@@ -2672,9 +2568,9 @@ fn note(text: &'static str) -> Div {
 mod tests {
     use super::{
         CREDENTIAL_METADATA_VERSION, CREDENTIAL_SERVICE, CredentialMetadataFile,
-        CredentialReference, DEFAULT_FONT_SIZE, Language, Preferences, Screen, Section, ThemeMode,
-        read_font_size, read_preferences, valid_credential_label, valid_credential_reference,
-        validate_credential_references, write_font_size, write_preferences,
+        CredentialReference, Language, Preferences, Screen, Section, ThemeMode, read_preferences,
+        valid_credential_label, valid_credential_reference, validate_credential_references,
+        write_preferences,
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     use super::{
@@ -2682,24 +2578,6 @@ mod tests {
     };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use super::{read_trust_store_bounded, remove_trusted_host_from_dir};
-
-    #[test]
-    fn terminal_size_defaults_and_persists_across_reads() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config").join("terminal-font-size");
-        assert_eq!(read_font_size(&path).unwrap(), DEFAULT_FONT_SIZE);
-        write_font_size(&path, 18).unwrap();
-        assert_eq!(read_font_size(&path).unwrap(), 18);
-        write_font_size(&path, 12).unwrap();
-        assert_eq!(read_font_size(&path).unwrap(), 12);
-        std::fs::write(&path, "15\n").unwrap();
-        assert_eq!(
-            read_font_size(&path).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
-        );
-        std::fs::write(&path, "12\nextra").unwrap();
-        assert!(read_font_size(&path).is_err());
-    }
 
     #[test]
     fn preferences_round_trip_persists_theme_accent_and_a11y() {

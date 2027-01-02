@@ -9,6 +9,7 @@ use std::sync::{
 use gpui::{Context, Div, Entity, FocusHandle, FontWeight, Task, Window, div, prelude::*, px, rgb};
 use workspace_core::{
     ssh::{self, Endpoint, HostKey},
+    ssh_effective::{self, Authentication, TerminalPolicy},
     terminal::Terminal,
     tunnel::ProxyJumpChain,
 };
@@ -19,7 +20,7 @@ use super::{
         ShellIcon, button, callout_box, ellipsis_text, field_error, focus_ring, heading,
         key_value_row, text_tooltip,
     },
-    home::{ConnectionOptions, Host, Input, saved_hosts, ssh_trust_directory},
+    home::{ConnectionOptions, Host, Input, keepalive_label, saved_hosts, ssh_trust_directory},
     route,
     terminal_ui::Session,
     theme,
@@ -211,8 +212,10 @@ pub(super) struct Connection {
     pub(super) username: Entity<Input>,
     password: Entity<Input>,
     auth_mode: AuthMode,
+    effective_open: bool,
     remember_username: bool,
     session_only: bool,
+    restored_slot: Option<u32>,
     cancel_focus: FocusHandle,
     phase: Phase,
     message: Option<(String, bool)>,
@@ -391,8 +394,10 @@ impl Desktop {
             username,
             password,
             auth_mode: AuthMode::Agent,
+            effective_open: false,
             remember_username: initial.remember_username,
             session_only: false,
+            restored_slot: None,
             cancel_focus: cx.focus_handle().tab_stop(true),
             phase: Phase::Ready,
             message: route_error,
@@ -489,6 +494,7 @@ impl Desktop {
                 let port = endpoint.port();
                 let username = setup.username.read(cx).value.trim().to_owned();
                 let retry_host = setup.retry_host.clone();
+                let restored_slot = setup.restored_slot;
                 let can_update_login = retry_host.revision != 0 && !setup.session_only;
                 setup.password.update(cx, |input, _| input.value.clear());
                 self.remember_ssh_session(label.clone(), address, port, username.clone(), cx);
@@ -525,6 +531,7 @@ impl Desktop {
                 self.ssh_shown = false;
                 let mut session = Session::new(terminal, Some(label.clone()));
                 session.retry_host = Some(retry_host);
+                session.restored_slot = restored_slot;
                 session.ssh_user = Some(username);
                 session.password_input = Some(auth_mode == AuthMode::Password);
                 session.environment = environment;
@@ -571,17 +578,20 @@ impl Desktop {
             Ok(Checked::Stopped(route::Verdict::Trusted(_))) => setup.phase = Phase::Ready,
             Ok(Checked::RouteChanged(options)) => {
                 setup.retry_host.options = options;
+                setup.password.update(cx, |input, _| input.clear());
+                setup.effective_open = true;
                 setup.phase = Phase::Ready;
                 setup.message = Some((
                     theme::t(
-                        "The saved route changed. Review it, then connect again.",
-                        "Tuyến đã lưu vừa thay đổi. Hãy xem lại rồi kết nối lại.",
+                        "The saved connection options changed. Review them, then connect again.",
+                        "Tùy chọn kết nối đã thay đổi. Hãy xem lại rồi kết nối lại.",
                     )
                     .into(),
                     true,
                 ));
             }
             Err(error) => {
+                setup.password.update(cx, |input, _| input.clear());
                 setup.phase = Phase::Ready;
                 setup.message = Some((error, true));
             }
@@ -612,25 +622,47 @@ impl Desktop {
         let id = setup.retry_host.id.clone();
         let saved = setup.retry_host.revision != 0;
         let shown = setup.retry_host.options.clone();
+        let layout_profile = setup.restored_slot.map(|_| setup.retry_host.clone());
+        let scrollback_limit = self.settings.terminal_scrollback();
         let task = cx.background_executor().spawn(async move {
             let result = (|| {
                 let fail = |error| route::explain(error).to_owned();
                 let store = ssh_trust_directory().map_err(fail)?;
                 verify_and_connect(
                     &shown,
-                    || route::plan(saved_hosts(), Some(&id), saved, &endpoint, &user).map_err(fail),
+                    || {
+                        route::plan(
+                            super::session_layout::guarded_inventory(
+                                layout_profile.as_ref(),
+                                saved_hosts(),
+                            ),
+                            Some(&id),
+                            saved,
+                            &endpoint,
+                            &user,
+                        )
+                        .map_err(fail)
+                    },
                     |chain| {
                         route::verify(&endpoint, &user, chain, route::probe(&store, &cancelled))
                             .map_err(|(name, error)| format!("{name}: {}", route::explain(error)))
                     },
                     |identity, chain| {
-                        ssh::connect_with_secret_and_options(
+                        if let Some(profile) = layout_profile.as_ref() {
+                            super::session_layout::guarded_inventory(Some(profile), saved_hosts())
+                                .map_err(fail)?;
+                        }
+                        ssh::connect_with_policy(
                             &store,
                             &endpoint,
                             &user,
                             secret.as_deref(),
-                            identity.as_deref(),
-                            chain.as_ref(),
+                            ssh::SessionOptions {
+                                identity_file: identity.as_deref(),
+                                jumps: chain.as_ref(),
+                                keepalive: shown.keepalive,
+                                scrollback_limit,
+                            },
                             cancelled.clone(),
                         )
                         .map_err(fail)
@@ -679,12 +711,18 @@ impl Desktop {
         let id = setup.retry_host.id.clone();
         let saved = setup.retry_host.revision != 0;
         let shown = setup.retry_host.options.clone();
+        let layout_profile = setup.restored_slot.map(|_| setup.retry_host.clone());
+        let scrollback_limit = self.settings.terminal_scrollback();
         let task = cx.background_executor().spawn(async move {
             let result = (|| {
                 let fail = |error| route::explain(error).to_owned();
                 let store = ssh_trust_directory().map_err(fail)?;
                 trust_then_verify_and_connect(
                     || {
+                        if let Some(profile) = layout_profile.as_ref() {
+                            super::session_layout::guarded_inventory(Some(profile), saved_hosts())
+                                .map_err(fail)?;
+                        }
                         if let Some(prefix) = prefix.as_ref() {
                             ssh::accept_via_proxy(&store, &key, prefix, cancelled.clone())
                                 .map_err(fail)
@@ -693,19 +731,39 @@ impl Desktop {
                         }
                     },
                     &shown,
-                    || route::plan(saved_hosts(), Some(&id), saved, &endpoint, &user).map_err(fail),
+                    || {
+                        route::plan(
+                            super::session_layout::guarded_inventory(
+                                layout_profile.as_ref(),
+                                saved_hosts(),
+                            ),
+                            Some(&id),
+                            saved,
+                            &endpoint,
+                            &user,
+                        )
+                        .map_err(fail)
+                    },
                     |chain| {
                         route::verify(&endpoint, &user, chain, route::probe(&store, &cancelled))
                             .map_err(|(name, error)| format!("{name}: {}", route::explain(error)))
                     },
                     |identity, chain| {
-                        ssh::connect_with_secret_and_options(
+                        if let Some(profile) = layout_profile.as_ref() {
+                            super::session_layout::guarded_inventory(Some(profile), saved_hosts())
+                                .map_err(fail)?;
+                        }
+                        ssh::connect_with_policy(
                             &store,
                             &endpoint,
                             &user,
                             secret.as_deref(),
-                            identity.as_deref(),
-                            chain.as_ref(),
+                            ssh::SessionOptions {
+                                identity_file: identity.as_deref(),
+                                jumps: chain.as_ref(),
+                                keepalive: shown.keepalive,
+                                scrollback_limit,
+                            },
                             cancelled.clone(),
                         )
                         .map_err(fail)
@@ -739,6 +797,16 @@ impl Connection {
         });
     }
 
+    pub(super) fn prefill_layout_restore(
+        &mut self,
+        slot: u32,
+        user: String,
+        cx: &mut Context<Desktop>,
+    ) {
+        self.restored_slot = Some(slot);
+        self.prefill_duplicate(user, cx);
+    }
+
     /// "This machine -> hop -> destination", from the options that will be used.
     fn route_line(&self, user: &str) -> String {
         let user = if ssh::validate_user(user).is_ok() {
@@ -770,6 +838,84 @@ impl Connection {
             self.endpoint.port(),
         ));
         line
+    }
+
+    /// A metadata-only view of the actual generated destination directives.
+    /// Does not resolve aliases, inspect keys, load external config or start a
+    /// connection. A fresh route and strict host-key check are still required.
+    fn effective_options(&self) -> Div {
+        let options = &self.retry_host.options;
+        let policy = TerminalPolicy::new(
+            options.identity_path.is_some(),
+            self.auth_mode == AuthMode::Password,
+            options.keepalive,
+        );
+        let auth = match policy.authentication {
+            Authentication::Agent => theme::t("Local agent", "Tác nhân cục bộ"),
+            Authentication::AgentThenPassword => theme::t(
+                "Local agent, then one password prompt",
+                "Tác nhân cục bộ, rồi một lần nhập mật khẩu",
+            ),
+            Authentication::SelectedKey => theme::t(
+                "Selected identity only (agent may sign for that key)",
+                "Chỉ khóa đã chọn (tác nhân có thể ký cho khóa đó)",
+            ),
+            Authentication::SelectedKeyPassphrase => theme::t(
+                "Selected identity only; one key passphrase",
+                "Chỉ khóa đã chọn; một lần nhập passphrase",
+            ),
+        };
+        let source = if self.retry_host.revision != 0 {
+            theme::t("Saved profile metadata", "Thông tin hồ sơ đã lưu")
+        } else {
+            theme::t("Current connection metadata", "Thông tin kết nối hiện tại")
+        };
+        let config = if options.proxy_jump.is_some() {
+            theme::t(
+                "Private app-generated jump config (not created yet)",
+                "Cấu hình chặng riêng do ứng dụng tạo (chưa tạo)",
+            )
+        } else {
+            "/dev/null"
+        };
+        let mut preview = div()
+            .w_full()
+            .min_w_0()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::bg()))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(key_value_row(theme::t("Source", "Nguồn"), source, false))
+            .child(key_value_row("-F", config, true))
+            .child(key_value_row(theme::t("Authentication", "Xác thực"), auth, false))
+            .child(div().text_size(px(12.)).text_color(rgb(theme::muted())).child(theme::t(
+                "The route above and these destination flags come from the app, not a live OpenSSH resolution. User/system SSH config, Include, Match, ProxyCommand and imported agent forwarding are not executed or applied. Original import source paths are not retained.",
+                "Tuyến bên trên và các tùy chọn đích này do ứng dụng tạo, không phải cấu hình OpenSSH đã phân giải. Không chạy hay áp dụng cấu hình SSH cá nhân/hệ thống, Include, Match, ProxyCommand và chuyển tiếp tác nhân đã nhập. Không lưu đường dẫn nguồn nhập ban đầu.",
+            )));
+        if let Some(path) = &options.identity_path {
+            preview = preview.child(match ssh_effective::identity_path_for_preview(path) {
+                Ok(path) => key_value_row("-i (saved path)", path.to_owned(), true),
+                Err(error) => field_error(error),
+            }).child(div().text_size(px(12.)).text_color(rgb(theme::muted())).child(theme::t(
+                "Key path and file permissions must pass validation before connecting. Preview never reads private keys.",
+                "Đường dẫn và quyền tệp khóa phải được xác thực trước khi kết nối. Xem trước không đọc khóa bí mật.",
+            )));
+        }
+        preview
+            .when(options.proxy_jump.is_some(), |view| {
+                view.child(div().text_size(px(12.)).text_color(rgb(theme::muted())).child(theme::t(
+                    "Jump hops use local agent authentication and separate strict pins; destination-only options do not configure hop identities or keepalive.",
+                    "Các chặng dùng tác nhân cục bộ và khóa máy chủ riêng biệt; tùy chọn đích không cấu hình khóa hoặc keepalive cho các chặng.",
+                )))
+            })
+            .children(policy.directives().into_iter().map(|option| {
+                let (label, value) = option.split_once('=').expect("literal OpenSSH directive");
+                key_value_row(label, value, true)
+            }))
     }
 
     pub(super) fn view(&self, cx: &mut Context<Desktop>) -> Div {
@@ -808,12 +954,17 @@ impl Connection {
                         ).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(setup) = this.current_setup(generation) {
                                 setup.auth_mode = AuthMode::Agent;
+                                setup.password.update(cx, |input, _| input.clear());
                                 cx.notify();
                             }
                         })))
                         .child(button(
                             "ssh-auth-password",
-                            theme::t("One-shot password", "Mật khẩu một lần"),
+                            if options.identity_path.is_some() {
+                                theme::t("One-shot key passphrase", "Passphrase khóa một lần")
+                            } else {
+                                theme::t("One-shot password", "Mật khẩu một lần")
+                            },
                             self.auth_mode == AuthMode::Password,
                         ).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(setup) = this.current_setup(generation) {
@@ -825,15 +976,15 @@ impl Connection {
                 .when(self.auth_mode == AuthMode::Password, |view| {
                     view.child(self.password.clone()).child(
                         div().text_color(rgb(theme::muted())).child(theme::t(
-                            "Password is used once and is never saved.",
-                            "Mật khẩu chỉ dùng một lần và không bao giờ được lưu.",
+                            "Password or key passphrase is used once and is never saved.",
+                            "Mật khẩu hoặc passphrase khóa chỉ dùng một lần và không được lưu.",
                         )),
                     )
                 })
                 .when(self.auth_mode == AuthMode::Agent, |view| {
                     view.child(div().text_color(rgb(theme::muted())).child(theme::t(
-                        "Authentication uses identities in your SSH agent.",
-                        "Xác thực bằng các khóa có sẵn trong tác nhân SSH của bạn.",
+                        "Authentication uses the selected key, if set, or identities available in your SSH agent.",
+                        "Xác thực dùng khóa đã chọn, nếu có, hoặc các khóa có sẵn trong tác nhân SSH.",
                     )))
                     .when(self.retry_host.revision != 0 && !self.session_only, |view| {
                         let checked = self.remember_username;
@@ -1220,6 +1371,11 @@ impl Connection {
                         ellipsis_text(line, theme::text(), 12., FontWeight::NORMAL, true)
                     })),
             )
+            .child(key_value_row(
+                theme::t("SSH keepalive", "SSH keepalive"),
+                keepalive_label(options.keepalive),
+                false,
+            ))
             .children(notes.into_iter().map(|note| {
                 div()
                     .w_full()
@@ -1228,6 +1384,28 @@ impl Connection {
                     .text_color(rgb(theme::muted()))
                     .child(note)
             }))
+            .when(matches!(self.phase, Phase::Ready), |view| {
+                view.child(div().w_full().min_w_0().flex().flex_col().gap_2()
+                    .child(div().text_size(px(12.)).text_color(rgb(theme::muted())).child(theme::t(
+                        "Keyboard-interactive authentication, OTP and multi-prompt MFA are not supported. If required, cancel and use an approved client or an administrator-supported key/agent method. No automatic credential retries.",
+                        "Chưa hỗ trợ xác thực keyboard-interactive, OTP và MFA nhiều lượt. Nếu cần, hãy hủy và dùng ứng dụng SSH được phê duyệt hoặc phương thức khóa/tác nhân do quản trị viên hỗ trợ. Không tự thử lại thông tin xác thực.",
+                    )))
+                    .child(button(
+                        "ssh-effective-options",
+                        if self.effective_open {
+                            theme::t("Hide effective SSH options", "Ẩn tùy chọn SSH hiệu lực")
+                        } else {
+                            theme::t("Review effective SSH options", "Xem tùy chọn SSH hiệu lực")
+                        },
+                        false,
+                    ).on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(setup) = this.current_setup(generation) {
+                            setup.effective_open = !setup.effective_open;
+                            cx.notify();
+                        }
+                    })))
+                    .when(self.effective_open, |view| view.child(self.effective_options())))
+            })
             .child(content)
             .children(self.message.clone().map(|(message, error)| {
                 if error {
@@ -1454,6 +1632,7 @@ mod tests {
             options: ConnectionOptions {
                 proxy_jump: Some("old".into()),
                 identity_path: None,
+                keepalive: Default::default(),
             },
         };
         let shown =
@@ -1512,6 +1691,29 @@ mod tests {
     }
 
     #[test]
+    fn changed_keepalive_requires_review_before_any_trust_or_auth() {
+        let shown = ConnectionOptions::default();
+        let changed = ConnectionOptions {
+            keepalive: workspace_core::ssh_keepalive::Keepalive::Off,
+            ..shown.clone()
+        };
+        let outcome = verify_and_connect::<()>(
+            &shown,
+            || {
+                Ok(route::Plan {
+                    options: changed.clone(),
+                    identity: None,
+                    chain: None,
+                })
+            },
+            |_| panic!("must not probe until the changed policy is shown"),
+            |_, _| panic!("must not authenticate with a changed policy"),
+        )
+        .unwrap();
+        assert!(matches!(outcome, Checked::RouteChanged(options) if options == changed));
+    }
+
+    #[test]
     fn cancellation_after_trusted_hop_stops_destination_probe_before_auth() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("trust");
@@ -1521,6 +1723,7 @@ mod tests {
         let shown = ConnectionOptions {
             proxy_jump: Some("127.0.0.1:2223".into()),
             identity_path: None,
+            keepalive: Default::default(),
         };
         let result = verify_and_connect::<()>(
             &shown,

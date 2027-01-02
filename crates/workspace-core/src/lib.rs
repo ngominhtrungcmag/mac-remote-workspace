@@ -13,6 +13,7 @@ pub mod quick_connect;
 pub mod rdp;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod sftp;
+pub mod shell_history;
 pub mod snippets;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod ssh;
@@ -63,6 +64,9 @@ pub mod ssh {
     }
 }
 pub mod ssh_config;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod ssh_effective;
+pub mod ssh_keepalive;
 pub mod terminal;
 pub mod tunnel;
 pub mod vault;
