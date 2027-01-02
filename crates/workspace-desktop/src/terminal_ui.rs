@@ -1319,15 +1319,11 @@ pub(super) fn terminal_tabs(desktop: &Desktop, cx: &Context<Desktop>) -> impl In
         .child(actions)
 }
 
-fn terminal_bg() -> u32 {
-    if theme::is_dark() {
-        TERMINAL_BG
-    } else {
-        theme::surface()
-    }
+fn terminal_bg(desktop: &Desktop) -> u32 {
+    desktop.settings.terminal_colors().background
 }
 
-fn palette(color: Color, default: u32, light_text: bool) -> u32 {
+pub(super) fn palette(color: Color, default: u32, light_text: bool) -> u32 {
     match color {
         Color::Default => default,
         Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
@@ -1349,7 +1345,7 @@ fn palette(color: Color, default: u32, light_text: bool) -> u32 {
 }
 
 use super::{
-    Desktop, MONO, TERMINAL_BG,
+    Desktop,
     components::{
         ShellIcon, button, callout_box, ellipsis_text, focus_ring, key_value_row, status_pill,
         text_tooltip,
@@ -1641,7 +1637,7 @@ fn split_layout(
         .rounded_md()
         .border_1()
         .border_color(rgb(theme::border()))
-        .bg(rgb(terminal_bg()))
+        .bg(rgb(terminal_bg(desktop)))
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
@@ -1688,7 +1684,10 @@ fn split_layout(
     let size = desktop.settings.terminal_font_size();
     let text = window.text_system();
     let cell = text
-        .ch_advance(text.resolve_font(&font(MONO)), px(size))
+        .ch_advance(
+            text.resolve_font(&font(desktop.settings.terminal_font_family())),
+            px(size),
+        )
         .unwrap_or(px(size * (8. / 14.)));
     let insets = window.rem_size() * 1.5 + px(2.);
     let fit = |pane: Div| {
@@ -1868,8 +1867,8 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .bg(rgb(terminal_bg()))
-        .text_color(rgb(theme::text()))
+        .bg(rgb(terminal_bg(desktop)))
+        .text_color(rgb(desktop.settings.terminal_colors().foreground))
         .p_3()
         .when(dimmed, |el| el.opacity(0.65))
         .focus({
@@ -2432,7 +2431,7 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         }))
                         .rounded_md()
                         .overflow_hidden()
-                        .bg(rgb(terminal_bg()))
+                        .bg(rgb(terminal_bg(desktop)))
                         .child(
                             pane_header(if desktop.panes.pair(id).is_some() {
                                 pane_title(desktop, id)
@@ -2805,10 +2804,13 @@ fn terminal_contents(
         && let Some(snapshot) = &session.snapshot
     {
         let font_size = desktop.settings.terminal_font_size();
+        let font_family = desktop.settings.terminal_font_family();
+        let colors = desktop.settings.terminal_colors();
+        let cursor_style = desktop.settings.terminal_cursor();
         let line_height = px(font_size + 6.);
         let text = window.text_system();
         let cell_width = text
-            .ch_advance(text.resolve_font(&font(MONO)), px(font_size))
+            .ch_advance(text.resolve_font(&font(font_family)), px(font_size))
             .unwrap_or(px(font_size * (8. / 14.)));
         let (row, col) = snapshot.cursor.unwrap_or_default();
         let top = line_height * f32::from(row);
@@ -2977,7 +2979,7 @@ fn terminal_contents(
                 ))
             })
             .relative()
-            .font_family(MONO)
+            .font_family(font_family)
             .text_size(px(font_size))
             .line_height(line_height)
             .size_full()
@@ -3003,7 +3005,9 @@ fn terminal_contents(
                     .id(("terminal-line", index))
                     .when(focused && desktop.terminal_ai.selecting(), |line| {
                         line.cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x213c4e)))
+                            .hover(move |style| {
+                                style.bg(rgb(if colors.dark { 0x213c4e } else { 0xdcecff }))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.sessions.selected() == Some(id) {
                                     this.select_ai_line(revision, index, window, cx)
@@ -3016,19 +3020,19 @@ fn terminal_contents(
                     .children(runs.iter().map(|run| {
                         let s = run.style;
                         let (fg, bg, default_fg, default_bg) = if s.inverse {
-                            (s.bg, s.fg, terminal_bg(), theme::text())
+                            (s.bg, s.fg, colors.background, colors.foreground)
                         } else {
-                            (s.fg, s.bg, theme::text(), terminal_bg())
+                            (s.fg, s.bg, colors.foreground, colors.background)
                         };
                         let bg = palette(bg, default_bg, false);
-                        let fg = palette(fg, default_fg, !theme::is_dark() && bg == terminal_bg());
+                        let fg = palette(fg, default_fg, !colors.dark && bg == colors.background);
                         div()
                             .absolute()
                             .left(cell_width * f32::from(run.col))
                             .w(cell_width * f32::from(run.width))
                             .h(line_height)
                             .text_color(rgb(fg))
-                            .when(bg != terminal_bg(), |el| el.bg(rgb(bg)))
+                            .when(bg != colors.background, |el| el.bg(rgb(bg)))
                             .when(s.bold, |el| el.font_weight(gpui::FontWeight::BOLD))
                             .when(s.italic, |el| el.italic())
                             .when(s.underline, |el| el.underline())
@@ -3048,15 +3052,25 @@ fn terminal_contents(
             .when(
                 focused && snapshot.cursor.is_some() && desktop.preedit.is_none(),
                 |panel| {
-                    panel.child(
-                        div()
-                            .absolute()
+                    use super::settings::terminal_appearance::CursorStyle;
+                    let cursor = div().absolute().left(left);
+                    panel.child(match cursor_style {
+                        CursorStyle::Beam => cursor
                             .top(top + px(3.))
-                            .left(left)
                             .w(px(2.))
                             .h(line_height - px(5.))
-                            .bg(rgb(theme::ACCENT)),
-                    )
+                            .bg(rgb(colors.cursor)),
+                        CursorStyle::Underline => cursor
+                            .top(top + line_height - px(2.))
+                            .w(cell_width)
+                            .h(px(2.))
+                            .bg(rgb(colors.cursor)),
+                        CursorStyle::Block => cursor
+                            .top(top)
+                            .w(cell_width)
+                            .h(line_height)
+                            .bg(gpui::rgba((colors.cursor << 8) | 0x66)),
+                    })
                 },
             )
             .when(focused && desktop.accepts_terminal_input(), |panel| {
@@ -3068,8 +3082,8 @@ fn terminal_contents(
                             .left(left)
                             .h(line_height)
                             .whitespace_nowrap()
-                            .bg(rgb(terminal_bg()))
-                            .text_color(rgb(theme::ACCENT))
+                            .bg(rgb(colors.background))
+                            .text_color(rgb(colors.cursor))
                             .underline()
                             .child(String::from_utf16_lossy(text)),
                     )
@@ -3113,7 +3127,7 @@ fn terminal_contents(
         };
         div()
             .text_sm()
-            .text_color(rgb(theme::muted()))
+            .text_color(rgb(desktop.settings.terminal_colors().muted))
             .child(label)
             .into_any_element()
     }

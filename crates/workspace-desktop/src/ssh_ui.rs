@@ -618,6 +618,7 @@ impl Desktop {
         let id = setup.retry_host.id.clone();
         let saved = setup.retry_host.revision != 0;
         let shown = setup.retry_host.options.clone();
+        let scrollback_limit = self.settings.terminal_scrollback();
         let task = cx.background_executor().spawn(async move {
             let result = (|| {
                 let fail = |error| route::explain(error).to_owned();
@@ -639,6 +640,7 @@ impl Desktop {
                                 identity_file: identity.as_deref(),
                                 jumps: chain.as_ref(),
                                 keepalive: shown.keepalive,
+                                scrollback_limit,
                             },
                             cancelled.clone(),
                         )
@@ -688,6 +690,7 @@ impl Desktop {
         let id = setup.retry_host.id.clone();
         let saved = setup.retry_host.revision != 0;
         let shown = setup.retry_host.options.clone();
+        let scrollback_limit = self.settings.terminal_scrollback();
         let task = cx.background_executor().spawn(async move {
             let result = (|| {
                 let fail = |error| route::explain(error).to_owned();
@@ -717,6 +720,7 @@ impl Desktop {
                                 identity_file: identity.as_deref(),
                                 jumps: chain.as_ref(),
                                 keepalive: shown.keepalive,
+                                scrollback_limit,
                             },
                             cancelled.clone(),
                         )

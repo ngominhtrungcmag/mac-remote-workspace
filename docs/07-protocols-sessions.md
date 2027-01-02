@@ -28,6 +28,9 @@ Inventory migration v4 preserves existing hosts with the previous default of 15 
 
 The native UI owns terminal presentation while `NativeSSHTransport` owns the OpenSSH process and PTY. Input Unicode/IME, large paste, OSC sequences, terminal hyperlinks and clipboard behavior need tests, including OSC 52, URL opening and escape injection. Render remote output as text, never as executable markup. Resize the local PTY so the OpenSSH client sends the size change to the remote terminal.
 
+See the [terminal appearance profile, compatibility matrix and hostile-control tests](terminal-compatibility.md) for the measured Rust/GPUI source-build behavior. Unsupported OSC/clipboard/link/image controls are not active features.
+
+
 ### Authentication priority
 
 - Private key file path qua user selection; secret passphrase ở Keychain nếu user chọn save.

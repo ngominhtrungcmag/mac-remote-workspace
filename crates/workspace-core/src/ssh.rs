@@ -32,7 +32,10 @@ use portable_pty::CommandBuilder;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ssh_effective::TerminalPolicy, ssh_keepalive::Keepalive, terminal::Terminal,
+    ssh_effective::TerminalPolicy,
+    ssh_keepalive::Keepalive,
+    terminal::{ScrollbackLimit, Terminal},
+    tunnel::ProxyJumpChain,
     tunnel::ProxyJumpChain,
 };
 
@@ -335,6 +338,7 @@ pub fn connect_with_secret_and_options(
             identity_file,
             jumps,
             keepalive: Keepalive::default(),
+            scrollback_limit: ScrollbackLimit::default(),
         },
         cancelled,
     )
@@ -346,6 +350,7 @@ pub struct SessionOptions<'a> {
     pub identity_file: Option<&'a Path>,
     pub jumps: Option<&'a ProxyJumpChain>,
     pub keepalive: Keepalive,
+    pub scrollback_limit: ScrollbackLimit,
 }
 
 pub fn connect_with_policy(
@@ -360,6 +365,7 @@ pub fn connect_with_policy(
         identity_file,
         jumps,
         keepalive,
+        scrollback_limit,
     } = options;
     validate_user(user)?;
     let identity_file = identity_file.map(validate_identity_file).transpose()?;
@@ -410,7 +416,7 @@ pub fn connect_with_policy(
     if let Some(agent) = agent {
         command.env("SSH_AUTH_SOCK", agent);
     }
-    let terminal = Terminal::start_ssh(command, home, cancelled.clone())
+    let terminal = Terminal::start_ssh(command, home, cancelled.clone(), scrollback_limit)
         .map_err(|_| "Could not start the SSH terminal.")?;
     if let Some((fifo, secret)) = askpass {
         thread::Builder::new()

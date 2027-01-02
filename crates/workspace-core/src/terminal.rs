@@ -26,6 +26,8 @@ use std::{
     os::unix::io::{AsRawFd, FromRawFd},
 };
 
+mod output;
+
 use portable_pty::MasterPty;
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 
@@ -34,6 +36,40 @@ pub const COLS: u16 = 80;
 const POLL: Duration = Duration::from_millis(15);
 const MAX_INPUT: usize = 256;
 const SHELL_PROMPT: &str = "workspace> ";
+
+/// Per-session retained scrollback capacity, fixed at parser creation. No
+/// parser/state recreation on appearance changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollbackLimit {
+    Off,
+    Compact,
+    Standard,
+    #[default]
+    Full,
+}
+
+impl ScrollbackLimit {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Compact, Self::Standard, Self::Full];
+
+    pub const fn rows(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Compact => 1_000,
+            Self::Standard => 5_000,
+            Self::Full => 10_000,
+        }
+    }
+
+    pub const fn from_rows(rows: usize) -> Option<Self> {
+        match rows {
+            0 => Some(Self::Off),
+            1_000 => Some(Self::Compact),
+            5_000 => Some(Self::Standard),
+            10_000 => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
 
 /// Fixed platform-provided shells; no arbitrary executable or command string.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -368,10 +404,16 @@ struct Display {
     revision: u64,
     status: Status,
     pending_size: Option<(u16, u16)>,
+    scrollback_limit: ScrollbackLimit,
+    output_filter: output::Filter,
     parser: vt100::Parser<Replies>,
 }
 
 impl Display {
+    fn process(&mut self, bytes: &[u8]) {
+        self.output_filter.process(&mut self.parser, bytes);
+    }
+
     fn scroll(&mut self, delta: isize) {
         let screen = self.parser.screen_mut();
         let old = screen.scrollback();
@@ -381,12 +423,24 @@ impl Display {
         }
     }
 
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_scrollback(ScrollbackLimit::default())
+    }
+
+    fn with_scrollback(scrollback_limit: ScrollbackLimit) -> Self {
         Self {
             revision: 1,
             status: Status::Starting,
             pending_size: None,
-            parser: vt100::Parser::new_with_callbacks(ROWS, COLS, 10_000, Replies::default()),
+            scrollback_limit,
+            output_filter: output::Filter::default(),
+            parser: vt100::Parser::new_with_callbacks(
+                ROWS,
+                COLS,
+                scrollback_limit.rows(),
+                Replies::default(),
+            ),
         }
     }
 }
@@ -693,18 +747,41 @@ impl Terminal {
     }
 
     pub fn start() -> io::Result<Self> {
-        Self::start_worker(Arc::new(AtomicBool::new(false)), run_local)
+        Self::start_with_scrollback(ScrollbackLimit::default())
+    }
+
+    pub fn start_with_scrollback(scrollback_limit: ScrollbackLimit) -> io::Result<Self> {
+        Self::start_worker(
+            Arc::new(AtomicBool::new(false)),
+            scrollback_limit,
+            run_local,
+        )
+    }
+
+    /// Actual retained row limit for this terminal, independent of Settings
+    /// changes or another tab. It cannot be changed without losing history.
+    pub fn scrollback_limit(&self) -> ScrollbackLimit {
+        self.display.lock().unwrap().scrollback_limit
     }
 
     /// Starts only after an explicit caller action. Neither validation nor
     /// saving preferences allocates a PTY or opens a shell.
     pub fn start_local(options: &LocalShellOptions) -> Result<Self, &'static str> {
+        Self::start_local_with_scrollback(options, ScrollbackLimit::default())
+    }
+
+    pub fn start_local_with_scrollback(
+        options: &LocalShellOptions,
+        scrollback_limit: ScrollbackLimit,
+    ) -> Result<Self, &'static str> {
         if *options == LocalShellOptions::default() {
-            return Self::start().map_err(|_| "Could not start the local terminal worker.");
+            return Self::start_with_scrollback(scrollback_limit)
+                .map_err(|_| "Could not start the local terminal worker.");
         }
         let options = options.validated()?;
         Self::start_worker(
             Arc::new(AtomicBool::new(false)),
+            scrollback_limit,
             move |input, stop, display| {
                 // A selected removable/network directory can disappear between the
                 // request and worker launch. Fail; never silently fall back to HOME.
@@ -722,8 +799,21 @@ impl Terminal {
     /// original termios settings when the session stops or is dropped.
     #[cfg(target_os = "macos")]
     pub fn start_serial(path: &str) -> io::Result<Self> {
+        Self::start_serial_with_scrollback(path, ScrollbackLimit::default())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn start_serial_with_scrollback(
+        path: &str,
+        scrollback_limit: ScrollbackLimit,
+    ) -> io::Result<Self> {
         let (device, restore) = open_serial_device(path)?;
-        Self::start_serial_device(device, restore, Arc::new(AtomicBool::new(false)))
+        Self::start_serial_device(
+            device,
+            restore,
+            Arc::new(AtomicBool::new(false)),
+            scrollback_limit,
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -731,8 +821,9 @@ impl Terminal {
         device: File,
         restore: SerialTermios,
         stop: Arc<AtomicBool>,
+        scrollback_limit: ScrollbackLimit,
     ) -> io::Result<Self> {
-        Self::start_worker(stop, move |input, stop, display| {
+        Self::start_worker(stop, scrollback_limit, move |input, stop, display| {
             run_serial(device, restore, input, stop, display)
         })
     }
@@ -742,8 +833,9 @@ impl Terminal {
         command: CommandBuilder,
         home: tempfile::TempDir,
         stop: Arc<AtomicBool>,
+        scrollback_limit: ScrollbackLimit,
     ) -> io::Result<Self> {
-        Self::start_worker(stop, move |input, stop, display| {
+        Self::start_worker(stop, scrollback_limit, move |input, stop, display| {
             let result = run_command(command, false, input, stop, display);
             home.close()
                 .map_err(|_| "Could not remove SSH session files")?;
@@ -753,6 +845,7 @@ impl Terminal {
 
     fn start_worker(
         stop: Arc<AtomicBool>,
+        scrollback_limit: ScrollbackLimit,
         run: impl FnOnce(
             Receiver<Vec<u8>>,
             &AtomicBool,
@@ -762,7 +855,7 @@ impl Terminal {
         + 'static,
     ) -> io::Result<Self> {
         let (input, rx) = mpsc::sync_channel(32);
-        let display = Arc::new(Mutex::new(Display::new()));
+        let display = Arc::new(Mutex::new(Display::with_scrollback(scrollback_limit)));
         let worker_stop = stop.clone();
         let worker_display = display.clone();
         thread::Builder::new()
@@ -1299,7 +1392,7 @@ fn read_output(mut reader: impl Read, display: &Mutex<Display>, done: &AtomicBoo
             Ok(0) => break,
             Ok(count) => {
                 let mut display = display.lock().unwrap();
-                display.parser.process(&buffer[..count]);
+                display.process(&buffer[..count]);
                 if display.status == Status::Starting
                     && display
                         .parser
@@ -2106,9 +2199,13 @@ mod tests {
         let inspector = slave.try_clone().unwrap();
         let original = get_termios(inspector.as_raw_fd());
         let restore = configure_serial_device(&slave).unwrap();
-        let terminal =
-            Terminal::start_serial_device(slave, restore, Arc::new(AtomicBool::new(false)))
-                .unwrap();
+        let terminal = Terminal::start_serial_device(
+            slave,
+            restore,
+            Arc::new(AtomicBool::new(false)),
+            ScrollbackLimit::default(),
+        )
+        .unwrap();
 
         wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
         master.write_all(b"serial-output\r\n").unwrap();
@@ -2394,6 +2491,114 @@ mod tests {
     }
 
     #[test]
+    fn every_retained_row_preset_is_a_real_parser_capacity() {
+        for cap in ScrollbackLimit::ALL {
+            assert_eq!(ScrollbackLimit::from_rows(cap.rows()), Some(cap));
+            let mut display = Display::with_scrollback(cap);
+            for _ in 0..10_050 {
+                display.process(b"row\r\n");
+            }
+            display.scroll(isize::MAX);
+            assert_eq!(display.parser.screen().scrollback(), cap.rows());
+        }
+        assert_eq!(ScrollbackLimit::default(), ScrollbackLimit::Full);
+        assert_eq!(ScrollbackLimit::from_rows(10_001), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_session_scrollback_caps_do_not_restart_existing_terminal() {
+        let original = Terminal::start().unwrap();
+        wait_for(&original, |frame| frame.status == Status::Running);
+        original
+            .send(b"printf '\noriginal-cap-fixture\n'\r")
+            .unwrap();
+        wait_for(&original, |frame| {
+            frame
+                .lines
+                .iter()
+                .any(|line| line.trim() == "original-cap-fixture")
+        });
+        assert_eq!(original.scrollback_limit(), ScrollbackLimit::Full);
+
+        for cap in [ScrollbackLimit::Off, ScrollbackLimit::Compact] {
+            let terminal = Terminal::start_with_scrollback(cap).unwrap();
+            wait_for(&terminal, |frame| frame.status == Status::Running);
+            assert_eq!(terminal.scrollback_limit(), cap);
+            terminal.send(b"printf 'cap-hidden-first\n'; i=0; while [ \"$i\" -lt 1100 ]; do printf 'bounded-row-%04d\n' \"$i\"; i=$((i+1)); done; printf '\nend-cap-fixture\n'\r").unwrap();
+            wait_for(&terminal, |frame| {
+                frame
+                    .lines
+                    .iter()
+                    .any(|line| line.trim() == "end-cap-fixture")
+            });
+            terminal.scroll(isize::MAX);
+            assert_eq!(terminal.snapshot(0).unwrap().offset, cap.rows());
+            assert_eq!(
+                terminal.search("cap-hidden-first".into(), 0)()
+                    .unwrap()
+                    .count,
+                0
+            );
+            // The unrelated original PTY is still active with its own parser.
+            assert!(original.accepts_input());
+            assert_eq!(original.scrollback_limit(), ScrollbackLimit::Full);
+            assert!(
+                original
+                    .snapshot(0)
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .any(|line| line.trim() == "original-cap-fixture")
+            );
+        }
+    }
+
+    #[test]
+    fn wide_and_combining_cells_copy_without_extra_columns_across_wrapping() {
+        let (input, _rx) = mpsc::sync_channel(1);
+        let mut display = Display::new();
+        display.parser.screen_mut().set_size(4, 6);
+        display.status = Status::Running;
+        display.process("ab界e\u{301}ZQ".as_bytes());
+        let terminal = Terminal {
+            input,
+            display: Arc::new(Mutex::new(display)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let frame = terminal.snapshot(0).unwrap();
+        assert_eq!(frame.cursor, Some((1, 1)));
+        assert_eq!(frame.selected((0, 3), (0, 3)), "界");
+        assert_eq!(frame.selected((0, 4), (0, 4)), "e\u{301}");
+        assert_eq!(frame.selected((0, 2), (1, 0)), "界e\u{301}ZQ");
+        let cells: Vec<_> = frame.runs[0].iter().flat_map(Run::cells).collect();
+        assert!(cells.contains(&(2, 3, "界")));
+        assert!(cells.contains(&(4, 4, "e\u{301}")));
+    }
+
+    #[test]
+    fn unsupported_osc_links_clipboard_and_image_controls_cannot_reply_or_act() {
+        let mut display = Display::with_scrollback(ScrollbackLimit::Off);
+        display.process(b"\x1b]52;c;?\x07");
+        display.process(b"\x1b]52;c;Y2FuYXJ5\x07");
+        for uri in [
+            "file:///synthetic/never-open",
+            "javascript:synthetic",
+            "https://example.test",
+        ] {
+            display.process(format!("\x1b]8;;{uri}\x1b\\label\x1b]8;;\x1b\\").as_bytes());
+        }
+        display.process(b"\x1bPqsynthetic-sixel-payload\x1b\\");
+        display.process(b"\x1b_Gsynthetic-image-payload\x1b\\");
+        assert_eq!(display.parser.screen().contents(), "labellabellabel");
+        // The only outbound parser callback is bounded terminal status replies.
+        // No OSC action enters the input channel or any OS integration.
+        assert!(display.parser.callbacks_mut().0.is_empty());
+        display.process(b"\x1b[5n");
+        assert_eq!(display.parser.callbacks_mut().0, b"\x1b[0n");
+    }
+
+    #[test]
     fn deep_scrollback_is_bounded_and_separate_from_alt_screen() {
         let mut d = Display::new();
         d.parser.process(&b"past\r\n".repeat(10_050));
@@ -2427,11 +2632,11 @@ mod tests {
     #[test]
     fn parser_hides_osc_payload_and_bounds_screen() {
         let mut display = Display::new();
-        display.parser.process(b"a\x1b[2Db\x1b]52;c;");
+        display.process(b"a\x1b[2Db\x1b]52;c;");
         for _ in 0..4096 {
-            display.parser.process(b"hidden OSC payload");
+            display.process(b"hidden OSC payload");
         }
-        display.parser.process(b"\x1b\\c");
+        display.process(b"\x1b\\c");
         assert_eq!(display.parser.screen().contents(), "bc");
         for _ in 0..1000 {
             display.parser.process(b"bounded line\r\n");

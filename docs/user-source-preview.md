@@ -12,6 +12,8 @@ On current main, open the command palette and choose **Developer tools · Offlin
 
 ## Source-build capabilities and limitations
 
+- **Settings → Terminal → Terminal appearance profile** previews installed monospace fonts, size, terminal-only colors and cursor independently of the app theme. **Apply profile** saves local presentation settings; **Reset defaults (preview)** requires Apply. Existing PTYs stay open and retain their original scrollback allocation. The selected limit (Off, 1,000, 5,000 or 10,000 rows) is used for new local, SSH and serial sessions. See the [terminal compatibility and security evidence](terminal-compatibility.md).
+
 - In this source build, use **More → Quick details** to inspect a saved host offline. In the terminal strip, **Pin** keeps the selected tab at the front with other pinned tabs. The arrows reorder tabs within each group. Pins reset on quit.
 - Use **Rename** to give a terminal tab a temporary name. Save a blank name to reset it. The original host and production indicator stay visible.
 - With a running terminal focused, press **⌘D** (**Ctrl+Shift+D** on Linux and Windows) or use the duplicate button. A local tab starts a fresh shell. An SSH tab opens a new sign-in form for review with the original account and route. It does not copy passwords, commands or output, or change your saved quick sign-in. Finish pending SSH setup or paste review first. Serial tabs cannot be duplicated.

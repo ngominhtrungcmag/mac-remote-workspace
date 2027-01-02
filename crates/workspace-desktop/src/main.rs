@@ -1248,10 +1248,11 @@ impl Desktop {
                 return;
             }
         };
+        let scrollback_limit = self.settings.terminal_scrollback();
         if options == workspace_core::terminal::LocalShellOptions::default() {
             // Preserve the existing default worker and context.
-            let result =
-                Terminal::start().map_err(|_| "Could not start the local terminal worker.");
+            let result = Terminal::start_with_scrollback(scrollback_limit)
+                .map_err(|_| "Could not start the local terminal worker.");
             self.attach_local_terminal(result, true, window, cx);
             return;
         }
@@ -1259,9 +1260,9 @@ impl Desktop {
         // prepare off the UI thread; a late arrival must not steal focus.
         let requested_tab = self.tab;
         let input_token = self.terminal_input_token();
-        let task = cx
-            .background_executor()
-            .spawn(async move { Terminal::start_local(&options) });
+        let task = cx.background_executor().spawn(async move {
+            Terminal::start_local_with_scrollback(&options, scrollback_limit)
+        });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
@@ -1325,7 +1326,7 @@ impl Desktop {
             self.show_toast("Finish the SSH connection before opening serial", cx);
             return;
         }
-        match Terminal::start_serial(&path) {
+        match Terminal::start_serial_with_scrollback(&path, self.settings.terminal_scrollback()) {
             Ok(terminal) => {
                 let host = Some(format!("Serial · {path}"));
                 self.attach_terminal(terminal_ui::Session::new(terminal, host), true, window, cx)
@@ -1446,7 +1447,7 @@ impl Desktop {
             }
             return;
         }
-        match Terminal::start() {
+        match Terminal::start_with_scrollback(self.settings.terminal_scrollback()) {
             Ok(terminal) => {
                 if let Err(message) = terminal.send(&input) {
                     terminal.stop();
@@ -2508,6 +2509,9 @@ impl Render for Desktop {
                                 Tab::Library => self.library.view(&self.home, collapsed, cx),
                                 Tab::Settings => self.settings.view(
                                     &self.home,
+                                    self.sessions
+                                        .current()
+                                        .map(|session| session.terminal.scrollback_limit()),
                                     #[cfg(target_os = "macos")]
                                     &self.updater,
                                     cx,
