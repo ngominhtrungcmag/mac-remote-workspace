@@ -7,6 +7,7 @@ use crate::diagnostics::Report;
 
 pub mod broker;
 pub mod delegation;
+pub mod file_review;
 mod on_device;
 pub mod task_runtime;
 pub use on_device::OnDeviceProvider;
