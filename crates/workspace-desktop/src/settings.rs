@@ -1,3 +1,5 @@
+mod security_review;
+
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -7,10 +9,12 @@ use std::{
 };
 
 use gpui::{
-    AppContext, Context, Div, FontWeight, InteractiveElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, rgb,
+    AppContext, Context, Div, FocusHandle, FontWeight, InteractiveElement, KeyDownEvent,
+    ParentElement, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px, rgb,
 };
 use serde::{Deserialize, Serialize};
+use workspace_core::platform_support::Workflow;
 
 use super::{
     Desktop, MONO,
@@ -20,6 +24,7 @@ use super::{
         text_tooltip,
     },
     home::{self, Environment, Protocol},
+    platform_ui,
     theme::{self, ACCENT, CYAN_ACCENT, ThemeMode, t},
 };
 
@@ -31,6 +36,7 @@ enum Section {
     KeyboardShortcuts,
     Security,
     Activity,
+    Platform,
     Accessibility,
     #[cfg(target_os = "macos")]
     Updates,
@@ -42,6 +48,7 @@ const SECTIONS: &[(&str, Section, ShellIcon)] = &[
     ("shortcuts", Section::KeyboardShortcuts, ShellIcon::Command),
     ("security", Section::Security, ShellIcon::Lock),
     ("activity", Section::Activity, ShellIcon::Activity),
+    ("platform", Section::Platform, ShellIcon::Info),
     (
         "accessibility",
         Section::Accessibility,
@@ -88,6 +95,7 @@ impl Section {
             Self::KeyboardShortcuts => "Keyboard Shortcuts",
             Self::Security => "Security",
             Self::Activity => "Activity",
+            Self::Platform => "Platform",
             Self::Accessibility => "Accessibility",
             #[cfg(target_os = "macos")]
             Self::Updates => "Updates",
@@ -101,6 +109,7 @@ impl Section {
             Self::KeyboardShortcuts => t("Shortcuts", "Phím tắt"),
             Self::Security => t("Security", "Bảo mật"),
             Self::Activity => t("Activity", "Hoạt động"),
+            Self::Platform => t("Platform", "Nền tảng"),
             Self::Accessibility => t("Accessibility", "Trợ năng"),
             #[cfg(target_os = "macos")]
             Self::Updates => t("Updates", "Cập nhật"),
@@ -186,7 +195,10 @@ pub(super) struct Screen {
     known_hosts_truncated: bool,
     known_hosts_search: Option<gpui::Entity<home::Input>>,
     known_hosts_error: Option<&'static str>,
-    revoke_pending: Option<KnownHostRow>,
+    security_review: security_review::State,
+    security_section_focus: Option<FocusHandle>,
+    review_cancel_focus: Option<FocusHandle>,
+    review_confirm_focus: Option<FocusHandle>,
     agent_keys: Option<Vec<String>>,
     agent_loading: bool,
     activity_log: Vec<ActivityEntry>,
@@ -195,7 +207,6 @@ pub(super) struct Screen {
     credential_secret: Option<gpui::Entity<home::Input>>,
     credential_busy: bool,
     credential_error: Option<String>,
-    credential_delete_pending: Option<String>,
 }
 
 impl Default for Screen {
@@ -217,7 +228,10 @@ impl Default for Screen {
             known_hosts_truncated: false,
             known_hosts_search: None,
             known_hosts_error: None,
-            revoke_pending: None,
+            security_review: security_review::State::default(),
+            security_section_focus: None,
+            review_cancel_focus: None,
+            review_confirm_focus: None,
             agent_keys: None,
             agent_loading: false,
             activity_log: Vec::new(),
@@ -226,7 +240,6 @@ impl Default for Screen {
             credential_secret: None,
             credential_busy: false,
             credential_error: None,
-            credential_delete_pending: None,
         }
     }
 }
@@ -294,6 +307,9 @@ impl Screen {
             font_size_busy: true,
             ..Self::default()
         };
+        screen.security_section_focus = Some(cx.focus_handle().tab_stop(true));
+        screen.review_cancel_focus = Some(cx.focus_handle().tab_stop(true));
+        screen.review_confirm_focus = Some(cx.focus_handle().tab_stop(true));
         screen.known_hosts_search = Some({
             let input = cx.new(|cx| {
                 home::Input::new("Search host keys", String::new(), 180, cx)
@@ -302,14 +318,16 @@ impl Screen {
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             input
         });
-        screen.credential_label = Some(cx.new(|cx| {
-            home::Input::new("Credential label", String::new(), 120, cx)
-                .with_placeholder_vi("Nhãn thông tin đăng nhập")
-        }));
-        screen.credential_secret = Some(cx.new(|cx| {
-            home::Input::new_secret("Secret (one-shot)", String::new(), 64 * 1024, cx)
-                .with_placeholder_vi("Bí mật (lưu vào Keychain)")
-        }));
+        if platform_ui::includes(Workflow::CredentialVault) {
+            screen.credential_label = Some(cx.new(|cx| {
+                home::Input::new("Credential label", String::new(), 120, cx)
+                    .with_placeholder_vi("Nhãn thông tin đăng nhập")
+            }));
+            screen.credential_secret = Some(cx.new(|cx| {
+                home::Input::new_secret("Secret (one-shot)", String::new(), 64 * 1024, cx)
+                    .with_placeholder_vi("Bí mật (lưu vào Keychain)")
+            }));
+        }
         screen
     }
 
@@ -418,6 +436,9 @@ impl Screen {
     }
 
     fn refresh_known_hosts(&mut self, cx: &mut Context<Desktop>) {
+        if !platform_ui::includes(Workflow::SshTrust) {
+            return;
+        }
         let task = cx
             .background_executor()
             .spawn(async { read_known_hosts_from_store() });
@@ -445,12 +466,10 @@ impl Screen {
     }
 
     fn remove_known_host(&mut self, row: KnownHostRow, cx: &mut Context<Desktop>) {
-        let address = row.address.clone();
-        let port = row.port;
         let host = row.host.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { remove_known_host_from_store(&address, port) });
+            .spawn(async move { remove_known_host_from_store(&row) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
@@ -478,7 +497,7 @@ impl Screen {
     }
 
     fn refresh_agent_keys(&mut self, cx: &mut Context<Desktop>) {
-        if self.agent_loading {
+        if self.agent_loading || !platform_ui::includes(Workflow::SshAgentInspector) {
             return;
         }
         self.agent_loading = true;
@@ -495,7 +514,7 @@ impl Screen {
     }
 
     fn save_credential_reference(&mut self, cx: &mut Context<Desktop>) {
-        if self.credential_busy {
+        if self.credential_busy || !platform_ui::includes(Workflow::CredentialVault) {
             return;
         }
         let Some(label_input) = self.credential_label.as_ref() else {
@@ -591,23 +610,29 @@ impl Screen {
         .detach();
     }
 
-    fn delete_credential_reference(&mut self, reference: String, cx: &mut Context<Desktop>) {
-        if self.credential_busy {
+    fn delete_credential_reference(
+        &mut self,
+        item: CredentialReference,
+        cx: &mut Context<Desktop>,
+    ) {
+        if self.credential_busy || !platform_ui::includes(Workflow::CredentialVault) {
             return;
         }
-        if self.credential_delete_pending.as_deref() != Some(reference.as_str()) {
-            self.credential_delete_pending = Some(reference);
-            cx.notify();
-            return;
-        }
-        self.credential_delete_pending = None;
         self.credential_busy = true;
         self.credential_error = None;
         let task = cx.background_executor().spawn(async move {
+            let mut references = read_credential_metadata()?;
+            if !references.contains(&item) {
+                return Err(t(
+                    "Credential reference changed. Review it again.",
+                    "Tham chiếu đã đổi. Hãy kiểm tra lại.",
+                )
+                .to_owned());
+            }
+            let reference = item.reference;
             let store = workspace_core::vault::CredentialStore::new(CREDENTIAL_SERVICE)
                 .map_err(credential_error_message)?;
             store.delete(&reference).map_err(credential_error_message)?;
-            let mut references = read_credential_metadata()?;
             references.retain(|item| item.reference != reference);
             write_credential_metadata(&references).map_err(|error| error.to_string())?;
             Ok::<_, String>(references)
@@ -680,8 +705,8 @@ impl Screen {
             ThemeMode::Dark => t("Dark theme is active", "Đang dùng giao diện tối"),
             ThemeMode::Light => t("Light theme is active", "Đang dùng giao diện sáng"),
             ThemeMode::System => t(
-                "Following macOS system appearance",
-                "Tự động theo giao diện hệ thống macOS",
+                "Following system appearance",
+                "Tự động theo giao diện hệ thống",
             ),
         };
         let accent_name = match self.accent_index {
@@ -1107,8 +1132,8 @@ impl Screen {
                 "Tùy chọn trợ năng & bàn phím",
             ),
             Some(t(
-                "Controls focus visibility, VoiceOver descriptions, and motion behavior.",
-                "Điều chỉnh vòng tiêu điểm, mô tả VoiceOver và giảm chuyển động.",
+                "Focus visibility is applied now. Other preferences are saved for native verification.",
+                "Vòng tiêu điểm có hiệu lực ngay. Các tùy chọn khác được lưu để xác minh hỗ trợ gốc.",
             )),
             div()
                 .flex()
@@ -1117,22 +1142,22 @@ impl Screen {
                 .child(checkbox(
                     "a11y-enhancements",
                     t(
-                        "Enable accessibility enhancements",
-                        "Bật hỗ trợ trợ năng nâng cao",
+                        "Assistive enhancements preference",
+                        "Tùy chọn hỗ trợ trợ năng nâng cao",
                     ),
                     t(
-                        "Improves VoiceOver, focus, and keyboard use",
-                        "Cải thiện VoiceOver, điều hướng tiêu điểm và bàn phím",
+                        "Saved preference for future assistive enhancements; native support is not yet verified",
+                        "Lưu tùy chọn hỗ trợ trợ năng; chưa xác minh hỗ trợ gốc",
                     ),
                     self.a11y_enhancements,
                     |s| s.a11y_enhancements = !s.a11y_enhancements,
                 ))
                 .child(checkbox(
                     "a11y-voiceover",
-                    t("VoiceOver-friendly labels", "Nhãn thân thiện với VoiceOver"),
+                    t("VoiceOver label preference", "Tùy chọn nhãn VoiceOver"),
                     t(
-                        "Provides descriptive labels for controls and tabs",
-                        "Cung cấp nhãn mô tả rõ ràng cho nút bấm và thẻ điều hướng",
+                        "Saved preference; full native VoiceOver labels still need verification",
+                        "Lưu tùy chọn; nhãn VoiceOver gốc vẫn cần xác minh",
                     ),
                     self.a11y_voiceover_labels,
                     |s| s.a11y_voiceover_labels = !s.a11y_voiceover_labels,
@@ -1151,13 +1176,285 @@ impl Screen {
                     "a11y-reduce-motion",
                     t("Reduce motion", "Giảm chuyển động"),
                     t(
-                        "Minimizes non-essential animations",
-                        "Giảm tối đa hiệu ứng chuyển động không cần thiết",
+                        "Saved motion preference; full runtime behavior is not yet verified",
+                        "Lưu tùy chọn chuyển động; chưa xác minh đầy đủ khi chạy",
                     ),
                     self.a11y_reduce_motion,
                     |s| s.a11y_reduce_motion = !s.a11y_reduce_motion,
                 )),
         )
+    }
+
+    pub(super) fn has_marked_text(&self, cx: &Context<Desktop>) -> bool {
+        [
+            &self.known_hosts_search,
+            &self.credential_label,
+            &self.credential_secret,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|input| input.read(cx).has_marked_text())
+    }
+
+    fn open_security_review(
+        &mut self,
+        target: security_review::Target,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        if self.section != Section::Security
+            || self.security_review.current().is_some()
+            || self.has_marked_text(cx)
+            || !target.is_current(&self.known_hosts, &self.credential_references)
+            || (matches!(target, security_review::Target::Credential(_)) && self.credential_busy)
+        {
+            return;
+        }
+        self.security_review.open(target);
+        if let Some(focus) = &self.review_cancel_focus {
+            window.focus(focus);
+        }
+        cx.notify();
+    }
+
+    fn restore_security_focus(&self, window: &mut Window) {
+        // The originating row may disappear on success or while refreshing.
+        // Return to the always-visible Security navigation tab, not an
+        // unmounted row or a potentially offscreen credential input.
+        if let Some(focus) = &self.security_section_focus {
+            window.focus(focus);
+        }
+    }
+
+    pub(super) fn clear_security_review(&mut self) {
+        let _ = self.security_review.cancel();
+    }
+
+    fn cancel_security_review(&mut self, window: &mut Window, cx: &mut Context<Desktop>) -> bool {
+        if !self.security_review.cancel() {
+            return false;
+        }
+        self.restore_security_focus(window);
+        cx.notify();
+        true
+    }
+
+    fn confirm_security_review(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        let Some(target) = self.security_review.confirm(generation) else {
+            return;
+        };
+        self.restore_security_focus(window);
+        if !target.is_current(&self.known_hosts, &self.credential_references) {
+            match target {
+                security_review::Target::Trust(_) => {
+                    self.known_hosts_error = Some(t(
+                        "Trusted host key changed. Review it again.",
+                        "Khóa máy chủ đã đổi. Hãy kiểm tra lại.",
+                    ))
+                }
+                security_review::Target::Credential(_) => {
+                    self.credential_error = Some(
+                        t(
+                            "Credential reference changed. Review it again.",
+                            "Tham chiếu đã đổi. Hãy kiểm tra lại.",
+                        )
+                        .into(),
+                    )
+                }
+            }
+            cx.notify();
+            return;
+        }
+        match target {
+            security_review::Target::Trust(row) => self.remove_known_host(row, cx),
+            security_review::Target::Credential(item) => self.delete_credential_reference(item, cx),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_security_review_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> bool {
+        if self.security_review.current().is_none() {
+            return false;
+        }
+        match security_review::key_intent(
+            &event.keystroke.key,
+            event.keystroke.modifiers,
+            event.is_held,
+            self.has_marked_text(cx),
+        ) {
+            security_review::KeyIntent::Cancel => self.cancel_security_review(window, cx),
+            security_review::KeyIntent::Cycle => {
+                let (Some(cancel), Some(confirm)) =
+                    (&self.review_cancel_focus, &self.review_confirm_focus)
+                else {
+                    return false;
+                };
+                let current = if cancel.is_focused(window) {
+                    Some(security_review::ReviewFocus::Cancel)
+                } else if confirm.is_focused(window) {
+                    Some(security_review::ReviewFocus::Confirm)
+                } else {
+                    None
+                };
+                window.focus(match security_review::next_focus(current) {
+                    security_review::ReviewFocus::Cancel => cancel,
+                    security_review::ReviewFocus::Confirm => confirm,
+                });
+                cx.notify();
+                true
+            }
+            security_review::KeyIntent::SuppressRepeat => true,
+            security_review::KeyIntent::Pass => false,
+        }
+    }
+
+    fn security_review_view(
+        &self,
+        pending: &security_review::Pending,
+        home: &home::Screen,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
+        let generation = pending.generation;
+        let target = &pending.target;
+        let vi = theme::is_vi();
+        let details = match target {
+            security_review::Target::Trust(row) => {
+                let production = security_review::production_match(row, home.all_hosts());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(review_detail(t("Host", "Máy chủ"), row.host.clone(), true))
+                    .child(review_detail(
+                        t("Fingerprint", "Dấu vân tay"),
+                        row.key_preview.clone(),
+                        true,
+                    ))
+                    .child(review_detail(
+                        t("Algorithm", "Thuật toán"),
+                        row.algorithm.clone(),
+                        true,
+                    ))
+                    .when(production, |body| {
+                        body.child(callout_box(
+                            ShellIcon::AlertTriangle,
+                            theme::prod(),
+                            theme::warning_bg(),
+                            theme::prod(),
+                            security_review::production_label(vi),
+                            t(
+                                "Verify the exact host and fingerprint before changing trust.",
+                                "Kiểm tra đúng máy chủ và dấu vân tay trước khi đổi tin cậy.",
+                            ),
+                        ))
+                    })
+            }
+            security_review::Target::Credential(item) => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(review_detail(t("Label", "Nhãn"), item.label.clone(), false))
+                .child(review_detail(
+                    t("Reference", "Tham chiếu"),
+                    item.reference.clone(),
+                    true,
+                )),
+        };
+        let cancel = button("cancel-security-review", t("Cancel", "Hủy"), true)
+            .id(("cancel-security-review", generation))
+            .when_some(self.review_cancel_focus.as_ref(), |control, focus| {
+                control.track_focus(focus)
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this
+                    .settings
+                    .security_review
+                    .current()
+                    .is_some_and(|review| review.generation == generation)
+                {
+                    this.settings.cancel_security_review(window, cx);
+                }
+            }));
+        let confirm = button("confirm-security-review", target.action_label(vi), false)
+            .id(("confirm-security-review", generation))
+            .bg(rgb(theme::danger_bg()))
+            .text_color(rgb(theme::status_danger()))
+            .when_some(self.review_confirm_focus.as_ref(), |control, focus| {
+                control.track_focus(focus)
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.settings
+                    .confirm_security_review(generation, window, cx);
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .bg(rgb(theme::bg()))
+            .text_color(rgb(theme::text()))
+            .child(div().px_5().pt_5().child(page_header(
+                t("Settings · Security review", "Cài đặt · Kiểm tra bảo mật"),
+                t(
+                    "Review the exact target before continuing.",
+                    "Kiểm tra đúng đối tượng trước khi tiếp tục.",
+                ),
+                div(),
+            )))
+            .child(
+                div()
+                    .id(("settings-security-review", generation))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .child(
+                        div().flex().justify_center().child(
+                            div()
+                                .w_full()
+                                .max_w(px(security_review::MAX_REVIEW_WIDTH))
+                                .min_w_0()
+                                .child(section_card(
+                                    target.action_label(vi),
+                                    Some(target.consequence(vi)),
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3()
+                                        .child(details)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .justify_end()
+                                                .gap_2()
+                                                .child(cancel)
+                                                .child(confirm),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::muted()))
+                                                .child(t(
+                                                    "Tab / Shift-Tab: choose action · Esc: cancel",
+                                                    "Tab / Shift-Tab: chọn thao tác · Esc: hủy",
+                                                )),
+                                        ),
+                                )),
+                        ),
+                    ),
+            )
     }
 
     fn security_tab(&self, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
@@ -1249,16 +1546,21 @@ impl Screen {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(note(t(
-                        "StrictHostKeyChecking is enforced before authentication. Unknown keys require explicit approval; mismatches block connection.",
-                        "StrictHostKeyChecking luôn bắt buộc trước khi xác thực. Khóa lạ cần xác nhận thủ công; khóa sai lệch sẽ bị chặn ngay.",
-                    )))
+                    .child(note(if platform_ui::includes(Workflow::Ssh) {
+                        t(
+                            "StrictHostKeyChecking is enforced before authentication. Unknown keys require explicit approval; mismatches block connection.",
+                            "StrictHostKeyChecking luôn bắt buộc trước khi xác thực. Khóa lạ cần xác nhận thủ công; khóa sai lệch sẽ bị chặn ngay.",
+                        )
+                    } else {
+                        platform_ui::workflow_guidance(Workflow::Ssh)
+                    }))
                     .child(note(t(
                         "Credentials and passphrases are never persisted in SQLite, logs, or exports.",
                         "Thông tin đăng nhập và mật khẩu không bao giờ được lưu trong SQLite, nhật ký hoặc tệp xuất.",
                     ))),
             ))
-            .child(section_card(
+            .child(if platform_ui::includes(Workflow::SshTrust) {
+                section_card(
                 t("Trusted SSH host keys", "Khóa máy chủ SSH đã tin cậy"),
                 Some(t(
                     "Per-host pinned SSH keys stored under ssh-host-trust/<port>/<address>.",
@@ -1339,91 +1641,6 @@ impl Screen {
                             format!("{details}{suffix}"),
                         ))
                     })
-                    .when_some(self.revoke_pending.clone(), |panel, pending_row| {
-                        let confirm_row = pending_row.clone();
-                        panel.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .p_3()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(theme::status_danger()))
-                                .bg(rgb(theme::danger_bg()))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::status_danger()))
-                                        .child(
-                                            ShellIcon::AlertTriangle
-                                                .sized(15., theme::status_danger()),
-                                        )
-                                        .child(if theme::is_vi() {
-                                            format!(
-                                                "Thu hồi khóa SSH đã tin cậy cho \"{}\"?",
-                                                pending_row.host
-                                            )
-                                        } else {
-                                            format!(
-                                                "Revoke trusted SSH host key for \"{}\"?",
-                                                pending_row.host
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(theme::text()))
-                                        .child(if theme::is_vi() {
-                                            format!(
-                                                "Thao tác này sẽ xóa tệp {}. Lần kết nối SSH hoặc SFTP tiếp theo tới {} sẽ yêu cầu xác minh lại dấu vân tay khóa.",
-                                                pending_row.endpoint_id, pending_row.host
-                                            )
-                                        } else {
-                                            format!(
-                                                "This removes {}. Your next SSH or SFTP connection to {} will require verifying its host key fingerprint again.",
-                                                pending_row.endpoint_id, pending_row.host
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(
-                                            button(
-                                                "cancel-revoke-known-host",
-                                                t("Cancel", "Hủy"),
-                                                false,
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.settings.revoke_pending = None;
-                                                cx.notify();
-                                            })),
-                                        )
-                                        .child(
-                                            button(
-                                                "confirm-revoke-known-host",
-                                                t("Revoke key", "Thu hồi khóa"),
-                                                false,
-                                            )
-                                            .border_color(rgb(theme::status_danger()))
-                                            .text_color(rgb(theme::status_danger()))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings.revoke_pending = None;
-                                                this.settings
-                                                    .remove_known_host(confirm_row.clone(), cx);
-                                            })),
-                                        ),
-                                ),
-                        )
-                    })
                     .child(if self.known_hosts.is_empty() {
                         empty_state(
                             ShellIcon::Lock,
@@ -1459,10 +1676,6 @@ impl Screen {
                                     })
                                     .map(|(idx, row)| {
                                         let row_for_click = row.clone();
-                                        let pending = self
-                                            .revoke_pending
-                                            .as_ref()
-                                            .is_some_and(|p| p.endpoint_id == row.endpoint_id);
                                         let full_host = row.host.clone();
                                         let full_fp = row.key_preview.clone();
                                         div()
@@ -1473,7 +1686,6 @@ impl Screen {
                                             .items_center()
                                             .border_t_1()
                                             .border_color(rgb(theme::border()))
-                                            .when(pending, |el| el.bg(rgb(theme::danger_bg())))
                                             .child(
                                                 div()
                                                     .id(("trust-host", idx))
@@ -1518,30 +1730,26 @@ impl Screen {
                                                 div().w(px(96.)).flex_shrink_0().flex().justify_end().child(
                                                     button_sm(
                                                         "remove-known-host",
-                                                        if pending {
-                                                            t("Pending…", "Đang chờ…")
-                                                        } else {
-                                                            t("Revoke…", "Thu hồi…")
-                                                        },
+                                                        t("Revoke…", "Thu hồi…"),
                                                         false,
                                                     )
                                                     .id(("remove-known-host", idx))
                                                     .text_color(rgb(theme::status_danger()))
-                                                    .when(pending, |btn| {
-                                                        btn.border_color(rgb(theme::status_danger()))
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.settings.revoke_pending =
-                                                            Some(row_for_click.clone());
-                                                        cx.notify();
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.settings.open_security_review(
+                                                            security_review::Target::Trust(row_for_click.clone()), window, cx);
                                                     })),
                                                 ),
                                             )
                                     }),
                             )
                     }),
-            ))
-            .child(section_card(
+                )
+            } else {
+                platform_ui::unavailable_card(Workflow::SshTrust)
+            })
+            .child(if platform_ui::includes(Workflow::SshAgentInspector) {
+                section_card(
                 t("SSH Agent Inspector", "Kiểm tra SSH Agent"),
                 Some(t(
                     "Read-only public keys and comments. Private key material is never loaded.",
@@ -1588,11 +1796,17 @@ impl Screen {
                             },
                         )),
                     }),
-            ))
+                )
+            } else {
+                platform_ui::unavailable_card(Workflow::SshAgentInspector)
+            })
             .child(self.credentials_panel(cx))
     }
 
     fn credentials_panel(&self, cx: &mut Context<Desktop>) -> Div {
+        if !platform_ui::includes(Workflow::CredentialVault) {
+            return platform_ui::unavailable_card(Workflow::CredentialVault);
+        }
         let label_input = self.credential_label.clone();
         let secret_input = self.credential_secret.clone();
         let mut body = div()
@@ -1655,8 +1869,7 @@ impl Screen {
                         .enumerate()
                         .map(|(index, item)| {
                             let reference = item.reference.clone();
-                            let confirm = self.credential_delete_pending.as_deref()
-                                == Some(reference.as_str());
+                            let reviewed_item = item.clone();
                             div()
                                 .id(("credential-reference", index))
                                 .flex()
@@ -1685,29 +1898,25 @@ impl Screen {
                                 .child(
                                     button_sm(
                                         "delete-credential-reference",
-                                        if confirm {
-                                            t("Confirm delete", "Xác nhận xóa")
-                                        } else {
-                                            t("Delete", "Xóa")
-                                        },
+                                        t("Delete…", "Xóa…"),
                                         false,
                                     )
                                     .id(("delete-credential-reference", index))
                                     .text_color(rgb(theme::status_danger()))
-                                    .when(confirm, |btn| {
-                                        btn.border_color(rgb(theme::status_danger()))
+                                    .when(!self.credential_busy, |button| {
+                                        button.on_click(cx.listener(move |this, _, window, cx| {
+                                            this.settings.open_security_review(
+                                                security_review::Target::Credential(
+                                                    reviewed_item.clone(),
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
                                     })
-                                    .when(
-                                        !self.credential_busy,
-                                        |button| {
-                                            button.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings.delete_credential_reference(
-                                                    reference.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                        },
-                                    ),
+                                    .when(self.credential_busy, |btn| {
+                                        btn.tab_stop(false).cursor_default()
+                                    }),
                                 )
                         }),
                 ),
@@ -1825,6 +2034,9 @@ impl Screen {
         #[cfg(target_os = "macos")] updater: &super::updater::Updater,
         cx: &mut Context<Desktop>,
     ) -> Div {
+        if let Some(pending) = self.security_review.current() {
+            return self.security_review_view(pending, home, cx);
+        }
         let (description, content) = match self.section {
             Section::Appearance => (
                 t(
@@ -1860,6 +2072,13 @@ impl Screen {
                     "Sự kiện siêu dữ liệu không gian làm việc và phiên",
                 ),
                 self.activity_tab(cx),
+            ),
+            Section::Platform => (
+                t(
+                    "Workflows in this build and platform limitations",
+                    "Chức năng có trong bản dựng và giới hạn nền tảng",
+                ),
+                platform_ui::matrix(),
             ),
             Section::Accessibility => (
                 t(
@@ -1904,6 +2123,11 @@ impl Screen {
                     .border_color(rgb(theme::border()))
                     .children(SECTIONS.iter().map(|&(id, section, icon)| {
                         section_tab(id, icon, section.display_title(), self.section == section)
+                            .when(section == Section::Security, |tab| {
+                                tab.when_some(self.security_section_focus.as_ref(), |tab, focus| {
+                                    tab.track_focus(focus)
+                                })
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.activate(id);
                                 cx.notify();
@@ -2432,12 +2656,11 @@ fn read_trust_store_bounded(
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn remove_trusted_host_from_dir(
     store: &Path,
-    address: &str,
-    port: u16,
+    reviewed: &KnownHostRow,
 ) -> Result<TrustStoreSnapshot, &'static str> {
     use std::os::unix::fs::MetadataExt;
 
-    let endpoint = workspace_core::ssh::Endpoint::new(address, port)?;
+    let endpoint = workspace_core::ssh::Endpoint::new(&reviewed.address, reviewed.port)?;
     let store_meta =
         fs::symlink_metadata(store).map_err(|_| "Could not access SSH host-key trust store.")?;
     if !store_meta.is_dir() || store_meta.mode() & 0o077 != 0 {
@@ -2466,6 +2689,42 @@ fn remove_trusted_host_from_dir(
     {
         return Err("Refusing to remove a symlinked or non-private trust file.");
     }
+    // Recheck the exact reviewed fingerprint, not only the endpoint name.
+    // A changed file (or a different pinned key for the same host) requires a
+    // fresh human review. This does not claim atomic protection against an
+    // independent process replacing files after the final metadata check.
+    let changed = t(
+        "Trusted host key changed. Refresh the list and review it again.",
+        "Khóa máy chủ đã đổi. Hãy làm mới danh sách và kiểm tra lại.",
+    );
+    let file = File::open(&file_path).map_err(|_| changed)?;
+    let opened = file.metadata().map_err(|_| changed)?;
+    if opened.dev() != file_meta.dev()
+        || opened.ino() != file_meta.ino()
+        || !is_private_owned(&opened, owner_uid)
+        || !opened.is_file()
+    {
+        return Err(changed);
+    }
+    let mut content = String::new();
+    file.take((TRUST_KEY_LIMIT + 1) as u64)
+        .read_to_string(&mut content)
+        .map_err(|_| changed)?;
+    if content.len() > TRUST_KEY_LIMIT
+        || parse_trust_file_entry(&content, &endpoint).as_ref() != Some(reviewed)
+    {
+        return Err(changed);
+    }
+    let latest = fs::symlink_metadata(&file_path).map_err(|_| changed)?;
+    if latest.file_type().is_symlink()
+        || latest.dev() != opened.dev()
+        || latest.ino() != opened.ino()
+        || latest.len() != opened.len()
+        || latest.modified().ok() != opened.modified().ok()
+        || !is_private_owned(&latest, owner_uid)
+    {
+        return Err(changed);
+    }
     fs::remove_file(&file_path).map_err(|_| "Could not remove trusted host key file.")?;
     let _ = fs::remove_dir(port_dir);
     read_trust_store_bounded(store, MAX_TRUST_FILES)
@@ -2479,11 +2738,10 @@ fn read_known_hosts_from_store() -> Result<TrustStoreSnapshot, &'static str> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn remove_known_host_from_store(
-    address: &str,
-    port: u16,
+    reviewed: &KnownHostRow,
 ) -> Result<TrustStoreSnapshot, &'static str> {
     let store = home::ssh_trust_directory()?;
-    remove_trusted_host_from_dir(&store, address, port)
+    remove_trusted_host_from_dir(&store, reviewed)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -2496,8 +2754,7 @@ fn read_known_hosts_from_store() -> Result<TrustStoreSnapshot, &'static str> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn remove_known_host_from_store(
-    _address: &str,
-    _port: u16,
+    _reviewed: &KnownHostRow,
 ) -> Result<TrustStoreSnapshot, &'static str> {
     Err(TRUST_STORE_UNAVAILABLE)
 }
@@ -2544,6 +2801,31 @@ fn utc_hms_now() -> String {
     let minutes = (secs % 3600) / 60;
     let seconds = secs % 60;
     format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+fn review_detail(label: &'static str, value: String, mono: bool) -> Div {
+    let full = value.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w_0()
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(theme::muted()))
+                .child(label),
+        )
+        .child(
+            div()
+                .id(label)
+                .min_w_0()
+                .text_size(px(13.))
+                .when(mono, |text| text.font_family(MONO))
+                .tooltip(move |_, cx| text_tooltip(full.clone(), cx))
+                .text_color(rgb(theme::text()))
+                .child(value),
+        )
 }
 
 fn radio(label: &'static str, selected: bool) -> Div {
@@ -2678,7 +2960,8 @@ mod tests {
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     use super::{
-        TRUST_STORE_UNAVAILABLE, read_known_hosts_from_store, remove_known_host_from_store,
+        KnownHostRow, TRUST_STORE_UNAVAILABLE, read_known_hosts_from_store,
+        remove_known_host_from_store,
     };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use super::{read_trust_store_bounded, remove_trusted_host_from_dir};
@@ -2726,7 +3009,15 @@ mod tests {
             Some(TRUST_STORE_UNAVAILABLE)
         );
         assert_eq!(
-            remove_known_host_from_store("example.test", 22).err(),
+            remove_known_host_from_store(&KnownHostRow {
+                endpoint_id: "22/example.test".into(),
+                host: "example.test".into(),
+                address: "example.test".into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                key_preview: "fixture".into()
+            })
+            .err(),
             Some(TRUST_STORE_UNAVAILABLE)
         );
     }
@@ -2797,15 +3088,29 @@ mod tests {
         assert!(bounded.truncated);
 
         // Revoking host_a deletes ONLY 22/api-01.prod.mrw.test and keeps host_b untouched.
-        let after_revoke =
-            remove_trusted_host_from_dir(&store, "api-01.prod.mrw.test", 22).unwrap();
+        let reviewed = snapshot
+            .rows
+            .iter()
+            .find(|row| row.address == "api-01.prod.mrw.test")
+            .unwrap();
+        let mut old = reviewed.clone();
+        old.key_preview = "stale-fingerprint".into();
+        assert!(remove_trusted_host_from_dir(&store, &old).is_err());
+        assert!(host_a.exists());
+        write_private(&host_a, "api-01.prod.mrw.test ssh-ed25519 AAAB\n");
+        assert!(remove_trusted_host_from_dir(&store, reviewed).is_err());
+        assert!(host_a.exists());
+        write_private(&host_a, "api-01.prod.mrw.test ssh-ed25519 AAAA\n");
+        let after_revoke = remove_trusted_host_from_dir(&store, reviewed).unwrap();
         assert!(!host_a.exists());
         assert!(host_b.exists());
         assert_eq!(after_revoke.rows.len(), 1);
         assert_eq!(after_revoke.rows[0].host, "[db-01.prod.mrw.test]:2222");
 
         // Refuses to follow or delete a symlinked trust file.
-        assert!(remove_trusted_host_from_dir(&store, "symlink.mrw.test", 22).is_err());
+        let mut symlink = reviewed.clone();
+        symlink.address = "symlink.mrw.test".into();
+        assert!(remove_trusted_host_from_dir(&store, &symlink).is_err());
         assert!(external.exists());
     }
 
@@ -2857,6 +3162,8 @@ mod tests {
     fn switches_between_all_preview_sections() {
         let mut screen = Screen::default();
         assert_eq!(screen.section.title(), "Appearance");
+        screen.activate("platform");
+        assert_eq!(screen.section.title(), "Platform");
         screen.activate("security");
         assert_eq!(screen.section.title(), "Security");
         screen.activate("activity");

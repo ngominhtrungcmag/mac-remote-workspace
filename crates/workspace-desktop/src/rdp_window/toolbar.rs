@@ -76,7 +76,11 @@ impl FullscreenToolbar {
 
 impl Desktop {
     pub(super) fn floating_toolbar_active(&self, window: &Window) -> bool {
-        self.selected && self.stage == Stage::Live && self.frame.is_some() && window.is_fullscreen()
+        self.selected
+            && self.stage == Stage::Live
+            && self.frame.is_some()
+            && window.is_fullscreen()
+            && !self.info.is_visible()
     }
 
     pub(super) fn sync_toolbar_mode(
@@ -194,6 +198,7 @@ impl Desktop {
         &self,
         row: Option<Div>,
         width: Pixels,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let overlay = if let Some(row) = row {
@@ -219,7 +224,7 @@ impl Desktop {
                     this.release(window, cx);
                 }))
                 .child(row)
-                .children(self.connection_info(cx))
+                .children(self.connection_info(window, cx))
         } else {
             div()
                 .w(px(140.))
