@@ -27,19 +27,10 @@ pub struct McpHostSummary {
     pub environment: HostEnvironment,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct McpHostPolicy {
     pub allowed_host_ids: BTreeSet<String>,
     pub allow_production: bool,
-}
-
-impl Default for McpHostPolicy {
-    fn default() -> Self {
-        Self {
-            allowed_host_ids: BTreeSet::new(),
-            allow_production: false,
-        }
-    }
 }
 
 impl McpHostPolicy {
