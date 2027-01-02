@@ -63,6 +63,7 @@ pub mod ssh {
     }
 }
 pub mod ssh_config;
+pub mod support_report;
 pub mod terminal;
 pub mod tunnel;
 pub mod vault;

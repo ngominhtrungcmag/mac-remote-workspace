@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -32,6 +34,7 @@ enum Section {
     Security,
     Activity,
     Accessibility,
+    Support,
     #[cfg(target_os = "macos")]
     Updates,
 }
@@ -47,6 +50,7 @@ const SECTIONS: &[(&str, Section, ShellIcon)] = &[
         Section::Accessibility,
         ShellIcon::Accessibility,
     ),
+    ("support", Section::Support, ShellIcon::Info),
     #[cfg(target_os = "macos")]
     ("updates", Section::Updates, ShellIcon::Settings),
 ];
@@ -89,6 +93,7 @@ impl Section {
             Self::Security => "Security",
             Self::Activity => "Activity",
             Self::Accessibility => "Accessibility",
+            Self::Support => "Support report",
             #[cfg(target_os = "macos")]
             Self::Updates => "Updates",
         }
@@ -102,6 +107,7 @@ impl Section {
             Self::Security => t("Security", "Bảo mật"),
             Self::Activity => t("Activity", "Hoạt động"),
             Self::Accessibility => t("Accessibility", "Trợ năng"),
+            Self::Support => t("Support", "Hỗ trợ"),
             #[cfg(target_os = "macos")]
             Self::Updates => t("Updates", "Cập nhật"),
         }
@@ -171,6 +177,7 @@ pub(super) struct ActivityEntry {
 
 pub(super) struct Screen {
     section: Section,
+    support: support::Screen,
     theme_mode: ThemeMode,
     language: Language,
     terminal_font_size: u8,
@@ -202,6 +209,7 @@ impl Default for Screen {
     fn default() -> Self {
         Self {
             section: Section::default(),
+            support: support::Screen::default(),
             theme_mode: ThemeMode::Dark,
             language: Language::default(),
             terminal_font_size: DEFAULT_FONT_SIZE,
@@ -1815,6 +1823,9 @@ impl Screen {
 
     pub(super) fn activate(&mut self, action: &'static str) {
         if let Some((_, section, _)) = SECTIONS.iter().find(|(id, _, _)| *id == action) {
+            if self.section == Section::Support && *section != Section::Support {
+                self.support = support::Screen::default();
+            }
             self.section = *section;
         }
     }
@@ -1867,6 +1878,13 @@ impl Screen {
                     "Tùy chọn VoiceOver, tiêu điểm bàn phím và chuyển động",
                 ),
                 self.accessibility_tab(cx),
+            ),
+            Section::Support => (
+                t(
+                    "Prepare a report without sharing connection data",
+                    "Chuẩn bị báo cáo mà không chia sẻ dữ liệu kết nối",
+                ),
+                self.support.view(cx),
             ),
             #[cfg(target_os = "macos")]
             Section::Updates => (
