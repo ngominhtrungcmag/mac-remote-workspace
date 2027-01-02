@@ -41,6 +41,8 @@ On current main, open the command palette and choose **Developer tools · Offlin
 
 ### Manual RDP validation (local experimental macOS build)
 
+The [RDP interoperability matrix](implementation/RDP-INTEROPERABILITY-GATE.md) distinguishes offline decoder tests from real, still-unverified Windows sessions. Embedded RDP is not a verified stable default.
+
 Use an authorized disposable test server and a fingerprint obtained through a trusted channel; do not use production servers. This checklist is a validation plan, not a claim of completed testing (US-021, US-030, FR-021, SEC-T06).
 
 - [ ] On first connection, compare the displayed certificate fingerprint with the trusted copy before signing in; reject an unverified certificate.
