@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code, reason = "OpenSSH child process group cleanup")]
 
+pub mod metadata;
 pub mod plan;
 
 use crate::{ssh, tunnel::ProxyJumpChain};
@@ -304,14 +305,33 @@ impl SftpClient {
     }
 
     fn list_directory(&self, path: &str) -> Result<Vec<RemoteEntry>, Error> {
+        parse_listing(&self.list_directory_output(path)?, path)
+    }
+
+    /// Read the same bounded listing, retaining the reported metadata. This is
+    /// one explicit listing command, not a second stat/probe for each row.
+    pub fn list_detailed(&self, path: &str) -> Result<Vec<metadata::ListedEntry>, Error> {
+        let path = sanitize_remote_path(path)?;
+        parse_detailed_listing(&self.list_directory_output(&path)?, &path)
+    }
+
+    /// Cancel just this browsing observation, not transfers sharing the client.
+    pub fn list_detailed_with_cancellation(
+        &self,
+        path: &str,
+        cancellation: Arc<AtomicBool>,
+    ) -> Result<Vec<metadata::ListedEntry>, Error> {
+        self.with_cancellation(cancellation).list_detailed(path)
+    }
+
+    fn list_directory_output(&self, path: &str) -> Result<String, Error> {
         // `cd` first so names print bare, including relative and home directories.
         let script = if path == "." {
             "ls -lna".to_owned()
         } else {
             format!("cd {}\nls -lna", quote(path))
         };
-        let output = self.batch(&script)?;
-        parse_listing(&output, path)
+        self.batch(&script)
     }
 
     pub fn download(
@@ -1148,6 +1168,51 @@ fn unique_suffix() -> String {
 /// name cannot be represented safely has an empty `path`, so every operation on
 /// it fails with `InvalidPath` instead of touching a different file.
 pub fn parse_listing(output: &str, directory: &str) -> Result<Vec<RemoteEntry>, Error> {
+    parse_listing_rows(output, directory)
+}
+
+/// Metadata is only the server-reported listing observation, not verified ACLs,
+/// owner identities, canonical symlink targets or a fresh stat of the target.
+pub fn parse_detailed_listing(
+    output: &str,
+    directory: &str,
+) -> Result<Vec<metadata::ListedEntry>, Error> {
+    parse_listing_rows(output, directory)
+}
+
+// Keep legacy transport preflights allocation-light; only the detailed view
+// constructs extra metadata strings. Both share exactly one name/path parser.
+trait ListingRow {
+    fn from_fields(entry: RemoteEntry, fields: [&str; 8]) -> Self;
+    fn item(&self) -> &RemoteEntry;
+    fn item_mut(&mut self) -> &mut RemoteEntry;
+}
+impl ListingRow for RemoteEntry {
+    fn from_fields(entry: RemoteEntry, _fields: [&str; 8]) -> Self {
+        entry
+    }
+    fn item(&self) -> &RemoteEntry {
+        self
+    }
+    fn item_mut(&mut self) -> &mut RemoteEntry {
+        self
+    }
+}
+impl ListingRow for metadata::ListedEntry {
+    fn from_fields(entry: RemoteEntry, fields: [&str; 8]) -> Self {
+        Self {
+            entry,
+            metadata: metadata::Metadata::from_columns(fields),
+        }
+    }
+    fn item(&self) -> &RemoteEntry {
+        &self.entry
+    }
+    fn item_mut(&mut self) -> &mut RemoteEntry {
+        &mut self.entry
+    }
+}
+fn parse_listing_rows<T: ListingRow>(output: &str, directory: &str) -> Result<Vec<T>, Error> {
     let directory = if directory == "." {
         ".".to_owned()
     } else {
@@ -1226,24 +1291,27 @@ pub fn parse_listing(output: &str, directory: &str) -> Result<Vec<RemoteEntry>, 
                 (shown, String::new())
             }
         };
-        entries.push(RemoteEntry {
-            name,
-            path,
-            kind,
-            size,
-        });
+        entries.push(T::from_fields(
+            RemoteEntry {
+                name,
+                path,
+                kind,
+                size,
+            },
+            fields,
+        ));
     }
     // sftp does not escape a literal backslash, so a file named "\303\251" and
     // one named "é" can decode alike. Neither is safe to act on then.
     let mut seen = std::collections::HashSet::new();
     let repeated: std::collections::HashSet<String> = entries
         .iter()
-        .filter(|entry| !seen.insert(entry.name.as_str()))
-        .map(|entry| entry.name.clone())
+        .filter(|entry| !seen.insert(entry.item().name.as_str()))
+        .map(|entry| entry.item().name.clone())
         .collect();
     for entry in &mut entries {
-        if repeated.contains(&entry.name) {
-            entry.path.clear();
+        if repeated.contains(&entry.item().name) {
+            entry.item_mut().path.clear();
         }
     }
     Ok(entries)
