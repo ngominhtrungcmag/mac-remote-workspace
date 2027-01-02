@@ -16,6 +16,7 @@ mod network;
 #[cfg(target_os = "windows")]
 #[path = "network_windows.rs"]
 mod network;
+mod platform_ui;
 mod rdp_launch;
 #[cfg(target_os = "macos")]
 mod rdp_session;
@@ -40,10 +41,22 @@ mod ssh_ui {
             _window: &mut Window,
             cx: &mut Context<Self>,
         ) {
-            self.show_toast("SSH sessions are unavailable on Windows.", cx);
+            self.show_toast(
+                super::platform_ui::workflow_guidance(
+                    workspace_core::platform_support::Workflow::Ssh,
+                ),
+                cx,
+            );
         }
 
-        pub(super) fn show_ssh_setup(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+        pub(super) fn show_ssh_setup(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+            self.show_toast(
+                super::platform_ui::workflow_guidance(
+                    workspace_core::platform_support::Workflow::Ssh,
+                ),
+                cx,
+            );
+        }
 
         pub(super) fn pending_ssh_label(&self) -> Option<String> {
             None
@@ -821,7 +834,7 @@ impl Desktop {
                 self.open_ssh(host, window, cx);
             }
             home::Protocol::Rdp => {
-                if cfg!(target_os = "macos") {
+                if platform_ui::includes(workspace_core::platform_support::Workflow::EmbeddedRdp) {
                     self.launch_pc(&host.id, cx);
                 } else {
                     self.copy_pc_endpoint(&host.id, cx);
@@ -875,7 +888,7 @@ impl Desktop {
         self.settings
             .record_activity("RDP", "Endpoint copied", "Clipboard");
         self.home.copy_pc_endpoint(id, cx);
-        self.show_toast("RDP endpoint copied", cx);
+        self.show_toast(t("RDP endpoint copied", "Đã sao chép địa chỉ RDP"), cx);
     }
 
     fn open_quick_connect(

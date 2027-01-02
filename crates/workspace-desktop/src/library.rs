@@ -5,6 +5,7 @@ use gpui::{
 };
 use std::cmp::Reverse;
 use std::sync::{Arc, LazyLock};
+use workspace_core::platform_support::Workflow;
 
 use super::{
     Desktop,
@@ -13,6 +14,7 @@ use super::{
         page_header, sidebar_group, sidebar_item, sidebar_section_label, status_pill, text_tooltip,
     },
     home::{self, Environment, Host, Input, Load},
+    platform_ui,
     theme::{self, t},
 };
 
@@ -1121,7 +1123,7 @@ impl Screen {
                     window.focus(focus);
                 }
                 if ready && event.click_count() == 2 && !this.home.inventory_busy() {
-                    if cfg!(target_os = "macos") {
+                    if platform_ui::includes(Workflow::EmbeddedRdp) {
                         this.launch_pc(&launch_id, cx);
                     } else {
                         this.copy_pc_endpoint(&launch_id, cx);
@@ -1274,7 +1276,7 @@ impl Screen {
             .group("pc-card")
             .relative()
             .flex()
-            .when(cfg!(target_os = "macos"), |card| {
+            .when(platform_ui::includes(Workflow::EmbeddedRdp), |card| {
                 pc_menu::trigger(card, &pc.id, cx)
             })
             .when(self.list, |card| card.w_full().items_center().gap_2())
@@ -1311,7 +1313,7 @@ impl Screen {
                             .tab_index(0)
                             .cursor_pointer()
                             .block_mouse_except_scroll()
-                            .when(cfg!(target_os = "macos"), |star| {
+                            .when(platform_ui::includes(Workflow::EmbeddedRdp), |star| {
                                 pc_menu::trigger(star, &pc.id, cx)
                             })
                             .size(px(26.))
@@ -1535,7 +1537,7 @@ fn connect_button(
     let host_id = host_id.to_owned();
     button(
         id,
-        if cfg!(target_os = "macos") {
+        if platform_ui::includes(Workflow::EmbeddedRdp) {
             label
         } else {
             t("Copy endpoint", "Sao chép địa chỉ")
@@ -1552,7 +1554,7 @@ fn connect_button(
             this.library.details_open = true;
             this.library.scroll.set_offset(point(px(0.), px(0.)));
         }
-        if cfg!(target_os = "macos") {
+        if platform_ui::includes(Workflow::EmbeddedRdp) {
             this.launch_pc(&host_id, cx);
         } else {
             this.copy_pc_endpoint(&host_id, cx);
@@ -1632,12 +1634,12 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
                 ),
                 (
                     t("Client", "Ứng dụng"),
-                    if cfg!(target_os = "macos") {
+                    if platform_ui::includes(Workflow::EmbeddedRdp) {
                         "Remote Workspace · RDP"
                     } else {
                         t(
-                            "Enter the endpoint in your RDP client.",
-                            "Nhập địa chỉ này vào ứng dụng RDP của bạn.",
+                            "External RDP client only",
+                            "Chỉ dùng ứng dụng RDP bên ngoài",
                         )
                     }
                     .into(),
@@ -1665,7 +1667,7 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
                             .child(div().min_w_0().text_sm().truncate().child(value))
                             .when(
                                 index == 0
-                                    && cfg!(target_os = "macos")
+                                    && platform_ui::includes(Workflow::EmbeddedRdp)
                                     && home.load_state() == Load::Ready,
                                 |line| {
                                     line.child(
@@ -1699,6 +1701,14 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
                     )
             }),
         )
+        .when(!platform_ui::includes(Workflow::EmbeddedRdp), |panel| {
+            panel.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(theme::muted()))
+                    .child(platform_ui::workflow_guidance(Workflow::EmbeddedRdp)),
+            )
+        })
         .when(home.load_state() == Load::Ready, |panel| {
             panel.child(
                 div()
@@ -1708,7 +1718,7 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
                     .child(button("library-edit", t("Edit", "Sửa"), false).on_click(
                         cx.listener(move |this, _, window, cx| this.edit_pc(&id, window, cx)),
                     ))
-                    .when(cfg!(target_os = "macos"), |row| {
+                    .when(platform_ui::includes(Workflow::EmbeddedRdp), |row| {
                         #[cfg(target_os = "macos")]
                         {
                             let settings_id = pc.id.clone();

@@ -11,6 +11,7 @@ The D01–D16 working documents below preserve the original requirement IDs and 
 - [First connection](user-first-connection.md)
 - [Migration and comparison](user-migration.md)
 - [Current source-build details](user-source-preview.md)
+- [Platform support and install/uninstall contract](implementation/PLATFORM-SUPPORT.md)
 - [Launch evidence checklist](adoption-release-checklist.md)
 
 ## Product and requirements

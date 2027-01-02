@@ -14,6 +14,7 @@ use gpui::{
     prelude::FluentBuilder, px, rgb,
 };
 use serde::{Deserialize, Serialize};
+use workspace_core::platform_support::Workflow;
 
 use super::{
     Desktop, MONO,
@@ -23,6 +24,7 @@ use super::{
         text_tooltip,
     },
     home::{self, Environment, Protocol},
+    platform_ui,
     theme::{self, ACCENT, CYAN_ACCENT, ThemeMode, t},
 };
 
@@ -34,6 +36,7 @@ enum Section {
     KeyboardShortcuts,
     Security,
     Activity,
+    Platform,
     Accessibility,
     #[cfg(target_os = "macos")]
     Updates,
@@ -45,6 +48,7 @@ const SECTIONS: &[(&str, Section, ShellIcon)] = &[
     ("shortcuts", Section::KeyboardShortcuts, ShellIcon::Command),
     ("security", Section::Security, ShellIcon::Lock),
     ("activity", Section::Activity, ShellIcon::Activity),
+    ("platform", Section::Platform, ShellIcon::Info),
     (
         "accessibility",
         Section::Accessibility,
@@ -91,6 +95,7 @@ impl Section {
             Self::KeyboardShortcuts => "Keyboard Shortcuts",
             Self::Security => "Security",
             Self::Activity => "Activity",
+            Self::Platform => "Platform",
             Self::Accessibility => "Accessibility",
             #[cfg(target_os = "macos")]
             Self::Updates => "Updates",
@@ -104,6 +109,7 @@ impl Section {
             Self::KeyboardShortcuts => t("Shortcuts", "Phím tắt"),
             Self::Security => t("Security", "Bảo mật"),
             Self::Activity => t("Activity", "Hoạt động"),
+            Self::Platform => t("Platform", "Nền tảng"),
             Self::Accessibility => t("Accessibility", "Trợ năng"),
             #[cfg(target_os = "macos")]
             Self::Updates => t("Updates", "Cập nhật"),
@@ -312,14 +318,16 @@ impl Screen {
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             input
         });
-        screen.credential_label = Some(cx.new(|cx| {
-            home::Input::new("Credential label", String::new(), 120, cx)
-                .with_placeholder_vi("Nhãn thông tin đăng nhập")
-        }));
-        screen.credential_secret = Some(cx.new(|cx| {
-            home::Input::new_secret("Secret (one-shot)", String::new(), 64 * 1024, cx)
-                .with_placeholder_vi("Bí mật (lưu vào Keychain)")
-        }));
+        if platform_ui::includes(Workflow::CredentialVault) {
+            screen.credential_label = Some(cx.new(|cx| {
+                home::Input::new("Credential label", String::new(), 120, cx)
+                    .with_placeholder_vi("Nhãn thông tin đăng nhập")
+            }));
+            screen.credential_secret = Some(cx.new(|cx| {
+                home::Input::new_secret("Secret (one-shot)", String::new(), 64 * 1024, cx)
+                    .with_placeholder_vi("Bí mật (lưu vào Keychain)")
+            }));
+        }
         screen
     }
 
@@ -428,6 +436,9 @@ impl Screen {
     }
 
     fn refresh_known_hosts(&mut self, cx: &mut Context<Desktop>) {
+        if !platform_ui::includes(Workflow::SshTrust) {
+            return;
+        }
         let task = cx
             .background_executor()
             .spawn(async { read_known_hosts_from_store() });
@@ -486,7 +497,7 @@ impl Screen {
     }
 
     fn refresh_agent_keys(&mut self, cx: &mut Context<Desktop>) {
-        if self.agent_loading {
+        if self.agent_loading || !platform_ui::includes(Workflow::SshAgentInspector) {
             return;
         }
         self.agent_loading = true;
@@ -503,7 +514,7 @@ impl Screen {
     }
 
     fn save_credential_reference(&mut self, cx: &mut Context<Desktop>) {
-        if self.credential_busy {
+        if self.credential_busy || !platform_ui::includes(Workflow::CredentialVault) {
             return;
         }
         let Some(label_input) = self.credential_label.as_ref() else {
@@ -604,7 +615,7 @@ impl Screen {
         item: CredentialReference,
         cx: &mut Context<Desktop>,
     ) {
-        if self.credential_busy {
+        if self.credential_busy || !platform_ui::includes(Workflow::CredentialVault) {
             return;
         }
         self.credential_busy = true;
@@ -694,8 +705,8 @@ impl Screen {
             ThemeMode::Dark => t("Dark theme is active", "Đang dùng giao diện tối"),
             ThemeMode::Light => t("Light theme is active", "Đang dùng giao diện sáng"),
             ThemeMode::System => t(
-                "Following macOS system appearance",
-                "Tự động theo giao diện hệ thống macOS",
+                "Following system appearance",
+                "Tự động theo giao diện hệ thống",
             ),
         };
         let accent_name = match self.accent_index {
@@ -1535,16 +1546,21 @@ impl Screen {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(note(t(
-                        "StrictHostKeyChecking is enforced before authentication. Unknown keys require explicit approval; mismatches block connection.",
-                        "StrictHostKeyChecking luôn bắt buộc trước khi xác thực. Khóa lạ cần xác nhận thủ công; khóa sai lệch sẽ bị chặn ngay.",
-                    )))
+                    .child(note(if platform_ui::includes(Workflow::Ssh) {
+                        t(
+                            "StrictHostKeyChecking is enforced before authentication. Unknown keys require explicit approval; mismatches block connection.",
+                            "StrictHostKeyChecking luôn bắt buộc trước khi xác thực. Khóa lạ cần xác nhận thủ công; khóa sai lệch sẽ bị chặn ngay.",
+                        )
+                    } else {
+                        platform_ui::workflow_guidance(Workflow::Ssh)
+                    }))
                     .child(note(t(
                         "Credentials and passphrases are never persisted in SQLite, logs, or exports.",
                         "Thông tin đăng nhập và mật khẩu không bao giờ được lưu trong SQLite, nhật ký hoặc tệp xuất.",
                     ))),
             ))
-            .child(section_card(
+            .child(if platform_ui::includes(Workflow::SshTrust) {
+                section_card(
                 t("Trusted SSH host keys", "Khóa máy chủ SSH đã tin cậy"),
                 Some(t(
                     "Per-host pinned SSH keys stored under ssh-host-trust/<port>/<address>.",
@@ -1728,8 +1744,12 @@ impl Screen {
                                     }),
                             )
                     }),
-            ))
-            .child(section_card(
+                )
+            } else {
+                platform_ui::unavailable_card(Workflow::SshTrust)
+            })
+            .child(if platform_ui::includes(Workflow::SshAgentInspector) {
+                section_card(
                 t("SSH Agent Inspector", "Kiểm tra SSH Agent"),
                 Some(t(
                     "Read-only public keys and comments. Private key material is never loaded.",
@@ -1776,11 +1796,17 @@ impl Screen {
                             },
                         )),
                     }),
-            ))
+                )
+            } else {
+                platform_ui::unavailable_card(Workflow::SshAgentInspector)
+            })
             .child(self.credentials_panel(cx))
     }
 
     fn credentials_panel(&self, cx: &mut Context<Desktop>) -> Div {
+        if !platform_ui::includes(Workflow::CredentialVault) {
+            return platform_ui::unavailable_card(Workflow::CredentialVault);
+        }
         let label_input = self.credential_label.clone();
         let secret_input = self.credential_secret.clone();
         let mut body = div()
@@ -2046,6 +2072,13 @@ impl Screen {
                     "Sự kiện siêu dữ liệu không gian làm việc và phiên",
                 ),
                 self.activity_tab(cx),
+            ),
+            Section::Platform => (
+                t(
+                    "Workflows in this build and platform limitations",
+                    "Chức năng có trong bản dựng và giới hạn nền tảng",
+                ),
+                platform_ui::matrix(),
             ),
             Section::Accessibility => (
                 t(
@@ -3129,6 +3162,8 @@ mod tests {
     fn switches_between_all_preview_sections() {
         let mut screen = Screen::default();
         assert_eq!(screen.section.title(), "Appearance");
+        screen.activate("platform");
+        assert_eq!(screen.section.title(), "Platform");
         screen.activate("security");
         assert_eq!(screen.section.title(), "Security");
         screen.activate("activity");

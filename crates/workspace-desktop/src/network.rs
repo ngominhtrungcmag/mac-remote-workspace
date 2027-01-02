@@ -4,6 +4,7 @@ use gpui::{Context, Div, Entity, FontWeight, Task, div, prelude::*, px, rgb};
 use workspace_core::{
     ai::{AiContext, AiRequest, AiResponse, AiTask, ContextLimits, DiagnosticsAiState},
     diagnostics::{self, FailureCode, Report, Stage, StageStatus},
+    platform_support::Workflow,
     tunnel::{
         ForwardTarget, LocalForward, ProxyJumpChain, ProxyJumpHop, SshTunnel, SshTunnelStatus,
     },
@@ -17,7 +18,7 @@ use super::{
         section_card, section_tab, status_pill, table_header, table_shell,
     },
     home::{Host, Input},
-    rdp_launch, route,
+    platform_ui, rdp_launch, route,
     theme::{self, t},
 };
 
@@ -740,10 +741,17 @@ impl Screen {
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::muted()))
                                 .child(ShellIcon::Info.sized(14., theme::muted()))
-                                .child(t(
-                                    "Verify the certificate before signing in.",
-                                    "Xác minh chứng chỉ trước khi đăng nhập.",
-                                )),
+                                .child(if platform_ui::includes(Workflow::EmbeddedRdp) {
+                                    t(
+                                        "Verify the certificate before signing in.",
+                                        "Xác minh chứng chỉ trước khi đăng nhập.",
+                                    )
+                                } else {
+                                    t(
+                                        "Copy the endpoint to your RDP client; verify its certificate there.",
+                                        "Sao chép địa chỉ sang ứng dụng RDP; xác minh chứng chỉ tại đó.",
+                                    )
+                                }),
                         )
                         .child(
                             button(
@@ -755,7 +763,7 @@ impl Screen {
                                 this.network.rdp_action(RdpAction::Copy, cx)
                             })),
                         )
-                        .when(cfg!(target_os = "macos"), |row| {
+                        .when(platform_ui::includes(Workflow::EmbeddedRdp), |row| {
                             row.child(
                                 button("launch-rdp-client", t("Connect", "Kết nối"), true)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -765,7 +773,11 @@ impl Screen {
                         }),
                 ),
         );
-        root = root.child(form);
+        root = root
+            .when(!platform_ui::includes(Workflow::EmbeddedRdp), |root| {
+                root.child(platform_ui::unavailable_card(Workflow::EmbeddedRdp))
+            })
+            .child(form);
         if let Some(RdpStatus::Failed(err)) = self.rdp_status {
             let (title, body_vi) = match err {
                 rdp_launch::LaunchError::InvalidEndpoint => (
@@ -1574,6 +1586,9 @@ impl Screen {
 
 impl Screen {
     fn serial_console(&self, cx: &mut Context<Desktop>) -> Div {
+        if !platform_ui::includes(Workflow::Serial) {
+            return platform_ui::unavailable_card(Workflow::Serial);
+        }
         let count_text = match self.serial_ports.len() {
             0 => t(
                 "No USB serial devices detected in /dev.",
@@ -1774,6 +1789,9 @@ impl Screen {
 }
 
 fn scan_serial_ports() -> Vec<String> {
+    if !platform_ui::includes(Workflow::Serial) {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir("/dev") else {
         return Vec::new();
     };
@@ -1799,6 +1817,13 @@ fn panel() -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn unsupported_serial_is_not_enumerated() {
+        assert!(!platform_ui::includes(Workflow::Serial));
+        assert!(scan_serial_ports().is_empty());
+    }
 
     #[test]
     fn rdp_copy_and_launch_use_the_same_canonical_endpoint() {
