@@ -3,11 +3,14 @@ pub(super) mod terminal_appearance;
 
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::io::Read;
 
 use gpui::{
     AppContext, Context, Div, FontWeight, InteractiveElement, ParentElement, Stateful,
