@@ -229,7 +229,7 @@ impl BackupMetadata {
         document.validate()?;
         Ok(document)
     }
-    fn validate(&self) -> Result<(), BackupError> {
+    pub(crate) fn validate(&self) -> Result<(), BackupError> {
         if self.schema_version != VERSION {
             return Err(BackupError::UnsupportedVersion);
         }
