@@ -23,3 +23,6 @@ release tooling. It does not claim a real Windows session or a notarized release
   release machine was available. The dry-run does not produce TC-020 evidence.
 - Intel and oldest-supported-macOS release verification remain unverified.
 
+## Current RDP-specific evidence
+
+See the [interoperability gate and capability matrix](RDP-INTEROPERABILITY-GATE.md). The Linux replay/decoder tests were rerun successfully on the reviewed source; actual Windows and macOS live interoperability remain not-tested.

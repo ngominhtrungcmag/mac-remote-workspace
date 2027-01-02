@@ -23,12 +23,12 @@ use super::{
     Desktop, MONO,
     components::{
         ShellIcon, button, button_sm, callout_box, ellipsis_text, empty_state, field_error,
-        focus_ring, heading, key_value_row, modal_overlay, page_header, section_tab, status_pill,
-        text_tooltip,
+        focus_ring, heading, key_value_row, modal_overlay, page_header, section_tab, state_badge,
+        status_pill, text_tooltip,
     },
     home::{Environment, Host, Input, Protocol},
     route,
-    theme::{self, t},
+    theme::{self, StatusTone, t},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1767,33 +1767,27 @@ impl Screen {
             .count();
 
         let sftp_pill = if self.sftp.is_some() {
-            status_pill(
-                Some(ShellIcon::Lock),
+            state_badge(
+                ShellIcon::Lock,
                 t("SFTP connected", "Đã kết nối SFTP"),
-                theme::status_success(),
-                theme::success_bg(),
-                theme::status_success(),
+                StatusTone::Success,
             )
         } else {
-            status_pill(
-                Some(ShellIcon::Lock),
+            state_badge(
+                ShellIcon::Lock,
                 t("SFTP disconnected", "Chưa kết nối SFTP"),
-                theme::muted(),
-                theme::muted_pill_bg(),
-                theme::border(),
+                StatusTone::Neutral,
             )
         };
         let queue_pill = (active_count > 0).then(|| {
-            status_pill(
-                Some(ShellIcon::Transfer),
+            state_badge(
+                ShellIcon::Transfer,
                 if theme::is_vi() {
                     format!("{active_count} đang truyền")
                 } else {
                     format!("{active_count} active")
                 },
-                theme::accent(),
-                theme::info_bg(),
-                theme::accent(),
+                StatusTone::Info,
             )
         });
 
@@ -2950,46 +2944,36 @@ impl Screen {
         for transfer in visible {
             count += 1;
             let status_pill_el = match transfer.status {
-                TransferStatus::Queued => status_pill(
-                    Some(ShellIcon::Refresh),
+                TransferStatus::Queued => state_badge(
+                    ShellIcon::Refresh,
                     t("Queued", "Đang chờ"),
-                    theme::muted(),
-                    theme::muted_pill_bg(),
-                    theme::border(),
+                    StatusTone::Neutral,
                 ),
-                TransferStatus::Running => status_pill(
-                    Some(match transfer.kind {
+                TransferStatus::Running => state_badge(
+                    match transfer.kind {
                         sftp::TransferKind::Upload => ShellIcon::Upload,
                         sftp::TransferKind::Download => ShellIcon::Download,
-                    }),
+                    },
                     match transfer.kind {
                         sftp::TransferKind::Upload => t("Active", "Đang chạy"),
                         sftp::TransferKind::Download => t("Downloading", "Đang tải xuống"),
                     },
-                    theme::accent(),
-                    theme::info_bg(),
-                    theme::accent(),
+                    StatusTone::Info,
                 ),
-                TransferStatus::Succeeded => status_pill(
-                    Some(ShellIcon::CheckCircle),
+                TransferStatus::Succeeded => state_badge(
+                    ShellIcon::CheckCircle,
                     t("Completed", "Hoàn tất"),
-                    theme::status_success(),
-                    theme::success_bg(),
-                    theme::border(),
+                    StatusTone::Success,
                 ),
-                TransferStatus::Cancelled => status_pill(
-                    Some(ShellIcon::Close),
+                TransferStatus::Cancelled => state_badge(
+                    ShellIcon::Close,
                     t("Cancelled", "Đã hủy"),
-                    theme::muted(),
-                    theme::muted_pill_bg(),
-                    theme::border(),
+                    StatusTone::Neutral,
                 ),
-                TransferStatus::Failed(_) => status_pill(
-                    Some(ShellIcon::ShieldAlert),
+                TransferStatus::Failed(_) => state_badge(
+                    ShellIcon::ShieldAlert,
                     t("Failed", "Thất bại"),
-                    theme::status_danger(),
-                    theme::danger_bg(),
-                    theme::status_danger(),
+                    StatusTone::Danger,
                 ),
             };
             let dir_icon = match transfer.kind {
