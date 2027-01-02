@@ -36,7 +36,6 @@ use crate::{
     ssh_keepalive::Keepalive,
     terminal::{ScrollbackLimit, Terminal},
     tunnel::ProxyJumpChain,
-    tunnel::ProxyJumpChain,
 };
 
 const ASKPASS_TIMEOUT: Duration = Duration::from_secs(30);
