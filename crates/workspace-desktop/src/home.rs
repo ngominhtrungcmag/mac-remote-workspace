@@ -2,6 +2,8 @@ mod actions;
 mod input;
 mod metadata;
 mod metadata_ui;
+#[cfg(test)]
+mod performance_fixture;
 mod store;
 
 use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};

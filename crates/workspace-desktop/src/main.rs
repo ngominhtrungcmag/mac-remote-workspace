@@ -314,6 +314,31 @@ enum Tab {
     Network,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Normal,
+    SmokeReplay,
+    BenchmarkReplay,
+}
+
+impl LaunchMode {
+    fn from_args(args: impl Iterator<Item = std::ffi::OsString>) -> Self {
+        args.fold(Self::Normal, |seen, arg| {
+            if arg == "--benchmark-replay" {
+                Self::BenchmarkReplay
+            } else if seen == Self::Normal && arg == "--smoke-replay" {
+                Self::SmokeReplay
+            } else {
+                seen
+            }
+        })
+    }
+
+    fn isolated_replay(self) -> bool {
+        self != Self::Normal
+    }
+}
+
 impl Tab {
     const PRIMARY: [Self; 4] = [Self::Home, Self::Library, Self::Files, Self::Network];
     const COUNT: usize = Self::Network as usize + 1;
@@ -556,10 +581,11 @@ impl Desktop {
     fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
-        smoke_replay: bool,
+        launch_mode: LaunchMode,
         shutdown: Rc<ReplayShutdown>,
         receive_frames: Receiver<Result<Vec<Arc<RenderImage>>, &'static str>>,
     ) -> Self {
+        let smoke_replay = launch_mode.isolated_replay();
         let focus = cx.focus_handle();
         window.focus(&focus);
         let terminal_focus = cx.focus_handle();
@@ -601,6 +627,11 @@ impl Desktop {
                         )
                         .await;
                         if painted {
+                            if launch_mode == LaunchMode::BenchmarkReplay {
+                                // Bounded fixture marker only; not actual compositor presentation.
+                                println!("MRW_BENCH_GUI_REPLAY_PAINTED");
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                            }
                             // Leave the painted card visible briefly before smoke shutdown.
                             executor.timer(Duration::from_millis(500)).await;
                             replay_shutdown.smoke_error.set(None);
@@ -653,21 +684,32 @@ impl Desktop {
             cx.notify();
         })
         .detach();
-        let (snippets, snippets_error) = match load_snippets() {
-            Ok(snippets) if snippets.len() > MAX_SNIPPETS => (
-                snippets,
-                Some(
-                    "The legacy snippet file has more than 100 entries. It is read-only; back it up and reduce it to 100 entries before restarting.",
+        let (snippets, snippets_error) = if smoke_replay {
+            (Vec::new(), None)
+        } else {
+            match load_snippets() {
+                Ok(snippets) if snippets.len() > MAX_SNIPPETS => (
+                    snippets,
+                    Some(
+                        "The legacy snippet file has more than 100 entries. It is read-only; back it up and reduce it to 100 entries before restarting.",
+                    ),
                 ),
-            ),
-            Ok(snippets) => (snippets, None),
-            Err(error) => (default_snippets(), Some(error)),
+                Ok(snippets) => (snippets, None),
+                Err(error) => (default_snippets(), Some(error)),
+            }
         };
 
         let mut desktop = Self {
             tab: Tab::initial(smoke_replay),
             home: home::Screen::new(cx, smoke_replay),
             files: files::Screen::new(cx),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            network: if smoke_replay {
+                network::Screen::default()
+            } else {
+                network::Screen::new(cx)
+            },
+            #[cfg(target_os = "windows")]
             network: network::Screen::new(cx),
             settings: if smoke_replay {
                 settings::Screen::default()
@@ -699,10 +741,14 @@ impl Desktop {
             toast: None,
             toast_generation: 0,
             restored_open: false,
-            restored_sessions: session_persistence::load()
-                .into_iter()
-                .map(|metadata| RestoredSession { metadata })
-                .collect(),
+            restored_sessions: if smoke_replay {
+                Vec::new()
+            } else {
+                session_persistence::load()
+                    .into_iter()
+                    .map(|metadata| RestoredSession { metadata })
+                    .collect()
+            },
             focus,
             route_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             terminal_focus,
@@ -980,6 +1026,10 @@ impl Desktop {
     }
 
     fn save_restored_sessions(&self) {
+        if self.smoke_paint.is_some() {
+            // Neither smoke nor benchmark replay owns the daily-use metadata.
+            return;
+        }
         let rows = self
             .restored_sessions
             .iter()
@@ -3912,7 +3962,8 @@ fn panel(title: &'static str, text: &'static str) -> Div {
 }
 
 fn main() {
-    let smoke_replay = std::env::args_os().any(|arg| arg == "--smoke-replay");
+    let launch_mode = LaunchMode::from_args(std::env::args_os().skip(1));
+    let smoke_replay = launch_mode.isolated_replay();
     Application::new()
         .with_assets(components::ShellAssets)
         .run(move |cx: &mut App| {
@@ -4009,7 +4060,7 @@ fn main() {
                 },
                 |window, cx| {
                     window.set_window_title("Remote Workspace");
-                    cx.new(|cx| Desktop::new(window, cx, smoke_replay, shutdown, receive_frames))
+                    cx.new(|cx| Desktop::new(window, cx, launch_mode, shutdown, receive_frames))
                 },
             );
             if result.is_err() {
@@ -4324,6 +4375,17 @@ mod tests {
         ];
         assert!(predicate.depth_of(&workspace).is_some());
         assert_eq!(predicate.depth_of(&terminal), None);
+    }
+
+    #[test]
+    fn replay_flags_select_an_isolated_mode_only_for_explicit_arguments() {
+        use super::LaunchMode;
+        let mode = |args: &[&str]| LaunchMode::from_args(args.iter().map(std::ffi::OsString::from));
+        assert!(!mode(&[]).isolated_replay());
+        assert!(!mode(&["--smoke-replay-later"]).isolated_replay());
+        assert!(mode(&["--smoke-replay"]) == LaunchMode::SmokeReplay);
+        assert!(mode(&["--benchmark-replay"]).isolated_replay());
+        assert!(mode(&["--benchmark-replay", "--smoke-replay"]) == LaunchMode::BenchmarkReplay);
     }
 
     #[test]

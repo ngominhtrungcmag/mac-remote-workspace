@@ -61,6 +61,14 @@ open '.build/NativeApp/Remote Workspace.app'
 
 `./bundle-app.sh --install` copies the bundle to `/Applications/Remote Workspace.app` and backs up an existing installation. The Cargo workspace is the build and test entry point; the [architecture guardrails](docs/implementation/ARCHITECTURE-LINT.md) add executable dependency and FFI policy checks before Clippy and tests; a macOS 26 SDK on Apple Silicon enables the optional Foundation Models helper build.
 
+## Performance evidence
+
+The [benchmark guide](docs/implementation/performance-evidence.md) shows how to
+measure 1k/10k synthetic SQLite inventories, run the packaged offline replay and
+compare native measurements on the same hardware. Neither source timings nor
+replay prove interactive startup, real SSH/SFTP/RDP performance or leak-free
+long sessions.
+
 ## More documentation
 
 - [Current source-build capabilities and limitations](docs/user-source-preview.md) (including native RDP and offline developer diagnostics)
