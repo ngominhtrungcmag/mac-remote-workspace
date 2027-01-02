@@ -205,6 +205,7 @@ impl Screen {
             .into_iter()
             .map(|row| (row.entry, row.metadata))
             .unzip();
+        self.text_proposal.dismiss();
         self.navigation.clear_observation();
         self.navigation.metadata = details;
         self.remote_entries = Some(entries);
@@ -630,6 +631,23 @@ impl Screen {
             .w_full(),
         )
     }
+    #[cfg(test)]
+    pub(super) fn select_fixture_remote_row(&mut self, index: usize) {
+        self.navigation.selected = Some(index);
+        self.remote_selected = self
+            .remote_entries
+            .as_ref()
+            .and_then(|rows| rows.get(index))
+            .cloned();
+    }
+    pub(super) fn selected_remote_metadata(&self) -> Option<&Metadata> {
+        let index = self.navigation.selected?;
+        let selected = self.remote_selected.as_ref()?;
+        if self.remote_entries.as_ref()?.get(index) != Some(selected) {
+            return None;
+        }
+        self.navigation.metadata.get(index)
+    }
     pub(super) fn remote_inspector(&self, cx: &mut Context<Desktop>) -> Div {
         let mut panel = div()
             .flex()
@@ -738,6 +756,9 @@ impl Screen {
                     }
                 })),
             );
+        }
+        if entry.kind == EntryKind::File {
+            panel = panel.child(self.text_proposal_action(cx));
         }
         panel
     }

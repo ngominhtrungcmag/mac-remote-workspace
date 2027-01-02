@@ -4,6 +4,7 @@
 
 pub mod metadata;
 pub mod plan;
+pub mod text;
 
 use crate::{ssh, tunnel::ProxyJumpChain};
 
