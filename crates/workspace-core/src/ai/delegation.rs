@@ -528,6 +528,34 @@ impl RunPolicy {
         Ok(())
     }
 
+    pub(super) fn run_id(&self) -> NonZeroU64 {
+        self.run
+    }
+
+    /// A new task owns a fresh grant, never an approval or partially used
+    /// session inherited from another task.
+    pub(super) fn check_new_runtime(
+        &mut self,
+        current: TargetBinding,
+        now: Instant,
+    ) -> Result<(), Denial> {
+        self.active(current, now)?;
+        if self.last_request != 0 || self.pending.is_some() || self.in_flight.is_some() {
+            return self.reject(Denial::InvalidGrant);
+        }
+        Ok(())
+    }
+
+    /// App-owned runtime heartbeat while no tool call is being dispatched.
+    /// Rechecks the existing grant; cannot create or extend authority.
+    pub(super) fn check_live(
+        &mut self,
+        current: TargetBinding,
+        now: Instant,
+    ) -> Result<(), Denial> {
+        self.active(current, now)
+    }
+
     /// Creates at most one pending request. All proposals, including rejected
     /// ones, consume a step; repeated requests cannot replenish the budget.
     pub fn propose(

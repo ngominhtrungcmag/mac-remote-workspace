@@ -7,6 +7,7 @@ use crate::diagnostics::Report;
 
 pub mod delegation;
 mod on_device;
+pub mod task_runtime;
 pub use on_device::OnDeviceProvider;
 
 const DEFAULT_MAX_INPUT_BYTES: usize = 16 * 1024;
