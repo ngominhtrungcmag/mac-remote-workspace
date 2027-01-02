@@ -41,7 +41,7 @@ The repository's active app is the Rust Cargo workspace at the repository root. 
 - `codesign --verify --deep --strict --verbose=2 "/path/Remote Workspace.app"` (verification starting point).
 - Submit through Apple notary service using Xcode or `xcrun notarytool submit ... --wait` with secret profile, then staple using `xcrun stapler staple ...` where applicable.
 - Verify on clean Mac with Gatekeeper enabled (`spctl`, actual Finder launch, app network functions). For sidecar/bundles, inspect code signatures individually.
-- Tooling: `./scripts/release-macos.sh [App.app]` (env `DEVELOPER_ID`, `NOTARY_PROFILE`; dry-run when unset) signs `workspace-desktop`, `rdp-helper`, then the bundle, with Hardened Runtime and `scripts/MacRemoteWorkspace.entitlements`, and notarizes/staples. Build the bundle first with `./bundle-app.sh`. Status: tooling only, never executed against Apple (no credentials); TC-020 evidence still outstanding.
+- Tooling: `./scripts/release-macos.sh [App.app]` (env `DEVELOPER_ID`, `NOTARY_PROFILE`; dry-run without identity) signs `workspace-desktop`, `rdp-helper`, then the bundle, with Hardened Runtime and `scripts/MacRemoteWorkspace.entitlements`, and notarizes/staples. Build the bundle first with `./bundle-app.sh --release-helper`. Real signing without a notary profile now fails unless explicitly using `--sign-only` (not a candidate). For a release candidate use `--stable-candidate` with expected team/arch/version and the separate [artifact verifier](implementation/MACOS-SIGNING-VERIFICATION.md). Status: tooling only, no actual notarization claimed; TC-020 evidence still outstanding.
 - macOS App Store is not promised: sandbox and RDP/SSH integration behavior may require a separate design/entitlements strategy.
 
 ## 4. Dependency compliance
@@ -103,9 +103,11 @@ The [release workflow](../.github/workflows/release.yml) accepts `vMAJOR.MINOR.P
 
 Windows and Linux archives are portable previews with a colocated replay helper and license notices. macOS preview bundles are signed ad hoc, without a Developer ID certificate or Apple notarization. The release notes disclose this, and GitHub keeps the pre-release separate from its **Latest** stable release. The workflow refuses to replace a published release.
 
-Stable distribution remains a separate manual process. Review the release notes and dependency inventory. Build on each macOS architecture (with `MRW_VERSION` set to the version without `v`), sign with Developer ID and notarize using `./scripts/release-macos.sh`, then verify Gatekeeper and a clean Finder launch on both architectures (TC-020). Generate `SHA256SUMS.txt` from the final distribution archives, including the signed and stapled macOS bundles, before publishing a stable release.
+Stable distribution remains a separate manual process. Review the release notes and dependency inventory. Build on each macOS architecture (with `MRW_VERSION` set to the version without `v`), sign with Developer ID and notarize using `./scripts/release-macos.sh --stable-candidate`, verify each extracted final archive with the [artifact verifier](implementation/MACOS-SIGNING-VERIFICATION.md), then verify a clean Finder launch on both architectures (TC-020). Generate `SHA256SUMS.txt` from the final distribution archives, including the signed and stapled macOS bundles, before publishing a stable release.
 
 ## Update policy
 
 The Rust release pipeline does not include Sparkle or an automatic updater. Releases are
 downloaded and installed manually until a separately reviewed signed-update design exists.
+
+Before stable designation, complete the [daily-driver acceptance evidence gate](daily-driver-acceptance.md) for both Mac architectures and review the actual sanitized observations. A fixture-only or missing native result is blocked; the validator never signs or publishes.
