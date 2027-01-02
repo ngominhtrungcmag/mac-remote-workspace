@@ -7153,6 +7153,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "portable-pty",
+ "roxmltree 0.21.1",
  "sha2 0.10.9",
  "tempfile",
  "vt100",

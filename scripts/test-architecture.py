@@ -63,6 +63,22 @@ class GraphTests(unittest.TestCase):
         errors = self.check()
         self.assertEqual(sum("unreviewed dependency" in error for error in errors), 2, errors)
 
+    def test_xml_parser_is_limited_to_core_normal_dependency(self):
+        parser = next(dep for dep in self.package(architecture.CORE)["dependencies"]
+                      if dep["name"] == "roxmltree")
+        self.assertEqual(self.check(), [])
+        # The same locked parser is not automatically allowed directly in UI
+        # or helper layers, with new requested features or under a different kind.
+        self.package(architecture.DESKTOP)["dependencies"].append(deepcopy(parser))
+        self.package(architecture.HELPER)["dependencies"].append(deepcopy(parser))
+        parser["features"].append("positions")
+        errors = self.check()
+        self.assertEqual(sum("unreviewed dependency roxmltree" in error for error in errors), 3, errors)
+        parser["features"].clear()
+        parser["kind"] = "build"
+        self.assertTrue(any("workspace-core" in error and "unreviewed dependency roxmltree" in error
+                            for error in self.check()))
+
     def test_wrong_source_for_approved_crate_and_wrong_helper_path_are_rejected(self):
         dependency = next(dep for dep in self.package(architecture.CORE)["dependencies"] if dep["name"] == "sha2")
         dependency["source"] = "git+https://example.test/sha"

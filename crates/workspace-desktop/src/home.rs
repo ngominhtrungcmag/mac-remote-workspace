@@ -2,6 +2,8 @@ mod actions;
 mod input;
 mod metadata;
 mod metadata_ui;
+mod migration;
+mod migration_ui;
 mod store;
 
 use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
@@ -536,6 +538,7 @@ pub(super) struct Screen {
     cancel_delete: FocusHandle,
     saving: bool,
     metadata: metadata_ui::State,
+    migration: migration_ui::State,
     error: Option<&'static str>,
     rdp_notice: Option<(String, i64, &'static str)>,
     copy_feedback: Option<Task<()>>,
@@ -593,6 +596,7 @@ impl Screen {
             cancel_delete: cx.focus_handle().tab_stop(true),
             saving: false,
             metadata: metadata_ui::State::default(),
+            migration: migration_ui::State::default(),
             error: None,
             rdp_notice: None,
             copy_feedback: None,
@@ -1024,6 +1028,7 @@ impl Screen {
             || self.toolbar_more_open
             || self.quick_details_host.is_some()
             || self.ssh_import.is_some()
+            || self.migration.open
             || self.deleting.is_some()
             || self.editor.is_some()
             || self.metadata.review.is_some()
@@ -1047,6 +1052,13 @@ impl Screen {
             window.focus(&self.toolbar_more_focus);
             cx.notify();
             return DismissOutcome::Dismissed;
+        }
+        if self.migration.open {
+            return if self.dismiss_client_export(cx) {
+                DismissOutcome::Dismissed
+            } else {
+                DismissOutcome::KeptOpen
+            };
         }
         if self.ssh_import.is_some() {
             if self.saving {
@@ -1175,11 +1187,18 @@ impl Screen {
     }
 
     pub(super) fn inventory_busy(&self) -> bool {
-        self.saving || self.metadata.review.is_some() || self.load != Load::Ready
+        self.saving
+            || self.metadata.review.is_some()
+            || self.migration.open
+            || self.load != Load::Ready
     }
 
     pub(super) fn reload(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
-        if !self.saving && self.metadata.review.is_none() && self.load != Load::Loading {
+        if !self.saving
+            && self.metadata.review.is_none()
+            && !self.migration.open
+            && self.load != Load::Loading
+        {
             self.load = Load::Loading;
             self.error = None;
             Self::load_hosts(window, cx);
@@ -1841,7 +1860,7 @@ impl Screen {
                 let toolbar_actions = toolbar_menu_actions(
                     self.load,
                     self.saving,
-                    self.metadata.review.is_some(),
+                    self.metadata.review.is_some() || self.migration.open,
                     editing,
                 );
                 let more_open = self.toolbar_more_open;
@@ -2087,6 +2106,13 @@ impl Screen {
                         t("Inventory notice", "Thông báo danh sách"),
                         error,
                     )
+                }))
+            })
+            .when(!editing, |inventory| {
+                inventory.children(self.migration.notice.as_ref().map(|notice| {
+                    div().flex().items_center().gap_2()
+                        .child(div().flex_1().min_w_0().child(callout_box(ShellIcon::CheckCircle,theme::status_success(),theme::success_bg(),theme::border(),t("Client export imported","Đã nhập tệp xuất"),notice.clone())))
+                        .child(button("dismiss-client-import-notice",t("Dismiss","Đóng"),false).on_click(cx.listener(|desktop,_,_,cx|{desktop.home.migration.notice=None;cx.notify();})))
                 }))
             })
             .when(!editing, |inventory| {
@@ -2358,6 +2384,9 @@ impl Screen {
         if self.ssh_import.is_some() {
             root = root.child(self.ssh_import_modal(cx));
         }
+        if self.migration.open {
+            root = root.child(self.client_export_modal(cx));
+        }
         if let Some(id) = &self.quick_details_host {
             root = root.child(self.quick_details_modal(id, cx));
         }
@@ -2520,6 +2549,7 @@ impl Screen {
         match menu_action {
             ToolbarMenuAction::Reload => self.reload(window, cx),
             ToolbarMenuAction::ImportSshConfig => self.import_ssh_config_preview(cx),
+            ToolbarMenuAction::ImportClient => self.choose_client_export(cx),
             ToolbarMenuAction::ImportJson => self.choose_metadata(true, cx),
             ToolbarMenuAction::ExportJson => self.choose_metadata(false, cx),
         }
