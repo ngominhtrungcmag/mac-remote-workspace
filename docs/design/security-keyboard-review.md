@@ -1,0 +1,20 @@
+# Settings security keyboard review
+
+Addresses a concrete subset of #14 / FR-015 / NFR-007 / TC-013. The previous trust-key confirmation was inserted above its originating row without moving focus, and the credential delete action transformed the same focused control into Confirm. Both now use one deliberate, generation-bound review.
+
+- Opening Revoke… or Delete… mounts only the focused review within Settings and places focus on **Cancel**. The exact endpoint, fingerprint and algorithm (or the credential label and reference) are visible. No credential secret or terminal text is presented. A known Production SSH endpoint gets a labeled caution with the warning icon, based on exact address and port, not a host's name.
+- Tab and Shift-Tab cycle the two review actions. Escape cancels. Held Enter/Space repeats are ignored in the review; a newly rendered confirmation is a distinct action. A stale activation cannot confirm a replacement review. Ordinary Settings controls are not mounted during the review. Switching workspace tabs or opening Quick Connect discards an uncommitted review.
+- Cancellation, confirmation, and stale-target rejection return focus to the always-mounted Security navigation tab once Settings is shown again. This deliberately avoids focusing a deleted table row or an offscreen field. Escape during a Settings text composition is left to IME; it does not invoke a workspace dismissal.
+- Both action and consequence are translated in English and Vietnamese. Confirmation requires the exact still-current row/reference. Trust deletion rechecks the reviewed fingerprint and file metadata before removal; credential deletion rereads metadata and verifies the exact reference before touching the credential store. This is not an atomic cross-process filesystem guarantee.
+- The app applies its focus ring preference. The other stored accessibility preferences are described honestly as preferences pending native verification, not as an implemented VoiceOver bridge. The current allowlisted accessibility snapshot is a test fixture, not proof of native AX exposure.
+
+## Native acceptance checklist
+
+Use a disposable macOS account and synthetic trust files / credential references only. Record OS and app commit. Test 960×620, 1280×800 and a Retina 1440×900 logical window in both modes; the pure layout check also budgets a future 720px width, below the current app minimum.
+
+1. Navigate from Settings → Security by keyboard. Use Tab/Shift-Tab to reach Revoke…; Enter opens the review with Cancel focused. Press Enter once without cycling; no removal. Open again, Tab to exact Revoke, Shift-Tab to Cancel, press Escape, and verify visible focus on the Security tab. Repeat with a synthetic credential Delete… and hold Enter while opening; the secret must not be deleted by a repeated key. No live credentials in any capture.
+2. Use a matching synthetic Production endpoint, long Vietnamese/English host labels and its full fingerprint. Verify explicit caution, complete target, visible focus, and wrapping controls. Confirm on synthetic data; after success or a controlled error, focus stays on the Security navigation tab. Modify a disposable trust file after opening the review; rejection must not remove the changed key.
+3. With Vietnamese IME composing in the search or credential label, press Escape; composition should be cancelled by the input rather than a workspace dismissal. Typing and switching tab routes must not approve a security review.
+4. Enable VoiceOver; verify names, reading order and activation with both keyboard and VoiceOver. The test run records no VoiceOver, GUI screenshot or live IME result here. Continue native checks for hosts, SSH trust, session tabs, transfers, RDP fullscreen, and Quick Connect under #14.
+
+Automated regressions cover review generation, stale fingerprint/reference, key intent and held-repeat decisions, focus cycle, explicit bilingual consequences and Production label, logical identity width, and actual disposable trust-file replacement/symlink rejection.

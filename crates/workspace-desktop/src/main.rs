@@ -774,6 +774,7 @@ impl Desktop {
         }
         self.invalidate_terminal_input();
         if self.tab != tab {
+            self.settings.clear_security_review();
             self.home.close_menus();
             self.terminal_ai = Default::default();
             self.network.reset_ai();
@@ -788,6 +789,9 @@ impl Desktop {
     }
 
     fn search_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == Tab::Settings {
+            self.settings.clear_security_review();
+        }
         self.home.close_menus();
         if self.smoke_paint.is_some() {
             return;
@@ -2087,6 +2091,17 @@ impl Render for Desktop {
                 }
                 let key = event.keystroke.key.as_str();
                 let unmodified = !event.keystroke.modifiers.modified();
+                if this.tab == Tab::Settings && !this.palette_open && !this.restored_open {
+                    // Leave Escape to the Settings input during an active IME composition.
+                    if key == "escape" && this.settings.has_marked_text(cx) {
+                        return;
+                    }
+                    if this.settings.handle_security_review_key(event, window, cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if key == "escape" && unmodified {
                     if this.palette_open {
                         if this.palette_has_marked_text(cx) {
