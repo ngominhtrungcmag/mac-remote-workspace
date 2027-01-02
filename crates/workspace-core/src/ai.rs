@@ -5,6 +5,7 @@
 
 use crate::diagnostics::Report;
 
+pub mod delegation;
 mod on_device;
 pub use on_device::OnDeviceProvider;
 
