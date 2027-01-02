@@ -42,6 +42,24 @@ database each iteration, filters Production SSH rows on “selected” and ranks
 name query for six results. The normal CI suite asserts these query results on a
 small real database; it never gates on shared-runner timing.
 
+## Measured source-only example: 2027-01-02 (UTC)
+
+[Raw samples and target metadata](../../evidence/performance/sqlite-linux-a1ff42c.json) ·
+source commit `a1ff42cf4135bc09896ef6675fb2807f00f6ad8b`. Linux 6.18.64 x86_64,
+AMD EPYC 7763 cloud VM, 9,967 MiB guest-visible RAM, Rust 1.101.0,
+unoptimized test profile (debug symbols off), one test thread. The database was just
+seeded; OS cache and other VM load were uncontrolled. Each cell is p50 / p95 in ms
+over 30 real observations; these are not budgets, comparisons or app measurements.
+
+| Inventory | SQLite load | Filter | Palette rank |
+| --- | ---: | ---: | ---: |
+| 1,000 | 8.79 / 24.75 | 0.29 / 0.98 | 1.58 / 4.00 |
+| 10,000 | 81.58 / 92.55 | 2.91 / 4.17 | 19.79 / 32.96 |
+
+There was no usable native display on this runner. App launch, GUI paint, real
+SSH/SFTP/RDP, post-close memory and soak rows remain unmeasured. The strict gate
+returns **BLOCKED**, as intended.
+
 ## Offline native replay (optional)
 
 Use a disposable, standard-user OS account with a local display. Extract a **trusted
