@@ -230,8 +230,12 @@ impl Screen {
         cx.notify();
     }
 
-    pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
-        let serial_ports = scan_serial_ports();
+    pub(super) fn new(cx: &mut Context<Desktop>, enumerate_serial: bool) -> Self {
+        let serial_ports = if enumerate_serial {
+            scan_serial_ports()
+        } else {
+            Vec::new()
+        };
         let selected_serial_port = serial_ports.first().cloned();
         let rdp_host = cx.new(|cx| Input::new("pc.example.com:3389", String::new(), 259, cx));
         let rdp_port = cx.new(|cx| Input::new("3389", "3389".into(), 5, cx));

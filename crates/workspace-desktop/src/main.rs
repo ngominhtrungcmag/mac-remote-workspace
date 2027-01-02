@@ -63,6 +63,8 @@ mod trust_fixture;
 mod trust_ui;
 #[cfg(target_os = "macos")]
 mod updater;
+#[cfg(debug_assertions)]
+mod visual_qa;
 
 #[cfg(test)]
 mod trust_window {
@@ -319,6 +321,8 @@ enum LaunchMode {
     Normal,
     SmokeReplay,
     BenchmarkReplay,
+    #[cfg(debug_assertions)]
+    VisualQa,
 }
 
 impl LaunchMode {
@@ -336,6 +340,17 @@ impl LaunchMode {
 
     fn isolated_replay(self) -> bool {
         self != Self::Normal
+    }
+
+    fn is_visual_qa(self) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            self == Self::VisualQa
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            false
+        }
     }
 }
 
@@ -537,6 +552,8 @@ struct Desktop {
     error: Option<&'static str>,
     frames: Option<Result<Vec<Arc<RenderImage>>, &'static str>>,
     smoke_paint: Option<Sender<()>>,
+    #[cfg(debug_assertions)]
+    visual_qa: bool,
     frame_index: usize,
     playback: Option<Task<()>>,
 }
@@ -657,18 +674,21 @@ impl Desktop {
         })
         .detach();
 
-        let view = cx.weak_entity();
-        let close_shutdown = shutdown.clone();
-        window.on_window_should_close(cx, move |window, cx| {
-            close_shutdown.cancel.close();
-            let terminal_stopping = view
-                .update(cx, |this, cx| this.begin_quit(&close_shutdown, window, cx))
-                .unwrap_or(false);
-            if !terminal_stopping {
-                close_shutdown.request_quit(cx);
-            }
-            false
-        });
+        // Visual QA owns no helper/session and lets the fixture window close normally.
+        if !launch_mode.is_visual_qa() {
+            let view = cx.weak_entity();
+            let close_shutdown = shutdown.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                close_shutdown.cancel.close();
+                let terminal_stopping = view
+                    .update(cx, |this, cx| this.begin_quit(&close_shutdown, window, cx))
+                    .unwrap_or(false);
+                if !terminal_stopping {
+                    close_shutdown.request_quit(cx);
+                }
+                false
+            });
+        }
 
         let palette_query = cx.new(|cx| {
             home::Input::new(
@@ -704,10 +724,10 @@ impl Desktop {
             home: home::Screen::new(cx, smoke_replay),
             files: files::Screen::new(cx),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            network: if smoke_replay {
+            network: if smoke_replay && !launch_mode.is_visual_qa() {
                 network::Screen::default()
             } else {
-                network::Screen::new(cx)
+                network::Screen::new(cx, !launch_mode.is_visual_qa())
             },
             #[cfg(target_os = "windows")]
             network: network::Screen::new(cx),
@@ -769,6 +789,8 @@ impl Desktop {
             error: snippets_error,
             frames: None,
             smoke_paint: smoke_replay.then_some(painted_frame),
+            #[cfg(debug_assertions)]
+            visual_qa: launch_mode.is_visual_qa(),
             frame_index: 0,
             playback: None,
         };
@@ -2566,6 +2588,10 @@ impl Render for Desktop {
                     .child(message.clone()),
             );
         }
+        #[cfg(debug_assertions)]
+        if self.visual_qa {
+            return visual_qa::snapshot_only(root);
+        }
         root
     }
 }
@@ -3962,6 +3988,28 @@ fn panel(title: &'static str, text: &'static str) -> Div {
 }
 
 fn main() {
+    // A release executable must never interpret a fixture flag as ordinary startup.
+    if std::env::args_os().skip(1).any(|arg| arg == "--visual-qa") {
+        #[cfg(debug_assertions)]
+        {
+            let options =
+                visual_qa::Options::parse(std::env::args_os().skip(1)).unwrap_or_else(|error| {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                });
+            Application::new()
+                .with_assets(components::ShellAssets)
+                .run(move |cx| {
+                    visual_qa::open(cx, options);
+                });
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            eprintln!("Visual QA requires an unoptimized developer build.");
+            std::process::exit(2);
+        }
+        return;
+    }
     let launch_mode = LaunchMode::from_args(std::env::args_os().skip(1));
     let smoke_replay = launch_mode.isolated_replay();
     Application::new()

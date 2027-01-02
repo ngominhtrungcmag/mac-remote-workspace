@@ -34,3 +34,112 @@ Capture each state in **light and dark** at a logical 1280×800 on standard and 
 | Settings | Appearance, keyboard focus and disabled PC preferences; verify names with VoiceOver on macOS. |
 
 The gallery is a reproducible fixture, **not** a screenshot or proof of VoiceOver support. Native captures of the full listed screens remain a release review item under [#17](https://github.com/ngominhtrungcmag/remote-workspace/issues/17).
+
+
+## Native screenshot matrix (#17, visual QA)
+
+Review lens: Evon ui-ux at `d805b303fe8d93a925d58766b18fd0648b95d511`,
+rules V1–V5 adapted for native GPUI. Existing components, theme tokens, accent,
+layout and translation paths are the authority. No web reconstruction.
+
+On a **disposable macOS 14+ account with an already authorized ScreenCaptureKit
+session and enough display space**, build a clean source checkout:
+
+```sh
+cargo build --locked -p workspace-desktop
+python3 scripts/capture-visual-qa.py \
+  --binary target/debug/workspace-desktop \
+  --commit "$(git rev-parse HEAD)" \
+  --output .build/visual-qa-$(git rev-parse --short HEAD) \
+  --attest-disposable --require-captures
+```
+
+For a smaller targeted review add repeated `--route`, `--width`, `--theme`
+and/or `--locale` selectors. The default requests 160 combinations: ten states
+× both light/dark × both EN/VI × four logical viewport sizes (720×620, 960×700,
+1280×800, 1440×900). 720 is a diagnostic stress width below the shipping app's
+960px minimum; this does not change the product's supported minimum. If the
+actual window cannot reach the requested dimensions, the row is unmeasured
+rather than silently using a smaller or scaled-up image.
+
+| Case | Actual view and review focus |
+| --- | --- |
+| `components` | Existing GPUI gallery, statuses, disabled control, caution, semantic colors, spacing |
+| `hosts-empty` | Actual Hosts empty state; identify the primary onboarding action |
+| `hosts-populated` | Actual Hosts with six synthetic rows; long labels, selected/favorite, environment grouping, actions |
+| `host-editor` | Actual edit overlay from selected synthetic host; clipping/primary-vs-secondary hierarchy |
+| `palette` | Actual command palette overlay; discoverability, alignment, escape/cancel affordance |
+| `terminal-empty` | Actual terminal without any started process or connection |
+| `files-disconnected` | Actual Files disconnected screen; local/remote separation, unavailable actions |
+| `pc-library` | Actual PC library with synthetic RDP metadata; no RDP session starts |
+| `network` | Actual network/tunnel controls; no scan, probe, listeners or tunnel processes |
+| `settings` | Actual appearance section; theme/locale toggle state, label hierarchy and consistency |
+
+The debug-only flag is explicit; a release executable rejects it rather than
+accidentally starting normal mode. Each fixture uses a temporary HOME/data/
+config/cache, no auth/provider environment, no stored hosts or credentials,
+no SSH agent, no Keychain requests, no network or RDP helper and no serial
+enumeration. All sample endpoints end in `.invalid` (gallery documentation
+host `.test`). The Desktop uses its real rendering path with in-memory host
+fixtures and the isolated startup shared by replay. Mouse actions and
+keystrokes are blocked; this is **snapshot-only**. Keep the account disposable,
+do not interact with the window, and do not use a daily-use profile.
+
+The collector waits for a real GPUI paint callback and reports GPUI's measured
+logical viewport and backing scale. The separate Swift helper preflights
+permission and uses ScreenCaptureKit's desktop-independent window filter,
+selecting exactly the owned child PID and fixture title. There is no full-screen
+capture fallback, no TCC modification, permission request, arbitrary window
+selector, or generated placeholder. Uniform/transparent frames, failed
+captures or nonmatching geometry remain `not-tested`. Capture attempts and
+the whole matrix are bounded; partial results retain all missing rows. The
+collector owns and stops only its launched fixture process.
+
+Outputs: `manifest.json` binds the requested source commit, actual executable
+SHA-256, platform, per-state viewport, observed scale and captured PNG hash.
+`index.html` is an offline image index; click any capture for original pixels.
+No raw logs or temporary profiles are published. Use `--require-captures` for
+a nonzero exit when any requested row is missing. Without it, partial coverage
+is inspectable. **Captured does not mean passed.**
+
+### GitHub-hosted macOS runner
+
+Run the manual [Native visual QA workflow](../../.github/workflows/native-visual-qa.yml)
+from Actions after it exists on the default branch, or apply the
+`visual-qa` label to an authorized PR to request one fixture run before merge.
+It uses a single hosted `macos-15` runner, read-only contents, an unoptimized
+developer executable, no publishing/signing/install step, and seven-day
+artifact retention. No required CI matrix is enlarged; no release promotion
+is triggered. Always inspect the artifact, even after a failed capture step.
+
+WindowServer access and Screen Recording authorization vary by runner image.
+Apple documents [window enumeration](https://developer.apple.com/documentation/coregraphics/cgwindowlistcopywindowinfo)
+and [window-filtered capture](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos).
+The runner-image project documents [historical permission issues](https://github.com/actions/runner-images/issues/14474)
+and its [runner authorization configuration](https://github.com/actions/runner-images/blob/main/images/macos/scripts/build/configure-tccdb-macos.sh).
+These establish feasibility, **not** successful capture in a specific job.
+If preflight or the renderer is unavailable, keep the automated result missing
+and use an authorized disposable Mac with the command above. Never relax
+system permissions or upload a desktop screenshot to make a gate green.
+
+### Evon-based visual review
+
+Compare before/after with the same route, actual logical size, theme, locale,
+backing scale, OS and architecture; build and capture each revision separately.
+Use the index at actual image scale. Prioritize:
+
+1. **Broken**: cropping/overlap, invisible required controls, unreadable contrast,
+   overlay outside viewport, unsafe emphasis on destructive actions.
+2. **Inconsistent**: shared controls diverge in height, rhythm, alignment,
+   active/disabled appearance or semantic colors.
+3. **Taste / hierarchy**: confusing primary action, noisy borders, empty space,
+   duplicated labels, weak grouping. Don't change brand solely for novelty.
+
+Record a row per issue with route, width, theme, locale, measured/observed/code-
+only source, severity, specific fix and before/after PNG. Static images do not
+prove hover/focus, dragging, keyboard order, VoiceOver, transport behavior,
+performance, or a visual pass. Those need separate interactive tests on
+authorized fixtures. Real SSH/SFTP/RDP live, trust/password forms and long
+session states are outside this snapshot program; do not substitute a fake
+connected state. No native screenshot is included until it has actually been
+captured and inspected.
