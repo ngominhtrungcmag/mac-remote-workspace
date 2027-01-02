@@ -78,16 +78,23 @@ impl Screen {
                         state.error = Some(error);
                     }
                 }
+                desktop.home.sync_workspace_catalog(
+                    state.catalog.as_ref(),
+                    state.busy,
+                    state.error.is_some(),
+                    cx,
+                );
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn reload(desktop: &mut Desktop, cx: &mut Context<Desktop>) {
+    pub(super) fn reload(desktop: &mut Desktop, cx: &mut Context<Desktop>) {
         let state = &mut desktop.settings.workspace_catalog;
         if !state.busy {
             state.busy = true;
+            desktop.home.sync_workspace_catalog(None, true, false, cx);
             Self::load(cx);
             cx.notify();
         }
@@ -119,6 +126,20 @@ impl Screen {
                 .unwrap_or_default(),
             favorites_only: self.favorites_only,
             members_only: self.members_only,
+        }
+    }
+
+    pub(super) fn select_home(
+        desktop: &mut Desktop,
+        id: Option<workspace_core::workspaces::WorkspaceId>,
+        cx: &mut Context<Desktop>,
+    ) {
+        let state = &desktop.settings.workspace_catalog;
+        let Some(catalog) = state.catalog.as_ref().filter(|_| !state.busy) else {
+            return;
+        };
+        if catalog.selected() != id {
+            Self::submit(desktop, catalog.revision(), Change::Select(id), cx);
         }
     }
 
@@ -163,6 +184,7 @@ impl Screen {
         state.busy = true;
         state.error = None;
         state.notice = None;
+        desktop.home.sync_workspace_catalog(None, true, false, cx);
         let task = cx.background_executor().spawn(async move {
             // Use the existing inventory service, never direct writes to hosts.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -201,6 +223,12 @@ impl Screen {
                     }
                     Err(error) => state.error = Some(error),
                 }
+                desktop.home.sync_workspace_catalog(
+                    state.catalog.as_ref(),
+                    state.busy,
+                    state.error.is_some(),
+                    cx,
+                );
                 cx.notify();
             });
         })
@@ -222,6 +250,7 @@ impl Screen {
         state.busy = true;
         state.error = None;
         state.notice = None;
+        desktop.home.sync_workspace_catalog(None, true, false, cx);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |view, cx| {
             let result = match selected.await {
@@ -246,6 +275,7 @@ impl Screen {
                     Ok(false) => {}
                     Err(error) => state.error = Some(error),
                 }
+                desktop.home.sync_workspace_catalog(None, false, false, cx);
                 cx.notify();
             });
         })
@@ -256,8 +286,8 @@ impl Screen {
     pub(super) fn view(&self, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
         let mut content = div().flex().flex_col().gap_3()
             .child(div().text_color(rgb(theme::muted())).child(t(
-                "Organize saved SSH and RDP profiles by customer/project. Switching here changes metadata only: no connections, tunnels or commands start.",
-                "Nhóm hồ sơ SSH và RDP theo khách hàng/dự án. Chuyển nhóm chỉ đổi siêu dữ liệu: không khởi chạy kết nối, đường hầm hay lệnh.",
+                "Organize saved SSH and RDP profiles by customer/project. The selected workspace filters Home by membership. The picker below can show all assignment candidates. Nothing connects automatically.",
+                "Nhóm hồ sơ SSH và RDP theo khách hàng/dự án. Không gian đã chọn lọc máy chủ ở Home theo phân nhóm. Danh sách bên dưới có thể hiện mọi hồ sơ để phân nhóm. Không tự động kết nối.",
             )))
             .child(div().flex().flex_wrap().gap_2()
                 .child(button("workspace-reload", t("Reload", "Tải lại"), false).on_click(cx.listener(|this, _, _, cx| Self::reload(this, cx))))

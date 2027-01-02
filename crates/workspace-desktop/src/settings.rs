@@ -330,6 +330,22 @@ impl Screen {
         self.language == Language::Vietnamese
     }
 
+    pub(super) fn open_workspaces(&mut self) {
+        self.section = Section::Workspaces;
+    }
+
+    pub(super) fn select_home_workspace(
+        desktop: &mut Desktop,
+        id: Option<workspace_core::workspaces::WorkspaceId>,
+        cx: &mut Context<Desktop>,
+    ) {
+        workspaces::Screen::select_home(desktop, id, cx);
+    }
+
+    pub(super) fn reload_home_workspaces(desktop: &mut Desktop, cx: &mut Context<Desktop>) {
+        workspaces::Screen::reload(desktop, cx);
+    }
+
     pub(super) fn focus_ring_enabled(&self) -> bool {
         self.a11y_focus_ring
     }

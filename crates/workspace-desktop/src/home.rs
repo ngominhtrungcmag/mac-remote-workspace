@@ -4,6 +4,7 @@ mod inventory;
 mod metadata;
 mod metadata_ui;
 mod store;
+mod workspace_context;
 
 use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
 
@@ -522,6 +523,8 @@ pub(super) struct Screen {
     load: Load,
     filter: Filter,
     selected_tag: Option<String>,
+    workspace: workspace_context::Scope,
+    workspace_focus: FocusHandle,
     view_mode: ViewMode,
     sort: Option<inventory::Sort>,
     query: String,
@@ -580,6 +583,8 @@ impl Screen {
             load: Load::Loading,
             filter: Filter::default(),
             selected_tag: None,
+            workspace: workspace_context::Scope::loading(),
+            workspace_focus: cx.focus_handle().tab_stop(true),
             view_mode: ViewMode::List,
             sort: None,
             query: String::new(),
@@ -623,6 +628,7 @@ impl Screen {
     }
 
     pub(super) fn close_menus(&mut self) {
+        self.workspace.expanded = false;
         self.toolbar_more_open = false;
         self.host_menu = None;
         self.quick_details_host = None;
@@ -1023,7 +1029,8 @@ impl Screen {
     }
 
     pub(super) fn has_overlay(&self) -> bool {
-        self.host_menu.is_some()
+        self.workspace.expanded
+            || self.host_menu.is_some()
             || self.toolbar_more_open
             || self.quick_details_host.is_some()
             || self.ssh_import.is_some()
@@ -1037,6 +1044,12 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) -> DismissOutcome {
+        if self.workspace.expanded {
+            self.workspace.expanded = false;
+            window.focus(&self.workspace_focus);
+            cx.notify();
+            return DismissOutcome::Dismissed;
+        }
         if self.close_quick_details(window, cx) {
             return DismissOutcome::Dismissed;
         }
@@ -1123,6 +1136,7 @@ impl Screen {
         self.filter = Filter::default();
         self.selected_tag = None;
         self.query.clear();
+        self.pending_query = Task::ready(());
         self.search.update(cx, |input, cx| {
             input.prefill(String::new());
             cx.notify();
@@ -1309,6 +1323,24 @@ impl Screen {
         })
     }
 
+    pub(super) fn sync_workspace_catalog(
+        &mut self,
+        catalog: Option<&workspace_core::workspaces::Catalog>,
+        busy: bool,
+        failed: bool,
+        cx: &mut Context<Desktop>,
+    ) {
+        let previous_id = self.workspace.id();
+        if self.workspace.sync(catalog, busy, failed) {
+            if previous_id != self.workspace.id() {
+                self.clear_filters(cx);
+            }
+            // Never inherit even a still-visible row as the next connection target.
+            self.selected = None;
+            self.close_menus();
+        }
+    }
+
     fn visible_host_indices(&self) -> Vec<usize> {
         let mut indices: Vec<usize> = self
             .hosts
@@ -1323,7 +1355,8 @@ impl Screen {
     }
 
     fn matches_inventory(&self, host: &Host) -> bool {
-        self.filter.shows(host, &self.query, &self.recent_ssh)
+        self.workspace.matches(host)
+            && self.filter.shows(host, &self.query, &self.recent_ssh)
             && self.selected_tag.as_deref().is_none_or(|tag| {
                 host.profile
                     .tags
@@ -1443,7 +1476,11 @@ impl Screen {
     }
 
     pub(super) fn edit_host(&mut self, id: &str, window: &mut Window, cx: &mut Context<Desktop>) {
-        if self.hosts.iter().any(|host| host.id == id) {
+        if self
+            .hosts
+            .iter()
+            .any(|host| host.id == id && self.matches_inventory(host))
+        {
             self.selected = Some(id.to_owned());
             self.open_editor(true, window, cx);
         }
@@ -1471,12 +1508,18 @@ impl Screen {
     }
 
     pub(super) fn sidebar(&self, cx: &mut Context<Desktop>) -> Stateful<Div> {
-        let total = self.hosts.len();
-        let starred = self.hosts.iter().filter(|host| host.favorite).count();
-        let recent_ssh = self.recent_ssh.matching_count(&self.hosts);
-        let env_count = |env: Environment| {
+        let scoped = || {
             self.hosts
                 .iter()
+                .filter(|host| self.workspace.matches(host))
+        };
+        let total = scoped().count();
+        let starred = scoped().filter(|host| host.favorite).count();
+        let recent_ssh = scoped()
+            .filter(|host| self.recent_ssh.matches(host))
+            .count();
+        let env_count = |env: Environment| {
+            scoped()
                 .filter(|host| host.profile.environment == env)
                 .count()
         };
@@ -1600,7 +1643,7 @@ impl Screen {
             .child(sidebar_section_label(t("Tags", "Thẻ")))
             .children({
                 let mut tags = std::collections::BTreeMap::<String, usize>::new();
-                for host in &self.hosts {
+                for host in scoped() {
                     for tag in host
                         .profile
                         .tags
@@ -1741,7 +1784,11 @@ impl Screen {
         if !self.inventory_busy() && !editing {
             actions = actions.child(action(
                 "add-host",
-                t("+ Add host", "+ Thêm máy chủ"),
+                if self.workspace.scoped() {
+                    t("+ Add unassigned host", "+ Thêm máy chưa phân nhóm")
+                } else {
+                    t("+ Add host", "+ Thêm máy chủ")
+                },
                 true,
                 cx,
                 |home, window, cx| {
@@ -1764,7 +1811,15 @@ impl Screen {
         } else {
             format!("{count} {}", if count == 1 { "host" } else { "hosts" })
         };
-        let header = page_header(t("All hosts", "Tất cả máy chủ"), subtitle, actions);
+        let header = page_header(
+            if self.workspace.scoped() {
+                t("Workspace hosts", "Máy chủ trong không gian")
+            } else {
+                t("All hosts", "Tất cả máy chủ")
+            },
+            subtitle,
+            actions,
+        );
 
         let utility_bar = div()
             .flex()
@@ -1987,6 +2042,7 @@ impl Screen {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .child(workspace_context::view(self, cx))
             .child(header)
             .when(!editing, |inventory| {
                 inventory.child(utility_bar.when(count > 0, |bar| bar.child(sort_bar)))
@@ -2055,7 +2111,7 @@ impl Screen {
                 ))
             })
             .when(
-                self.load == Load::Ready && self.hosts.is_empty() && !editing,
+                self.load == Load::Ready && self.hosts.is_empty() && !editing && !self.workspace.scoped(),
                 |inventory| {
                     let add_cta = (!self.inventory_busy()).then(|| {
                         action(
@@ -2123,11 +2179,14 @@ impl Screen {
                 },
             )
             .when(
-                self.load == Load::Ready && !self.hosts.is_empty() && count == 0 && !editing,
+                self.load == Load::Ready && (!self.hosts.is_empty() || self.workspace.scoped()) && count == 0 && !editing,
                 |inventory| {
                     let recent_empty = self.filter.recent_ssh_only
                         && self.recent_ssh.matching_count(&self.hosts) == 0;
-                    let (icon, title, description) = if recent_empty {
+                    let no_members = self.workspace.scoped() && !self.workspace.has_members_in(&self.hosts);
+                    let (icon, title, description) = if no_members {
+                        (ShellIcon::Layers, t("No assigned hosts here", "Chưa có máy chủ được phân nhóm"), t("Add a host and assign it in Workspaces settings, or select All hosts above. No saved profiles were removed.", "Thêm máy chủ và phân nhóm trong Cài đặt, hoặc chọn Tất cả máy chủ phía trên. Không hồ sơ nào bị xóa."))
+                    } else if recent_empty {
                         (
                             ShellIcon::History,
                             t("No recent saved SSH hosts", "Chưa có máy chủ SSH đã lưu gần đây"),
@@ -2151,8 +2210,8 @@ impl Screen {
                             icon,
                             title,
                             description,
-                            Some(
-                                button("home-clear-filters", t("Clear filters", "Xóa bộ lọc"), false)
+                            (!no_members).then_some(
+                                button("home-clear-filters", if self.workspace.has_saved_filter() { t("Clear temporary filters", "Xóa bộ lọc tạm thời") } else { t("Clear filters", "Xóa bộ lọc") }, false)
                                     .on_click(cx.listener(|desktop, _, _, cx| {
                                         desktop.home.clear_filters(cx);
                                     })),
@@ -2963,7 +3022,13 @@ impl Screen {
                     panel.child(
                         button("open-ssh", t("Connect SSH", "Kết nối SSH"), true).on_click(
                             cx.listener(move |desktop, _, window, cx| {
-                                desktop.connect_host(&host, window, cx);
+                                execute_host_action(
+                                    desktop,
+                                    &host,
+                                    HostAction::Connect,
+                                    window,
+                                    cx,
+                                );
                             }),
                         ),
                     )
@@ -3777,6 +3842,15 @@ fn execute_host_action(
     window: &mut Window,
     cx: &mut Context<Desktop>,
 ) {
+    if !desktop.home.hosts.iter().any(|current| {
+        current.id == host.id
+            && current.revision == host.revision
+            && desktop.home.matches_inventory(current)
+    }) {
+        desktop.home.close_menus();
+        cx.notify();
+        return;
+    }
     let from_menu = desktop.home.host_menu.is_some();
     desktop.home.close_menus();
     if from_menu {
@@ -4108,7 +4182,13 @@ fn host_row(
                             desktop.home.selected = Some(id.clone());
                             window.focus(&desktop.home.list_focus);
                             if event.click_count() >= 2 {
-                                desktop.connect_host(&host_for_dblclick, window, cx);
+                                execute_host_action(
+                                    desktop,
+                                    &host_for_dblclick,
+                                    HostAction::Connect,
+                                    window,
+                                    cx,
+                                );
                             } else {
                                 cx.notify();
                             }
@@ -4275,7 +4355,13 @@ fn host_card(
                             desktop.home.selected = Some(id.clone());
                             window.focus(&desktop.home.list_focus);
                             if event.click_count() >= 2 {
-                                desktop.connect_host(&host_for_dblclick, window, cx);
+                                execute_host_action(
+                                    desktop,
+                                    &host_for_dblclick,
+                                    HostAction::Connect,
+                                    window,
+                                    cx,
+                                );
                             } else {
                                 cx.notify();
                             }
