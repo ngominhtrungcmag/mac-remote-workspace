@@ -5,7 +5,13 @@
 
 use crate::diagnostics::Report;
 
+pub mod broker;
+pub mod delegation;
+pub mod file_review;
+pub mod multi_host;
 mod on_device;
+pub mod rdp_observation;
+pub mod task_runtime;
 pub use on_device::OnDeviceProvider;
 
 const DEFAULT_MAX_INPUT_BYTES: usize = 16 * 1024;
