@@ -470,6 +470,7 @@ struct Desktop {
     library: library::Screen,
     sidebar_preference: Option<bool>,
     palette_open: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     session_side_panel_open: bool,
     terminal_inspector_open: bool,
     palette_selected: usize,
@@ -681,6 +682,7 @@ impl Desktop {
             library: library::Screen::new(cx),
             sidebar_preference: None,
             palette_open: false,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             session_side_panel_open: false,
             terminal_inspector_open: false,
             palette_selected: 0,
@@ -2652,14 +2654,14 @@ impl Desktop {
         }
     }
 
-    fn palette_commands() -> [(
+    fn palette_commands() -> &'static [(
         &'static str,
         &'static str,
         &'static str,
         &'static str,
         PaletteAction,
-    ); 11] {
-        [
+    )] {
+        &[
             (
                 "cmd-hosts",
                 "All hosts inventory",
@@ -2723,6 +2725,7 @@ impl Desktop {
                 "Theme",
                 PaletteAction::ToggleTheme,
             ),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             (
                 "toggle-side-panel",
                 "Toggle Session Side Panel",
@@ -2756,6 +2759,7 @@ impl Desktop {
                 .any(|(_, input)| input.read(cx).has_marked_text())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn session_side_panel(&self, cx: &mut Context<Self>) -> Div {
         let title = self.localized("Session Panel", "Bảng công cụ phiên");
         let close_label = self.localized("Close", "Đóng");
@@ -2870,6 +2874,7 @@ impl Desktop {
                         self.home.open_editor(false, window, cx);
                     }
                     PaletteAction::ToggleTheme => self.settings.toggle_theme_mode(cx),
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     PaletteAction::ToggleSidePanel => {
                         self.session_side_panel_open = !self.session_side_panel_open;
                     }
@@ -3758,6 +3763,7 @@ enum PaletteAction {
     Tab(Tab),
     AddHost,
     ToggleTheme,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     ToggleSidePanel,
     ToggleLanguage,
 }
@@ -3846,7 +3852,7 @@ fn build_palette_items(
     for host in home::rank_matching_hosts(hosts, &query, 6) {
         items.push(PaletteItem::Host(host, HostAction::Connect));
     }
-    for (id, en, vi, shortcut, action) in Desktop::palette_commands() {
+    for &(id, en, vi, shortcut, action) in Desktop::palette_commands() {
         if query.is_empty()
             || en.to_lowercase().contains(&query)
             || vi.to_lowercase().contains(&query)
@@ -4261,6 +4267,17 @@ mod tests {
         }
         assert!(!is_explicit_quick_connect("prod"));
         assert!(!is_explicit_quick_connect("prod.example.test"));
+    }
+
+    #[test]
+    fn session_side_panel_palette_action_matches_supported_platforms() {
+        let advertised = super::Desktop::palette_commands()
+            .iter()
+            .any(|(id, ..)| *id == "toggle-side-panel");
+        assert_eq!(
+            advertised,
+            cfg!(any(target_os = "macos", target_os = "linux"))
+        );
     }
 
     #[test]

@@ -1742,23 +1742,6 @@ fn inspector(pc: &Host, home: &home::Screen, cx: &mut Context<Desktop>) -> Div {
         })
 }
 
-pub(crate) fn host_tag_accent(tags: &[String]) -> Option<u32> {
-    for tag in tags {
-        let lower = tag.trim().to_ascii_lowercase();
-        if let Some(color) = lower.strip_prefix("color:") {
-            return match color {
-                "blue" => Some(0x3b82f6),
-                "green" => Some(0x22c55e),
-                "purple" => Some(0xa855f7),
-                "amber" => Some(0xf59e0b),
-                "rose" => Some(0xf43f5e),
-                _ => None,
-            };
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
