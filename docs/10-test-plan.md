@@ -104,4 +104,4 @@ Release candidate: full native UI/protocol coverage, notarization, clean-machine
 - App opens on two CPU architectures, signed/notarized artifact verified.
 - User documentation and recovery instructions published.
 
-
+For per-tag native daily-driver scorecards and synthetic manifest validation, see [daily-driver acceptance](daily-driver-acceptance.md).

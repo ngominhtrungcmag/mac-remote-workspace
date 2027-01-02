@@ -117,19 +117,7 @@ pub(super) fn muted() -> u32 {
 }
 
 pub(super) fn accent() -> u32 {
-    let raw = ACTIVE_ACCENT.load(Ordering::Relaxed);
-    if is_dark() {
-        raw
-    } else {
-        match raw {
-            ACCENT => BLUE,
-            CYAN_ACCENT => 0x0369A1,
-            0x9B8AFB => 0x6D28D9,
-            0x7F8FA6 => 0x334155,
-            0x2DD4BF => 0x0F766E,
-            _ => 0x1D4ED8,
-        }
-    }
+    accent_states(is_dark(), ACTIVE_ACCENT.load(Ordering::Relaxed)).0
 }
 
 pub(super) fn shell_accent() -> u32 {
@@ -149,70 +137,90 @@ pub(super) fn tab_surface() -> u32 {
 }
 
 pub(super) fn muted_pill_bg() -> u32 {
-    if is_dark() {
-        MUTED_PILL_BG
-    } else {
-        LIGHT_MUTED_PILL_BG
-    }
+    StatusTone::Neutral.colors(is_dark()).1
 }
 
 pub(super) fn button_selected_fg() -> u32 {
     if is_dark() { BG } else { 0xFFFFFF }
 }
 
-pub(super) fn button_selected_hover() -> u32 {
-    let raw = ACTIVE_ACCENT.load(Ordering::Relaxed);
-    if is_dark() {
-        match raw {
-            ACCENT => 0x93C9FF,
-            CYAN_ACCENT => 0x85D7FF,
-            0x9B8AFB => 0xB2A5FF,
-            0x7F8FA6 => 0x9AA8BC,
-            0x2DD4BF => 0x55E2D0,
-            _ => 0x93C9FF,
-        }
-    } else {
-        match raw {
-            ACCENT => 0x1E40AF,
-            CYAN_ACCENT => 0x075985,
-            0x9B8AFB => 0x5B21B6,
-            0x7F8FA6 => 0x1E293B,
-            0x2DD4BF => 0x115E59,
-            _ => 0x1E40AF,
+// Personalization applies to controls, never to trust or lifecycle meaning.
+fn accent_states(dark: bool, swatch: u32) -> (u32, u32, u32) {
+    match (dark, swatch) {
+        (true, CYAN_ACCENT) => (CYAN_ACCENT, 0x85D7FF, 0x6BD0FF),
+        (true, 0x9B8AFB) => (0x9B8AFB, 0xB2A5FF, 0xA698FC),
+        (true, 0x7F8FA6) => (0x7F8FA6, 0x9AA8BC, 0x8D9BB1),
+        (true, 0x2DD4BF) => (0x2DD4BF, 0x55E2D0, 0x42DAC7),
+        (true, _) => (ACCENT, 0x93C9FF, 0x83C0FF),
+        (false, CYAN_ACCENT) => (0x0369A1, 0x075985, 0x0C4A6E),
+        (false, 0x9B8AFB) => (0x6D28D9, 0x5B21B6, 0x4C1D95),
+        (false, 0x7F8FA6) => (0x334155, 0x1E293B, 0x0F172A),
+        (false, 0x2DD4BF) => (0x0F766E, 0x115E59, 0x134E4A),
+        (false, _) => (BLUE, 0x205FBA, 0x1E40AF),
+    }
+}
+
+pub(super) fn primary_button_fills() -> (u32, u32, u32) {
+    accent_states(is_dark(), ACTIVE_ACCENT.load(Ordering::Relaxed))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StatusTone {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+impl StatusTone {
+    /// Ink and tinted surface are a pair. No user-selected accent is involved.
+    pub(super) fn colors(self, dark: bool) -> (u32, u32) {
+        match (self, dark) {
+            (Self::Neutral, true) => (MUTED, MUTED_PILL_BG),
+            (Self::Neutral, false) => (LIGHT_MUTED, LIGHT_MUTED_PILL_BG),
+            (Self::Info, true) => (CYAN_ACCENT, INFO_BG),
+            (Self::Info, false) => (0x0369A1, 0xE0F2FE),
+            (Self::Success, true) => (STATUS_SUCCESS, SUCCESS_BG),
+            (Self::Success, false) => (0x166534, 0xDCFCE7),
+            (Self::Warning, true) => (PROD, WARNING_BG),
+            (Self::Warning, false) => (0xB54708, 0xFEF3C7),
+            (Self::Danger, true) => (STATUS_DANGER, DANGER_BG),
+            (Self::Danger, false) => (0x991B1B, 0xFEE2E2),
         }
     }
 }
 
 pub(super) fn prod() -> u32 {
-    if is_dark() { PROD } else { 0xB54708 }
+    StatusTone::Warning.colors(is_dark()).0
 }
 
 pub(super) fn status_success() -> u32 {
-    if is_dark() { STATUS_SUCCESS } else { 0x166534 }
+    StatusTone::Success.colors(is_dark()).0
 }
 
 pub(super) fn cyan_accent() -> u32 {
-    if is_dark() { CYAN_ACCENT } else { 0x0369A1 }
+    StatusTone::Info.colors(is_dark()).0
 }
 
 pub(super) fn status_danger() -> u32 {
-    if is_dark() { STATUS_DANGER } else { 0x991B1B }
+    StatusTone::Danger.colors(is_dark()).0
 }
 
 pub(super) fn success_bg() -> u32 {
-    if is_dark() { SUCCESS_BG } else { 0xDCFCE7 }
+    StatusTone::Success.colors(is_dark()).1
 }
 
 pub(super) fn warning_bg() -> u32 {
-    if is_dark() { WARNING_BG } else { 0xFEF3C7 }
+    StatusTone::Warning.colors(is_dark()).1
 }
 
 pub(super) fn danger_bg() -> u32 {
-    if is_dark() { DANGER_BG } else { 0xFEE2E2 }
+    StatusTone::Danger.colors(is_dark()).1
 }
 
 pub(super) fn info_bg() -> u32 {
-    if is_dark() { INFO_BG } else { 0xE0F2FE }
+    StatusTone::Info.colors(is_dark()).1
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -261,13 +269,14 @@ pub(super) const SHELL_ACCENT: u32 = 0x5EA7FF;
 pub(super) const SELECTED: u32 = 0x24364B;
 pub(super) const TAB_SURFACE: u32 = 0x1A2028;
 
-#[allow(dead_code)]
 pub(super) const RADIUS_SM: f32 = 4.;
 pub(super) const RADIUS_MD: f32 = 6.;
 #[allow(dead_code)]
 pub(super) const RADIUS_LG: f32 = 8.;
-#[allow(dead_code)]
 pub(super) const SPACE_UNIT: f32 = 4.;
+pub(super) const TYPE_CONTROL: f32 = 13.;
+pub(super) const TYPE_CAPTION: f32 = 12.;
+pub(super) const ICON_BADGE: f32 = 13.;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 224.;
 pub(super) const SIDEBAR_COLLAPSED_WIDTH: f32 = 56.;
@@ -429,6 +438,29 @@ mod tests {
                 contrast >= 4.5,
                 "#{BG:06X} on #{accent:06X} has contrast {contrast:.2}:1"
             );
+        }
+    }
+
+    #[test]
+    fn actual_control_and_status_states_are_readable_in_both_modes() {
+        use super::{StatusTone::*, accent_states};
+        let check = |fg, bg| {
+            let (a, b) = (relative_luminance(fg), relative_luminance(bg));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(ratio >= 4.5, "#{fg:06x} on #{bg:06x} = {ratio:.2}:1");
+        };
+        for dark in [false, true] {
+            for swatch in [ACCENT, CYAN_ACCENT, 0x9B8AFB, 0x7F8FA6, 0x2DD4BF] {
+                let (rest, hover, press) = accent_states(dark, swatch);
+                assert!(rest != hover && hover != press && rest != press);
+                for fill in [rest, hover, press] {
+                    check(if dark { BG } else { 0xffffff }, fill);
+                }
+            }
+            for tone in [Neutral, Info, Success, Warning, Danger] {
+                let (ink, fill) = tone.colors(dark);
+                check(ink, fill);
+            }
         }
     }
 

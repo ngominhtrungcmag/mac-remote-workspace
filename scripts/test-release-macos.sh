@@ -28,4 +28,20 @@ for expected in \
     grep -Fq "$expected" <<<"$output"
 done
 
-echo "Release script dry-run checks passed"
+# Strict mode refuses a dry run even with populated placeholders.
+if DRY_RUN=1 DEVELOPER_ID=fixture-only NOTARY_PROFILE=fixture-only "$script" --stable-candidate "$app" >"$tmp/strict.log" 2>&1; then
+    echo "strict mode unexpectedly accepted a dry run" >&2; exit 1
+fi
+grep -Fq "no dry-run" "$tmp/strict.log"
+# A real signing request without notarization is refused before native commands.
+if DRY_RUN=0 DEVELOPER_ID=fixture-only NOTARY_PROFILE= "$script" "$app" >"$tmp/no-notary.log" 2>&1; then
+    echo "missing notary profile unexpectedly accepted" >&2; exit 1
+fi
+grep -Fq "notarization requires NOTARY_PROFILE" "$tmp/no-notary.log"
+# Dry run must not reveal signing identity or notary profile values.
+output="$(DRY_RUN=1 DEVELOPER_ID=synthetic-sensitive-id NOTARY_PROFILE=synthetic-sensitive-profile "$script" "$app")"
+if grep -Eq 'synthetic-sensitive-(id|profile)' <<<"$output"; then
+    echo "dry run leaked signing metadata" >&2; exit 1
+fi
+grep -Fq '<NOTARY_PROFILE>' <<<"$output"
+echo "Release script dry-run and fail-closed checks passed"
