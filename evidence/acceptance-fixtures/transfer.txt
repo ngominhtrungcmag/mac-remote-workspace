@@ -1,0 +1,2 @@
+Remote Workspace daily-driver synthetic transfer fixture.
+No credentials, private host information or actual remote content.
