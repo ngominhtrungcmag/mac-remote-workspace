@@ -30,6 +30,14 @@ The native UI owns terminal presentation while `NativeSSHTransport` owns the Ope
 
 See the [terminal appearance profile, compatibility matrix and hostile-control tests](terminal-compatibility.md) for the measured Rust/GPUI source-build behavior. Unsupported OSC/clipboard/link/image controls are not active features.
 
+### Disconnected saved SSH layouts (FR-012 / FR-007, US-014 / US-010, SEC-T07)
+
+On a normal quit, Remote Workspace records saved-inventory SSH tabs in their display order and pin groups, and at most one split pair with axis and divider ratio. On startup the restored-session panel presents only disconnected metadata, not terminals. Quick Connect, local, and serial tabs are not saved in this layout; endpoint-only recent connection history remains in its existing separate file. Closing/discarding a restored slot removes its split membership.
+
+Each layout slot includes the stable saved profile identifier, revision, last SSH username, environment, endpoint, and a validated ProxyJump description for review. Matching requires the current exact saved profile/route/revision, not just an address. Removed or edited profiles are marked unavailable; open/review the inventory entry instead of silently choosing another profile. The layout contains no private-key path or bytes, passwords, credential references, transcript, buffers, or connected flag. Future/invalid schema files are not overwritten. No connection, login, command, or input is replayed during restore. Review opens manual sign-in; after the user explicitly connects, the saved pin/order and split are reapplied as partners arrive, without switching focus or replacing an existing live split. Unconnected slots remain eligible for the next restart.
+
+The version-1 layout is a local private JSON file separate from metadata exports, not a portable workspace/backup format. Live terminal detachment, more than one pair, native IME/focus and full two-SSH-session restart acceptance remain outside this slice. Do not mark #11 complete solely from the serialization or generic tab/pane tests.
+
 
 ### Authentication priority
 

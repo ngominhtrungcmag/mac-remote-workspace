@@ -215,6 +215,7 @@ pub(super) struct Connection {
     effective_open: bool,
     remember_username: bool,
     session_only: bool,
+    restored_slot: Option<u32>,
     cancel_focus: FocusHandle,
     phase: Phase,
     message: Option<(String, bool)>,
@@ -396,6 +397,7 @@ impl Desktop {
             effective_open: false,
             remember_username: initial.remember_username,
             session_only: false,
+            restored_slot: None,
             cancel_focus: cx.focus_handle().tab_stop(true),
             phase: Phase::Ready,
             message: route_error,
@@ -492,6 +494,7 @@ impl Desktop {
                 let port = endpoint.port();
                 let username = setup.username.read(cx).value.trim().to_owned();
                 let retry_host = setup.retry_host.clone();
+                let restored_slot = setup.restored_slot;
                 let can_update_login = retry_host.revision != 0 && !setup.session_only;
                 setup.password.update(cx, |input, _| input.value.clear());
                 self.remember_ssh_session(label.clone(), address, port, username.clone(), cx);
@@ -528,6 +531,7 @@ impl Desktop {
                 self.ssh_shown = false;
                 let mut session = Session::new(terminal, Some(label.clone()));
                 session.retry_host = Some(retry_host);
+                session.restored_slot = restored_slot;
                 session.ssh_user = Some(username);
                 session.password_input = Some(auth_mode == AuthMode::Password);
                 session.environment = environment;
@@ -753,6 +757,16 @@ impl Connection {
             input.prefill(user);
             cx.notify();
         });
+    }
+
+    pub(super) fn prefill_layout_restore(
+        &mut self,
+        slot: u32,
+        user: String,
+        cx: &mut Context<Desktop>,
+    ) {
+        self.restored_slot = Some(slot);
+        self.prefill_duplicate(user, cx);
     }
 
     /// "This machine -> hop -> destination", from the options that will be used.

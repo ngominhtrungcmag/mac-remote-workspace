@@ -203,9 +203,37 @@ impl<T> Tabs<T> {
         self.arrange(id, action)
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn is_pinned(&self, id: u64) -> bool {
         self.items[..self.pinned].iter().any(|item| item.0 == id)
+    }
+
+    /// Position a just-connected saved slot without changing the selected
+    /// terminal, input generation, or pin status of any existing tab.
+    pub(super) fn place_restored(&mut self, id: u64, pinned: bool, before: Option<u64>) {
+        if self.get(id).is_none() {
+            return;
+        }
+        if pinned != self.is_pinned(id) {
+            self.arrange(
+                id,
+                if pinned {
+                    TabAction::Pin
+                } else {
+                    TabAction::Unpin
+                },
+            );
+        }
+        if let Some(before) = before
+            && before != id
+            && self.get(before).is_some()
+            && self.is_pinned(before) == pinned
+        {
+            let source = self.items.iter().position(|item| item.0 == id).unwrap();
+            let target = self.items.iter().position(|item| item.0 == before).unwrap();
+            let item = self.items.remove(source);
+            self.items
+                .insert(target - usize::from(source < target), item);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -302,6 +330,7 @@ pub(super) struct Session {
     pub(super) host: Option<String>,
     /// The inventory entry (and so the endpoint) this session was opened from.
     pub(super) retry_host: Option<super::home::Host>,
+    pub(super) restored_slot: Option<u32>,
     pub(super) environment: Option<super::home::Environment>,
     /// The username this session authenticated with, reported by the connect
     /// worker. `None` until then, and for a local shell: nothing may invent it.
@@ -322,6 +351,7 @@ impl Session {
             view: Viewport::default(),
             host,
             retry_host: None,
+            restored_slot: None,
             environment: None,
             ssh_user: None,
             password_input: None,

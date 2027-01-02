@@ -24,6 +24,7 @@ mod rdp_window;
 mod replay;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod route;
+mod session_layout;
 mod session_persistence;
 mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -488,6 +489,7 @@ struct Desktop {
     toast_generation: u64,
     restored_open: bool,
     restored_sessions: Vec<RestoredSession>,
+    restored_layout: session_layout::RestoreLayout,
     focus: FocusHandle,
     route_focus: [FocusHandle; Tab::COUNT],
     terminal_focus: FocusHandle,
@@ -664,6 +666,12 @@ impl Desktop {
             Err(error) => (default_snippets(), Some(error)),
         };
 
+        let restored_layout = if smoke_replay {
+            Default::default()
+        } else {
+            session_layout::RestoreLayout::load()
+        };
+        let show_saved_layout = restored_layout.pending().next().is_some();
         let mut desktop = Self {
             tab: Tab::initial(smoke_replay),
             home: home::Screen::new(cx, smoke_replay),
@@ -698,11 +706,12 @@ impl Desktop {
             snippets_persistence_blocked: snippets_error,
             toast: None,
             toast_generation: 0,
-            restored_open: false,
+            restored_open: show_saved_layout,
             restored_sessions: session_persistence::load()
                 .into_iter()
                 .map(|metadata| RestoredSession { metadata })
                 .collect(),
+            restored_layout,
             focus,
             route_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             terminal_focus,
@@ -986,6 +995,58 @@ impl Desktop {
             .map(|item| item.metadata.clone())
             .collect::<Vec<_>>();
         let _ = session_persistence::save(&rows);
+        if self.smoke_paint.is_none()
+            && let Err(error) = self.restored_layout.save(&self.sessions, &self.panes)
+        {
+            // Static error only; never include stored connection metadata.
+            eprintln!("{error}");
+        }
+    }
+
+    fn reconnect_layout_slot(&mut self, slot: u32, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let Some(row) = self.restored_layout.pending_slot(slot).cloned() else {
+                return;
+            };
+            if self.home.inventory_busy() {
+                self.show_toast(
+                    t(
+                        "Wait for the host inventory to be ready.",
+                        "Hãy đợi danh sách máy chủ tải xong.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            let Some(host) = row.matching_host(self.home.all_hosts_slice()).cloned() else {
+                self.show_toast(t(
+                    "Saved host changed or is unavailable. Review it in Hosts before connecting.",
+                    "Máy chủ đã lưu thay đổi hoặc không khả dụng. Hãy xem lại trong danh sách máy chủ trước khi kết nối.",
+                ), cx);
+                return;
+            };
+            self.restored_open = false;
+            // open_ssh deliberately does NOT use the saved-host auto-connect path.
+            if self.open_ssh(&host, window, cx)
+                && let Some(connection) = self.ssh.as_mut()
+            {
+                connection.prefill_layout_restore(slot, row.session.user, cx);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (slot, window);
+            self.show_toast("SSH sessions are unavailable on this platform.", cx);
+        }
+    }
+
+    fn discard_layout_slot(&mut self, slot: u32, cx: &mut Context<Self>) {
+        self.restored_layout.discard(slot);
+        if let Err(error) = self.restored_layout.save(&self.sessions, &self.panes) {
+            self.show_toast(error, cx);
+        }
+        cx.notify();
     }
 
     fn reconnect_restored(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1176,6 +1237,7 @@ impl Desktop {
         let Some(session) = self.sessions.close_pane(id, &mut self.panes) else {
             return;
         };
+        self.restored_layout.closed(id);
         session.terminal.stop();
         self.retiring.retain(|active| active());
         self.retiring.push(Box::new(session.terminal.activity()));
@@ -1356,7 +1418,12 @@ impl Desktop {
         if show && let Some(previous) = self.sessions.current_mut() {
             previous.leave();
         }
-        self.sessions.push(session, show);
+        let restored_slot = session.restored_slot;
+        let id = self.sessions.push(session, show);
+        if let Some(slot) = restored_slot {
+            self.restored_layout
+                .attach(slot, id, &mut self.sessions, &mut self.panes);
+        }
         self.watch_terminals(window, cx);
         if show {
             self.ssh_shown = false;
@@ -3700,18 +3767,104 @@ impl Desktop {
                     .text_size(px(12.))
                     .text_color(rgb(theme::muted()))
                     .child(t(
-                        "Previously open tabs are restored disconnected and never auto-connect.",
-                        "Các thẻ mở trước đó được khôi phục ở trạng thái ngắt kết nối và không tự động kết nối lại.",
+                        "Saved SSH layouts open disconnected. Review every connection before starting a new terminal.",
+                        "Bố cục SSH đã lưu mở ở trạng thái ngắt kết nối. Hãy xem lại từng kết nối trước khi mở terminal mới.",
                     )),
             );
 
+        if let Some(error) = self.restored_layout.error {
+            card = card.child(components::field_error(error));
+        }
+        let pending_split = self.restored_layout.pending_split();
+        let pending: Vec<_> = self.restored_layout.pending().collect();
+        if !pending.is_empty() {
+            card = card.child(components::heading(t(
+                "Saved SSH layout",
+                "Bố cục SSH đã lưu",
+            )));
+            if let Some(pair) = pending_split {
+                let axis = if pair.side_by_side {
+                    t("Side by side", "Ngang")
+                } else {
+                    t("Stacked", "Dọc")
+                };
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::muted()))
+                        .child(format!(
+                            "{} · {:.1}% / {:.1}%",
+                            axis,
+                            f32::from(pair.first_permille) / 10.,
+                            f32::from(1000 - pair.first_permille) / 10.
+                        )),
+                );
+            }
+            let mut rows = div()
+                .id("saved-layout-rows")
+                .max_h(px(340.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_2();
+            for row in pending {
+                let slot = row.slot;
+                let loading = self.home.load_state() == home::Load::Loading;
+                let available = cfg!(any(target_os = "macos", target_os = "linux"))
+                    && !self.home.inventory_busy()
+                    && row.matching_host(self.home.all_hosts_slice()).is_some();
+                let mut detail = format!(
+                    "{} · {}@{}:{}",
+                    row.environment, row.session.user, row.session.address, row.session.port
+                );
+                if row.pinned {
+                    detail.push_str(t(" · Pinned", " · Đã ghim"));
+                }
+                if let Some(pair) = pending_split {
+                    if pair.first == slot {
+                        detail.push_str(t(" · Pane 1", " · Khung 1"));
+                    } else if pair.second == slot {
+                        detail.push_str(t(" · Pane 2", " · Khung 2"));
+                    }
+                }
+                let route = row
+                    .proxy_jump
+                    .as_ref()
+                    .map(|jump| format!("ProxyJump: {jump}"))
+                    .unwrap_or_else(|| t("Direct SSH", "SSH trực tiếp").to_owned());
+                rows = rows.child(div().id(("layout-slot", slot as usize))
+                    .flex().items_center().gap_2().p_2().rounded_md().border_1().border_color(rgb(theme::border()))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                        .child(div().truncate().text_color(rgb(if row.environment == "Production" { theme::prod() } else { theme::text() })).child(row.session.label.clone()))
+                        .child(div().text_size(px(12.)).text_color(rgb(theme::muted())).child(detail))
+                        .child(div().text_size(px(11.)).text_color(rgb(theme::muted())).child(route))
+                        .child(div().text_size(px(11.)).text_color(rgb(if available || loading { theme::muted() } else { theme::status_danger() }))
+                            .child(if available { t("Disconnected", "Ngắt kết nối") }
+                                else if loading { t("Loading saved profiles…", "Đang tải máy chủ đã lưu…") }
+                                else if self.home.inventory_busy() { t("Saved profile not ready; review Hosts", "Máy chủ đã lưu chưa sẵn sàng; hãy kiểm tra Hosts") }
+                                else { t("Saved host changed or unavailable; review Hosts", "Máy chủ đã đổi hoặc không khả dụng; hãy xem lại Hosts") })))
+                    .when(available, |row| row.child(button("layout-review", t("Review", "Xem lại"), true)
+                        .id(("layout-review", slot as usize)).on_click(cx.listener(move |this, _, window, cx| {
+                            this.reconnect_layout_slot(slot, window, cx);
+                        }))))
+                    .child(button("layout-discard", t("Discard", "Bỏ qua"), false)
+                        .id(("layout-discard", slot as usize)).on_click(cx.listener(move |this, _, _, cx| {
+                            this.discard_layout_slot(slot, cx);
+                        }))));
+            }
+            card = card.child(rows);
+        }
+        card = card.child(components::heading(t(
+            "Recent connections",
+            "Kết nối gần đây",
+        )));
         if self.restored_sessions.is_empty() {
             card = card.child(components::empty_state(
                 ShellIcon::History,
                 t("No previous sessions", "Không có phiên trước đó"),
                 t(
-                    "No disconnected sessions were recorded from a previous launch.",
-                    "Không có phiên ngắt kết nối nào từ lần mở trước.",
+                    "No recent SSH connections were recorded.",
+                    "Chưa có kết nối SSH gần đây nào được ghi lại.",
                 ),
                 None,
             ));

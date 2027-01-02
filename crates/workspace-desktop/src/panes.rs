@@ -96,6 +96,20 @@ impl Panes {
         }
     }
 
+    pub(crate) fn any_pair(&self) -> Option<(u64, u64, Axis, f32)> {
+        self.split
+            .as_ref()
+            .map(|split| (split.first, split.second, split.axis, split.ratio))
+    }
+
+    pub(crate) fn restore_pair(&mut self, first: u64, second: u64, axis: Axis, ratio: f32) {
+        if first == second || !ratio.is_finite() || !(0.2..=0.8).contains(&ratio) {
+            return;
+        }
+        self.split(first, second, axis);
+        self.set_ratio(ratio);
+    }
+
     pub(crate) fn pair(&self, focused: u64) -> Option<(u64, u64, Axis, f32)> {
         let split = self.focused_split(focused)?;
         Some((split.first, split.second, split.axis, split.ratio))
