@@ -2407,7 +2407,11 @@ impl Render for Desktop {
                             .min_w_0()
                             .min_h_0()
                             .child(match self.tab {
-                                Tab::Home => self.home.view(collapsed, cx),
+                                Tab::Home => self.home.view(
+                                    collapsed,
+                                    f32::from(window.viewport_size().width),
+                                    cx,
+                                ),
                                 Tab::Terminal => {
                                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                                     if let Some(ssh) = self.ssh.as_ref().filter(|_| self.ssh_shown)

@@ -1,8 +1,10 @@
 mod actions;
 mod input;
+mod inventory;
 mod metadata;
 mod metadata_ui;
 mod store;
+mod workspace_context;
 
 use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
 
@@ -521,7 +523,10 @@ pub(super) struct Screen {
     load: Load,
     filter: Filter,
     selected_tag: Option<String>,
+    workspace: workspace_context::Scope,
+    workspace_focus: FocusHandle,
     view_mode: ViewMode,
+    sort: Option<inventory::Sort>,
     query: String,
     search: Entity<Input>,
     search_focus: FocusHandle,
@@ -578,7 +583,10 @@ impl Screen {
             load: Load::Loading,
             filter: Filter::default(),
             selected_tag: None,
+            workspace: workspace_context::Scope::loading(),
+            workspace_focus: cx.focus_handle().tab_stop(true),
             view_mode: ViewMode::List,
+            sort: None,
             query: String::new(),
             search_focus: search.read(cx).focus.clone(),
             list_focus: cx.focus_handle().tab_stop(true),
@@ -620,6 +628,7 @@ impl Screen {
     }
 
     pub(super) fn close_menus(&mut self) {
+        self.workspace.expanded = false;
         self.toolbar_more_open = false;
         self.host_menu = None;
         self.quick_details_host = None;
@@ -1020,7 +1029,8 @@ impl Screen {
     }
 
     pub(super) fn has_overlay(&self) -> bool {
-        self.host_menu.is_some()
+        self.workspace.expanded
+            || self.host_menu.is_some()
             || self.toolbar_more_open
             || self.quick_details_host.is_some()
             || self.ssh_import.is_some()
@@ -1034,6 +1044,12 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) -> DismissOutcome {
+        if self.workspace.expanded {
+            self.workspace.expanded = false;
+            window.focus(&self.workspace_focus);
+            cx.notify();
+            return DismissOutcome::Dismissed;
+        }
         if self.close_quick_details(window, cx) {
             return DismissOutcome::Dismissed;
         }
@@ -1120,6 +1136,7 @@ impl Screen {
         self.filter = Filter::default();
         self.selected_tag = None;
         self.query.clear();
+        self.pending_query = Task::ready(());
         self.search.update(cx, |input, cx| {
             input.prefill(String::new());
             cx.notify();
@@ -1298,30 +1315,54 @@ impl Screen {
         .detach();
     }
 
+    fn effective_sort(&self) -> inventory::Sort {
+        self.sort.unwrap_or(if self.filter.recent_ssh_only {
+            inventory::Sort::RecentSsh
+        } else {
+            inventory::Sort::Name
+        })
+    }
+
+    pub(super) fn sync_workspace_catalog(
+        &mut self,
+        catalog: Option<&workspace_core::workspaces::Catalog>,
+        busy: bool,
+        failed: bool,
+        cx: &mut Context<Desktop>,
+    ) {
+        let previous_id = self.workspace.id();
+        if self.workspace.sync(catalog, busy, failed) {
+            if previous_id != self.workspace.id() {
+                self.clear_filters(cx);
+            }
+            // Never inherit even a still-visible row as the next connection target.
+            self.selected = None;
+            self.close_menus();
+        }
+    }
+
     fn visible_host_indices(&self) -> Vec<usize> {
         let mut indices: Vec<usize> = self
             .hosts
             .iter()
             .enumerate()
-            .filter(|(_, host)| {
-                self.filter.shows(host, &self.query, &self.recent_ssh)
-                    && self.selected_tag.as_deref().is_none_or(|tag| {
-                        host.profile
-                            .tags
-                            .split(',')
-                            .any(|value| value.trim().eq_ignore_ascii_case(tag))
-                    })
-            })
+            .filter(|(_, host)| self.matches_inventory(host))
             .map(|(idx, _)| idx)
             .collect();
-        if self.filter.recent_ssh_only {
-            indices.sort_by_key(|&idx| {
-                self.recent_ssh
-                    .recency_rank(&self.hosts[idx])
-                    .unwrap_or(usize::MAX)
-            });
-        }
+        self.effective_sort()
+            .order(&mut indices, &self.hosts, &self.recent_ssh);
         indices
+    }
+
+    fn matches_inventory(&self, host: &Host) -> bool {
+        self.workspace.matches(host)
+            && self.filter.shows(host, &self.query, &self.recent_ssh)
+            && self.selected_tag.as_deref().is_none_or(|tag| {
+                host.profile
+                    .tags
+                    .split(',')
+                    .any(|value| value.trim().eq_ignore_ascii_case(tag))
+            })
     }
 
     fn visible_hosts(&self) -> impl Iterator<Item = &Host> + '_ {
@@ -1331,8 +1372,9 @@ impl Screen {
     }
 
     pub(super) fn selected_host(&self) -> Option<&Host> {
-        self.visible_hosts()
-            .find(|host| Some(&host.id) == self.selected.as_ref())
+        self.hosts
+            .iter()
+            .find(|host| Some(&host.id) == self.selected.as_ref() && self.matches_inventory(host))
     }
 
     fn keep_visible_selection(&mut self) {
@@ -1434,7 +1476,11 @@ impl Screen {
     }
 
     pub(super) fn edit_host(&mut self, id: &str, window: &mut Window, cx: &mut Context<Desktop>) {
-        if self.hosts.iter().any(|host| host.id == id) {
+        if self
+            .hosts
+            .iter()
+            .any(|host| host.id == id && self.matches_inventory(host))
+        {
             self.selected = Some(id.to_owned());
             self.open_editor(true, window, cx);
         }
@@ -1462,12 +1508,18 @@ impl Screen {
     }
 
     pub(super) fn sidebar(&self, cx: &mut Context<Desktop>) -> Stateful<Div> {
-        let total = self.hosts.len();
-        let starred = self.hosts.iter().filter(|host| host.favorite).count();
-        let recent_ssh = self.recent_ssh.matching_count(&self.hosts);
-        let env_count = |env: Environment| {
+        let scoped = || {
             self.hosts
                 .iter()
+                .filter(|host| self.workspace.matches(host))
+        };
+        let total = scoped().count();
+        let starred = scoped().filter(|host| host.favorite).count();
+        let recent_ssh = scoped()
+            .filter(|host| self.recent_ssh.matches(host))
+            .count();
+        let env_count = |env: Environment| {
+            scoped()
                 .filter(|host| host.profile.environment == env)
                 .count()
         };
@@ -1591,7 +1643,7 @@ impl Screen {
             .child(sidebar_section_label(t("Tags", "Thẻ")))
             .children({
                 let mut tags = std::collections::BTreeMap::<String, usize>::new();
-                for host in &self.hosts {
+                for host in scoped() {
                     for tag in host
                         .profile
                         .tags
@@ -1639,14 +1691,25 @@ impl Screen {
             })
     }
 
-    pub(super) fn view(&self, compact: bool, cx: &mut Context<Desktop>) -> Div {
-        let count = self.visible_hosts().count();
-        let prod_count = self
-            .visible_hosts()
-            .filter(|host| host.profile.environment == Environment::Production)
+    pub(super) fn view(
+        &self,
+        compact: bool,
+        viewport_width: f32,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
+        let visible_indices = self.visible_host_indices();
+        let count = visible_indices.len();
+        let prod_count = visible_indices
+            .iter()
+            .filter(|&&index| self.hosts[index].profile.environment == Environment::Production)
             .count();
         let editing = self.editor.is_some() || self.deleting.is_some();
-        let show_inspector = editing || self.selected_host().is_some();
+        let layout = inventory::Layout::for_viewport(
+            viewport_width,
+            compact,
+            self.selected_host().is_some(),
+        );
+        let show_inspector = layout.inspector;
 
         // Editing is a focused workflow. Keeping the inventory mounted beside
         // the form made the form narrow and left a large, mostly empty second
@@ -1721,7 +1784,11 @@ impl Screen {
         if !self.inventory_busy() && !editing {
             actions = actions.child(action(
                 "add-host",
-                t("+ Add host", "+ Thêm máy chủ"),
+                if self.workspace.scoped() {
+                    t("+ Add unassigned host", "+ Thêm máy chưa phân nhóm")
+                } else {
+                    t("+ Add host", "+ Thêm máy chủ")
+                },
                 true,
                 cx,
                 |home, window, cx| {
@@ -1744,7 +1811,15 @@ impl Screen {
         } else {
             format!("{count} {}", if count == 1 { "host" } else { "hosts" })
         };
-        let header = page_header(t("All hosts", "Tất cả máy chủ"), subtitle, actions);
+        let header = page_header(
+            if self.workspace.scoped() {
+                t("Workspace hosts", "Máy chủ trong không gian")
+            } else {
+                t("All hosts", "Tất cả máy chủ")
+            },
+            subtitle,
+            actions,
+        );
 
         let utility_bar = div()
             .flex()
@@ -1897,6 +1972,69 @@ impl Screen {
                     })
             });
 
+        let sort_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::muted()))
+                    .child(t("Sort by", "Sắp xếp theo")),
+            )
+            .children(
+                [
+                    ("home-sort-name", t("Name", "Tên"), inventory::Sort::Name),
+                    (
+                        "home-sort-env",
+                        t("Environment", "Môi trường"),
+                        inventory::Sort::Environment,
+                    ),
+                    (
+                        "home-sort-recent",
+                        t("Recent SSH", "SSH gần đây"),
+                        inventory::Sort::RecentSsh,
+                    ),
+                ]
+                .map(|(id, label, sort)| {
+                    button(id, label, self.effective_sort() == sort)
+                        .min_h(px(28.))
+                        .py_1()
+                        .px_2()
+                        .text_size(px(12.))
+                        .tooltip(move |_, cx| {
+                            text_tooltip(
+                                if sort == inventory::Sort::RecentSsh {
+                                    t(
+                                        "Previously used SSH endpoints, not live status",
+                                        "Địa chỉ SSH từng sử dụng, không phải trạng thái kết nối",
+                                    )
+                                } else {
+                                    label
+                                },
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(move |desktop, _, _, cx| {
+                            let home = &mut desktop.home;
+                            home.sort = Some(sort);
+                            if let Some(index) = home
+                                .visible_host_indices()
+                                .iter()
+                                .position(|&i| home.selected.as_ref() == Some(&home.hosts[i].id))
+                            {
+                                home.list_scroll.scroll_to_item(index, ScrollStrategy::Top);
+                                home.grid_scroll.scroll_to_item(
+                                    index / home.grid_cols.get().max(1),
+                                    ScrollStrategy::Top,
+                                );
+                            }
+                            cx.notify();
+                        }))
+                }),
+            );
+
         let inventory = div()
             .flex()
             .flex_col()
@@ -1904,8 +2042,11 @@ impl Screen {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .child(workspace_context::view(self, cx))
             .child(header)
-            .when(!editing, |inventory| inventory.child(utility_bar))
+            .when(!editing, |inventory| {
+                inventory.child(utility_bar.when(count > 0, |bar| bar.child(sort_bar)))
+            })
             .when(!editing, |inventory| {
                 inventory.children(self.metadata_banner(cx))
             })
@@ -1970,7 +2111,7 @@ impl Screen {
                 ))
             })
             .when(
-                self.load == Load::Ready && self.hosts.is_empty() && !editing,
+                self.load == Load::Ready && self.hosts.is_empty() && !editing && !self.workspace.scoped(),
                 |inventory| {
                     let add_cta = (!self.inventory_busy()).then(|| {
                         action(
@@ -2038,11 +2179,14 @@ impl Screen {
                 },
             )
             .when(
-                self.load == Load::Ready && !self.hosts.is_empty() && count == 0 && !editing,
+                self.load == Load::Ready && (!self.hosts.is_empty() || self.workspace.scoped()) && count == 0 && !editing,
                 |inventory| {
                     let recent_empty = self.filter.recent_ssh_only
                         && self.recent_ssh.matching_count(&self.hosts) == 0;
-                    let (icon, title, description) = if recent_empty {
+                    let no_members = self.workspace.scoped() && !self.workspace.has_members_in(&self.hosts);
+                    let (icon, title, description) = if no_members {
+                        (ShellIcon::Layers, t("No assigned hosts here", "Chưa có máy chủ được phân nhóm"), t("Add a host and assign it in Workspaces settings, or select All hosts above. No saved profiles were removed.", "Thêm máy chủ và phân nhóm trong Cài đặt, hoặc chọn Tất cả máy chủ phía trên. Không hồ sơ nào bị xóa."))
+                    } else if recent_empty {
                         (
                             ShellIcon::History,
                             t("No recent saved SSH hosts", "Chưa có máy chủ SSH đã lưu gần đây"),
@@ -2066,8 +2210,8 @@ impl Screen {
                             icon,
                             title,
                             description,
-                            Some(
-                                button("home-clear-filters", t("Clear filters", "Xóa bộ lọc"), false)
+                            (!no_members).then_some(
+                                button("home-clear-filters", if self.workspace.has_saved_filter() { t("Clear temporary filters", "Xóa bộ lọc tạm thời") } else { t("Clear filters", "Xóa bộ lọc") }, false)
                                     .on_click(cx.listener(|desktop, _, _, cx| {
                                         desktop.home.clear_filters(cx);
                                     })),
@@ -2133,9 +2277,25 @@ impl Screen {
                         )
                 }))
             })
+            .when(!show_inspector, |inventory| {
+                // Compact view still surfaces explicit RDP launch/copy feedback.
+                // This is a revision-bound local action result, never a remote status.
+                inventory.children(self.rdp_notice.as_ref().and_then(|(id, revision, message)| {
+                    self.hosts.iter()
+                        .find(|host| host.id == *id && host.revision == *revision)
+                        .map(|host| callout_box(
+                            ShellIcon::Info,
+                            theme::cyan_accent(),
+                            theme::info_bg(),
+                            theme::border(),
+                            format!("{} · {}", host.profile.name, inventory::endpoint_label(&host.profile.address, host.profile.port)),
+                            *message,
+                        ))
+                }))
+            })
             .when(count > 0 && self.view_mode == ViewMode::List, |inventory| {
                 let ring = focus_ring();
-                let visible_indices = self.visible_host_indices();
+                let visible_indices = visible_indices.clone();
                 let list_len = visible_indices.len();
                 inventory.child(
                     div()
@@ -2151,20 +2311,7 @@ impl Screen {
                         .border_color(rgb(theme::border()))
                         .overflow_hidden()
                         .child(
-                            columns()
-                                .flex_shrink_0()
-                                .bg(rgb(theme::surface_elevated()))
-                                .border_b_1()
-                                .border_color(rgb(theme::border()))
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::muted()))
-                                .child(div().w(px(24.)).text_center().child("★"))
-                                .child(div().flex_1().min_w_0().child(t("Name", "Tên")))
-                                .child(div().flex_1().min_w_0().child(t("Address", "Địa chỉ")))
-                                .child(div().w(px(116.)).flex_shrink_0().child(t("Environment", "Môi trường")))
-                                .child(div().w(px(64.)).flex_shrink_0().child(t("Protocol", "Giao thức")))
-                                .child(div().w(px(164.)).flex_shrink_0().text_right().child(t("Actions", "Hành động"))),
+                            list_header(layout.condensed)
                         )
                         .child(
                             uniform_list(
@@ -2180,7 +2327,7 @@ impl Screen {
                                                 let host = desktop.home.hosts.get(host_idx)?.clone();
                                                 let selected = desktop.home.selected.as_deref()
                                                     == Some(host.id.as_str());
-                                                Some(host_row(&host, selected, is_editing, cx))
+                                                Some(host_row(&host, selected, is_editing, layout, cx))
                                             })
                                             .collect()
                                     },
@@ -2202,11 +2349,13 @@ impl Screen {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .flex_wrap()
+                                .gap_1()
                                 .text_size(px(11.))
                                 .text_color(rgb(theme::muted()))
                                 .child(t(
-                                    "↑↓ Select · Enter or double-click to connect",
-                                    "↑↓ Chọn · Nhấn Enter hoặc nhấp đúp để kết nối",
+                                    "↑↓ Select · Enter to connect · More for host actions",
+                                    "↑↓ Chọn · Enter để kết nối · Khác cho thao tác máy chủ",
                                 ))
                                 .child(if theme::is_vi() {
                                     format!("{count} máy chủ hiển thị")
@@ -2221,7 +2370,6 @@ impl Screen {
                 let max_cols = if compact || show_inspector { 2 } else { 3 };
                 let cols = self.grid_cols.get().clamp(1, max_cols);
                 self.grid_cols.set(cols);
-                let visible_indices = self.visible_host_indices();
                 let row_count = visible_indices.len().div_ceil(cols);
                 inventory.child(
                     div()
@@ -2315,7 +2463,7 @@ impl Screen {
                         body.child(
                             div()
                                 .id("home-inspector-scroll")
-                                .w(px(if compact { 260. } else { 300. }))
+                                .w(px(layout.inspector_width))
                                 .flex_shrink_0()
                                 .max_h_full()
                                 .overflow_y_scroll()
@@ -2874,7 +3022,13 @@ impl Screen {
                     panel.child(
                         button("open-ssh", t("Connect SSH", "Kết nối SSH"), true).on_click(
                             cx.listener(move |desktop, _, window, cx| {
-                                desktop.connect_host(&host, window, cx);
+                                execute_host_action(
+                                    desktop,
+                                    &host,
+                                    HostAction::Connect,
+                                    window,
+                                    cx,
+                                );
                             }),
                         ),
                     )
@@ -3622,7 +3776,57 @@ fn note(text: impl Into<gpui::SharedString>) -> Div {
 }
 
 fn columns() -> Div {
-    div().flex().items_center().gap_2().min_h(px(36.)).px_2()
+    div()
+        .flex()
+        .items_center()
+        .gap(px(ROW_GAP))
+        .min_h(px(36.))
+        .px(px(ROW_PADDING))
+}
+
+use inventory::{
+    ENV_COLUMN_WIDTH, PROTOCOL_COLUMN_WIDTH, ROW_ACTION_WIDTH, ROW_GAP, ROW_PADDING, STAR_WIDTH,
+};
+
+fn list_header(condensed: bool) -> Div {
+    let header = columns()
+        .flex_shrink_0()
+        .bg(rgb(theme::surface_elevated()))
+        .border_b_1()
+        .border_color(rgb(theme::border()))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme::muted()));
+    if condensed {
+        header.child(t(
+            "Hosts · Environment · Protocol · Actions",
+            "Máy chủ · Môi trường · Giao thức · Hành động",
+        ))
+    } else {
+        header
+            .child(div().w(px(STAR_WIDTH)).text_center().child("★"))
+            .child(div().flex_1().min_w_0().child(t("Name", "Tên")))
+            .child(div().flex_1().min_w_0().child(t("Address", "Địa chỉ")))
+            .child(
+                div()
+                    .w(px(ENV_COLUMN_WIDTH))
+                    .flex_shrink_0()
+                    .child(t("Environment", "Môi trường")),
+            )
+            .child(
+                div()
+                    .w(px(PROTOCOL_COLUMN_WIDTH))
+                    .flex_shrink_0()
+                    .child(t("Protocol", "Giao thức")),
+            )
+            .child(
+                div()
+                    .w(px(ROW_ACTION_WIDTH))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child(t("Actions", "Hành động")),
+            )
+    }
 }
 
 fn host_action_key(id: &str) -> u64 {
@@ -3638,6 +3842,15 @@ fn execute_host_action(
     window: &mut Window,
     cx: &mut Context<Desktop>,
 ) {
+    if !desktop.home.hosts.iter().any(|current| {
+        current.id == host.id
+            && current.revision == host.revision
+            && desktop.home.matches_inventory(current)
+    }) {
+        desktop.home.close_menus();
+        cx.notify();
+        return;
+    }
     let from_menu = desktop.home.host_menu.is_some();
     desktop.home.close_menus();
     if from_menu {
@@ -3668,7 +3881,12 @@ fn open_host_context_menu(
     window: &mut Window,
     cx: &mut Context<Desktop>,
 ) {
-    if desktop.home.visible_hosts().any(|host| host.id == id) {
+    if desktop
+        .home
+        .hosts
+        .iter()
+        .any(|host| host.id == id && desktop.home.matches_inventory(host))
+    {
         desktop.home.toolbar_more_open = false;
         desktop.home.selected = Some(id.to_owned());
         desktop.home.host_menu = Some(HostMenu {
@@ -3696,7 +3914,7 @@ fn host_actions_bar(
         Protocol::Ssh => t("Connect", "Kết nối"),
         Protocol::Rdp => t("Open RDP", "Mở RDP"),
     };
-    let mut primary = button(
+    let primary = button(
         if row_layout {
             "row-connect"
         } else {
@@ -3722,32 +3940,26 @@ fn host_actions_bar(
         cx.stop_propagation();
         execute_host_action(desktop, &host_for_connect, HostAction::Connect, window, cx);
     }));
-    if !selected {
-        primary = primary
-            .bg(rgb(theme::info_bg()))
-            .border_color(rgb(theme::accent()))
-            .text_color(rgb(theme::accent()));
-    }
+    let primary = primary.when(!selected, |button| {
+        button.group_hover("host-list-item", |style| {
+            style
+                .bg(rgb(theme::selected()))
+                .border_color(rgb(theme::accent()))
+        })
+    });
 
     let more_label = t("Host actions", "Thao tác máy chủ");
-    let more_fg = if menu_open {
-        theme::button_selected_fg()
-    } else {
-        theme::muted()
-    };
     let more_btn = button(
         if row_layout { "row-more" } else { "host-more" },
-        "",
+        t("More", "Khác"),
         menu_open,
     )
     .id((if row_layout { "row-more" } else { "host-more" }, key))
     .min_h(px(26.))
     .h(px(26.))
-    .w(px(28.))
-    .px_0()
+    .px_2()
     .py_0()
     .tooltip(move |_, cx| text_tooltip(more_label, cx))
-    .child(ShellIcon::More.sized(14., more_fg))
     .on_click(
         cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
             cx.stop_propagation();
@@ -3762,7 +3974,7 @@ fn host_actions_bar(
         .child(primary)
         .child(more_btn);
     if row_layout {
-        bar.w(px(164.)).flex_shrink_0().justify_end()
+        bar.w(px(ROW_ACTION_WIDTH)).flex_shrink_0().justify_end()
     } else {
         bar.justify_between()
     }
@@ -3772,6 +3984,7 @@ fn host_row(
     host: &Host,
     selected: bool,
     editing: bool,
+    layout: inventory::Layout,
     cx: &mut Context<Desktop>,
 ) -> Stateful<Div> {
     let id = host.id.clone();
@@ -3806,10 +4019,84 @@ fn host_row(
     };
     let ring = focus_ring();
 
-    columns()
+    let star = div()
+        .id(("row-star", key))
+        .tab_index(0)
+        .cursor_pointer()
+        .w(px(STAR_WIDTH))
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .flex_shrink_0()
+        .text_color(rgb(if host.favorite {
+            theme::prod()
+        } else {
+            theme::muted()
+        }))
+        .focus({
+            let ring = ring.clone();
+            move |style| style.shadow(ring.clone())
+        })
+        .on_click(cx.listener(move |desktop, _, window, cx| {
+            cx.stop_propagation();
+            desktop.home.toggle_favorite(&star_id, window, cx);
+        }))
+        .child(if host.favorite { "★" } else { "☆" });
+    let name = {
+        let full_name = profile.name.clone();
+        div()
+            .id(("row-name", key))
+            .flex_1()
+            .min_w_0()
+            .tooltip(move |_, cx| text_tooltip(full_name.clone(), cx))
+            .child(ellipsis_text(
+                profile.name.clone(),
+                theme::text(),
+                13.,
+                if is_prod {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                },
+                false,
+            ))
+    };
+    let address = {
+        let full_addr = inventory::endpoint_label(&profile.address, profile.port);
+        let tooltip_addr = full_addr.clone();
+        div()
+            .id(("row-addr", key))
+            .flex_1()
+            .min_w_0()
+            .tooltip(move |_, cx| text_tooltip(tooltip_addr.clone(), cx))
+            .child(ellipsis_text(
+                full_addr,
+                theme::muted(),
+                12.,
+                FontWeight::NORMAL,
+                true,
+            ))
+    };
+    let environment = div()
+        .w(px(ENV_COLUMN_WIDTH))
+        .flex_shrink_0()
+        .child(environment_badge(profile.environment));
+    let protocol = div()
+        .w(px(PROTOCOL_COLUMN_WIDTH))
+        .flex_shrink_0()
+        .child(protocol_pill);
+    let actions = host_actions_bar(host, selected, false, true, cx);
+
+    div()
+        .flex()
+        .px(px(ROW_PADDING))
+        .gap(px(ROW_GAP))
+        .group("host-list-item")
         .id(gpui::SharedString::from(id.clone()))
         .relative()
-        .h(px(44.))
+        .h(px(layout.row_height()))
         .w_full()
         .min_w_0()
         .border_t_1()
@@ -3830,76 +4117,48 @@ fn host_row(
                     .bg(rgb(theme::prod())),
             )
         })
-        .child(
-            div()
-                .id(("row-star", key))
-                .tab_index(0)
-                .cursor_pointer()
-                .w(px(24.))
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .flex_shrink_0()
-                .text_color(rgb(if host.favorite {
-                    theme::prod()
-                } else {
-                    theme::muted()
-                }))
-                .focus({
-                    let ring = ring.clone();
-                    move |style| style.shadow(ring.clone())
-                })
-                .on_click(cx.listener(move |desktop, _, window, cx| {
-                    cx.stop_propagation();
-                    desktop.home.toggle_favorite(&star_id, window, cx);
-                }))
-                .child(if host.favorite { "★" } else { "☆" }),
-        )
-        .child({
-            let full_name = profile.name.clone();
-            div()
-                .id(("row-name", key))
-                .flex_1()
-                .min_w_0()
-                .tooltip(move |_, cx| text_tooltip(full_name.clone(), cx))
-                .child(ellipsis_text(
-                    profile.name.clone(),
-                    theme::text(),
-                    13.,
-                    if is_prod {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    },
-                    false,
-                ))
+        .map(|row| {
+            if layout.condensed {
+                row.flex_col()
+                    .justify_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(ROW_GAP))
+                            .min_w_0()
+                            .child(star)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(name.flex_initial().w_full())
+                                    .child(address.flex_initial().w_full()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(ROW_GAP))
+                            .child(environment)
+                            .child(protocol)
+                            .child(div().flex_1())
+                            .child(actions),
+                    )
+            } else {
+                row.items_center()
+                    .child(star)
+                    .child(name)
+                    .child(address)
+                    .child(environment)
+                    .child(protocol)
+                    .child(actions)
+            }
         })
-        .child({
-            let full_addr = format!("{}:{}", profile.address, profile.port);
-            let tooltip_addr = full_addr.clone();
-            div()
-                .id(("row-addr", key))
-                .flex_1()
-                .min_w_0()
-                .tooltip(move |_, cx| text_tooltip(tooltip_addr.clone(), cx))
-                .child(ellipsis_text(
-                    full_addr,
-                    theme::muted(),
-                    12.,
-                    FontWeight::NORMAL,
-                    true,
-                ))
-        })
-        .child(
-            div()
-                .w(px(116.))
-                .flex_shrink_0()
-                .child(environment_badge(profile.environment)),
-        )
-        .child(div().w(px(64.)).flex_shrink_0().child(protocol_pill))
-        .child(host_actions_bar(host, selected, false, true, cx))
         .when(!editing, |row| {
             let right_id = id.clone();
             row.cursor_pointer()
@@ -3913,12 +4172,23 @@ fn host_row(
                 )
                 .on_click(
                     cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
-                        if desktop.home.visible_hosts().any(|host| host.id == id) {
+                        if desktop
+                            .home
+                            .hosts
+                            .iter()
+                            .any(|host| host.id == id && desktop.home.matches_inventory(host))
+                        {
                             desktop.home.close_menus();
                             desktop.home.selected = Some(id.clone());
                             window.focus(&desktop.home.list_focus);
                             if event.click_count() >= 2 {
-                                desktop.connect_host(&host_for_dblclick, window, cx);
+                                execute_host_action(
+                                    desktop,
+                                    &host_for_dblclick,
+                                    HostAction::Connect,
+                                    window,
+                                    cx,
+                                );
                             } else {
                                 cx.notify();
                             }
@@ -3952,10 +4222,11 @@ fn host_card(
     };
     let star_ring = focus_ring();
     let full_name = profile.name.clone();
-    let full_addr = format!("{}:{}", profile.address, profile.port);
+    let full_addr = inventory::endpoint_label(&profile.address, profile.port);
     let tooltip_addr = full_addr.clone();
     div()
         .id(gpui::SharedString::from(format!("card-{id}")))
+        .group("host-list-item")
         .relative()
         .w_full()
         .min_w_0()
@@ -4074,12 +4345,23 @@ fn host_card(
                 )
                 .on_click(
                     cx.listener(move |desktop, event: &gpui::ClickEvent, window, cx| {
-                        if desktop.home.visible_hosts().any(|host| host.id == id) {
+                        if desktop
+                            .home
+                            .hosts
+                            .iter()
+                            .any(|host| host.id == id && desktop.home.matches_inventory(host))
+                        {
                             desktop.home.close_menus();
                             desktop.home.selected = Some(id.clone());
                             window.focus(&desktop.home.list_focus);
                             if event.click_count() >= 2 {
-                                desktop.connect_host(&host_for_dblclick, window, cx);
+                                execute_host_action(
+                                    desktop,
+                                    &host_for_dblclick,
+                                    HostAction::Connect,
+                                    window,
+                                    cx,
+                                );
                             } else {
                                 cx.notify();
                             }
@@ -4097,7 +4379,12 @@ fn environment_badge(environment: Environment) -> Div {
             theme::muted(),
             theme::border(),
         ),
-        Environment::Staging => (None, theme::info_bg(), theme::accent(), theme::border()),
+        Environment::Staging => (
+            None,
+            theme::info_bg(),
+            theme::cyan_accent(),
+            theme::border(),
+        ),
         Environment::Production => (
             Some(ShellIcon::AlertTriangle),
             theme::warning_bg(),
