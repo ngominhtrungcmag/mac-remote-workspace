@@ -101,6 +101,28 @@ impl LayoutTab {
     }
 }
 
+/// Recheck the profile from the fresh inventory, not the UI's cached list.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+pub(super) fn guarded_inventory(
+    expected: Option<&Host>,
+    hosts: Result<Vec<Host>, &'static str>,
+) -> Result<Vec<Host>, &'static str> {
+    let hosts = hosts?;
+    if let Some(expected) = expected
+        && !hosts.iter().any(|host| {
+            host.id == expected.id
+                && host.revision == expected.revision
+                && host.profile == expected.profile
+                && host.options == expected.options
+        })
+    {
+        return Err(
+            "The saved layout profile changed. Cancel and reopen it from Hosts before connecting.",
+        );
+    }
+    Ok(hosts)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LayoutSplit {
@@ -622,6 +644,9 @@ mod tests {
             },
         };
         assert!(row.matching_host(std::slice::from_ref(&host)).is_some());
+        let expected = host.clone();
+        assert!(guarded_inventory(Some(&expected), Ok(vec![host.clone()])).is_ok());
+        assert!(guarded_inventory(Some(&expected), Ok(vec![])).is_err());
         assert!(row.matching_host(&[]).is_none());
         host.id = "00000000-0000-4000-8000-000000000000".into();
         assert!(row.matching_host(std::slice::from_ref(&host)).is_none());
@@ -634,6 +659,9 @@ mod tests {
         host.options.proxy_jump = row.proxy_jump.clone();
         host.profile.environment = Environment::Development;
         assert!(row.matching_host(std::slice::from_ref(&host)).is_none());
+        assert!(guarded_inventory(Some(&expected), Ok(vec![host.clone()])).is_err());
+        // Ordinary non-layout SSH setup keeps its existing plan/review behavior.
+        assert!(guarded_inventory(None, Ok(vec![host])).is_ok());
     }
 
     #[test]

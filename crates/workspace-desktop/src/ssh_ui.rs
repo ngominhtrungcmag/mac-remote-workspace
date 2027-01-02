@@ -622,6 +622,7 @@ impl Desktop {
         let id = setup.retry_host.id.clone();
         let saved = setup.retry_host.revision != 0;
         let shown = setup.retry_host.options.clone();
+        let layout_profile = setup.restored_slot.map(|_| setup.retry_host.clone());
         let scrollback_limit = self.settings.terminal_scrollback();
         let task = cx.background_executor().spawn(async move {
             let result = (|| {
@@ -629,12 +630,28 @@ impl Desktop {
                 let store = ssh_trust_directory().map_err(fail)?;
                 verify_and_connect(
                     &shown,
-                    || route::plan(saved_hosts(), Some(&id), saved, &endpoint, &user).map_err(fail),
+                    || {
+                        route::plan(
+                            super::session_layout::guarded_inventory(
+                                layout_profile.as_ref(),
+                                saved_hosts(),
+                            ),
+                            Some(&id),
+                            saved,
+                            &endpoint,
+                            &user,
+                        )
+                        .map_err(fail)
+                    },
                     |chain| {
                         route::verify(&endpoint, &user, chain, route::probe(&store, &cancelled))
                             .map_err(|(name, error)| format!("{name}: {}", route::explain(error)))
                     },
                     |identity, chain| {
+                        if let Some(profile) = layout_profile.as_ref() {
+                            super::session_layout::guarded_inventory(Some(profile), saved_hosts())
+                                .map_err(fail)?;
+                        }
                         ssh::connect_with_policy(
                             &store,
                             &endpoint,
@@ -694,6 +711,7 @@ impl Desktop {
         let id = setup.retry_host.id.clone();
         let saved = setup.retry_host.revision != 0;
         let shown = setup.retry_host.options.clone();
+        let layout_profile = setup.restored_slot.map(|_| setup.retry_host.clone());
         let scrollback_limit = self.settings.terminal_scrollback();
         let task = cx.background_executor().spawn(async move {
             let result = (|| {
@@ -701,6 +719,10 @@ impl Desktop {
                 let store = ssh_trust_directory().map_err(fail)?;
                 trust_then_verify_and_connect(
                     || {
+                        if let Some(profile) = layout_profile.as_ref() {
+                            super::session_layout::guarded_inventory(Some(profile), saved_hosts())
+                                .map_err(fail)?;
+                        }
                         if let Some(prefix) = prefix.as_ref() {
                             ssh::accept_via_proxy(&store, &key, prefix, cancelled.clone())
                                 .map_err(fail)
@@ -709,12 +731,28 @@ impl Desktop {
                         }
                     },
                     &shown,
-                    || route::plan(saved_hosts(), Some(&id), saved, &endpoint, &user).map_err(fail),
+                    || {
+                        route::plan(
+                            super::session_layout::guarded_inventory(
+                                layout_profile.as_ref(),
+                                saved_hosts(),
+                            ),
+                            Some(&id),
+                            saved,
+                            &endpoint,
+                            &user,
+                        )
+                        .map_err(fail)
+                    },
                     |chain| {
                         route::verify(&endpoint, &user, chain, route::probe(&store, &cancelled))
                             .map_err(|(name, error)| format!("{name}: {}", route::explain(error)))
                     },
                     |identity, chain| {
+                        if let Some(profile) = layout_profile.as_ref() {
+                            super::session_layout::guarded_inventory(Some(profile), saved_hosts())
+                                .map_err(fail)?;
+                        }
                         ssh::connect_with_policy(
                             &store,
                             &endpoint,
