@@ -77,6 +77,7 @@ pub(super) enum Share {
 
 // Drop the permissions guard before removing the temporary directory.
 pub(super) struct FileShare {
+    names: Vec<String>,
     _snapshot: workspace_core::rdp::snapshot::Snapshot,
     home: tempfile::TempDir,
 }
@@ -90,12 +91,18 @@ fn new_private_home() -> io::Result<tempfile::TempDir> {
 
 impl FileShare {
     pub fn prepare(files: workspace_core::rdp::snapshot::Selection) -> io::Result<Self> {
+        let names = files.names().map(str::to_owned).collect();
         let home = new_private_home()?;
         let snapshot = files.prepare(home.path())?;
         Ok(Self {
+            names,
             _snapshot: snapshot,
             home,
         })
+    }
+
+    pub(super) fn names(&self) -> &[String] {
+        &self.names
     }
 }
 
@@ -669,6 +676,22 @@ pub(super) fn dib_layout(data: &[u8]) -> Option<(usize, usize, usize, bool)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prepared_share_preserves_only_approved_names_for_display() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let files = [dir.join("fixture-a.txt"), dir.join("fixture-b.txt")];
+        for file in &files {
+            std::fs::write(file, "synthetic").unwrap();
+        }
+        let selected = workspace_core::rdp::snapshot::Selection::inspect(&files).unwrap();
+        let share = FileShare::prepare(selected).unwrap();
+        assert_eq!(share.names(), ["fixture-a.txt", "fixture-b.txt"]);
+        let private = share.home.path().to_path_buf();
+        drop(share);
+        assert!(!private.exists());
+    }
+
     #[test]
     fn cancelling_a_prepared_drop_removes_the_private_share() {
         let src = tempfile::tempdir().unwrap();

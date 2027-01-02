@@ -8,6 +8,7 @@ pub(super) struct Drops {
     task: Option<Task<()>>,
     note: Option<&'static str>,
     pub(super) shared: bool,
+    pub(super) approved_names: Vec<String>,
 }
 
 impl Drops {
@@ -19,6 +20,10 @@ impl Drops {
     pub(super) fn begin(&mut self, share: &Option<Share>) {
         self.cancel();
         self.shared = matches!(share, Some(Share::Files(_)));
+        self.approved_names = match share {
+            Some(Share::Files(files)) => files.names().to_vec(),
+            _ => Vec::new(),
+        };
     }
 }
 
@@ -189,6 +194,17 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_helper_clears_previous_approved_name_metadata() {
+        let mut drops = Drops {
+            shared: true,
+            approved_names: vec!["synthetic-a.txt".into(), "synthetic-b.txt".into()],
+            ..Default::default()
+        };
+        drops.begin(&None);
+        assert!(!drops.shared && drops.approved_names.is_empty());
+    }
+
     #[test]
     fn drops_require_selected_interactive_login_or_live_tab() {
         for stage in [Stage::Login, Stage::Live] {

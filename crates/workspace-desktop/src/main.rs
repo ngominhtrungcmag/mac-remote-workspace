@@ -18,6 +18,11 @@ mod network;
 mod network;
 mod platform_ui;
 mod rdp_launch;
+
+#[cfg(any(test, target_os = "macos"))]
+#[path = "rdp_window/capabilities.rs"]
+mod rdp_capabilities;
+
 #[cfg(target_os = "macos")]
 mod rdp_session;
 #[cfg(target_os = "macos")]
