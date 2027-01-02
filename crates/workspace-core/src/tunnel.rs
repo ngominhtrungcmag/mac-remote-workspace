@@ -581,6 +581,68 @@ fn format_host(host: &str) -> String {
     }
 }
 
+/// Typed configuration for tunneling an RDP session over a verified SSH jump host.
+///
+/// The SSH hop must undergo independent host-key verification before opening the
+/// loopback `-L` forward, and the RDP client connects to `127.0.0.1:<local_port>`
+/// with TLS/NLA certificate pinning against the target PC.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RdpJumpTunnelConfig {
+    pub jump_host: String,
+    pub jump_port: u16,
+    pub jump_user: String,
+    pub rdp_host: String,
+    pub rdp_port: u16,
+    pub local_port: u16,
+}
+
+impl RdpJumpTunnelConfig {
+    pub fn new(
+        jump_host: &str,
+        jump_port: u16,
+        jump_user: &str,
+        rdp_host: &str,
+        rdp_port: u16,
+        local_port: u16,
+    ) -> Result<Self, &'static str> {
+        let jump_host = validate_host(jump_host)?;
+        if jump_port == 0 {
+            return Err("Jump host SSH port must be between 1 and 65535.");
+        }
+        let jump_user = jump_user.trim();
+        if jump_user.is_empty()
+            || jump_user.len() > 64
+            || jump_user.starts_with('-')
+            || !jump_user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err("Enter a valid SSH jump user.");
+        }
+        let target = ForwardTarget::new(rdp_host, rdp_port)?;
+        let _ = LocalForward::new(local_port, target.clone())?;
+        Ok(Self {
+            jump_host,
+            jump_port,
+            jump_user: jump_user.to_owned(),
+            rdp_host: target.host,
+            rdp_port: target.port,
+            local_port,
+        })
+    }
+
+    pub fn local_forward(&self) -> Result<LocalForward, &'static str> {
+        LocalForward::new(
+            self.local_port,
+            ForwardTarget::new(&self.rdp_host, self.rdp_port)?,
+        )
+    }
+
+    pub const fn rdp_connect_endpoint(&self) -> (&'static str, u16) {
+        (LOOPBACK, self.local_port)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,67 +791,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-}
-
-/// Typed configuration for tunneling an RDP session over a verified SSH jump host.
-///
-/// The SSH hop must undergo independent host-key verification before opening the
-/// loopback `-L` forward, and the RDP client connects to `127.0.0.1:<local_port>`
-/// with TLS/NLA certificate pinning against the target PC.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RdpJumpTunnelConfig {
-    pub jump_host: String,
-    pub jump_port: u16,
-    pub jump_user: String,
-    pub rdp_host: String,
-    pub rdp_port: u16,
-    pub local_port: u16,
-}
-
-impl RdpJumpTunnelConfig {
-    pub fn new(
-        jump_host: &str,
-        jump_port: u16,
-        jump_user: &str,
-        rdp_host: &str,
-        rdp_port: u16,
-        local_port: u16,
-    ) -> Result<Self, &'static str> {
-        let jump_host = validate_host(jump_host)?;
-        if jump_port == 0 {
-            return Err("Jump host SSH port must be between 1 and 65535.");
-        }
-        let jump_user = jump_user.trim();
-        if jump_user.is_empty()
-            || jump_user.len() > 64
-            || jump_user.starts_with('-')
-            || !jump_user
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return Err("Enter a valid SSH jump user.");
-        }
-        let target = ForwardTarget::new(rdp_host, rdp_port)?;
-        let _ = LocalForward::new(local_port, target.clone())?;
-        Ok(Self {
-            jump_host,
-            jump_port,
-            jump_user: jump_user.to_owned(),
-            rdp_host: target.host,
-            rdp_port: target.port,
-            local_port,
-        })
-    }
-
-    pub fn local_forward(&self) -> Result<LocalForward, &'static str> {
-        LocalForward::new(
-            self.local_port,
-            ForwardTarget::new(&self.rdp_host, self.rdp_port)?,
-        )
-    }
-
-    pub const fn rdp_connect_endpoint(&self) -> (&'static str, u16) {
-        (LOOPBACK, self.local_port)
     }
 }
