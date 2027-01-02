@@ -603,3 +603,26 @@ fn helper_protocol_applies_request_output_budget_to_each_response_kind() {
         );
     }
 }
+
+#[test]
+fn local_ollama_enforces_loopback_redaction_and_draft_only_contract() {
+    use workspace_core::ai::LocalOllamaConfig;
+
+    assert!(LocalOllamaConfig::new("10.0.0.5", 11434, "llama3").is_err());
+    assert!(LocalOllamaConfig::new("127.0.0.1", 0, "llama3").is_err());
+
+    let cfg = LocalOllamaConfig::new("127.0.0.1", 11434, "llama3.2").expect("valid loopback");
+    assert!(!cfg.capabilities().can_execute_commands());
+    assert!(cfg.build_generate_payload("password=secret").is_err());
+
+    let payload = cfg
+        .build_generate_payload("Explain why ssh exited with 255")
+        .expect("safe prompt");
+    assert!(payload.contains("llama3.2"));
+
+    let parsed = LocalOllamaConfig::parse_generate_response(
+        r#"{"model":"llama3.2","response":"Check ~/.ssh/known_hosts\nand port 22.","done":true}"#,
+    )
+    .expect("valid response");
+    assert_eq!(parsed, "Check ~/.ssh/known_hosts\nand port 22.");
+}

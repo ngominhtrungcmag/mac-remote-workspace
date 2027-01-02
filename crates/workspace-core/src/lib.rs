@@ -4,8 +4,11 @@ pub mod diagnostics;
 pub mod fixtures;
 pub mod frame;
 pub mod geometry;
+pub mod importers;
 pub mod linux;
 pub mod macos;
+pub mod mcp;
+pub mod metrics;
 pub mod quick_connect;
 pub mod rdp;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
