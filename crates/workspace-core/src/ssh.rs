@@ -1087,6 +1087,131 @@ mod tests {
     use super::*;
     use crate::terminal::Status;
 
+    /// The forwarding fixture must see actual EOF, not merely a
+    /// temporarily unreadable socket. Darwin's accept inherits nonblocking
+    /// mode from its listener whereas Linux does not; the caller explicitly
+    /// sets the accepted descriptor to nonblocking before invoking this.
+    /// Use one absolute deadline, not a timeout restarted by every read.
+    fn wait_for_forward_eof(reader: &mut impl Read, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut buffer = [0; 1024];
+        let mut drained = 0_u64;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("peer remained open after draining {drained} bytes"),
+                ));
+            }
+            match reader.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(n) => drained = drained.saturating_add(n as u64),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(
+                        Duration::from_millis(10)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn fixture_socket_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        // Reproduce the Darwin socket state explicitly, even on Linux.
+        accepted.set_nonblocking(true).unwrap();
+        (accepted, peer)
+    }
+
+    #[test]
+    fn forward_fixture_waits_for_actual_eof_after_would_block() {
+        struct ClosePeerAfterWouldBlock {
+            reader: std::net::TcpStream,
+            peer: Option<std::net::TcpStream>,
+            saw_would_block: bool,
+        }
+        impl Read for ClosePeerAfterWouldBlock {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let result = self.reader.read(buffer);
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+                {
+                    self.saw_would_block = true;
+                    // No timing assumption: keep the peer open until the
+                    // real socket first returns WouldBlock, then close it.
+                    drop(self.peer.take());
+                }
+                result
+            }
+        }
+        let (reader, peer) = fixture_socket_pair();
+        let mut relay = ClosePeerAfterWouldBlock {
+            reader,
+            peer: Some(peer),
+            saw_would_block: false,
+        };
+        wait_for_forward_eof(&mut relay, Duration::from_secs(2)).unwrap();
+        assert!(
+            relay.saw_would_block,
+            "fixture must exercise the nonblocking race"
+        );
+    }
+
+    #[test]
+    fn forward_fixture_rejects_a_peer_that_remains_open() {
+        let (reader, peer) = fixture_socket_pair();
+        let result = wait_for_forward_eof(&mut &reader, Duration::from_millis(50));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(peer.peer_addr().is_ok());
+    }
+
+    #[test]
+    fn dropping_scan_forward_closes_pipes_held_by_owned_process_group() {
+        // A disposable local group with a descendant holding stdout models
+        // the owner/ProxyJump subprocess lifecycle without an SSH endpoint.
+        // This is a fixed test fixture, not a user/model-provided command.
+        let child = Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 30 & printf ready; wait"])
+            .env_clear()
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut forward = ScanForward(child);
+        let mut output = forward.0.stdout.take().unwrap();
+        set_nonblocking(output.as_raw_fd()).unwrap();
+        let mut ready = [0; 5];
+        let mut received = 0;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received < ready.len() {
+            assert!(Instant::now() < deadline, "forward group did not start");
+            match output.read(&mut ready[received..]) {
+                Ok(0) => panic!("forward group exited before readiness"),
+                Ok(n) => received += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("forward group readiness failed: {error}"),
+            }
+        }
+        assert_eq!(&ready, b"ready");
+        // Before cleanup, the descendant keeps the pipe open.
+        assert_eq!(
+            output.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(forward);
+        wait_for_forward_eof(&mut output, Duration::from_secs(2)).unwrap();
+    }
+
     #[test]
     fn endpoint_and_user_cannot_be_options_or_ssh_expressions() {
         for invalid in [
@@ -1495,10 +1620,12 @@ mod tests {
             };
             cancelled.store(true, Ordering::Release);
             assert_eq!(worker.join().unwrap().err(), Some(CANCELLED));
-            connection
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            io::copy(&mut &connection, &mut io::sink()).expect("cancelled forward did not close");
+            // Do not rely on OS-specific accept() flag inheritance.
+            // Observe the peer until actual EOF; EAGAIN alone neither proves
+            // a leaked forward nor a successful close.
+            connection.set_nonblocking(true).unwrap();
+            wait_for_forward_eof(&mut &connection, Duration::from_secs(2))
+                .expect("cancelled forward did not close before deadline");
         });
 
         // The listener accepts TCP but never speaks SSH. This is a route/scan

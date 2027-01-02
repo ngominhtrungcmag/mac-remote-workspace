@@ -19,7 +19,7 @@ impl Render for TooltipText {
             .bg(rgb(theme::surface_elevated()))
             .border_1()
             .border_color(rgb(theme::border()))
-            .text_size(px(12.))
+            .text_size(px(theme::TYPE_CAPTION))
             .text_color(rgb(theme::text()))
             .child(self.0.clone())
     }
@@ -100,49 +100,45 @@ pub(super) fn button(
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
-    let label = label.into();
-    let primary_blue = selected
-        && matches!(id, "library-add" | "library-connect" | "rdp-connect")
-        && matches!(theme::accent(), theme::ACCENT | theme::BLUE);
-    let selected_fg = if primary_blue {
-        0xffffff
+    let (background, hover, pressed) = if selected {
+        theme::primary_button_fills()
     } else {
-        theme::button_selected_fg()
+        (theme::surface(), theme::border(), theme::bg())
     };
-    let (foreground, background, hover, active) = if selected {
-        (
-            selected_fg,
-            if primary_blue {
-                theme::BLUE
-            } else {
-                theme::accent()
-            },
-            if primary_blue {
-                0x205FBA
-            } else {
-                theme::button_selected_hover()
-            },
-            if primary_blue {
-                0x1E40AF
-            } else {
-                theme::button_selected_hover()
-            },
-        )
-    } else {
-        (
-            theme::text(),
-            theme::surface(),
-            theme::border(),
-            theme::bg(),
-        )
-    };
-    let focus_border = theme::bg();
     let ring = focus_ring();
-
-    let mut control = div()
-        .id(id)
+    let focus_border = theme::bg();
+    button_base(id, label)
         .tab_index(0)
         .cursor_pointer()
+        .bg(rgb(background))
+        .text_color(rgb(if selected {
+            theme::button_selected_fg()
+        } else {
+            theme::text()
+        }))
+        .border_color(rgb(if selected {
+            background
+        } else {
+            theme::border()
+        }))
+        .hover(move |style| style.bg(rgb(hover)))
+        .active(move |style| style.bg(rgb(pressed)))
+        .focus(move |style| style.border_color(rgb(focus_border)).shadow(ring.clone()))
+}
+
+/// No tab stop, pointer affordance, interaction styles or action handler.
+pub(super) fn disabled_button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+    button_base(id, label)
+        .cursor_default()
+        .bg(rgb(theme::muted_pill_bg()))
+        .text_color(rgb(theme::muted()))
+        .border_color(rgb(theme::border_subtle()))
+}
+
+fn button_base(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(id)
         .flex()
         .items_center()
         .justify_center()
@@ -151,31 +147,11 @@ pub(super) fn button(
         .rounded(px(RADIUS_MD))
         .px_3()
         .py_2()
-        .bg(rgb(background))
-        .text_color(rgb(foreground))
-        .text_size(px(13.))
+        .text_size(px(theme::TYPE_CONTROL))
         .text_center()
         .font_weight(FontWeight::MEDIUM)
         .border_1()
-        .border_color(rgb(if selected {
-            background
-        } else {
-            theme::border()
-        }))
-        .hover(move |style| {
-            let style = style.bg(rgb(hover));
-            if selected {
-                style.text_color(rgb(selected_fg))
-            } else {
-                style
-            }
-        })
-        .active(move |style| style.bg(rgb(active)))
-        .focus(move |style| style.border_color(rgb(focus_border)).shadow(ring.clone()));
-    if !label.is_empty() {
-        control = control.child(label);
-    }
-    control
+        .when(!label.is_empty(), |el| el.child(label))
 }
 
 pub(super) fn button_sm(
@@ -188,7 +164,7 @@ pub(super) fn button_sm(
         .h(px(28.))
         .px_2()
         .py_0()
-        .text_size(px(12.))
+        .text_size(px(theme::TYPE_CAPTION))
 }
 
 pub(super) fn field_error(message: impl Into<SharedString>) -> Div {
@@ -202,7 +178,7 @@ pub(super) fn field_error(message: impl Into<SharedString>) -> Div {
         .bg(rgb(theme::warning_bg()))
         .border_1()
         .border_color(rgb(theme::prod()))
-        .text_size(px(12.))
+        .text_size(px(theme::TYPE_CAPTION))
         .text_color(rgb(theme::prod()))
         .child(
             div()
@@ -229,7 +205,7 @@ pub(super) fn form_field(
         .min_w_0()
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(theme::TYPE_CAPTION))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme::muted()))
                 .child(label),
@@ -267,7 +243,7 @@ pub(super) fn table_header() -> Div {
         .bg(rgb(theme::surface_elevated()))
         .border_b_1()
         .border_color(rgb(theme::border_subtle()))
-        .text_size(px(12.))
+        .text_size(px(theme::TYPE_CAPTION))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme::muted()))
 }
@@ -311,7 +287,7 @@ pub(super) fn section_card(
                 .when_some(subtitle, |header, text| {
                     header.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(theme::TYPE_CAPTION))
                             .text_color(rgb(theme::muted()))
                             .child(text),
                     )
@@ -611,7 +587,7 @@ pub(super) fn sidebar_item(
         .px(px(10.))
         .gap(px(10.))
         .rounded(px(RADIUS_MD))
-        .text_size(px(13.))
+        .text_size(px(theme::TYPE_CONTROL))
         .bg(rgb(if selected {
             theme::selected()
         } else {
@@ -656,7 +632,7 @@ pub(super) fn page_header(
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(theme::TYPE_CAPTION))
                         .text_color(rgb(theme::muted()))
                         .child(subtitle),
                 ),
@@ -699,7 +675,7 @@ pub(super) fn section_tab(
         } else {
             theme::surface()
         }))
-        .text_size(px(13.))
+        .text_size(px(theme::TYPE_CONTROL))
         .font_weight(if selected {
             FontWeight::SEMIBOLD
         } else {
@@ -769,7 +745,7 @@ pub(super) fn empty_state(
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(theme::TYPE_CONTROL))
                         .text_color(rgb(theme::muted()))
                         .text_center()
                         .child(description),
@@ -789,11 +765,25 @@ fn control(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
         .flex_shrink_0()
         .px(px(12.))
         .text_color(rgb(theme::text()))
-        .text_size(px(13.))
+        .text_size(px(theme::TYPE_CONTROL))
         .line_height(px(20.))
         .font_weight(FontWeight::NORMAL)
         .focus(move |style| style.shadow(ring.clone()))
         .child(label)
+}
+
+/// Operational state must have a visible label; never encode it only as a tint.
+pub(super) fn state_badge(
+    icon: ShellIcon,
+    label: impl Into<SharedString>,
+    tone: theme::StatusTone,
+) -> Div {
+    let (ink, fill) = tone.colors(theme::is_dark());
+    let outline = match tone {
+        theme::StatusTone::Warning | theme::StatusTone::Danger => ink,
+        _ => theme::border(),
+    };
+    status_pill(Some(icon), label, ink, fill, outline)
 }
 
 pub(super) fn status_pill(
@@ -807,17 +797,17 @@ pub(super) fn status_pill(
     div()
         .flex()
         .items_center()
-        .gap(px(4.))
+        .gap(px(theme::SPACE_UNIT))
         .px(px(8.))
         .py(px(2.))
-        .rounded(px(4.))
+        .rounded(px(theme::RADIUS_SM))
         .bg(rgb(bg))
         .border_1()
         .border_color(rgb(border))
         .text_color(rgb(fg))
-        .text_size(px(12.))
+        .text_size(px(theme::TYPE_CAPTION))
         .font_weight(FontWeight::MEDIUM)
-        .when_some(icon, |row, ic| row.child(ic.sized(13., fg)))
+        .when_some(icon, |row, ic| row.child(ic.sized(theme::ICON_BADGE, fg)))
         .child(label)
 }
 
@@ -850,14 +840,14 @@ pub(super) fn callout_box(
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(theme::TYPE_CONTROL))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(fg))
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(theme::TYPE_CAPTION))
                         .text_color(rgb(theme::text()))
                         .child(body),
                 ),
@@ -882,7 +872,7 @@ pub(super) fn key_value_row(
             div()
                 .w(px(136.))
                 .flex_shrink_0()
-                .text_size(px(12.))
+                .text_size(px(theme::TYPE_CAPTION))
                 .text_color(rgb(theme::muted()))
                 .child(label),
         )
@@ -890,7 +880,7 @@ pub(super) fn key_value_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(12.))
+                .text_size(px(theme::TYPE_CAPTION))
                 .text_color(rgb(theme::text()))
                 .when(mono, |el| el.font_family(super::MONO))
                 .child(value),
@@ -989,7 +979,7 @@ pub(super) fn error_details_card(
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(theme::TYPE_CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::muted()))
                         .child("Remediation"),
@@ -999,7 +989,7 @@ pub(super) fn error_details_card(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_size(px(12.))
+                        .text_size(px(theme::TYPE_CAPTION))
                         .text_color(rgb(theme::text()))
                         .child(div().text_color(rgb(theme::accent())).child("•"))
                         .child(*step)
@@ -1027,6 +1017,36 @@ mod tests {
         let first = luminance(first);
         let second = luminance(second);
         (first.max(second) + 0.05) / (first.min(second) + 0.05)
+    }
+
+    #[test]
+    fn selected_controls_share_fill_and_text_independent_of_screen_id() {
+        for id in [
+            "library-add",
+            "library-empty-add",
+            "library-connect",
+            "rdp-connect",
+            "rename-confirm",
+        ] {
+            let mut control = button(id, "Action", true);
+            assert_eq!(
+                control.style().background,
+                Some(rgb(theme::accent()).into())
+            );
+            assert_eq!(
+                control.style().text.as_ref().unwrap().color,
+                Some(rgb(theme::button_selected_fg()).into())
+            );
+        }
+        let mut unavailable = disabled_button("unavailable", "Upload…");
+        assert_eq!(
+            unavailable.style().background,
+            Some(rgb(theme::muted_pill_bg()).into())
+        );
+        assert_eq!(
+            unavailable.style().text.as_ref().unwrap().color,
+            Some(rgb(theme::muted()).into())
+        );
     }
 
     #[test]
