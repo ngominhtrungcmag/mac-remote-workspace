@@ -16,6 +16,14 @@
 
 **Do not:** auto-accept unknown host, fallback sang thuật toán yếu không cảnh báo, log auth material, đặt password vào command-line args, retry failed authentication vô hạn.
 
+### Saved-profile SSH keepalive (US-010, FR-008, TC-006, SEC-T03)
+
+For a saved SSH host, open **Edit → Advanced → SSH keepalive** and choose **15s (default)**, **60s**, or **Off**. The destination's encrypted OpenSSH ServerAliveInterval follows the selected value (0 disables it). ServerAliveCountMax=2 and ConnectionAttempts=1 are unchanged. These are probe intervals, not guaranteed outage times or a promise to survive OS sleep. Off does not disable TCP's separate OS-managed keepalive or independent SFTP/tunnel/ProxyJump helper settings.
+
+Inventory migration v4 preserves existing hosts with the previous default of 15 seconds. This non-secret local preference is validated and saved transactionally; metadata-only JSON export keeps its existing format and does not carry SSH connection options. New SSH config imports start with the default. Sign-in displays the selected value. If saved connection settings change during setup, the user reviews them before any further trust/authentication step. After interruption, manually retry through the existing setup: no automatic retries, command replay or password persistence were introduced by this change.
+
+**Validation scope:** typed-value, migration, strict argv and config-only OpenSSH regressions; this does not complete the full #23 recovery acceptance. Actual laptop sleep/wake, transport interruption/auth error remedies, PTY/window/tunnel ownership over repeated cancel/retry and native UI still require disposable-server and macOS acceptance. No release artifact is claimed.
+
 ### Terminal
 
 The native UI owns terminal presentation while `NativeSSHTransport` owns the OpenSSH process and PTY. Input Unicode/IME, large paste, OSC sequences, terminal hyperlinks and clipboard behavior need tests, including OSC 52, URL opening and escape injection. Render remote output as text, never as executable markup. Resize the local PTY so the OpenSSH client sends the size change to the remote terminal.
@@ -26,6 +34,14 @@ The native UI owns terminal presentation while `NativeSSHTransport` owns the Ope
 - SSH Agent identity path tránh sao chép key secret; cần xác nhận identity nào được dùng.
 - Password authentication sử dụng Keychain; interactive keyboard-interactive auth chỉ hỗ trợ khi spike/test đảm bảo.
 - Keychain locked/prompt rejected => `CREDENTIAL_UNAVAILABLE` hoặc `CREDENTIAL_ACCESS_DENIED`, không ngầm retry.
+
+**Current terminal authentication capability / effective options (FR-005, FR-006, FR-022, FR-027; #24):**
+- In **Sign-in options → Review effective SSH options**, the destination route, saved identity path, and authentication/keepalive directives are calculated from the same typed policy used to construct OpenSSH arguments. It is a metadata-only view, not `ssh -G` against arbitrary configuration. It opens no key file or network connection, and the actual route and key path are validated again before connecting. The original import source path is not stored.
+- The direct client uses `-F /dev/null`; ProxyJump uses a private generated strict configuration with separately checked host pins. User/system SSH config, Include, Match/exec, imported ProxyCommand, certificates directives and agent-forwarding directives are not applied. ProxyJump hops use the local agent; destination-only identity and keepalive settings do not affect the hops.
+- No selected key: public-key authentication through the local agent; one-shot password mode tries public-key first and can request a single fallback password prompt. With a selected key: `IdentitiesOnly=yes` and the selected `-i` path; one-shot mode supplies its passphrase, not a fallback server password. `ForwardAgent=no`, `KbdInteractiveAuthentication=no`, `StrictHostKeyChecking=yes` and `NumberOfPasswordPrompts=1` remain explicit. The FIFO helper rejects confirmation prompts and repeat invocations; its channel is removed after handoff, expiry, or cancellation and only a completed handoff reports success.
+- Multi-prompt keyboard-interactive/password+OTP, hardware security keys, SSH user certificates, and PPK conversion are **not verified/supported enterprise workflows** here. Do not submit OTP into the password field; cancel and use an approved client directly or an administrator-supported agent/key method. No automatic credential retry. Selected keys and agent authentication still rely on OpenSSH's supported algorithms; no claims about certificate/FIDO compatibility without disposable fixtures.
+- Synthetic tests exercise the four authentication selections, explicit identity and keepalive flags using fixed `ssh -G -F /dev/null` (no network), literal path validation without reading keys, and actual one-shot helper concurrency/late invocation. Full password+OTP and certificate login fixtures, native UI, and multi-platform acceptance remain open.
+
 
 ## 2. SFTP design
 

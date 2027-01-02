@@ -8,11 +8,12 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use workspace_core::ssh_keepalive::Keepalive;
 
 use super::{Environment, Protocol};
 
 const APP_ID: i64 = 0x4d525749;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 pub(super) const MAX_HOSTS: i64 = 20_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +255,13 @@ fn open(path: &Path) -> Result<Connection, Failure> {
         )
         .map_err(|_| OPEN_ERROR)?;
     }
+    if version < 4 {
+        tx.execute_batch(
+            "ALTER TABLE hosts ADD COLUMN ssh_keepalive_seconds INTEGER NOT NULL DEFAULT 15
+             CHECK(ssh_keepalive_seconds IN (0, 15, 60));",
+        )
+        .map_err(|_| OPEN_ERROR)?;
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|_| OPEN_ERROR)?;
@@ -264,7 +272,7 @@ fn open(path: &Path) -> Result<Connection, Failure> {
 
 fn read(connection: &Connection) -> Result<Vec<Host>, Failure> {
     let mut stmt = connection
-        .prepare("SELECT id, revision, name, address, port, protocol, environment, tags, favorite, identity_path, proxy_jump FROM hosts ORDER BY name COLLATE NOCASE, id LIMIT ?1")
+        .prepare("SELECT id, revision, name, address, port, protocol, environment, tags, favorite, identity_path, proxy_jump, ssh_keepalive_seconds FROM hosts ORDER BY name COLLATE NOCASE, id LIMIT ?1")
         .map_err(|_| READ_ERROR)?;
     let rows = stmt
         .query_map([MAX_HOSTS + 1], |row| {
@@ -280,6 +288,7 @@ fn read(connection: &Connection) -> Result<Vec<Host>, Failure> {
                 row.get::<_, i64>(8)?,
                 row.get::<_, Option<String>>(9)?.map(PathBuf::from),
                 row.get(10)?,
+                row.get::<_, u16>(11)?,
             ))
         })
         .map_err(|_| READ_ERROR)?;
@@ -297,6 +306,7 @@ fn read(connection: &Connection) -> Result<Vec<Host>, Failure> {
             favorite,
             identity_path,
             proxy_jump,
+            keepalive_seconds,
         ) = row.map_err(|_| READ_ERROR)?;
         let favorite = match favorite {
             0 => false,
@@ -320,6 +330,7 @@ fn read(connection: &Connection) -> Result<Vec<Host>, Failure> {
             options: ConnectionOptions {
                 identity_path,
                 proxy_jump,
+                keepalive: Keepalive::from_interval_seconds(keepalive_seconds).ok_or(READ_ERROR)?,
             },
         });
     }
@@ -337,6 +348,7 @@ pub(super) fn load(path: &Path) -> Result<Vec<Host>, Failure> {
 pub(crate) struct ConnectionOptions {
     pub identity_path: Option<PathBuf>,
     pub proxy_jump: Option<String>,
+    pub keepalive: Keepalive,
 }
 
 fn apply_options(tx: &Connection, id: &str, options: &ConnectionOptions) -> Result<(), Failure> {
@@ -359,8 +371,8 @@ fn apply_options(tx: &Connection, id: &str, options: &ConnectionOptions) -> Resu
     }
     if tx
         .execute(
-            "UPDATE hosts SET identity_path=?1, proxy_jump=?2 WHERE id=?3",
-            params![identity, options.proxy_jump, id],
+            "UPDATE hosts SET identity_path=?1, proxy_jump=?2, ssh_keepalive_seconds=?3 WHERE id=?4",
+            params![identity, options.proxy_jump, options.keepalive.interval_seconds(), id],
         )
         .map_err(|_| WRITE_ERROR)?
         != 1
@@ -718,7 +730,7 @@ mod tests {
         let path = root.path().join("private").join("inventory.sqlite3");
         let (hosts, _) = write(&path, Change::Insert(sample())).unwrap();
         let connection = Connection::open(&path).unwrap();
-        connection.execute_batch("ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; PRAGMA user_version=2;").unwrap();
+        connection.execute_batch("ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; ALTER TABLE hosts DROP COLUMN ssh_keepalive_seconds; PRAGMA user_version=2;").unwrap();
         drop(connection);
         assert_eq!(load(&path).unwrap(), hosts);
         assert_eq!(
@@ -739,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_options_store_only_path_and_proxy_metadata() {
+    fn connection_options_store_only_path_proxy_and_keepalive_metadata() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("private").join("inventory.sqlite3");
         let (_, id) = write(&path, Change::Insert(sample())).unwrap();
@@ -748,6 +760,7 @@ mod tests {
         let options = ConnectionOptions {
             identity_path: Some(root.path().join("id_ed25519")),
             proxy_jump: Some("jump.example.test:22".into()),
+            keepalive: Keepalive::Off,
         };
         let change = || Change::Update {
             id: host.id.clone(),
@@ -786,6 +799,46 @@ mod tests {
     }
 
     #[test]
+    fn v3_upgrade_defaults_existing_profiles_and_round_trips_each_keepalive() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("private").join("inventory.sqlite3");
+        let (records, _) = write(&path, Change::Insert(sample())).unwrap();
+        let original = records[0].clone();
+        let connection = open(&path).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE hosts DROP COLUMN ssh_keepalive_seconds; PRAGMA user_version=3;",
+            )
+            .unwrap();
+        drop(connection);
+        assert_eq!(load(&path).unwrap(), vec![original]);
+        for keepalive in Keepalive::ALL {
+            let host = load(&path).unwrap().pop().unwrap();
+            let options = ConnectionOptions {
+                keepalive,
+                ..host.options.clone()
+            };
+            write_with_options(
+                &path,
+                Change::Update {
+                    id: host.id,
+                    revision: host.revision,
+                    profile: host.profile,
+                },
+                Some(&options),
+            )
+            .unwrap();
+            assert_eq!(read_snapshot(&path).unwrap()[0].options, options);
+        }
+        let connection = open(&path).unwrap();
+        assert!(
+            connection
+                .execute("UPDATE hosts SET ssh_keepalive_seconds=99", [])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn v1_upgrade_preserves_records_and_favorite_writes_use_revision() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("private").join("inventory.sqlite3");
@@ -795,7 +848,7 @@ mod tests {
 
         let connection = open(&path).unwrap();
         connection
-            .execute_batch("ALTER TABLE hosts DROP COLUMN favorite; ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; PRAGMA user_version=1;")
+            .execute_batch("ALTER TABLE hosts DROP COLUMN favorite; ALTER TABLE hosts DROP COLUMN identity_path; ALTER TABLE hosts DROP COLUMN proxy_jump; ALTER TABLE hosts DROP COLUMN ssh_keepalive_seconds; PRAGMA user_version=1;")
             .unwrap();
         drop(connection);
 
