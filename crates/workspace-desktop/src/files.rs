@@ -1,4 +1,5 @@
 mod local;
+mod review;
 
 use gpui::{
     App, Context, Div, FontWeight, PathPromptOptions, SharedString, Stateful, Window, div,
@@ -301,10 +302,10 @@ enum SafetyDialog {
         acknowledged: bool,
     },
     ConfirmDelete {
-        entry: RemoteEntry,
+        review: review::Confirmation,
     },
     Rename {
-        entry: RemoteEntry,
+        review: review::Confirmation,
     },
 }
 
@@ -322,6 +323,9 @@ pub(super) struct Screen {
     sftp_path: Option<gpui::Entity<Input>>,
     sftp_name: Option<gpui::Entity<Input>>,
     rename_input: Option<gpui::Entity<Input>>,
+    rename_error: Option<String>,
+    delete_cancel_focus: Option<gpui::FocusHandle>,
+    mutation_review_revision: u64,
     sftp: Option<Arc<SftpClient>>,
     host_generation: u64,
     active_host: Option<HostTarget>,
@@ -445,6 +449,8 @@ impl Screen {
         self.remote_selected = None;
         self.safety_dialog = None;
         self.pending_overwrite = None;
+        self.rename_input = None;
+        self.rename_error = None;
         self.active_host = Some(target);
         self.transfers = false;
     }
@@ -513,6 +519,8 @@ impl Screen {
         self.remote_selected = None;
         self.safety_dialog = None;
         self.pending_overwrite = None;
+        self.rename_input = None;
+        self.rename_error = None;
         if let Some(input) = &self.sftp_path {
             input.update(cx, |input, cx| {
                 input.value = "/".into();
@@ -573,6 +581,7 @@ impl Screen {
         if self.safety_dialog.take().is_some() {
             self.pending_overwrite = None;
             self.rename_input = None;
+            self.rename_error = None;
             true
         } else {
             false
@@ -831,6 +840,7 @@ impl Screen {
             &self.sftp_name,
             &self.local_filter,
             &self.remote_filter,
+            &self.rename_input,
         ]
         .into_iter()
         .flatten()
@@ -857,6 +867,9 @@ impl Screen {
                 Input::new("name", String::new(), 255, cx).with_placeholder_vi("tên mới")
             })),
             rename_input: None,
+            rename_error: None,
+            delete_cancel_focus: Some(cx.focus_handle().tab_stop(true)),
+            mutation_review_revision: 0,
             sftp: None,
             host_generation: 0,
             active_host: None,
@@ -1310,25 +1323,96 @@ impl Screen {
         Ok(name)
     }
 
-    fn remote_delete(&mut self, cx: &mut Context<Desktop>) {
-        let Some(entry) = self.remote_selected.clone() else {
+    /// Freeze the exact live selection, including identity, account and native
+    /// connection generation. A stale/out-of-directory row is never actionable.
+    fn mutation_target(&self) -> Option<review::Target> {
+        if self.remote_loading || self.sftp.is_none() {
+            return None;
+        }
+        let entry = self.remote_selected.as_ref()?;
+        if !self.remote_entries.as_ref()?.contains(entry) {
+            return None;
+        }
+        let host = self.active_host.as_ref()?;
+        let target = review::Target {
+            generation: self.host_generation,
+            host_id: self.host_id.clone(),
+            host_label: host.display_label(),
+            endpoint: host.endpoint(),
+            username: self.session_user.clone()?,
+            environment: match host.environment {
+                Some(Environment::Development) => review::Environment::Development,
+                Some(Environment::Staging) => review::Environment::Staging,
+                Some(Environment::Production) => review::Environment::Production,
+                None => review::Environment::Unclassified,
+            },
+            directory: sftp::sanitize_remote_path(&self.remote_path).ok()?,
+            name: entry.name.clone(),
+            path: entry.path.clone(),
+            kind: match entry.kind {
+                EntryKind::File => review::ItemKind::File,
+                EntryKind::Directory => review::ItemKind::Directory,
+                EntryKind::Symlink => review::ItemKind::Symlink,
+                EntryKind::Other => review::ItemKind::Other,
+            },
+            size: entry.size,
+        };
+        (target.is_direct_child() && sftp::sanitize_remote_path(&target.path).is_ok())
+            .then_some(target)
+    }
+
+    fn mutation_target_matches(&self, target: &review::Target) -> bool {
+        target.matches(self.mutation_target().as_ref())
+    }
+
+    fn begin_mutation_review(&mut self) -> Option<review::Confirmation> {
+        if self.safety_dialog.is_some() {
+            return None;
+        }
+        let target = self.mutation_target()?;
+        self.mutation_review_revision = self.mutation_review_revision.wrapping_add(1);
+        Some(review::Confirmation {
+            revision: self.mutation_review_revision,
+            target,
+        })
+    }
+
+    fn remote_delete(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        let Some(review) = self.begin_mutation_review() else {
             return;
         };
-        self.safety_dialog = Some(SafetyDialog::ConfirmDelete { entry });
+        self.safety_dialog = Some(SafetyDialog::ConfirmDelete { review });
+        if let Some(focus) = &self.delete_cancel_focus {
+            window.focus(focus);
+        }
         cx.notify();
     }
 
-    fn execute_remote_delete(&mut self, entry: RemoteEntry, cx: &mut Context<Desktop>) {
+    fn execute_remote_delete(&mut self, reviewed: review::Confirmation, cx: &mut Context<Desktop>) {
+        let pending = match &self.safety_dialog {
+            Some(SafetyDialog::ConfirmDelete { review }) => Some(review),
+            _ => None,
+        };
+        if !reviewed.permits(pending, self.mutation_target().as_ref()) {
+            cx.notify();
+            return;
+        }
+        let target = reviewed.target;
         let Some(client) = self.sftp.clone() else {
             return;
         };
-        let generation = self.host_generation;
+        let generation = target.generation;
+        let path = target.path;
+        let kind = match target.kind {
+            review::ItemKind::File => EntryKind::File,
+            review::ItemKind::Directory => EntryKind::Directory,
+            review::ItemKind::Symlink => EntryKind::Symlink,
+            review::ItemKind::Other => EntryKind::Other,
+        };
+        let current = target.directory;
         self.safety_dialog = None;
         self.remote_loading = true;
         self.remote_error = None;
-        let path = entry.path.clone();
-        let kind = entry.kind;
-        let current = self.remote_path.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
@@ -1355,44 +1439,68 @@ impl Screen {
         .detach();
     }
 
-    fn remote_rename(&mut self, cx: &mut Context<Desktop>) {
-        let (Some(client), Some(entry)) = (self.sftp.clone(), self.remote_selected.clone()) else {
+    fn remote_rename(&mut self, reviewed: review::Confirmation, cx: &mut Context<Desktop>) {
+        let pending = match &self.safety_dialog {
+            Some(SafetyDialog::Rename { review }) => Some(review),
+            _ => None,
+        };
+        if !reviewed.target.rename_available()
+            || !reviewed.permits(pending, self.mutation_target().as_ref())
+        {
+            cx.notify();
+            return;
+        }
+        let review = reviewed.target;
+        let Some(client) = self.sftp.clone() else {
             return;
         };
+        // An IME composition is not a reviewed final name.
+        if self
+            .rename_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).has_marked_text())
+        {
+            self.rename_error = Some(
+                t(
+                    "Finish composing the new name first.",
+                    "Hãy nhập xong tên mới trước.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
         let name = self
             .rename_input
             .as_ref()
-            .map(|input| input.read(cx).value.trim().to_owned())
+            .map(|input| input.read(cx).value.clone())
             .unwrap_or_default();
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
-            || name.contains('\0')
-            || name.chars().any(char::is_control)
-        {
-            self.remote_error =
-                Some(t("Enter a valid remote name.", "Nhập tên từ xa hợp lệ.").into());
+        if name == review.name {
+            self.rename_error =
+                Some(t("Enter a different name.", "Nhập tên khác tên hiện tại.").into());
+            cx.notify();
             return;
         }
-        let parent =
-            entry.path.rsplit_once('/').map_or(
-                "/",
-                |(parent, _)| if parent.is_empty() { "/" } else { parent },
-            );
-        let target = if parent == "/" {
-            format!("/{name}")
-        } else {
-            format!("{parent}/{name}")
+        let Some(target) = review
+            .rename_destination(&name)
+            .filter(|target| sftp::sanitize_remote_path(target).is_ok())
+        else {
+            self.rename_error =
+                Some(t("Enter a valid remote name.", "Nhập tên từ xa hợp lệ.").into());
+            cx.notify();
+            return;
         };
-        let generation = self.host_generation;
-        let current = self.remote_path.clone();
-        let host = self
-            .active_host
-            .clone()
-            .unwrap_or_else(|| HostTarget::from_endpoint("unknown", 22));
+        let Some(host) = self.active_host.clone() else {
+            return;
+        };
+        let generation = review.generation;
+        let current = review.directory;
+        let entry_path = review.path;
+        self.safety_dialog = None;
+        self.rename_input = None;
+        self.rename_error = None;
         let retry_client = client.clone();
-        let from_path = entry.path.clone();
+        let from_path = entry_path.clone();
         let to_path = target.clone();
         self.remote_loading = true;
         self.remote_error = None;
@@ -1400,7 +1508,7 @@ impl Screen {
             let result =
                 cx.background_executor()
                     .spawn(async move {
-                        client.rename(&entry.path, &target, sftp::ConflictPolicy::Reject)
+                        client.rename(&entry_path, &target, sftp::ConflictPolicy::Reject)
                     })
                     .await;
             let _ = view.update(cx, |desktop, cx| {
@@ -1826,6 +1934,26 @@ impl Screen {
 
     fn remote_controls(&self, hosts: &[Host], cx: &mut Context<Desktop>) -> Div {
         let ssh_hosts = saved_ssh_hosts(hosts);
+        let mutation_target = self.mutation_target();
+        let can_delete = mutation_target.is_some() && self.safety_dialog.is_none();
+        let can_rename = can_delete
+            && mutation_target
+                .as_ref()
+                .is_some_and(review::Target::rename_available);
+        let rename_unavailable = if mutation_target
+            .as_ref()
+            .is_some_and(|item| !item.rename_available())
+        {
+            t(
+                "Only regular files can be renamed without replacing a destination.",
+                "Chỉ đổi tên được tệp thường mà không ghi đè đích.",
+            )
+        } else {
+            t(
+                "Wait for the current listing and select the remote item again.",
+                "Chờ tải danh sách hiện tại rồi chọn lại mục từ xa.",
+            )
+        };
         let ring = focus_ring();
         div()
             .flex()
@@ -2076,30 +2204,41 @@ impl Screen {
                                     ),
                             )
                             .child(
-                                button("files-rename", t("Rename…", "Đổi tên…"), false).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        if let Some(entry) = this.files.remote_selected.clone() {
-                                            let initial_name = entry.name.clone();
-                                            let input = cx.new(|cx| {
-                                                Input::new("New name", initial_name, 255, cx)
-                                                    .with_placeholder_vi("Tên mới")
-                                            });
-                                            window.focus(&input.read(cx).focus);
-                                            this.files.rename_input = Some(input);
-                                            this.files.safety_dialog =
-                                                Some(SafetyDialog::Rename { entry });
-                                            cx.notify();
-                                        }
+                                button("files-rename", t("Rename…", "Đổi tên…"), false)
+                                    .when(!can_rename, |btn| {
+                                        btn.opacity(0.45).cursor_default()
+                                            .tooltip(move |_, cx| text_tooltip(rename_unavailable, cx))
+                                    })
+                                    .when(can_rename, |btn| {
+                                        btn.on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(review) = this.files.begin_mutation_review().filter(|review| review.target.rename_available()) {
+                                                let initial_name = review.target.name.clone();
+                                                let input = cx.new(|cx| {
+                                                    Input::new("New name", initial_name, 255, cx)
+                                                        .with_placeholder_vi("Tên mới")
+                                                });
+                                                window.focus(&input.read(cx).focus);
+                                                this.files.rename_input = Some(input);
+                                                this.files.rename_error = None;
+                                                this.files.safety_dialog =
+                                                    Some(SafetyDialog::Rename { review });
+                                                cx.notify();
+                                            }
+                                        }))
                                     }),
-                                ),
                             )
                             .child(
                                 button("files-delete", t("Delete…", "Xóa…"), false)
                                     .border_color(rgb(theme::status_danger()))
                                     .text_color(rgb(theme::status_danger()))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.files.remote_delete(cx)),
-                                    ),
+                                    .when(!can_delete, |btn| {
+                                        let tip = t("Wait for the current listing and select the remote item again.", "Chờ tải danh sách hiện tại rồi chọn lại mục từ xa.");
+                                        btn.opacity(0.45).cursor_default()
+                                            .tooltip(move |_, cx| text_tooltip(tip, cx))
+                                    })
+                                    .when(can_delete, |btn| btn.on_click(
+                                        cx.listener(|this, _, window, cx| this.files.remote_delete(window, cx)),
+                                    )),
                             )
                         })
                         .child(
@@ -3391,117 +3530,113 @@ impl Screen {
                             ),
                     )
             }
-            SafetyDialog::ConfirmDelete { entry } => {
-                let target = entry.clone();
-                let host_label = self
-                    .active_host
-                    .as_ref()
-                    .map(HostTarget::display_label)
-                    .unwrap_or_else(|| t("remote host", "máy chủ từ xa").to_owned());
-                let is_prod = self
-                    .active_host
-                    .as_ref()
-                    .is_some_and(HostTarget::is_production);
+            SafetyDialog::ConfirmDelete { review } => {
+                let reviewed = review.clone();
+                let target = &review.target;
+                let current = self.mutation_target_matches(target);
+                let vi = theme::is_vi();
+                let is_prod = target.environment.is_production();
                 div()
                     .p_4()
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(heading(t("Confirm delete?", "Xác nhận xóa?")))
+                    .min_w_0()
+                    .child(heading(target.kind.delete_title(vi)))
                     .when(is_prod, |col| {
                         col.child(callout_box(
                             ShellIcon::AlertTriangle,
                             theme::prod(),
                             theme::warning_bg(),
                             theme::prod(),
-                            t("Production host", "Máy chủ Production"),
-                            if theme::is_vi() {
-                                format!(
-                                    "Bạn đang xóa tệp trực tiếp trên máy chủ Production {host_label}."
-                                )
-                            } else {
-                                format!(
-                                    "You are deleting a file directly on Production host {host_label}."
-                                )
-                            },
+                            t(
+                                "Production host — cannot be undone",
+                                "Máy chủ Production — không thể hoàn tác",
+                            ),
+                            target.kind.delete_effect(vi),
                         ))
                     })
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child(if theme::is_vi() {
-                                format!("Xóa \"{}\" ({}) trên {host_label}?", entry.name, entry.path)
-                            } else {
-                                format!("Delete \"{}\" ({}) on {host_label}?", entry.name, entry.path)
-                            }),
-                    )
+                    .when(!is_prod, |col| {
+                        col.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::text()))
+                                .child(target.kind.delete_effect(vi)),
+                        )
+                    })
+                    .child(mutation_review_details(target))
+                    .when(!current, |col| col.child(stale_mutation_message()))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .justify_end()
                             .gap_2()
-                            .child(button("delete-cancel", t("Cancel", "Hủy"), false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.files.safety_dialog = None;
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(
+                                button("delete-cancel", t("Keep existing", "Giữ nguyên"), true)
+                                    .when_some(self.delete_cancel_focus.clone(), |btn, focus| {
+                                        btn.track_focus(&focus)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.files.dismiss_safety_dialog(cx);
+                                    })),
+                            )
                             .child(
                                 button("delete-confirm", t("Delete", "Xóa"), false)
                                     .bg(rgb(theme::danger_bg()))
                                     .border_color(rgb(theme::status_danger()))
                                     .text_color(rgb(theme::status_danger()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.files.execute_remote_delete(target.clone(), cx);
-                                    })),
+                                    .when(!current, |btn| btn.opacity(0.45).cursor_default())
+                                    .when(current, |btn| {
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.files.execute_remote_delete(reviewed.clone(), cx);
+                                        }))
+                                    }),
                             ),
                     )
             }
-            SafetyDialog::Rename { entry } => {
-                let host_label = self
-                    .active_host
-                    .as_ref()
-                    .map(HostTarget::display_label)
-                    .unwrap_or_else(|| t("remote host", "máy chủ từ xa").to_owned());
+            SafetyDialog::Rename { review } => {
+                let reviewed = review.clone();
+                let target = &review.target;
+                let current = self.mutation_target_matches(target) && target.rename_available();
                 div()
                     .p_4()
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(heading(t("Rename file?", "Đổi tên tệp?")))
+                    .min_w_0()
+                    .child(heading(t("Rename remote file", "Đổi tên tệp từ xa")))
+                    .child(mutation_review_details(target))
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(theme::muted()))
-                            .child(if theme::is_vi() {
-                                format!("Đổi tên \"{}\" trên {host_label} thành:", entry.name)
-                            } else {
-                                format!("Rename \"{}\" on {host_label} to:", entry.name)
-                            }),
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(t("New name", "Tên mới")),
                     )
                     .children(self.rename_input.clone())
+                    .when_some(self.rename_error.clone(), |col, message| {
+                        col.child(field_error(message))
+                    })
+                    .when(!current, |col| col.child(stale_mutation_message()))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .justify_end()
                             .gap_2()
                             .child(button("rename-cancel", t("Cancel", "Hủy"), false).on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    this.files.safety_dialog = None;
-                                    this.files.rename_input = None;
-                                    cx.notify();
+                                    this.files.dismiss_safety_dialog(cx);
                                 }),
                             ))
                             .child(
-                                button("rename-confirm", t("Rename", "Đổi tên"), true).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.files.safety_dialog = None;
-                                        this.files.remote_rename(cx);
-                                        this.files.rename_input = None;
-                                        cx.notify();
+                                button("rename-confirm", t("Rename", "Đổi tên"), true)
+                                    .when(!current, |btn| btn.opacity(0.45).cursor_default())
+                                    .when(current, |btn| {
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.files.remote_rename(reviewed.clone(), cx);
+                                        }))
                                     }),
-                                ),
                             ),
                     )
             }
@@ -3515,6 +3650,55 @@ impl Screen {
             ),
         )
     }
+}
+
+fn mutation_review_details(target: &review::Target) -> Div {
+    div()
+        .p_2()
+        .min_w_0()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(if target.environment.is_production() {
+            theme::prod()
+        } else {
+            theme::border()
+        }))
+        .bg(rgb(theme::bg()))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(key_value_row(
+            t("Target host", "Máy chủ đích"),
+            target.host_label.clone(),
+            true,
+        ))
+        .child(key_value_row(
+            t("Account", "Tài khoản"),
+            target.username.clone(),
+            true,
+        ))
+        .child(key_value_row(
+            t("Environment", "Môi trường"),
+            target.environment.label(theme::is_vi()),
+            false,
+        ))
+        .child(key_value_row(
+            t("Remote path", "Đường dẫn từ xa"),
+            target.path.clone(),
+            true,
+        ))
+        .child(key_value_row(
+            t("Item type", "Loại mục"),
+            target.kind.label(theme::is_vi()),
+            false,
+        ))
+}
+
+fn stale_mutation_message() -> Div {
+    field_error(t(
+        "The remote selection or connection changed. Cancel and select the item again before continuing.",
+        "Lựa chọn hoặc kết nối từ xa đã thay đổi. Hãy hủy và chọn lại mục trước khi tiếp tục.",
+    ))
 }
 
 impl Drop for Screen {
@@ -3951,6 +4135,83 @@ mod tests {
         screen.activate("files-browser");
         assert!(!screen.transfers);
         assert_eq!(screen.pane, Pane::Remote);
+    }
+
+    #[test]
+    fn remote_mutation_review_rejects_changed_selection_session_and_directory() {
+        let host = HostTarget {
+            name: "fixture-prod".into(),
+            address: "fixture.example.test".into(),
+            port: 22,
+            environment: Some(Environment::Production),
+        };
+        let entry = RemoteEntry {
+            name: "original.txt".into(),
+            path: "/srv/fixture/original.txt".into(),
+            kind: EntryKind::File,
+            size: 32,
+        };
+        let other = RemoteEntry {
+            name: "other.txt".into(),
+            path: "/srv/fixture/other.txt".into(),
+            kind: EntryKind::File,
+            size: 64,
+        };
+        let mut screen = Screen::default();
+        screen.active_host = Some(host.clone());
+        screen.host_id = Some("fixture-host".into());
+        screen.session_user = Some("fixture-user".into());
+        screen.remote_path = "/srv/fixture/".into();
+        screen.remote_entries = Some(vec![entry.clone(), other.clone()]);
+        screen.remote_selected = Some(entry.clone());
+        // SftpClient::new validates metadata only. No operation/process is started.
+        screen.sftp = Some(Arc::new(
+            SftpClient::new(
+                sftp::Endpoint::new(&host.address, host.port).unwrap(),
+                "fixture-user",
+                "/nonexistent/fixture-known-hosts",
+            )
+            .unwrap(),
+        ));
+        let confirmation = screen.begin_mutation_review().unwrap();
+        let target = confirmation.target.clone();
+        assert_eq!(target.directory, "/srv/fixture");
+        assert_eq!(target.username, "fixture-user");
+        assert!(target.environment.is_production());
+        screen.safety_dialog = Some(SafetyDialog::ConfirmDelete {
+            review: confirmation.clone(),
+        });
+        assert!(screen.mutation_target_matches(&target));
+
+        screen.remote_selected = Some(other);
+        assert!(!screen.mutation_target_matches(&target));
+        screen.remote_selected = Some(entry.clone());
+        screen.remote_loading = true;
+        assert!(!screen.mutation_target_matches(&target));
+        screen.remote_loading = false;
+        screen.remote_path = "/srv/stale".into();
+        assert!(screen.mutation_target().is_none());
+        screen.remote_path = "/srv/fixture".into();
+        screen.session_user = Some("different-user".into());
+        assert!(!screen.mutation_target_matches(&target));
+        screen.session_user = Some("fixture-user".into());
+        screen.host_generation += 1;
+        assert!(!screen.mutation_target_matches(&target));
+
+        assert!(screen.dismiss_safety_dialog_state());
+        assert!(screen.safety_dialog.is_none());
+        assert_eq!(screen.remote_selected.as_ref(), Some(&entry));
+        assert!(screen.sftp.is_some());
+        assert!(!screen.dismiss_safety_dialog_state());
+        // Cancel also discards a rename's invalid-input message, without touching the browser.
+        let current = screen.begin_mutation_review().unwrap();
+        assert_ne!(current.revision, confirmation.revision);
+        assert!(!confirmation.permits(Some(&current), Some(&current.target)));
+        screen.safety_dialog = Some(SafetyDialog::Rename { review: current });
+        screen.rename_error = Some("invalid name".into());
+        assert!(screen.dismiss_safety_dialog_state());
+        assert!(screen.rename_error.is_none());
+        assert_eq!(screen.remote_selected.as_ref(), Some(&entry));
     }
 
     #[test]
