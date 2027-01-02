@@ -1241,16 +1241,75 @@ impl Desktop {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match Terminal::start() {
+        let options = match self.settings.local_shell_options() {
+            Ok(options) => options,
+            Err(error) => {
+                self.show_toast(error, cx);
+                return;
+            }
+        };
+        if options == workspace_core::terminal::LocalShellOptions::default() {
+            // Preserve the existing default worker and context.
+            let result =
+                Terminal::start().map_err(|_| "Could not start the local terminal worker.");
+            self.attach_local_terminal(result, true, window, cx);
+            return;
+        }
+        // A chosen folder can be on a slow/removable volume. Validate and
+        // prepare off the UI thread; a late arrival must not steal focus.
+        let requested_tab = self.tab;
+        let input_token = self.terminal_input_token();
+        let task = cx
+            .background_executor()
+            .spawn(async move { Terminal::start_local(&options) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                let show = this.tab == requested_tab && this.terminal_input_token() == input_token;
+                this.attach_local_terminal(result, show, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn attach_local_terminal(
+        &mut self,
+        result: Result<Terminal, &'static str>,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing {
+            return;
+        }
+        match result {
             Ok(terminal) => {
                 self.settings
                     .record_activity("Local terminal", "Shell started", "Running");
-                self.attach_terminal(terminal_ui::Session::new(terminal, None), true, window, cx)
+                let session = terminal_ui::Session::new(terminal, None);
+                if show {
+                    self.attach_terminal(session, true, window, cx);
+                } else {
+                    // A late custom-directory validation must not invoke the
+                    // ordinary first-tab foreground convenience after the user
+                    // has navigated elsewhere.
+                    self.sessions.push(session, false);
+                    self.watch_terminals(window, cx);
+                    self.show_toast(
+                        t(
+                            "Local terminal ready in a background tab.",
+                            "Terminal cục bộ đã mở ở tab nền.",
+                        ),
+                        cx,
+                    );
+                    cx.notify();
+                }
             }
-            Err(_) => {
+            Err(error) => {
                 self.settings
                     .record_activity("Local terminal", "Shell start", "Failed");
-                self.error = Some("Could not start the local terminal worker.");
+                self.error = Some(error);
+                self.show_toast(error, cx);
                 cx.notify();
             }
         }

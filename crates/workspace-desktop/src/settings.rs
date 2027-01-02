@@ -1,3 +1,5 @@
+mod local_shell;
+
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -171,6 +173,7 @@ pub(super) struct ActivityEntry {
 
 pub(super) struct Screen {
     section: Section,
+    local_shell: local_shell::Screen,
     theme_mode: ThemeMode,
     language: Language,
     terminal_font_size: u8,
@@ -202,6 +205,7 @@ impl Default for Screen {
     fn default() -> Self {
         Self {
             section: Section::default(),
+            local_shell: Default::default(),
             theme_mode: ThemeMode::Dark,
             language: Language::default(),
             terminal_font_size: DEFAULT_FONT_SIZE,
@@ -302,6 +306,7 @@ impl Screen {
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             input
         });
+        screen.local_shell = local_shell::Screen::new(cx);
         screen.credential_label = Some(cx.new(|cx| {
             home::Input::new("Credential label", String::new(), 120, cx)
                 .with_placeholder_vi("Nhãn thông tin đăng nhập")
@@ -311,6 +316,12 @@ impl Screen {
                 .with_placeholder_vi("Bí mật (lưu vào Keychain)")
         }));
         screen
+    }
+
+    pub(super) fn local_shell_options(
+        &self,
+    ) -> Result<workspace_core::terminal::LocalShellOptions, &'static str> {
+        self.local_shell.options()
     }
 
     pub(super) fn theme_mode(&self) -> ThemeMode {
@@ -827,7 +838,7 @@ impl Screen {
     }
 
     fn terminal_tab(&self, cx: &mut Context<Desktop>) -> Div {
-        section_card(
+        let typography = section_card(
             t("Terminal typography", "Kiểu chữ Terminal"),
             Some(t(
                 "Font size is persisted locally and applied to SSH and local PTY sessions.",
@@ -875,7 +886,13 @@ impl Screen {
                 .when_some(self.font_size_error, |panel, message| {
                     panel.child(field_error(message))
                 }),
-        )
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(typography)
+            .child(self.local_shell.view(cx))
     }
 
     fn shortcuts_tab(&self) -> Div {

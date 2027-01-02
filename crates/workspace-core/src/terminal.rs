@@ -35,6 +35,130 @@ const POLL: Duration = Duration::from_millis(15);
 const MAX_INPUT: usize = 256;
 const SHELL_PROMPT: &str = "workspace> ";
 
+/// Fixed platform-provided shells; no arbitrary executable or command string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalShell {
+    #[default]
+    System,
+    #[cfg(unix)]
+    Bash,
+    #[cfg(unix)]
+    Zsh,
+}
+
+impl LocalShell {
+    pub const ALL: &'static [Self] = &[
+        Self::System,
+        #[cfg(unix)]
+        Self::Bash,
+        #[cfg(unix)]
+        Self::Zsh,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            #[cfg(unix)]
+            Self::Bash => "bash",
+            #[cfg(unix)]
+            Self::Zsh => "zsh",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|shell| shell.id() == value)
+    }
+
+    pub fn available(self) -> bool {
+        self.executable().is_ok()
+    }
+
+    fn executable(self) -> Result<PathBuf, &'static str> {
+        let executable = match self {
+            Self::System => shell_path().map_err(|_| "The system shell could not be located.")?,
+            #[cfg(unix)]
+            Self::Bash => PathBuf::from("/bin/bash"),
+            #[cfg(unix)]
+            Self::Zsh => PathBuf::from("/bin/zsh"),
+        };
+        let metadata = std::fs::metadata(&executable).map_err(
+            |_| "The selected system shell is unavailable. Choose another shell in Settings.",
+        )?;
+        if !executable.is_absolute() || !metadata.is_file() {
+            return Err(
+                "The selected system shell is not an executable file. Choose another shell.",
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return Err("The selected system shell is not executable. Choose another shell.");
+            }
+        }
+        Ok(executable)
+    }
+}
+
+/// Non-secret per-device preferences. None retains the disposable working
+/// directory; HOME remains disposable even with a user-selected directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalShellOptions {
+    shell: LocalShell,
+    directory: Option<PathBuf>,
+}
+
+impl LocalShellOptions {
+    pub fn new(shell: LocalShell, directory: Option<PathBuf>) -> Result<Self, &'static str> {
+        if let Some(path) = &directory {
+            validate_local_directory_path(path)?;
+        }
+        Ok(Self { shell, directory })
+    }
+
+    pub fn shell(&self) -> LocalShell {
+        self.shell
+    }
+    pub fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
+    }
+
+    /// Does not spawn. Revalidate the directory at the time of an explicit start.
+    pub fn validated(&self) -> Result<Self, &'static str> {
+        self.shell.executable()?;
+        let directory = if let Some(path) = &self.directory {
+            validate_local_directory_path(path)?;
+            let canonical = path.canonicalize().map_err(|_| "The selected starting folder is unavailable. Choose another folder in Settings.")?;
+            validate_local_directory_path(&canonical)?;
+            if !canonical.is_dir() {
+                return Err(
+                    "The selected starting path is not a directory. Choose a folder in Settings.",
+                );
+            }
+            Some(canonical)
+        } else {
+            None
+        };
+        Ok(Self {
+            shell: self.shell,
+            directory,
+        })
+    }
+}
+
+fn validate_local_directory_path(path: &Path) -> Result<(), &'static str> {
+    if !path.is_absolute()
+        || path
+            .to_str()
+            .is_none_or(|value| value.len() > 4096 || value.chars().any(char::is_control))
+    {
+        return Err(
+            "Choose an absolute starting folder without control characters (at most 4096 bytes).",
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Starting,
@@ -572,6 +696,25 @@ impl Terminal {
         Self::start_worker(Arc::new(AtomicBool::new(false)), run_local)
     }
 
+    /// Starts only after an explicit caller action. Neither validation nor
+    /// saving preferences allocates a PTY or opens a shell.
+    pub fn start_local(options: &LocalShellOptions) -> Result<Self, &'static str> {
+        if *options == LocalShellOptions::default() {
+            return Self::start().map_err(|_| "Could not start the local terminal worker.");
+        }
+        let options = options.validated()?;
+        Self::start_worker(
+            Arc::new(AtomicBool::new(false)),
+            move |input, stop, display| {
+                // A selected removable/network directory can disappear between the
+                // request and worker launch. Fail; never silently fall back to HOME.
+                let options = options.validated()?;
+                run_local_with_options(options, input, stop, display)
+            },
+        )
+        .map_err(|_| "Could not start the local terminal worker.")
+    }
+
     /// Starts a raw 115200-baud session on a macOS serial character device.
     ///
     /// Only `/dev/cu.<name>` devices are accepted. The device is opened without
@@ -842,7 +985,100 @@ fn shell_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&path[..length])).join("cmd.exe"))
 }
 
+#[cfg(unix)]
+fn literal_env_file(path: &Path) -> Result<PathBuf, &'static str> {
+    // POSIX sh expands ENV before reading it. Only use our canonical private
+    // startup file, with no characters that could cause shell expansion.
+    let path = path
+        .canonicalize()
+        .map_err(|_| "Could not locate the private shell startup file.")?;
+    if !path.is_absolute()
+        || path.to_str().is_none_or(|value| {
+            value.contains(['$', '`', '\\', '"', '\'']) || value.chars().any(char::is_control)
+        })
+    {
+        return Err("The private shell startup path contains unsupported characters.");
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn isolated_unix_shell(executable: PathBuf, home: &Path) -> CommandBuilder {
+    let mut command = CommandBuilder::new(executable);
+    command.env_clear();
+    command.cwd(home);
+    command.env("HOME", home);
+    command.env("TERM", "xterm");
+    command.env("INPUTRC", "/dev/null");
+    command.env("PATH", "/usr/bin:/bin");
+    command.env("LANG", "C.UTF-8");
+    command
+}
+
+fn configured_shell(
+    home: &Path,
+    options: &LocalShellOptions,
+) -> Result<CommandBuilder, &'static str> {
+    let mut command = match options.shell {
+        LocalShell::System => {
+            #[cfg(unix)]
+            {
+                let mut command = shell(home).map_err(|_| "Could not locate the system shell.")?;
+                if options.directory.is_some() {
+                    let startup = home
+                        .parent()
+                        .ok_or("Could not locate the private shell startup directory.")?
+                        .join("startup");
+                    command.env("ENV", literal_env_file(&startup)?);
+                }
+                command
+            }
+            #[cfg(windows)]
+            {
+                shell(home).map_err(|_| "Could not locate the system shell.")?
+            }
+        }
+        #[cfg(unix)]
+        LocalShell::Bash => {
+            let mut command = isolated_unix_shell(options.shell.executable()?, home);
+            let startup = home
+                .parent()
+                .ok_or("Could not locate the private shell startup directory.")?
+                .join("startup");
+            command.args(["--noprofile", "--rcfile"]);
+            command.arg(startup);
+            command.arg("-i");
+            command
+        }
+        #[cfg(unix)]
+        LocalShell::Zsh => {
+            let mut command = isolated_unix_shell(options.shell.executable()?, home);
+            // Avoid user init files and interactive job-control process groups;
+            // the managed shell and its jobs must remain one cleanup group.
+            command.args(["-f", "-d", "+m", "-i"]);
+            command.env("ZDOTDIR", home);
+            command.env("PS1", SHELL_PROMPT);
+            command.env("PROMPT", SHELL_PROMPT);
+            command
+        }
+    };
+    if let Some(directory) = &options.directory {
+        // A typed cwd, never a generated command or a quoted shell fragment.
+        command.cwd(directory);
+    }
+    Ok(command)
+}
+
 fn run_local(
+    input: Receiver<Vec<u8>>,
+    stop: &AtomicBool,
+    display: &Mutex<Display>,
+) -> Result<Status, &'static str> {
+    run_local_with_options(LocalShellOptions::default(), input, stop, display)
+}
+
+fn run_local_with_options(
+    options: LocalShellOptions,
     input: Receiver<Vec<u8>>,
     stop: &AtomicBool,
     display: &Mutex<Display>,
@@ -869,12 +1105,31 @@ fn run_local(
     let home = home.as_path();
     #[cfg(windows)]
     let home = disposable.path();
-    let command = shell(home).map_err(|_| "Could not locate the system shell")?;
+    // Custom cwd must never make a relative private rc/home path resolve
+    // against the user's selected folder.
+    let canonical_home;
+    let home = if options == LocalShellOptions::default() {
+        home
+    } else {
+        canonical_home = home
+            .canonicalize()
+            .map_err(|_| "Could not locate the private shell home.")?;
+        canonical_home.as_path()
+    };
+    let command = configured_shell(home, &options)?;
     let result = run_command(command, true, input, stop, display);
     disposable
         .close()
         .map_err(|_| "Could not remove the disposable home")?;
-    result
+    if options != LocalShellOptions::default()
+        && result == Err("Could not launch the terminal process")
+    {
+        Err(
+            "Could not launch the selected shell in the chosen folder. Review the local shell settings.",
+        )
+    } else {
+        result
+    }
 }
 
 fn run_command(
@@ -1345,6 +1600,133 @@ mod tests {
     }
 
     #[test]
+    fn local_shell_preferences_reject_untrusted_choices_and_invalid_folders_before_spawn() {
+        assert_eq!(LocalShell::parse("system"), Some(LocalShell::System));
+        assert!(LocalShell::parse("/arbitrary/program").is_none());
+        assert!(LocalShell::parse("bash -c anything").is_none());
+        assert!(
+            LocalShellOptions::new(LocalShell::System, Some(PathBuf::from("relative"))).is_err()
+        );
+        let private = tempfile::tempdir().unwrap();
+        let missing = private.path().join("missing");
+        let options = LocalShellOptions::new(LocalShell::System, Some(missing)).unwrap();
+        assert!(options.validated().is_err());
+        assert!(Terminal::start_local(&options).is_err());
+        let file = private.path().join("file");
+        std::fs::write(&file, b"synthetic").unwrap();
+        let options = LocalShellOptions::new(LocalShell::System, Some(file)).unwrap();
+        assert!(Terminal::start_local(&options).is_err());
+        assert_eq!(
+            LocalShellOptions::default().validated().unwrap(),
+            LocalShellOptions::default()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_posix_env_path_cannot_expand_shell_syntax() {
+        let private = tempfile::tempdir().unwrap();
+        let unsafe_file = private.path().join("$HOME-startup");
+        std::fs::write(&unsafe_file, b"# synthetic").unwrap();
+        assert!(literal_env_file(&unsafe_file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_local_shell_uses_typed_cwd_and_private_startup_only() {
+        let private = tempfile::tempdir().unwrap();
+        let home = private.path().join("home");
+        let startup = private.path().join("startup");
+        let work = private.path().join("work space;$(literal)");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(&startup, b"# synthetic private startup").unwrap();
+        for &choice in LocalShell::ALL {
+            if !choice.available() {
+                continue;
+            }
+            let options = LocalShellOptions::new(choice, Some(work.clone()))
+                .unwrap()
+                .validated()
+                .unwrap();
+            let command = configured_shell(&home, &options).unwrap();
+            assert_eq!(command.get_argv()[0], choice.executable().unwrap());
+            assert_eq!(
+                command.get_cwd().unwrap(),
+                work.canonicalize().unwrap().as_os_str()
+            );
+            assert_eq!(command.get_env("HOME").unwrap(), home.as_os_str());
+            assert!(command.get_env("SSH_AUTH_SOCK").is_none());
+            assert!(command.get_argv().iter().all(|arg| arg != work.as_os_str()));
+            if choice == LocalShell::System {
+                assert_eq!(
+                    command.get_env("ENV").unwrap(),
+                    startup.canonicalize().unwrap().as_os_str()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supported_local_shells_start_in_literal_selected_folder_and_disable_job_control() {
+        let private = tempfile::tempdir().unwrap();
+        let work = private.path().join("work space;$(literal)");
+        std::fs::create_dir(&work).unwrap();
+        let work = work.canonicalize().unwrap();
+        for &choice in LocalShell::ALL {
+            if !choice.available() {
+                continue;
+            }
+            let options = LocalShellOptions::new(choice, Some(work.clone())).unwrap();
+            let terminal = Terminal::start_local(&options).unwrap();
+            wait_for(&terminal, |s| s.status == Status::Running);
+            terminal.resize(24, 200);
+            wait_for(&terminal, |s| s.size == (24, 200));
+            terminal.send(b"pwd\r").unwrap();
+            wait_for(&terminal, |s| {
+                has_local_shell_output(s, work.to_str().unwrap()) && at_local_prompt(s)
+            });
+            terminal
+                .send(b"printf 'private-home:%s\\n' \"$HOME\"\r")
+                .unwrap();
+            let private_home = |snapshot: &Snapshot| {
+                snapshot.lines.iter().find_map(|line| {
+                    let line = line.trim();
+                    let line = line
+                        .strip_prefix(SHELL_PROMPT.trim_end())
+                        .unwrap_or(line)
+                        .trim_start();
+                    line.strip_prefix("private-home:")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute())
+                })
+            };
+            let home = private_home(&wait_for(&terminal, |s| {
+                private_home(s).is_some() && at_local_prompt(s)
+            }))
+            .unwrap();
+            assert_ne!(home, work);
+            assert_eq!(home.file_name().unwrap(), "home");
+            assert_eq!(
+                home.parent().unwrap().parent().unwrap(),
+                std::env::temp_dir().canonicalize().unwrap()
+            );
+
+            terminal.send(b"case \"$-\" in *m*) printf 'monitor-on\\n';; *) printf 'monitor-off\\n';; esac\r").unwrap();
+            wait_for(&terminal, |s| {
+                has_local_shell_output(s, "monitor-off") && at_local_prompt(s)
+            });
+            terminal.send(b"exit\r").unwrap();
+            assert_eq!(
+                wait_for(&terminal, |s| !s.status.active()).status,
+                Status::Exited(0)
+            );
+            assert!(!home.exists());
+        }
+    }
+
+    #[test]
     fn shell_uses_empty_disposable_home_and_allowlisted_environment() {
         let home = tempfile::tempdir().unwrap();
         let command = shell(home.path()).unwrap();
@@ -1618,7 +2000,25 @@ mod tests {
 
     #[cfg(unix)]
     fn verify_background_job_ends(stop: bool) {
-        let terminal = Terminal::start().unwrap();
+        verify_background_job_ends_for(Terminal::start().unwrap(), stop);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_local_shells_reap_background_jobs_on_stop_and_exit() {
+        let work = tempfile::tempdir().unwrap();
+        for &shell in LocalShell::ALL {
+            if !shell.available() {
+                continue;
+            }
+            let options = LocalShellOptions::new(shell, Some(work.path().to_owned())).unwrap();
+            verify_background_job_ends_for(Terminal::start_local(&options).unwrap(), true);
+            verify_background_job_ends_for(Terminal::start_local(&options).unwrap(), false);
+        }
+    }
+
+    #[cfg(unix)]
+    fn verify_background_job_ends_for(terminal: Terminal, stop: bool) {
         wait_for(&terminal, |snapshot| snapshot.status == Status::Running);
         terminal.send(b"sleep 30 & echo background:$!\r").unwrap();
         let background_pid = |snapshot: &Snapshot| {
