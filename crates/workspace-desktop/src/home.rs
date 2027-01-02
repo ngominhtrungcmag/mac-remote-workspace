@@ -1992,24 +1992,64 @@ impl Screen {
                     let add_cta = (!self.inventory_busy()).then(|| {
                         action(
                             "empty-add-host",
-                            t("+ Add host", "+ Thêm máy chủ"),
+                            t("Add SSH or RDP host", "Thêm máy chủ SSH hoặc RDP"),
                             true,
                             cx,
                             |home, window, cx| {
-                                home.open_editor(false, window, cx);
+                                if !home.inventory_busy() {
+                                    home.open_editor(false, window, cx);
+                                }
                             },
                         )
                     });
+                    let ready = !self.inventory_busy();
                     inventory.child(
                         empty_state(
                             ShellIcon::Server,
                             t("No hosts yet", "Chưa có máy chủ nào"),
-                            t(
-                                "Add an SSH or RDP host to start connecting from your workspace.",
-                                "Thêm máy chủ SSH hoặc RDP để bắt đầu kết nối từ không gian làm việc.",
-                            ),
+                            if cfg!(any(target_os = "macos", target_os = "linux")) {
+                                t(
+                                    "Save a host, import a configuration, or connect without saving. Nothing connects automatically.",
+                                    "Lưu máy chủ, nhập cấu hình hoặc kết nối không cần lưu. Không tự động kết nối.",
+                                )
+                            } else {
+                                t(
+                                    "Save a host or import a configuration for offline inventory. SSH connections are not available in this preview.",
+                                    "Lưu máy chủ hoặc nhập cấu hình để quản lý ngoại tuyến. Bản xem trước này chưa hỗ trợ kết nối SSH.",
+                                )
+                            },
                             add_cta,
                         )
+                        .when(ready, |card| {
+                            card.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_center()
+                                    .gap_2()
+                                    .child(action(
+                                        "empty-import-ssh-config",
+                                        t("Import SSH config", "Nhập cấu hình SSH"),
+                                        false,
+                                        cx,
+                                        |home, _, cx| {
+                                            if !home.inventory_busy() {
+                                                home.import_ssh_config_preview(cx);
+                                            }
+                                        },
+                                    ))
+                                    .when(cfg!(any(target_os = "macos", target_os = "linux")), |row| {
+                                        row.child(
+                                            button("empty-quick-connect", t("Quick Connect", "Kết nối nhanh"), false)
+                                                .on_click(cx.listener(|desktop, _, window, cx| {
+                                                    if !desktop.home.inventory_busy() {
+                                                        desktop.search_hosts(window, cx);
+                                                    }
+                                                })),
+                                        )
+                                    }),
+                            )
+                        })
                         .flex_none(),
                     )
                 },

@@ -1,0 +1,46 @@
+name: Bug report
+description: Report a reproducible problem using redacted or synthetic data.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: "For suspected security vulnerabilities, use SECURITY.md privately. Do not post credentials, private keys, tokens, real hostnames/IPs/accounts, remote screen content or unredacted logs."
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: v1.2.0 preview or commit SHA
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS, architecture and install method
+      placeholder: macOS 14 arm64 / official preview ZIP
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Use a disposable host or synthetic example; do not connect to documentation addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Optional sanitized evidence
+      description: Replace private hostnames, usernames, routes, file paths, fingerprints and screen contents; do not attach raw configs.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I reviewed the report and removed private or sensitive information.
+          required: true
