@@ -109,3 +109,5 @@ Stable distribution remains a separate manual process. Review the release notes 
 
 The Rust release pipeline does not include Sparkle or an automatic updater. Releases are
 downloaded and installed manually until a separately reviewed signed-update design exists.
+
+Before stable designation, complete the [daily-driver acceptance evidence gate](daily-driver-acceptance.md) for both Mac architectures and review the actual sanitized observations. A fixture-only or missing native result is blocked; the validator never signs or publishes.
