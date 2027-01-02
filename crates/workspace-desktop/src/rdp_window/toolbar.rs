@@ -198,6 +198,7 @@ impl Desktop {
         &self,
         row: Option<Div>,
         width: Pixels,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let overlay = if let Some(row) = row {
@@ -223,7 +224,7 @@ impl Desktop {
                     this.release(window, cx);
                 }))
                 .child(row)
-                .children(self.connection_info(cx))
+                .children(self.connection_info(window, cx))
         } else {
             div()
                 .w(px(140.))

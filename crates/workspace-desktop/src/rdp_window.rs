@@ -2716,7 +2716,10 @@ impl Render for Desktop {
             || self.options.print_job.is_some())
         .then(|| self.toolbar_row(window, window.is_fullscreen(), floating, bar_width, cx));
         let (inline_bar, overlay) = if floating {
-            (None, Some(self.floating_toolbar(row, bar_width, cx)))
+            (
+                None,
+                Some(self.floating_toolbar(row, bar_width, window, cx)),
+            )
         } else {
             (row, None)
         };
