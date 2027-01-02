@@ -1,0 +1,47 @@
+name: Native visual QA (manual)
+
+# Debug fixture screenshots only. Never runs automatically on a new PR or tag.
+# A maintainer may explicitly request PR evidence by applying the visual-qa label.
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')) ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'visual-qa')
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+      - name: Build developer UI (debug; no bundle or install)
+        run: cargo build --locked -p workspace-desktop
+      - name: Capture synthetic native window matrix
+        run: |
+          python3 scripts/capture-visual-qa.py \
+            --binary target/debug/workspace-desktop \
+            --commit "$(git rev-parse HEAD)" \
+            --output native-visual-evidence \
+            --attest-disposable --require-captures
+      - name: Archive captured windows and missing-case report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: native-visual-qa-${{ github.sha }}
+          path: native-visual-evidence/
+          if-no-files-found: warn
+          retention-days: 7

@@ -232,6 +232,23 @@ impl Default for Screen {
 }
 
 impl Screen {
+    #[cfg(debug_assertions)]
+    pub(super) fn visual_fixture(dark: bool, vietnamese: bool) -> Self {
+        Self {
+            theme_mode: if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            language: if vietnamese {
+                Language::Vietnamese
+            } else {
+                Language::English
+            },
+            ..Default::default()
+        }
+    }
+
     pub(super) fn load(cx: &mut Context<Desktop>) -> Self {
         let task = cx.background_executor().spawn(async {
             let font_size = font_size_path().and_then(|path| read_font_size(&path));

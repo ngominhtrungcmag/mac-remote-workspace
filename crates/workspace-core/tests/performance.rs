@@ -24,9 +24,32 @@ fn build_inventory(count: usize) -> Vec<InventoryRecord> {
 }
 
 fn current_rss_bytes() -> Option<u64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages = statm.split_whitespace().next()?.parse::<u64>().ok()?;
-    Some(pages * 4096)
+    // /proc/self/statm starts with virtual pages, not resident bytes.
+    // VmRSS is reported in KiB and avoids assuming an OS page size.
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_rss(&status)
+}
+
+fn parse_proc_rss(status: &str) -> Option<u64> {
+    let mut parts = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace();
+    let kib = parts.next()?.parse::<u64>().ok()?;
+    if parts.next()? != "kB" || parts.next().is_some() {
+        return None;
+    }
+    kib.checked_mul(1024)
+}
+
+#[test]
+fn proc_rss_is_resident_and_not_virtual_memory() {
+    assert_eq!(
+        parse_proc_rss("VmSize: 99999 kB\nVmRSS: 123 kB\n"),
+        Some(123 * 1024)
+    );
+    assert_eq!(parse_proc_rss("VmSize: 99999 kB\n"), None);
+    assert_eq!(parse_proc_rss("VmRSS: 123 pages"), None);
 }
 
 #[test]
@@ -58,7 +81,7 @@ fn inventory_scale_and_runtime_baseline() {
     }
 
     println!(
-        "cold_start_ms={} baseline_rss_bytes={baseline_rss:?}",
+        "test_inventory_elapsed_ms={} baseline_rss_bytes={baseline_rss:?}",
         process_start.elapsed().as_secs_f64() * 1_000.0
     );
     assert_eq!(counts, [1_000, 10_000]);

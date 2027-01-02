@@ -2,6 +2,8 @@ mod actions;
 mod input;
 mod metadata;
 mod metadata_ui;
+#[cfg(test)]
+mod performance_fixture;
 mod store;
 
 use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
@@ -553,6 +555,14 @@ pub(super) struct Screen {
 }
 
 impl Screen {
+    #[cfg(debug_assertions)]
+    pub(super) fn load_visual_fixture(&mut self, hosts: Vec<Host>) {
+        // In-memory synthetic rows only; never open or migrate an inventory file.
+        self.selected = hosts.first().map(|host| host.id.clone());
+        self.hosts = hosts;
+        self.load = Load::Ready;
+    }
+
     pub(super) fn new(cx: &mut Context<Desktop>, _smoke_replay: bool) -> Self {
         let search = cx.new(|cx| {
             Input::new("Filter this list", String::new(), 240, cx)
