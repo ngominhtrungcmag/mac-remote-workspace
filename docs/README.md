@@ -39,5 +39,6 @@ The D01–D16 working documents below preserve the original requirement IDs and 
 - [Open tasks and acceptance criteria](implementation/TASKS.md)
 - [Reference adoption plan](implementation/REFERENCE-ADOPTION-PLAN.md)
 - [AI implementation specification](implementation/AI-IMPLEMENTATION-SPEC.md)
+- [Executable architecture guardrails](implementation/ARCHITECTURE-LINT.md) (current Rust/GPUI implementation)
 
 Earlier prototype history is not published. ADRs and design documents predate the move of the Swift package to the repository root, may reference old `apps/macos/` or Tauri-prototype paths, and are partly written in Vietnamese.

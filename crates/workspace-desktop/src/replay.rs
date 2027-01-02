@@ -191,6 +191,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(unsafe_code, reason = "Test-only waitpid verifies owned child cleanup")]
     fn quit_waits_for_the_stalled_helper_to_be_reaped() {
         use crate::ReplayShutdown;
         use std::{

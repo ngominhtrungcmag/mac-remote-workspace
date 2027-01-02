@@ -2556,13 +2556,14 @@ impl Desktop {
                         this.options.dismiss_popover();
                         this.release(window, cx);
                         if let Err(error) = open_settings(this.host.clone(), this.port, cx) {
-                            let _ = window.prompt(
+                            // GPUI presents the dialog independently; no response is needed.
+                            drop(window.prompt(
                                 gpui::PromptLevel::Warning,
                                 error,
                                 None,
                                 &[t("OK", "Đóng")],
                                 cx,
-                            );
+                            ));
                         }
                         cx.notify();
                     })),
@@ -2984,7 +2985,7 @@ impl Render for Desktop {
                     window.prevent_default();
                     cx.notify();
                 } else if this.options.popover {
-                    return;
+                    // Leave other keys to the open popover; do not forward them remotely.
                 } else if this.pan_key(key, window, cx) {
                     cx.stop_propagation();
                     window.prevent_default();

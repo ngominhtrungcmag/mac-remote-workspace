@@ -1,10 +1,12 @@
 //! Explicit, transient on-device actions. No background prompts or history.
+mod draft_scope;
 use super::{
     Desktop, MONO,
     components::{button, field_error},
     home::Input,
     theme::{self, t},
 };
+use draft_scope::{DraftScope, draft_scope_matches};
 use gpui::{Context, Div, Entity, Window, div, prelude::*, px, rgb};
 use std::sync::{
     Arc,
@@ -314,15 +316,25 @@ impl Desktop {
             | (State::Production(review, revision), true) => (review.clone(), *revision),
             _ => return,
         };
-        if self.terminal_ai.session != self.sessions.selected()
-            || (review.target(), review.environment()) != self.ai_target()
-            || !self.sessions.current().is_some_and(|session| {
-                session.terminal.snapshot(revision).is_none()
-                    && session
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.revision == revision)
+        let reviewed = DraftScope {
+            session: self.terminal_ai.session,
+            target: (review.target(), review.environment()),
+            revision,
+        };
+        let current = self.sessions.current().and_then(|session| {
+            Some(DraftScope {
+                session: self.sessions.selected(),
+                target: self.ai_target(),
+                revision: session.snapshot.as_ref()?.revision,
             })
+        });
+        // Check identity and displayed revision before reading any live snapshot.
+        // A different selected session must not be probed for a previous review.
+        if !draft_scope_matches(reviewed, current)
+            || !self
+                .sessions
+                .current()
+                .is_some_and(|session| session.terminal.snapshot(revision).is_none())
         {
             self.terminal_ai.state =
                 State::Failed("Terminal changed. Review a new draft at an empty shell prompt.");

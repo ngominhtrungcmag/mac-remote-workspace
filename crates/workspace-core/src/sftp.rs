@@ -1,5 +1,7 @@
 //! Bounded OpenSSH SFTP operations with explicit host-key configuration.
 
+#![allow(unsafe_code, reason = "OpenSSH child process group cleanup")]
+
 use crate::{ssh, tunnel::ProxyJumpChain};
 
 use std::{

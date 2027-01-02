@@ -48,6 +48,7 @@ struct Usage {
     peak_rss_bytes: u64,
 }
 
+#[allow(unsafe_code, reason = "Test-only getrusage of this process")]
 fn usage() -> Usage {
     // RUSAGE_SELF measures this test process (including all PTY workers), not its shells.
     let mut raw = std::mem::MaybeUninit::<libc::rusage>::uninit();
@@ -124,6 +125,7 @@ fn verify_output(session: &Session, id: usize, deadline: Instant) {
     );
 }
 
+#[allow(unsafe_code, reason = "Test-only signal-zero probe of owned shell PID")]
 fn verify_closed(session: &Session, expected: Status) -> bool {
     let status = session.terminal.state().1;
     if status.active() {

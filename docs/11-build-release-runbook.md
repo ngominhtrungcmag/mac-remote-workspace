@@ -27,9 +27,7 @@ flowchart LR
 ### Local native commands
 
 ```bash
-cargo fmt --all -- --check
-cargo test --locked --workspace
-./run-ssh-fixture.sh
+python3 scripts/check-quality.py --native-ssh
 ./build-native.sh
 ./bundle-app.sh
 ```
@@ -94,7 +92,7 @@ The OSV batch scan covered all 758 crates.io package/version entries in `Cargo.l
 
 ## Native release artifacts
 
-The [CI workflow](../.github/workflows/ci.yml) runs on pull requests to `main`, pushes to `main`, and manual dispatch. It checks formatting, compilation, strict Clippy, tests, and release builds on Ubuntu, Windows x64, macOS Apple Silicon, and macOS Intel. Linux exercises offline replay from the extracted archive on both X11 and Wayland. Windows checks the extracted desktop executable and runs the replay helper. macOS CI checks both app bundles and runs the disposable SSH/SFTP fixture on Apple Silicon. Successful runs on `main` provide downloadable artifacts for all four targets for 14 days.
+The [CI workflow](../.github/workflows/ci.yml) runs on pull requests to `main`, pushes to `main`, and manual dispatch. It checks the executable [architecture policy](implementation/ARCHITECTURE-LINT.md), formatting, compilation, strict Clippy, tests, and release builds on Ubuntu, Windows x64, macOS Apple Silicon, and macOS Intel. Linux exercises offline replay from the extracted archive on both X11 and Wayland. Windows checks the extracted desktop executable and runs the replay helper. macOS CI checks both app bundles and runs the disposable SSH/SFTP fixture on Apple Silicon. Successful runs on `main` provide downloadable artifacts for all four targets for 14 days.
 
 The [release workflow](../.github/workflows/release.yml) accepts `vMAJOR.MINOR.PATCH` tags whose commits are in `main`. Push a new annotated version tag after updating `CHANGELOG.md`. The workflow reruns CI at the tagged commit, verifies macOS bundle metadata and architecture, and uploads these archives and `SHA256SUMS.txt` to a draft before making it public as a pre-release:
 

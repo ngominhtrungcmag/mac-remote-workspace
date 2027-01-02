@@ -4,6 +4,8 @@
 //! verification for every endpoint before spawning OpenSSH. No shell command
 //! string is ever produced.
 
+#![allow(unsafe_code, reason = "OpenSSH tunnel child process group cleanup")]
+
 use std::net::IpAddr;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

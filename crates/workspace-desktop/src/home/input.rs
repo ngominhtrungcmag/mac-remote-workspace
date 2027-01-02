@@ -212,11 +212,14 @@ impl Input {
         input
     }
 
+    // Password reveal and reconceal are used by the embedded macOS RDP login.
+    #[cfg(target_os = "macos")]
     pub(crate) fn with_password_toggle(mut self) -> Self {
         self.revealable = self.secret;
         self
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn conceal(&mut self) {
         self.revealed = false;
         self.layout = None;

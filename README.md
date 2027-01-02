@@ -37,17 +37,17 @@ macOS previews are ad-hoc signed, with no Apple Developer ID certificate or Appl
 
 ## Build from source
 
-To build the macOS bundle, install stable Rust, CMake 3.31 (or `uv`) and the macOS Xcode command-line tools. The first build downloads checksum-pinned FreeRDP and OpenSSL source archives and builds static libraries. Then run:
+To build the macOS bundle, install stable Rust, Python 3.11+, CMake 3.31 (or `uv`) and the macOS Xcode command-line tools. The first build downloads checksum-pinned FreeRDP and OpenSSL source archives and builds static libraries. Then run:
 
 ```sh
 git clone https://github.com/ngominhtrungcmag/remote-workspace.git
 cd remote-workspace
-cargo test --locked --workspace
+python3 scripts/check-quality.py
 ./bundle-app.sh
 open '.build/NativeApp/Remote Workspace.app'
 ```
 
-`./bundle-app.sh --install` copies the bundle to `/Applications/Remote Workspace.app` and backs up an existing installation. The Cargo workspace is the build and test entry point; a macOS 26 SDK on Apple Silicon enables the optional Foundation Models helper build.
+`./bundle-app.sh --install` copies the bundle to `/Applications/Remote Workspace.app` and backs up an existing installation. The Cargo workspace is the build and test entry point; the [architecture guardrails](docs/implementation/ARCHITECTURE-LINT.md) add executable dependency and FFI policy checks before Clippy and tests; a macOS 26 SDK on Apple Silicon enables the optional Foundation Models helper build.
 
 ## Offline replay
 

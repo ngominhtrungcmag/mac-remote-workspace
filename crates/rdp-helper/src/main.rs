@@ -93,6 +93,7 @@ fn replay(mut out: impl Write) -> io::Result<()> {
     out.flush()
 }
 
+#[allow(unsafe_code, reason = "Isolated RDP helper live entry-point FFI")]
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
