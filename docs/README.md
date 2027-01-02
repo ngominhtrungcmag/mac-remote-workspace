@@ -6,6 +6,13 @@ The Rust/GPUI implementation in the repository root is the only active product t
 
 The D01–D16 working documents below preserve the original requirement IDs and product intent, with implementation choices reconciled to ADR-010. The original Markdown, Word, and PDF files are preserved in [`reference/`](reference/) as historical source. Mermaid diagrams remain embedded in their source sections.
 
+## Start here for users
+
+- [First connection](user-first-connection.md)
+- [Migration and comparison](user-migration.md)
+- [Current source-build details](user-source-preview.md)
+- [Launch evidence checklist](adoption-release-checklist.md)
+
 ## Product and requirements
 
 - [D01 — Product requirements](01-vision-prd.md)
