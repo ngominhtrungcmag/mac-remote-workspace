@@ -1,0 +1,19 @@
+# Agent review center (draft-only preview)
+
+This first #8 slice is accessible from **Agent review** in the terminal toolbar. It is a real view of the existing in-memory AI draft state, not a delegated agent runtime.
+
+- Displays the selected tab's original host label, exact endpoint, authenticated SSH account where known, environment, saved profile identity/revision and route snapshot. Unknown or ad-hoc contexts are labeled, never guessed. A Production warning remains in the fixed panel header. The local terminal has no remote account or route.
+- Permission mode is **draft only; human control**. Provider/model reflects the existing Apple Intelligence system-model workflow and its platform limits. Opening/hiding this panel does not invoke a model, probe a host, submit terminal bytes, or run a command. Delegated task creation, model choice, MCP execution and unattended actions are unavailable. No synthetic running/completed jobs or approvals appear in product UI.
+- Stage is derived directly from the current typed draft state: composing, explicit local request in progress, explanation ready, draft ready, manual review pending, additional Production confirmation pending, unavailable/expired, or idle. No task-history or approval completion is invented. Existing terminal commands can only be inserted without Enter after the existing allowlisted review; the center never adds an authorization path.
+- The existing request captures exact session/account/environment/route identity and a UI activity generation. A reviewed command button is bound to that activity, exact command bytes, target, terminal revision and approval step. Changed identity or expired revision suppresses actionable review. Stale responses never get displayed in a replacement context. Cancellation/discard is local and generation-bound; dropping a pending job signals its actual cancellation. Hiding the center alone does not cancel a real request. Human control remains in place, and switching terminal/routes discards the transient panel as before.
+- Metadata is in memory only. No terminal transcript, secret, background context or task history is added. The existing draft/explanation form retains its original explicit local request behavior.
+
+## Verify
+
+On a supported macOS build in a disposable account, use synthetic saved SSH hosts with equal names but different accounts, endpoints/routes, and Production/staging labels. At 960×620, 1280×800 and Retina size, in English and Vietnamese, Tab to Agent review and press Enter; verify no provider request starts. Tab reaches Hide center and, only when an actual draft/request exists, Cancel request / Discard draft / Close explanation. Return focus to the current terminal (or route if stopped) and no input should be submitted.
+
+Open an existing explicit draft request, then review its command without inserting. Confirm review state and Production warning. Edit the command, update terminal revision or change session: an old review must not remain actionable. Cancel a local request and ensure no result arrives in another context. On Linux/Windows the center can still show honest identity/capability state without enabling a provider.
+
+Automated checks use synthetic host records, exact review token comparisons, in-memory cancellation signals and logical width budgets (including a future 720px viewport below the current app minimum). No live requests, real credentials, native screenshots or screen reader evidence are claimed.
+
+Remaining #8: a distinct delegated task lifecycle/composer, real broker-integrated approvals and observations, budgets, stop/revoke/takeover of actual authority, persistence and safe multi-host orchestration. These depend on implemented and verified runtime boundaries; this preview cannot grant any delegated capability.
