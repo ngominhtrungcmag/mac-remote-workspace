@@ -71,11 +71,46 @@ and measured/unknown aggregate progress. The test guard rejects before any
 remote operation; no real host, production credential or remote transfer is
 used. The local stage's hash comparison is not a remote-transfer hash proof.
 
+### Disposable native transport gate
+
+Run `./run-ssh-fixture.sh` on the supported native fixture runner (the
+macOS Apple Silicon CI job). The existing generated host keys, strict
+known-hosts file, dedicated agent and loopback-only sshd are used; do not
+run the ignored tests using a normal SSH agent or a real server. The
+`sftp::tests::loopback_reviewed` group is included in the existing
+`tests::loopback_` filter. The native fixture runs the core group serially
+with its own TMPDIR so local and remote staging cleanup can be asserted.
+
+Three opt-in end-to-end tests now exercise the reviewed-plan API rather
+than directly copying files or substituting a mocked transport:
+
+- Queue a Unicode filename with a binary payload and a zero-byte file from
+  an actual remote listing. Require completed queue rows, exact confirmed
+  sizes and aggregate progress, and SHA-256 equality of both files
+  **downloaded through SFTP**, with source files unchanged.
+- Create one competing destination after review, and another exclusively
+  on the disposable server only after observing a nonzero partially
+  uploaded stage. Require the preflight collision and the failed
+  no-clobber publication respectively; read both competing payloads back
+  through SFTP and compare hashes. Neither reviewed source may change.
+- Revoke the actual review lease while a throttled SFTP upload has a
+  partial remote stage and the next reviewed item is queued. Require
+  both to be canceled without invented progress or destination files,
+  and unchanged source hashes. Each test verifies that no local or remote
+  staging artifacts remain, then deletes all fixture remote files and
+  directories through the same SFTP client.
+
+These are test requirements, not a declaration of successful native
+execution. They do not simulate UI clicks, verify remote parent inode
+identity, guarantee no-clobber on arbitrary non-OpenSSH servers, or
+establish verified resume or recursive upload support.
+
 ## Remaining acceptance
 
 - Native UI smoke, drag-and-drop and multi-selection in the pane itself,
-  disposable Linux/macOS transfers, denied remote access/interruptions,
-  collision behavior and end-to-end hashes (including large files).
+  passing native disposable-server execution of the reviewed-plan gate,
+  denied remote access/interruptions and additional platform/large-file
+  acceptance.
 - Recursive and empty-directory transfer workflow with explicit ancestor
   identity and no unsafe symlink traversal; no silent folder mirroring.
 - Verified resume only after partial-content and original-byte identity

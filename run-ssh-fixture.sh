@@ -336,12 +336,15 @@ PY
 run_sftp_cli_fixture
 
 echo "Running Rust SSH trust, PTY, diagnostics, tunnel and SFTP tests on loopback..."
+# All reviewed-upload stages stay in this disposable root. Serial native
+# tests avoid competing sshd startups and make stage-cleanup checks isolated.
+TMPDIR="$fixture_dir" \
 MRW_RUST_TEST_ECHO_PORT="$target_port" \
 MRW_RUST_TEST_SSH_PORT="$fixture_port" \
 MRW_RUST_TEST_JUMP_PORT="$jump_port" \
 MRW_RUST_TEST_SSH_USER="$fixture_user" \
 SSH_AUTH_SOCK="$agent_sock" \
-cargo test --locked --package workspace-core --lib tests::loopback_ -- --ignored --nocapture
+cargo test --locked --package workspace-core --lib tests::loopback_ -- --ignored --nocapture --test-threads=1
 
 MRW_RUST_TEST_SSH_PORT="$fixture_port" \
 cargo test --locked --package workspace-desktop loopback_first_trust_requires_review_and_reprobes_before_connect -- --ignored

@@ -1346,6 +1346,9 @@ fn decode_octal(printed: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    // Keep the module name under tests::loopback_ for run-ssh-fixture.sh.
+    mod loopback_reviewed;
+
     #[test]
     fn download_deadline_moves_only_when_staging_grows() {
         let temp = tempfile::tempdir().unwrap();
