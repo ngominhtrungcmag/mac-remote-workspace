@@ -1,0 +1,10 @@
+# Offline import fixture only. Documentation addresses; never connect.
+Host qa-dev
+  HostName 192.0.2.10
+  User qa-example
+  Port 22
+
+Host qa-staging
+  HostName 198.51.100.20
+  User qa-example
+  Port 2222
