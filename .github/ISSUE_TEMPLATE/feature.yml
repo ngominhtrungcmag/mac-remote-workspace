@@ -1,0 +1,32 @@
+name: Feature or usability request
+description: Suggest a workflow improvement with a concrete use case.
+title: "[Feature] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit and OS/architecture
+      placeholder: v1.2.0 preview / macOS arm64
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Include a synthetic example of the workflow, the current limitation and its impact.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Desired behavior and alternatives
+      description: Explain what success looks like, including any trust or confirmation boundaries.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed credentials, real host details, remote screen content and private data.
+          required: true
