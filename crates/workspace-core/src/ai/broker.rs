@@ -24,7 +24,7 @@ const MAX_SAMPLE_BYTES: usize = 64 * 1024;
 const MAX_FIXTURE_BYTES: usize = 1024 * 1024;
 /// Conservative fixed reservation for the small scalar observation envelope.
 /// Synthetic sample bytes are counted independently, not as model tokens.
-const OBSERVATION_METADATA_BYTES: u32 = 128;
+pub(super) const OBSERVATION_METADATA_BYTES: u32 = 128;
 const MAX_OBSERVATION_DURATION: Duration = Duration::from_secs(5);
 const RUNBOOK_OUTPUT_LIMIT: u32 = 512;
 
