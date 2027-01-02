@@ -1,5 +1,9 @@
 mod local;
+mod navigation;
 mod review;
+mod upload_plan;
+
+use super::session_dock::FilesPin;
 
 use gpui::{
     App, Context, Div, FontWeight, PathPromptOptions, SharedString, Stateful, Window, div,
@@ -14,6 +18,7 @@ use std::{
 };
 use workspace_core::sftp::{
     self, EntryKind, RemoteEntry, SftpClient, TransferQueue, TransferStatus,
+    metadata::{ListedEntry, Visit},
 };
 
 use super::{
@@ -88,23 +93,40 @@ impl HostTarget {
     }
 }
 
+fn remote_plan(
+    hosts: Result<Vec<Host>, &'static str>,
+    id: Option<&str>,
+    endpoint: &workspace_core::ssh::Endpoint,
+    user: &str,
+    pin: Option<&FilesPin>,
+) -> Result<route::Plan, &'static str> {
+    let hosts = hosts?;
+    if let Some(pin) = pin {
+        pin.validate(&hosts, id, endpoint.address(), endpoint.port(), user)?;
+    }
+    route::plan(Ok(hosts), id, id.is_some(), endpoint, user)
+}
+
 /// Blocking: resolves the saved route, requires every key already trusted, lists.
 fn open_remote(
     id: Option<String>,
     endpoint: sftp::Endpoint,
     user: &str,
     path: &str,
-) -> Result<(Arc<SftpClient>, Vec<RemoteEntry>), String> {
+    pin: Option<FilesPin>,
+) -> Result<(Arc<SftpClient>, Vec<ListedEntry>), String> {
     let fail = |error| route::explain(error).to_owned();
     let store = super::home::ssh_trust_directory().map_err(fail)?;
     let target =
         workspace_core::ssh::Endpoint::new(&endpoint.address, endpoint.port).map_err(fail)?;
-    let plan = route::plan(
+    // The worker re-reads the same snapshot it validates and plans against,
+    // before any trust probe or SFTP process.
+    let plan = remote_plan(
         super::home::saved_hosts(),
         id.as_deref(),
-        id.is_some(),
         &target,
         user,
+        pin.as_ref(),
     )
     .map_err(fail)?;
     let chain = route::trusted(route::verify(
@@ -128,7 +150,7 @@ fn open_remote(
     if let Some(chain) = &chain {
         client = client.with_proxy_jumps(&store, chain).map_err(sftp_error)?;
     }
-    let entries = client.list(path).map_err(sftp_error)?;
+    let entries = client.list_detailed(path).map_err(sftp_error)?;
     Ok((Arc::new(client), entries))
 }
 
@@ -331,6 +353,8 @@ pub(super) struct Screen {
     active_host: Option<HostTarget>,
     /// The saved host this screen was last opened for; picks its route.
     host_id: Option<String>,
+    /// In-memory context for a separate dock-initiated connection.
+    dock_pin: Option<FilesPin>,
     session_user: Option<String>,
     transfer_hosts: HashMap<u64, HostTarget>,
     transfer_contexts: HashMap<u64, TransferContext>,
@@ -344,6 +368,8 @@ pub(super) struct Screen {
     remote_selected: Option<RemoteEntry>,
     safety_dialog: Option<SafetyDialog>,
     transfer_queue: Arc<TransferQueue>,
+    upload_plan: upload_plan::State,
+    navigation: navigation::State,
     queue_refreshing: bool,
     local_filter: Option<gpui::Entity<Input>>,
     remote_filter: Option<gpui::Entity<Input>>,
@@ -372,6 +398,11 @@ impl Screen {
     fn needs_host_switch_with_id(&self, next: &HostTarget, next_host_id: Option<&str>) -> bool {
         self.needs_host_switch(next)
             || (self.active_host.is_some() && self.host_id.as_deref() != next_host_id)
+            || self.active_host.as_ref().is_some_and(|current| {
+                current.environment.is_some()
+                    && next.environment.is_some()
+                    && current.environment != next.environment
+            })
     }
 
     #[cfg(test)]
@@ -436,7 +467,10 @@ impl Screen {
     }
 
     fn reset_remote_session_for_host(&mut self, target: HostTarget) {
+        self.dock_pin = None;
         self.session_user = None;
+        self.invalidate_upload_scope();
+        self.navigation.clear_remote();
         self.host_generation = self.host_generation.wrapping_add(1);
         // Drop the browser's SftpClient handle without cancelling it so already-queued
         // transfers for the previous host keep running cleanly against that host.
@@ -509,6 +543,8 @@ impl Screen {
 
     fn disconnect_sftp(&mut self, cx: &mut Context<Desktop>) {
         self.session_user = None;
+        self.invalidate_upload_scope();
+        self.navigation.clear_remote();
         self.host_generation = self.host_generation.wrapping_add(1);
         self.sftp = None;
         self.remote_entries = None;
@@ -528,6 +564,30 @@ impl Screen {
             });
         }
         cx.notify();
+    }
+
+    /// Never silently reuse or dismantle an existing independent SFTP
+    /// connection or transfer. The user can finish/disconnect in Files first.
+    pub(super) fn can_prepare_dock(&self) -> bool {
+        self.sftp.is_none()
+            && self.remote_entries.is_none()
+            && !self.remote_loading
+            && !self.has_safety_dialog()
+            && self.active_transfer_count() == 0
+    }
+
+    pub(super) fn prepare_dock(&mut self, pin: FilesPin, cx: &mut Context<Desktop>) -> bool {
+        if !self.can_prepare_dock() {
+            return false;
+        }
+        // A successful preflight guarantees no active client or transfer.
+        // Apply the exact target directly rather than asking the ordinary
+        // prefill path (which may leave an unrelated dialog or target intact).
+        let target = HostTarget::from_host(&pin.host);
+        self.apply_host_switch(target, Some(pin.host.id.clone()), Some(&pin.user), cx);
+        self.dock_pin = Some(pin);
+        cx.notify();
+        true
     }
 
     pub(super) fn prefill_from_host(
@@ -566,7 +626,7 @@ impl Screen {
     }
 
     pub(super) fn has_safety_dialog(&self) -> bool {
-        self.safety_dialog.is_some()
+        self.safety_dialog.is_some() || self.upload_plan.open
     }
 
     pub(super) fn dismiss_safety_dialog(&mut self, cx: &mut Context<Desktop>) -> bool {
@@ -578,6 +638,9 @@ impl Screen {
     }
 
     fn dismiss_safety_dialog_state(&mut self) -> bool {
+        if self.upload_plan.dismiss(&self.transfer_queue) {
+            return true;
+        }
         if self.safety_dialog.take().is_some() {
             self.pending_overwrite = None;
             self.rename_input = None;
@@ -609,7 +672,7 @@ impl Screen {
     }
 
     fn detect_collision_for_prompt(&mut self, snapshots: &[sftp::TransferSnapshot]) -> bool {
-        if self.safety_dialog.is_some() {
+        if self.safety_dialog.is_some() || self.upload_plan.open {
             return false;
         }
         for transfer in snapshots {
@@ -617,6 +680,7 @@ impl Screen {
                 transfer.status,
                 TransferStatus::Failed(sftp::Error::Collision)
             ) && !self.prompted_collisions.contains(&transfer.id)
+                && !self.transfer_queue.is_reviewed(transfer.id)
             {
                 self.prompted_collisions.insert(transfer.id);
                 let context = self.transfer_contexts.get(&transfer.id).cloned();
@@ -862,7 +926,7 @@ impl Screen {
             sftp_user: Some(cx.new(|cx| {
                 Input::new("username", String::new(), 64, cx).with_placeholder_vi("tên đăng nhập")
             })),
-            sftp_path: Some(cx.new(|cx| Input::new("/", "/".into(), 2048, cx))),
+            sftp_path: Some(cx.new(|cx| Input::new("/", "/".into(), 4096, cx))),
             sftp_name: Some(cx.new(|cx| {
                 Input::new("name", String::new(), 255, cx).with_placeholder_vi("tên mới")
             })),
@@ -874,6 +938,7 @@ impl Screen {
             host_generation: 0,
             active_host: None,
             host_id: None,
+            dock_pin: None,
             session_user: None,
             transfer_hosts: HashMap::new(),
             transfer_contexts: HashMap::new(),
@@ -887,6 +952,8 @@ impl Screen {
             remote_selected: None,
             safety_dialog: None,
             transfer_queue: Arc::new(TransferQueue::new()),
+            upload_plan: upload_plan::State::default(),
+            navigation: navigation::State::default(),
             queue_refreshing: false,
             local_filter: {
                 let input = cx.new(|cx| {
@@ -901,7 +968,12 @@ impl Screen {
                     Input::new("Filter remote files", String::new(), 120, cx)
                         .with_placeholder_vi("Lọc tệp từ xa")
                 });
-                cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                cx.observe(&input, |this, _, cx| {
+                    this.files.remote_selected = None;
+                    this.files.navigation.deselect();
+                    cx.notify();
+                })
+                .detach();
                 Some(input)
             },
         }
@@ -922,8 +994,28 @@ impl Screen {
         };
         let host = sftp_host.read(cx).value.trim().to_owned();
         let user = sftp_user.read(cx).value.trim().to_owned();
-        let path = sftp_path.read(cx).value.trim().to_owned();
-        let path = if path.is_empty() { "/".into() } else { path };
+        // Preserve literal spaces in path operands. Unsafe/ambiguous input
+        // never silently becomes a different path.
+        let path_input = sftp_path.read(cx);
+        if path_input.has_marked_text() {
+            return;
+        }
+        let path = if path_input.value.is_empty() {
+            "/"
+        } else {
+            &path_input.value
+        };
+        let Some(path) = navigation::safe_path(path) else {
+            self.remote_error = Some(
+                t(
+                    "Enter a valid absolute remote path.",
+                    "Nhập đường dẫn từ xa tuyệt đối hợp lệ.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        };
         let (address, port) = match host.rsplit_once(':') {
             Some((address, port)) if !address.is_empty() => {
                 (address.to_owned(), port.parse::<u16>().unwrap_or(0))
@@ -951,6 +1043,19 @@ impl Screen {
                 )
                 .into(),
             );
+            return;
+        }
+        if let Some(pin) = &self.dock_pin
+            && let Err(error) = pin.validate(
+                inventory,
+                self.host_id.as_deref(),
+                &endpoint.address,
+                endpoint.port,
+                &user,
+            )
+        {
+            self.remote_error = Some(error.into());
+            cx.notify();
             return;
         }
         if self.active_host.as_ref().is_some_and(|active| {
@@ -984,6 +1089,8 @@ impl Screen {
                 })
             })
             .unwrap_or_else(|| HostTarget::from_endpoint(&endpoint.address, endpoint.port));
+        self.invalidate_upload_scope();
+        self.navigation.clear_remote();
         self.host_generation = self.host_generation.wrapping_add(1);
         let generation = self.host_generation;
         self.active_host = Some(target);
@@ -994,11 +1101,12 @@ impl Screen {
         self.remote_error = None;
         self.remote_notice = None;
         let id = self.host_id.clone();
+        let pin = self.dock_pin.clone();
         let requested_path = path.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { open_remote(id, endpoint, &user, &path) })
+                .spawn(async move { open_remote(id, endpoint, &user, &path, pin) })
                 .await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
@@ -1008,9 +1116,14 @@ impl Screen {
                 files.remote_loading = false;
                 match result {
                     Ok((client, entries)) => {
-                        files.remote_path = requested_path;
-                        files.remote_entries = Some(entries);
                         files.sftp = Some(client);
+                        files.finish_listing(entries, requested_path.clone(), Visit::New, true);
+                        if let Some(input) = &files.sftp_path {
+                            input.update(cx, |input, cx| {
+                                input.prefill(requested_path);
+                                cx.notify();
+                            });
+                        }
                         files.remote_error = None;
                         files.pane = Pane::Remote;
                     }
@@ -1023,72 +1136,84 @@ impl Screen {
     }
 
     fn refresh_sftp(&mut self, cx: &mut Context<Desktop>) {
-        let Some(client) = self.sftp.clone() else {
-            return;
-        };
-        let generation = self.host_generation;
-        let path = self.remote_path.clone();
-        self.remote_loading = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { client.list(&path) });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |desktop, cx| {
-                let files = &mut desktop.files;
-                if !files.accept_generation(generation) {
-                    return;
-                }
-                files.remote_loading = false;
-                match result {
-                    Ok(entries) => files.remote_entries = Some(entries),
-                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.navigate_remote(self.remote_path.clone(), Visit::New, cx);
     }
 
     fn load_remote_path(&mut self, path: String, cx: &mut Context<Desktop>) {
-        let Some(client) = self.sftp.clone() else {
+        self.navigate_remote(path, Visit::New, cx);
+    }
+
+    fn navigate_remote(&mut self, path: String, visit: Visit, cx: &mut Context<Desktop>) {
+        if self.remote_loading || self.has_safety_dialog() {
+            return;
+        }
+        let (Some(client), Some(scope)) = (self.sftp.clone(), self.navigation_scope()) else {
             return;
         };
-        let path = match sftp::sanitize_remote_path(&path) {
-            Ok(path) => path,
-            Err(_) => {
-                self.remote_error =
-                    Some(t("Enter a valid remote path.", "Nhập đường dẫn từ xa hợp lệ.").into());
-                return;
-            }
+        let Some(path) = navigation::safe_path(&path) else {
+            self.remote_error = Some(
+                t(
+                    "Enter a valid absolute remote path.",
+                    "Nhập đường dẫn từ xa tuyệt đối hợp lệ.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
         };
-        let generation = self.host_generation;
-        self.remote_path = path.clone();
-        if let Some(input) = &self.sftp_path {
-            input.update(cx, |input, cx| {
-                input.value = path.clone();
-                cx.notify();
-            });
+        if self.remote_path != path {
+            self.invalidate_upload_scope();
         }
         self.remote_loading = true;
         self.remote_error = None;
-        let task = cx
-            .background_executor()
-            .spawn(async move { client.list(&path) });
+        self.navigation.retry = None;
+        self.navigation.deselect();
+        self.remote_selected = None;
+        let worker_scope = scope.clone();
+        let worker_path = path.clone();
+        let lease = self.navigation.begin_loading();
+        let task = cx.background_executor().spawn(async move {
+            if lease.load(std::sync::atomic::Ordering::Acquire) {
+                return Err((false, "Browsing request cancelled.".to_owned()));
+            }
+            worker_scope
+                .validate_route(&client)
+                .map_err(|error| (true, error))?;
+            client
+                .list_detailed_with_cancellation(&worker_path, lease)
+                .map_err(|error| (false, format_sftp_error(error).to_owned()))
+        });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |desktop, cx| {
                 let files = &mut desktop.files;
-                if !files.accept_generation(generation) {
+                if files.navigation_scope().as_ref() != Some(&scope) {
                     return;
                 }
                 files.remote_loading = false;
+                files.navigation.cancel_loading();
                 match result {
-                    Ok(entries) => {
-                        files.remote_entries = Some(entries);
-                        files.remote_selected = None;
+                    Ok(entries) => files.finish_listing(entries, path.clone(), visit, false),
+                    Err((true, error)) => {
+                        // Changed host/route metadata revokes this browsing scope.
+                        files.disconnect_sftp(cx);
+                        files.remote_error = Some(error);
+                        cx.notify();
+                        return;
                     }
-                    Err(error) => files.remote_error = Some(format_sftp_error(error).to_owned()),
+                    Err((false, error)) => {
+                        // Keep the last successful path and entries together;
+                        // denied/failed navigation may not re-label old rows.
+                        files.remote_error = Some(error);
+                        files.navigation.retry = Some((path, visit));
+                    }
+                }
+                let current = files.remote_path.clone();
+                if let Some(input) = &files.sftp_path {
+                    input.update(cx, |input, cx| {
+                        input.prefill(current);
+                        cx.notify();
+                    });
                 }
                 cx.notify();
             });
@@ -1158,6 +1283,9 @@ impl Screen {
     }
 
     fn download_remote(&mut self, cx: &mut Context<Desktop>) {
+        if self.remote_loading || self.has_safety_dialog() {
+            return;
+        }
         let (Some(client), Some(entry)) = (self.sftp.clone(), self.remote_selected.clone()) else {
             return;
         };
@@ -1226,6 +1354,9 @@ impl Screen {
     }
 
     fn upload_local(&mut self, cx: &mut Context<Desktop>) {
+        if self.remote_loading || self.has_safety_dialog() {
+            return;
+        }
         let Some(client) = self.sftp.clone() else {
             return;
         };
@@ -1547,6 +1678,9 @@ impl Screen {
     }
 
     fn remote_mkdir(&mut self, cx: &mut Context<Desktop>) {
+        if self.remote_loading || self.has_safety_dialog() {
+            return;
+        }
         let Some(client) = self.sftp.clone() else {
             return;
         };
@@ -1640,6 +1774,9 @@ impl Screen {
                 files.loading = false;
                 match result {
                     Ok(listing) => {
+                        files
+                            .navigation
+                            .local_loaded(&listing, matches!(&request, Request::Choose(_)));
                         files.local = Some(listing);
                     }
                     Err(error) => {
@@ -1762,6 +1899,51 @@ impl Screen {
                         .child(sftp_pill),
                 )),
             )
+            .when_some(self.dock_pin.as_ref(), |page, pin| {
+                let rendered_pin = pin.clone();
+                page.child(
+                    div().px_5().pt_2().child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(callout_box(
+                                ShellIcon::Lock,
+                                theme::cyan_accent(),
+                                theme::info_bg(),
+                                theme::border(),
+                                format!(
+                                    "{} · {}",
+                                    t("Pinned SSH target", "Đích SSH đã ghim"),
+                                    pin.target()
+                                ),
+                                pin.route_label(),
+                            )))
+                            .when(self.can_prepare_dock(), |bar| {
+                                bar.child(
+                                    button(
+                                        "files-independent-setup",
+                                        t("Use independent setup", "Dùng thiết lập độc lập"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if this.tab == super::Tab::Files
+                                                && this.files.can_prepare_dock()
+                                                && this.files.dock_pin.as_ref()
+                                                    == Some(&rendered_pin)
+                                            {
+                                                this.files.dock_pin = None;
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                )
+                            }),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1826,10 +2008,12 @@ impl Screen {
                     }),
             )
             .children(self.safety_modal(cx))
+            .children(self.upload_plan_modal(cx))
     }
 
     fn browser(&self, hosts: &[Host], cx: &mut Context<Desktop>) -> Div {
         let can_upload = self.sftp.is_some() && !self.remote_loading;
+        let can_plan_upload = self.can_plan_upload();
         let can_download =
             self.sftp.is_some() && self.remote_selected.is_some() && !self.remote_loading;
         let transfer_actions = div()
@@ -1854,6 +2038,21 @@ impl Screen {
                         .when(!can_upload, |btn| btn.opacity(0.45).cursor_default())
                         .when(can_upload, |btn| {
                             btn.on_click(cx.listener(|this, _, _, cx| this.files.upload_local(cx)))
+                        }),
+                    )
+                    .child(
+                        button(
+                            "files-plan-upload",
+                            t("Plan uploads…", "Lập kế hoạch tải lên…"),
+                            false,
+                        )
+                        .min_h(px(28.))
+                        .py_1()
+                        .when(!can_plan_upload, |btn| btn.opacity(0.45).cursor_default())
+                        .when(can_plan_upload, |btn| {
+                            btn.on_click(
+                                cx.listener(|this, _, _, cx| this.files.choose_upload_plan(cx)),
+                            )
                         }),
                     )
                     .child(
@@ -2286,15 +2485,8 @@ impl Screen {
         let Some(entries) = &self.remote_entries else {
             return self.listing(Pane::Remote, cx);
         };
-        let filtered_count = entries
-            .iter()
-            .filter(|entry| {
-                self.remote_filter.as_ref().is_none_or(|filter| {
-                    let query = filter.read(cx).value.trim().to_lowercase();
-                    query.is_empty() || entry.name.to_lowercase().contains(&query)
-                })
-            })
-            .count();
+        let visible = self.filtered_remote_rows(cx);
+        let filtered_count = visible.len();
         div()
             .flex()
             .flex_col()
@@ -2355,8 +2547,13 @@ impl Screen {
                                     .children(self.remote_filter.clone()),
                             ),
                     )
-                    .child(breadcrumb_bar("files-remote-breadcrumb", &self.remote_path)),
+                    .child(breadcrumb_bar(
+                        "files-remote-breadcrumb",
+                        &local::display(&self.remote_path),
+                    )),
             )
+            .child(self.remote_navigation(cx))
+            .child(self.remote_sort_controls(cx))
             .child(
                 columns(
                     t("Name ↑", "Tên ↑"),
@@ -2380,76 +2577,10 @@ impl Screen {
                     "Không có tệp từ xa nào khớp bộ lọc.",
                 )))
             })
-            .children(
-                entries
-                    .iter()
-                    .filter(|entry| {
-                        self.remote_filter.as_ref().is_none_or(|filter| {
-                            let query = filter.read(cx).value.trim().to_lowercase();
-                            query.is_empty() || entry.name.to_lowercase().contains(&query)
-                        })
-                    })
-                    .enumerate()
-                    .map(|(index, entry)| {
-                        let entry = entry.clone();
-                        let is_selected = self
-                            .remote_selected
-                            .as_ref()
-                            .is_some_and(|selected| selected.path == entry.path);
-                        let icon = if entry.kind == EntryKind::Directory {
-                            ShellIcon::Folder.sized(14., theme::accent())
-                        } else {
-                            ShellIcon::File.sized(14., theme::muted())
-                        };
-                        let hover_bg = if is_selected {
-                            theme::selected()
-                        } else {
-                            theme::surface_elevated()
-                        };
-                        let ring = focus_ring();
-                        let kind_label = match entry.kind {
-                            EntryKind::Directory => t("Folder", "Thư mục"),
-                            EntryKind::File => t("File", "Tệp"),
-                            EntryKind::Symlink => t("Link", "Liên kết"),
-                            EntryKind::Other => t("Other", "Khác"),
-                        };
-                        columns_with_icon(
-                            icon,
-                            entry.name.clone(),
-                            if entry.kind == EntryKind::Directory {
-                                "—".into()
-                            } else {
-                                format_size(entry.size)
-                            },
-                            kind_label,
-                        )
-                        .id(("sftp-remote-entry", index))
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .bg(rgb(if is_selected {
-                            theme::selected()
-                        } else {
-                            theme::surface()
-                        }))
-                        .border_1()
-                        .border_color(rgb(if is_selected {
-                            theme::accent()
-                        } else {
-                            theme::surface()
-                        }))
-                        .hover(move |style| style.bg(rgb(hover_bg)))
-                        .focus(move |style| style.shadow(ring.clone()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if entry.kind == EntryKind::Directory {
-                                this.files.load_remote_path(entry.path.clone(), cx);
-                            } else {
-                                this.files.remote_selected = Some(entry.clone());
-                                this.files.pane = Pane::Remote;
-                                cx.notify();
-                            }
-                        }))
-                    }),
-            )
+            .when(filtered_count > 0, |pane| {
+                pane.child(self.remote_rows(visible, cx))
+            })
+            .child(self.remote_inspector(cx))
             .child(
                 div()
                     .px_3()
@@ -2460,16 +2591,24 @@ impl Screen {
                         self.remote_selected.as_ref().map_or_else(
                             || {
                                 if theme::is_vi() {
-                                    format!("{} mục", entries.len())
+                                    format!("{filtered_count} / {} mục", entries.len())
                                 } else {
-                                    format!("{} items", entries.len())
+                                    format!("{filtered_count} / {} items", entries.len())
                                 }
                             },
                             |e| {
                                 if theme::is_vi() {
-                                    format!("Đã chọn: {} ({})", e.name, format_size(e.size))
+                                    format!(
+                                        "Đã chọn: {} ({})",
+                                        local::display(&e.name),
+                                        format_size(e.size)
+                                    )
                                 } else {
-                                    format!("Selected: {} ({})", e.name, format_size(e.size))
+                                    format!(
+                                        "Selected: {} ({})",
+                                        local::display(&e.name),
+                                        format_size(e.size)
+                                    )
                                 }
                             },
                         ),
@@ -2607,6 +2746,7 @@ impl Screen {
                                 &listing.breadcrumb(),
                             )),
                     )
+                    .child(self.local_bookmarks(cx))
                     .child(
                         columns(
                             t("Name ↑", "Tên ↑"),
@@ -2892,6 +3032,7 @@ impl Screen {
                         )),
                 ),
         );
+        queue = queue.children(self.upload_batch_progress(&snapshots, cx));
         let visible = snapshots
             .into_iter()
             .filter(|transfer| match self.queue_filter {
@@ -3687,6 +3828,7 @@ fn stale_mutation_message() -> Div {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        self.invalidate_upload_scope();
         self.cancel_active_transfers();
     }
 }
@@ -4085,6 +4227,100 @@ fn remote_parent_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_worker_rejects_changed_saved_route_before_transport_plan() {
+        use super::super::home::{ConnectionOptions, Profile};
+        let mut host = Host {
+            id: "fixture".into(),
+            revision: 1,
+            favorite: false,
+            profile: Profile {
+                name: "fixture".into(),
+                address: "db.example.test".into(),
+                port: 2222,
+                protocol: Protocol::Ssh,
+                environment: Environment::Production,
+                tags: String::new(),
+            },
+            options: ConnectionOptions::default(),
+        };
+        host.options.proxy_jump = Some("jump-a.example.test".into());
+        let endpoint = workspace_core::ssh::Endpoint::new("db.example.test", 2222).unwrap();
+        let pin = FilesPin {
+            host: host.clone(),
+            user: "deploy".into(),
+        };
+        assert!(
+            remote_plan(
+                Ok(vec![host.clone()]),
+                Some("fixture"),
+                &endpoint,
+                "deploy",
+                Some(&pin)
+            )
+            .is_ok()
+        );
+        let mut changed = host;
+        changed.options.proxy_jump = Some("jump-b.example.test".into());
+        // Independent user-configured Files setup could still resolve the changed route.
+        assert!(
+            remote_plan(
+                Ok(vec![changed.clone()]),
+                Some("fixture"),
+                &endpoint,
+                "deploy",
+                None
+            )
+            .is_ok()
+        );
+        // A pinned dock never silently adopts it.
+        assert!(
+            remote_plan(
+                Ok(vec![changed.clone()]),
+                Some("fixture"),
+                &endpoint,
+                "deploy",
+                Some(&pin)
+            )
+            .is_err()
+        );
+        assert!(
+            remote_plan(
+                Ok(vec![changed]),
+                Some("fixture"),
+                &endpoint,
+                "ops",
+                Some(&pin)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dock_cannot_replace_an_existing_remote_listing_or_pending_load() {
+        let mut screen = Screen::default();
+        assert!(screen.can_prepare_dock());
+        screen.remote_loading = true;
+        assert!(!screen.can_prepare_dock());
+        screen.remote_loading = false;
+        screen.remote_entries = Some(Vec::new());
+        assert!(!screen.can_prepare_dock());
+        screen.remote_entries = None;
+        assert!(screen.can_prepare_dock());
+        // Metadata-only client: no process or remote request.
+        screen.sftp = Some(Arc::new(
+            SftpClient::new(
+                sftp::Endpoint::new("other.example.test", 22).unwrap(),
+                "other-account",
+                "/nonexistent/fixture-known-hosts",
+            )
+            .unwrap(),
+        ));
+        assert!(!screen.can_prepare_dock());
+        screen.sftp = None;
+        assert!(screen.can_prepare_dock());
+    }
 
     #[test]
     fn switching_panes_changes_active_pane() {
