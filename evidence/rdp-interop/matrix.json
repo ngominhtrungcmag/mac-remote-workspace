@@ -1,0 +1,167 @@
+{
+  "schema": 1,
+  "source_commit": "c67311dfcfb7fb8ae1690cd6594118801fe0eeb4",
+  "synthetic_only": true,
+  "fixtures": {
+    "offline-replay": {
+      "status": "pass",
+      "evidence": "linux-offline-replay.md"
+    },
+    "offline-malformed-stream": {
+      "status": "pass",
+      "evidence": "linux-offline-replay.md"
+    },
+    "macos-private-pipe": {
+      "status": "not-tested",
+      "evidence": null
+    },
+    "macos-loopback-freerdp": {
+      "status": "not-tested",
+      "evidence": null
+    }
+  },
+  "native": {
+    "arm64": {
+      "windows-10": {
+        "artifact_sha256": null,
+        "macos_version": null,
+        "windows_version": null,
+        "checks": {
+          "nla-tls": "not-tested",
+          "first-trust-changed-certificate": "not-tested",
+          "failed-auth": "not-tested",
+          "disconnect-reconnect": "not-tested",
+          "external-client-fallback": "not-tested",
+          "keyboard-mouse-ime": "not-tested",
+          "resize-retina-fullscreen": "not-tested",
+          "clipboard-consent": "not-tested",
+          "audio-microphone": "not-tested",
+          "read-only-drive-sharing": "not-tested",
+          "multidisplay": "not-tested",
+          "gateway": "not-tested",
+          "extended-session-performance": "not-tested",
+          "disconnect-cleanup": "not-tested"
+        },
+        "metrics": null,
+        "evidence": null
+      },
+      "windows-11": {
+        "artifact_sha256": null,
+        "macos_version": null,
+        "windows_version": null,
+        "checks": {
+          "nla-tls": "not-tested",
+          "first-trust-changed-certificate": "not-tested",
+          "failed-auth": "not-tested",
+          "disconnect-reconnect": "not-tested",
+          "external-client-fallback": "not-tested",
+          "keyboard-mouse-ime": "not-tested",
+          "resize-retina-fullscreen": "not-tested",
+          "clipboard-consent": "not-tested",
+          "audio-microphone": "not-tested",
+          "read-only-drive-sharing": "not-tested",
+          "multidisplay": "not-tested",
+          "gateway": "not-tested",
+          "extended-session-performance": "not-tested",
+          "disconnect-cleanup": "not-tested"
+        },
+        "metrics": null,
+        "evidence": null
+      },
+      "windows-server": {
+        "artifact_sha256": null,
+        "macos_version": null,
+        "windows_version": null,
+        "checks": {
+          "nla-tls": "not-tested",
+          "first-trust-changed-certificate": "not-tested",
+          "failed-auth": "not-tested",
+          "disconnect-reconnect": "not-tested",
+          "external-client-fallback": "not-tested",
+          "keyboard-mouse-ime": "not-tested",
+          "resize-retina-fullscreen": "not-tested",
+          "clipboard-consent": "not-tested",
+          "audio-microphone": "not-tested",
+          "read-only-drive-sharing": "not-tested",
+          "multidisplay": "not-tested",
+          "gateway": "not-tested",
+          "extended-session-performance": "not-tested",
+          "disconnect-cleanup": "not-tested"
+        },
+        "metrics": null,
+        "evidence": null
+      }
+    },
+    "x86_64": {
+      "windows-10": {
+        "artifact_sha256": null,
+        "macos_version": null,
+        "windows_version": null,
+        "checks": {
+          "nla-tls": "not-tested",
+          "first-trust-changed-certificate": "not-tested",
+          "failed-auth": "not-tested",
+          "disconnect-reconnect": "not-tested",
+          "external-client-fallback": "not-tested",
+          "keyboard-mouse-ime": "not-tested",
+          "resize-retina-fullscreen": "not-tested",
+          "clipboard-consent": "not-tested",
+          "audio-microphone": "not-tested",
+          "read-only-drive-sharing": "not-tested",
+          "multidisplay": "not-tested",
+          "gateway": "not-tested",
+          "extended-session-performance": "not-tested",
+          "disconnect-cleanup": "not-tested"
+        },
+        "metrics": null,
+        "evidence": null
+      },
+      "windows-11": {
+        "artifact_sha256": null,
+        "macos_version": null,
+        "windows_version": null,
+        "checks": {
+          "nla-tls": "not-tested",
+          "first-trust-changed-certificate": "not-tested",
+          "failed-auth": "not-tested",
+          "disconnect-reconnect": "not-tested",
+          "external-client-fallback": "not-tested",
+          "keyboard-mouse-ime": "not-tested",
+          "resize-retina-fullscreen": "not-tested",
+          "clipboard-consent": "not-tested",
+          "audio-microphone": "not-tested",
+          "read-only-drive-sharing": "not-tested",
+          "multidisplay": "not-tested",
+          "gateway": "not-tested",
+          "extended-session-performance": "not-tested",
+          "disconnect-cleanup": "not-tested"
+        },
+        "metrics": null,
+        "evidence": null
+      },
+      "windows-server": {
+        "artifact_sha256": null,
+        "macos_version": null,
+        "windows_version": null,
+        "checks": {
+          "nla-tls": "not-tested",
+          "first-trust-changed-certificate": "not-tested",
+          "failed-auth": "not-tested",
+          "disconnect-reconnect": "not-tested",
+          "external-client-fallback": "not-tested",
+          "keyboard-mouse-ime": "not-tested",
+          "resize-retina-fullscreen": "not-tested",
+          "clipboard-consent": "not-tested",
+          "audio-microphone": "not-tested",
+          "read-only-drive-sharing": "not-tested",
+          "multidisplay": "not-tested",
+          "gateway": "not-tested",
+          "extended-session-performance": "not-tested",
+          "disconnect-cleanup": "not-tested"
+        },
+        "metrics": null,
+        "evidence": null
+      }
+    }
+  }
+}
