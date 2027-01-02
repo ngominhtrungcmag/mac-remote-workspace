@@ -22,6 +22,8 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
 
+pub mod rdp_route;
+
 const LOOPBACK: &str = "127.0.0.1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -581,19 +583,19 @@ fn format_host(host: &str) -> String {
     }
 }
 
-/// Typed configuration for tunneling an RDP session over a verified SSH jump host.
+/// Legacy single-hop forwarding description (not a live RDP route).
 ///
-/// The SSH hop must undergo independent host-key verification before opening the
-/// loopback `-L` forward, and the RDP client connects to `127.0.0.1:<local_port>`
-/// with TLS/NLA certificate pinning against the target PC.
+/// This does not verify SSH host keys, RDP certificates, or account context.
+/// Use `rdp_route::RdpTunnelRoute` for a reviewed multi-hop identity model;
+/// the transport must still enforce the actual protocol trust before auth.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RdpJumpTunnelConfig {
-    pub jump_host: String,
-    pub jump_port: u16,
-    pub jump_user: String,
-    pub rdp_host: String,
-    pub rdp_port: u16,
-    pub local_port: u16,
+    jump_host: String,
+    jump_port: u16,
+    jump_user: String,
+    rdp_host: String,
+    rdp_port: u16,
+    local_port: u16,
 }
 
 impl RdpJumpTunnelConfig {
@@ -605,7 +607,7 @@ impl RdpJumpTunnelConfig {
         rdp_port: u16,
         local_port: u16,
     ) -> Result<Self, &'static str> {
-        let jump_host = validate_host(jump_host)?;
+        let jump_host = rdp_route::canonical_host(jump_host)?;
         if jump_port == 0 {
             return Err("Jump host SSH port must be between 1 and 65535.");
         }
@@ -619,8 +621,12 @@ impl RdpJumpTunnelConfig {
         {
             return Err("Enter a valid SSH jump user.");
         }
-        let target = ForwardTarget::new(rdp_host, rdp_port)?;
-        let _ = LocalForward::new(local_port, target.clone())?;
+        let endpoint = rdp_route::original_target(rdp_host, rdp_port)?;
+        if endpoint.address == jump_host && endpoint.port == jump_port {
+            return Err("RDP tunnel route repeats an endpoint.");
+        }
+        let target = ForwardTarget::new(&endpoint.address, endpoint.port)?;
+        LocalForward::new(local_port, target.clone())?;
         Ok(Self {
             jump_host,
             jump_port,
@@ -631,6 +637,18 @@ impl RdpJumpTunnelConfig {
         })
     }
 
+    /// Original RDP certificate identity; never the loopback transport.
+    pub fn original_certificate_endpoint(&self) -> crate::rdp::Endpoint {
+        crate::rdp::Endpoint {
+            address: self.rdp_host.clone(),
+            port: self.rdp_port,
+        }
+    }
+
+    pub fn jump_identity(&self) -> (&str, u16, &str) {
+        (&self.jump_host, self.jump_port, &self.jump_user)
+    }
+
     pub fn local_forward(&self) -> Result<LocalForward, &'static str> {
         LocalForward::new(
             self.local_port,
@@ -638,6 +656,7 @@ impl RdpJumpTunnelConfig {
         )
     }
 
+    /// Legacy loopback transport endpoint only, never a certificate identity.
     pub const fn rdp_connect_endpoint(&self) -> (&'static str, u16) {
         (LOOPBACK, self.local_port)
     }
