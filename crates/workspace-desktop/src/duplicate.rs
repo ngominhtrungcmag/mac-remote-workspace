@@ -161,6 +161,7 @@ mod tests {
             options: home::ConnectionOptions {
                 proxy_jump: Some("bastion".into()),
                 identity_path: Some("/keys/deploy".into()),
+                keepalive: Default::default(),
             },
         };
         let mut other = host.clone();

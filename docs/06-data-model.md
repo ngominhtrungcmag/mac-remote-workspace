@@ -103,9 +103,9 @@ The export is a versioned JSON metadata document containing only workspace/order
 
 ## 10. Rust local host notes (FR-002 / FR-014 / FR-015, SEC-T07)
 
-Inventory schema v4 adds `host_notes(host_id PRIMARY KEY REFERENCES hosts(id)
-ON DELETE CASCADE, body TEXT)`. The migration is transactional; existing
-profiles gain no notes. Notes have a 480 UTF-8 byte limit and accept single-line
+Inventory schema v5 adds `host_notes(host_id PRIMARY KEY REFERENCES hosts(id)
+ON DELETE CASCADE, body TEXT)`. The migration follows v4 SSH keepalive policy and is transactional; existing
+profiles gain no notes. Both v3 and v4 inventory upgrades preserve prior metadata. Notes have a 480 UTF-8 byte limit and accept single-line
 plain text without control characters. Saves validate the reviewed full host
 snapshot and revision inside an immediate transaction, incrementing the host
 revision with any note mutation. Profile ID and revision are not inferred from

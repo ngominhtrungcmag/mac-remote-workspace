@@ -67,13 +67,14 @@ fn read_at(connection: &Connection, expected: &Host) -> Result<String, Failure> 
             "SELECT host_notes.body FROM hosts LEFT JOIN host_notes ON hosts.id=host_notes.host_id
              WHERE hosts.id=?1 AND hosts.revision=?2 AND hosts.address=?3 AND hosts.port=?4
                AND hosts.protocol=?5 AND hosts.environment=?6 AND hosts.identity_path IS ?7
-               AND hosts.proxy_jump IS ?8 AND hosts.name=?9 AND hosts.tags=?10 AND hosts.favorite=?11",
+               AND hosts.proxy_jump IS ?8 AND hosts.name=?9 AND hosts.tags=?10 AND hosts.favorite=?11
+               AND hosts.ssh_keepalive_seconds=?12",
             params![
                 expected.id, expected.revision, expected.profile.address, expected.profile.port,
                 expected.profile.protocol.label(), expected.profile.environment.label(),
                 expected.options.identity_path.as_deref().and_then(Path::to_str),
                 expected.options.proxy_jump, expected.profile.name, expected.profile.tags,
-                i64::from(expected.favorite)
+                i64::from(expected.favorite), expected.options.keepalive.interval_seconds()
             ],
             |row| row.get(0),
         )
@@ -166,11 +167,82 @@ mod tests {
     fn v3_migration_preserves_saved_hosts_and_creates_empty_notes() {
         let (_dir, path, a, _) = fixture();
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("DROP TABLE host_notes; PRAGMA user_version=3;")
+        old.execute_batch("DROP TABLE host_notes; ALTER TABLE hosts DROP COLUMN ssh_keepalive_seconds; PRAGMA user_version=3;")
             .unwrap();
         drop(old);
         assert_eq!(load(&path, &a).unwrap(), "");
         assert_eq!(current(&store::load(&path).unwrap(), &a.id), a);
+    }
+
+    #[test]
+    fn v4_lifecycle_migration_preserves_auth_route_and_all_keepalive_options() {
+        use workspace_core::ssh_keepalive::Keepalive;
+        for keepalive in Keepalive::ALL {
+            let (dir, path, a, _) = fixture();
+            let options = store::ConnectionOptions {
+                identity_path: Some(dir.path().join("key-reference")),
+                proxy_jump: Some("jump.example.test".into()),
+                keepalive,
+            };
+            let (hosts, _) = store::write_with_options(
+                &path,
+                Change::Update {
+                    id: a.id.clone(),
+                    revision: a.revision,
+                    profile: a.profile.clone(),
+                },
+                Some(&options),
+            )
+            .unwrap();
+            let a = current(&hosts, &a.id);
+            assert_eq!(a.options, options);
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch("DROP TABLE host_notes; PRAGMA user_version=4;")
+                .unwrap();
+            drop(old);
+            assert_eq!(load(&path, &a).unwrap(), "");
+            assert_eq!(current(&store::load(&path).unwrap(), &a.id), a);
+            let updated = save(&path, &a, "inspection reminder").unwrap();
+            let a_new = current(&updated, &a.id);
+            assert_eq!(a_new.options, options);
+            assert_eq!(a_new.revision, a.revision + 1);
+            assert_eq!(load(&path, &a_new).unwrap(), "inspection reminder");
+            let new = Connection::open(&path).unwrap();
+            assert_eq!(
+                new.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn stale_lifecycle_option_cannot_write_to_note() {
+        use workspace_core::ssh_keepalive::Keepalive;
+        let (_dir, path, a, _) = fixture();
+        let options = store::ConnectionOptions {
+            keepalive: Keepalive::Off,
+            ..a.options.clone()
+        };
+        let (hosts, _) = store::write_with_options(
+            &path,
+            Change::Update {
+                id: a.id.clone(),
+                revision: a.revision,
+                profile: a.profile.clone(),
+            },
+            Some(&options),
+        )
+        .unwrap();
+        let a_new = current(&hosts, &a.id);
+        assert_ne!(a.options.keepalive, a_new.options.keepalive);
+        assert_eq!(save(&path, &a, "stale"), Err(STALE));
+        // Even a same-revision replacement with a different policy cannot
+        // accept a stale editor's note.
+        let mut stale = a_new.clone();
+        stale.options.keepalive = Keepalive::Relaxed;
+        assert_eq!(save(&path, &stale, "stale policy"), Err(STALE));
+        assert_eq!(load(&path, &a_new).unwrap(), "");
     }
 
     #[test]

@@ -8,6 +8,8 @@ mod store;
 
 use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
 
+use workspace_core::ssh_keepalive::Keepalive;
+
 use gpui::{
     Context, Div, Entity, FocusHandle, FontWeight, MouseButton, Pixels, Point, ScrollStrategy,
     Stateful, Task, UniformListScrollHandle, Window, anchored, deferred, div, prelude::*, px, rgb,
@@ -194,8 +196,17 @@ struct EditorSnapshot {
     tags: String,
     proxy_jump: String,
     identity_path: String,
+    keepalive: Keepalive,
     protocol: Protocol,
     environment: Environment,
+}
+
+pub(super) fn keepalive_label(keepalive: Keepalive) -> &'static str {
+    match keepalive {
+        Keepalive::Standard => t("15s (default)", "15 giây (mặc định)"),
+        Keepalive::Relaxed => t("60s", "60 giây"),
+        Keepalive::Off => t("Off", "Tắt"),
+    }
 }
 
 fn editor_is_dirty(initial: &EditorSnapshot, current: &EditorSnapshot) -> bool {
@@ -215,6 +226,7 @@ fn editor_dismiss_outcome(dirty: bool, from_library: bool) -> DismissOutcome {
 struct Editor {
     target: Option<(String, i64)>,
     fields: [Entity<Input>; 6],
+    keepalive: Keepalive,
     option_error: Option<(usize, &'static str)>,
     protocol: Protocol,
     environment: Environment,
@@ -278,6 +290,7 @@ impl Editor {
             .identity_path
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let keepalive = options.keepalive;
         let initial = EditorSnapshot {
             name: name.clone(),
             address: address.clone(),
@@ -285,6 +298,7 @@ impl Editor {
             tags: tags.clone(),
             proxy_jump: proxy_jump.clone(),
             identity_path: identity_path.clone(),
+            keepalive,
             protocol,
             environment,
         };
@@ -330,6 +344,7 @@ impl Editor {
         Self {
             target: host.map(|host| (host.id.clone(), host.revision)),
             fields,
+            keepalive,
             option_error: None,
             protocol,
             environment,
@@ -353,6 +368,7 @@ impl Editor {
             tags,
             proxy_jump,
             identity_path,
+            keepalive: self.keepalive,
             protocol: self.protocol,
             environment: self.environment,
         }
@@ -439,6 +455,7 @@ impl Editor {
         Ok(ConnectionOptions {
             proxy_jump: (!proxy.is_empty()).then(|| proxy.to_owned()),
             identity_path: (!path.is_empty()).then(|| path.into()),
+            keepalive: self.keepalive,
         })
     }
 
@@ -3398,6 +3415,31 @@ impl Screen {
                             None::<&'static str>,
                             field_error_msg(5),
                         ))
+                        .child(form_field(
+                            t("SSH keepalive", "SSH keepalive"),
+                            div().flex().flex_wrap().gap_2().children(
+                                Keepalive::ALL.map(|keepalive| {
+                                    let id = match keepalive {
+                                        Keepalive::Standard => "ssh-keepalive-standard",
+                                        Keepalive::Relaxed => "ssh-keepalive-relaxed",
+                                        Keepalive::Off => "ssh-keepalive-off",
+                                    };
+                                    button(id, keepalive_label(keepalive), editor.keepalive == keepalive)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(editor) = this.home.editor.as_mut().filter(|editor| editor.protocol == Protocol::Ssh) {
+                                                editor.keepalive = keepalive;
+                                                editor.discard_confirm = false;
+                                                cx.notify();
+                                            }
+                                        }))
+                                }),
+                            ),
+                            Some(t(
+                                "Encrypted probes help detect an unresponsive destination. Off disables SSH probes, not system TCP keepalive. Retry manually after a disconnect; input is never replayed.",
+                                "Gói tin kiểm tra mã hóa giúp phát hiện máy đích mất phản hồi. Tắt chỉ tắt kiểm tra SSH, không tắt TCP keepalive của hệ thống. Hãy kết nối lại thủ công khi bị ngắt; không phát lại lệnh.",
+                            )),
+                            None::<&str>,
+                        ))
                     })
                     .child(form_field(t("Tags", "Thẻ"), tags_input.clone(), None::<&str>, None::<&str>))
                 .child(if pc { callout_box(
@@ -4488,6 +4530,7 @@ fn ssh_import_options(
     Ok(ConnectionOptions {
         identity_path,
         proxy_jump: entry.proxy_jump.clone(),
+        keepalive: Keepalive::default(),
     })
 }
 
@@ -4837,6 +4880,7 @@ mod tests {
             tags: "core".into(),
             proxy_jump: String::new(),
             identity_path: String::new(),
+            keepalive: Keepalive::default(),
             protocol: Protocol::Ssh,
             environment: Environment::Production,
         };
@@ -4862,6 +4906,10 @@ mod tests {
             editor_dismiss_outcome(editor_is_dirty(&initial, &current), true),
             DismissOutcome::KeptOpen
         );
+
+        let mut keepalive_changed = initial.clone();
+        keepalive_changed.keepalive = Keepalive::Off;
+        assert!(editor_is_dirty(&initial, &keepalive_changed));
 
         // Changing environment or protocol alone also marks dirty.
         let mut env_changed = initial.clone();
