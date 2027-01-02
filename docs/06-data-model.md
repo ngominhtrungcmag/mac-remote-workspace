@@ -91,3 +91,12 @@ Logical schema gồm các `CREATE TABLE`, FK, CHECK, UNIQUE, INDEX; được dù
 Đây là ví dụ minh họa. Import/export schema cuối cùng cần đối chiếu với các Swift `Codable` contracts và migration rules, validate dữ liệu ngoài và transaction trước khi áp dụng.
 
 
+
+
+## 9. Rust customer/project catalog (US-002 / FR-002, SEC-T07; #9)
+
+In **Settings → Workspaces**, create and rename stable local workspace IDs, reorder groups, archive/restore (preserving assignments), select a workspace, and assign or unassign multiple saved SSH/RDP profiles explicitly. Tags and existing RDP folder grouping remain unchanged. Search, favorites-only and members-only filters can be saved for the selected workspace. No operation connects to a host, starts a tunnel, runs a snippet or modifies credentials/trust.
+
+The typed Rust catalog uses a separate private `workspaces.sqlite3` sidecar, schema v1 with transactional revision checks. Upgrading existing installations leaves every inventory profile unassigned until explicitly selected for a move. Memberships use only exact inventory UUIDs, never name/address lookups. On macOS/Linux moves recheck the reviewed profile revisions using the existing inventory service before saving; workspace catalog revisions are checked transactionally on every mutation. Deleted profiles remain unavailable references until explicitly forgotten; no automatic reassignment. Stable workspace numbers are local to a catalog document and are not a cross-device merge identity.
+
+The export is a versioned JSON metadata document containing only workspace/order/archive/selection/filter metadata and stable profile ID references. It has no host-record endpoint fields, Keychain references, key material, passwords, trusted-host keys, commands or session state. Names and saved search strings are user-entered metadata: review them before sharing an export. Export uses a user-chosen unused filename; the codec round-trips known schema values and rejects unknown schemas/fields. Restoring exported memberships requires the same saved profile IDs, not endpoint/name matching. Import/merge UI, main inventory workspace filtering, and consistent terminal/files/diagnostics workspace badges are future #9 integration work; do not interpret Settings catalog selection as a completed cross-view context switch. No release or native screenshot is claimed.
