@@ -63,10 +63,15 @@ pub mod ssh {
     }
 }
 pub mod ssh_config;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod ssh_effective;
+pub mod ssh_keepalive;
 pub mod terminal;
 pub mod tunnel;
 pub mod vault;
 pub mod windows;
+
+pub mod workspaces;
 
 #[cfg(test)]
 mod trust;

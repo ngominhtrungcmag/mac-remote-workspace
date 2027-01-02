@@ -3662,6 +3662,7 @@ mod tests {
             options: super::super::home::ConnectionOptions {
                 identity_path: None,
                 proxy_jump: Some("bastion".into()),
+                keepalive: Default::default(),
             },
             id: "a".into(),
             revision: 1,
@@ -3981,6 +3982,7 @@ mod tests {
             options: super::super::home::ConnectionOptions {
                 identity_path: Some("/tmp/id_ed25519".into()),
                 proxy_jump: Some("bastion.internal".into()),
+                keepalive: Default::default(),
             },
             id: "saved-ssh-1".into(),
             revision: 3,
@@ -4024,6 +4026,7 @@ mod tests {
             options: super::super::home::ConnectionOptions {
                 identity_path: None,
                 proxy_jump: Some("ops@jump.internal:22".into()),
+                keepalive: Default::default(),
             },
             id: "h1".into(),
             revision: 1,
