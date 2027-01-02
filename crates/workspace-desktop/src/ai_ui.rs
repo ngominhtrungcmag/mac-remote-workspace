@@ -1,4 +1,5 @@
 //! Explicit, transient on-device actions. No background prompts or history.
+mod center;
 mod draft_scope;
 use super::{
     Desktop, MONO,
@@ -99,6 +100,9 @@ pub(super) fn availability_message(reason: AiAvailability) -> &'static str {
 pub(super) struct TerminalPanel {
     /// The session the request was made from; a draft is never inserted elsewhere.
     session: Option<u64>,
+    activity_id: u64,
+    request_scope: Option<center::Scope>,
+    center_open: bool,
     state: State,
     error: Option<&'static str>,
 }
@@ -118,7 +122,42 @@ enum State {
     Failed(&'static str),
 }
 
+fn next_activity() -> u64 {
+    // Activities are created only on the GPUI thread. Never reuse an identity
+    // after the panel is reset or a new goal is composed.
+    thread_local! { static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+    NEXT.with(|next| {
+        let id = next
+            .get()
+            .checked_add(1)
+            .expect("AI activity identity exhausted");
+        next.set(id);
+        id
+    })
+}
+
 impl TerminalPanel {
+    fn scope_matches(&self, scope: Option<center::Scope>) -> bool {
+        self.request_scope.is_some() && self.request_scope == scope
+    }
+
+    pub(super) fn center_open(&self) -> bool {
+        self.center_open
+    }
+
+    pub(super) fn toggle_center(&mut self) {
+        self.center_open = !self.center_open;
+    }
+
+    fn clear_draft(&mut self) {
+        let center_open = self.center_open;
+        *self = Self {
+            center_open,
+            ..Self::default()
+        };
+        // Dropping a loading state signals its actual on-device job to cancel.
+    }
+
     pub(super) fn invalidate_preview(&mut self) {
         if matches!(self.state, State::Review(..) | State::Production(..)) {
             self.state = State::Failed(
@@ -171,7 +210,14 @@ impl Desktop {
     pub(super) fn ai_eligible(&self) -> bool {
         self.accepts_terminal_input()
             && self.sessions.current().is_some_and(|s| {
-                s.terminal.accepts_input() && (s.host.is_none() || s.environment.is_some())
+                let remote = s.host.is_some() || s.retry_host.is_some();
+                s.terminal.accepts_input()
+                    && (!remote
+                        || (s.host.is_some()
+                            && s.retry_host.as_ref().is_some_and(|host| {
+                                s.environment == Some(host.profile.environment)
+                            })
+                            && s.ssh_user.as_ref().is_some_and(|user| !user.is_empty())))
             })
     }
 
@@ -185,15 +231,26 @@ impl Desktop {
         if !self.ai_eligible() {
             return;
         }
-        let (hint, limit) = if task == AiTask::DraftCommand {
-            ("Describe a check, e.g. show free disk space", 1024)
+        let (hint, hint_vi, limit) = if task == AiTask::DraftCommand {
+            (
+                "Describe a check, e.g. show free disk space",
+                "Mô tả yêu cầu, ví dụ kiểm tra dung lượng trống",
+                1024,
+            )
         } else {
-            ("Click a terminal row or paste one line of output", 8192)
+            (
+                "Click a terminal row or paste one line of output",
+                "Chọn một dòng terminal hoặc dán một dòng kết quả",
+                8192,
+            )
         };
-        let input = cx.new(|cx| Input::new(hint, text, limit, cx));
+        let input = cx.new(|cx| Input::new(hint, text, limit, cx).with_placeholder_vi(hint_vi));
         window.focus(&input.read(cx).focus);
         self.terminal_ai = TerminalPanel {
             session: self.sessions.selected(),
+            activity_id: next_activity(),
+            request_scope: center::Scope::current(self),
+            center_open: self.terminal_ai.center_open,
             state: State::Ask(task, input),
             error: None,
         };
@@ -235,6 +292,14 @@ impl Desktop {
         if !self.ai_eligible() {
             return;
         }
+        if !self.terminal_ai.scope_matches(center::Scope::current(self)) {
+            self.terminal_ai.state = State::Failed(t(
+                "Terminal context changed. Review a new draft.",
+                "Ngữ cảnh terminal đã đổi. Hãy kiểm tra lệnh nháp mới.",
+            ));
+            cx.notify();
+            return;
+        }
         let State::Ask(task, field) = &self.terminal_ai.state else {
             return;
         };
@@ -246,11 +311,23 @@ impl Desktop {
                 return;
             }
         };
-        let job = Job::start(request, cx, |this, result, cx| {
+        let activity = self.terminal_ai.activity_id;
+        let job = Job::start(request, cx, move |this, result, cx| {
+            if this.terminal_ai.activity_id != activity {
+                return;
+            }
+            if !this.terminal_ai.scope_matches(center::Scope::current(this)) {
+                this.terminal_ai.state = State::Failed(t(
+                    "Terminal context changed. Review a new draft.",
+                    "Ngữ cảnh terminal đã đổi. Hãy kiểm tra lệnh nháp mới.",
+                ));
+                return;
+            }
             this.terminal_ai.state = match result {
                 Ok(AiResponse::Explanation(text)) => State::Explanation(text),
                 Ok(AiResponse::CommandDraft(draft)) => State::Edit(cx.new(|cx| {
                     Input::new("Inspection command", draft.as_str().to_owned(), 128, cx)
+                        .with_placeholder_vi("Lệnh kiểm tra")
                 })),
                 Ok(_) => State::Failed("Unexpected AI reply."),
                 Err(reason) => State::Failed(availability_message(reason)),
@@ -258,6 +335,9 @@ impl Desktop {
         });
         self.terminal_ai = TerminalPanel {
             session: self.sessions.selected(),
+            activity_id: self.terminal_ai.activity_id,
+            request_scope: self.terminal_ai.request_scope.clone(),
+            center_open: self.terminal_ai.center_open,
             state: State::Loading { _job: job },
             error: None,
         };
@@ -278,6 +358,14 @@ impl Desktop {
 
     fn preview(&mut self, cx: &mut Context<Self>) {
         if !self.ai_eligible() {
+            return;
+        }
+        if !self.terminal_ai.scope_matches(center::Scope::current(self)) {
+            self.terminal_ai.state = State::Failed(t(
+                "Terminal context changed. Review a new draft.",
+                "Ngữ cảnh terminal đã đổi. Hãy kiểm tra lệnh nháp mới.",
+            ));
+            cx.notify();
             return;
         }
         let State::Edit(input) = &self.terminal_ai.state else {
@@ -311,6 +399,14 @@ impl Desktop {
         if !self.ai_eligible() || self.palette_open || self.preedit.is_some() {
             return;
         }
+        if !self.terminal_ai.scope_matches(center::Scope::current(self)) {
+            self.terminal_ai.state = State::Failed(t(
+                "Terminal context changed. Review a new draft.",
+                "Ngữ cảnh terminal đã đổi. Hãy kiểm tra lệnh nháp mới.",
+            ));
+            cx.notify();
+            return;
+        }
         let (mut review, revision) = match (&self.terminal_ai.state, production) {
             (State::Review(review, revision), false)
             | (State::Production(review, revision), true) => (review.clone(), *revision),
@@ -341,7 +437,7 @@ impl Desktop {
         } else if review.environment() == "Production" && !production {
             self.terminal_ai.state = State::Production(review, revision);
         } else if let Some(bytes) = insertion(&mut review, production) {
-            self.terminal_ai = Default::default();
+            self.terminal_ai.clear_draft();
             self.send_terminal_input(&bytes, cx);
             window.focus(&self.terminal_focus);
         } else {
@@ -351,10 +447,24 @@ impl Desktop {
     }
 
     pub(super) fn ai_panel(&self, cx: &mut Context<Self>) -> Div {
+        let center_open = self.terminal_ai.center_open();
+        let stage = center::stage(self);
+        let center_stage = center_open.then_some(stage);
+        let cancel_token =
+            center::CancelToken::current(&self.terminal_ai, center::Scope::current(self));
+        let scope_at_render = center::Scope::current(self);
+        let stale_dismiss = (cancel_token.is_none()
+            && self.terminal_ai.open()
+            && self.terminal_ai.activity_id != 0)
+            .then_some((self.terminal_ai.activity_id, self.terminal_ai.session));
+        let activity = self.terminal_ai.activity_id;
+        let review_token =
+            center::ReviewToken::current(&self.terminal_ai, center::Scope::current(self));
         let state = &self.terminal_ai.state;
         let row = div().flex().flex_wrap().items_center().gap_2();
         let body = match state {
-            State::Closed => return div(),
+            State::Closed if !center_open => return div(),
+            State::Closed => div(),
             State::Ask(task, input) => {
                 let draft = *task == AiTask::DraftCommand;
                 div().flex().flex_col().gap_1()
@@ -370,7 +480,7 @@ impl Desktop {
                         )
                     })
                     .child(row.child(div().flex_1().min_w(px(180.)).child(input.clone()))
-                    .child(button("ai-submit", if draft { t("Generate draft", "Tạo lệnh nháp") } else { t("Explain line", "Giải thích dòng") }, true).on_click(cx.listener(|this, _, _, cx| this.generate(cx)))))
+                    .child(button("ai-submit", if draft { t("Generate draft", "Tạo lệnh nháp") } else { t("Explain line", "Giải thích dòng") }, true).on_click(cx.listener(move |this, _, _, cx| { if this.terminal_ai.activity_id == activity { this.generate(cx); } }))))
             }
             State::Loading { .. } => {
                 row.child(t("Working on this Mac…", "Đang xử lý trên máy Mac…"))
@@ -387,10 +497,17 @@ impl Desktop {
                 .child(t("Edit draft", "Sửa lệnh nháp"))
                 .child(div().flex_1().min_w(px(180.)).child(input.clone()))
                 .child(
-                    button("ai-preview", t("Preview", "Xem trước"), true)
-                        .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
+                    button("ai-preview", t("Preview", "Xem trước"), true).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if this.terminal_ai.activity_id == activity {
+                                this.preview(cx);
+                            }
+                        },
+                    )),
                 ),
             State::Review(review, _) | State::Production(review, _) => {
+                let insert_token = review_token.clone();
+                let edit_token = review_token;
                 let production = matches!(state, State::Production(..));
                 let is_prod = review.environment() == "Production";
                 div().flex().flex_col().gap_1()
@@ -401,7 +518,10 @@ impl Desktop {
                             format!("{} · {} · Check for an empty shell prompt. Press Enter yourself to run.", review.target(), review.environment())
                         }))
                     .child(row.child(div().font_family(MONO).flex_1().child(review.command().to_owned()))
-                        .child(button("ai-edit", t("Edit", "Sửa"), false).on_click(cx.listener(|this, _, window, cx| {
+                        .child(button("ai-edit", t("Edit", "Sửa"), false).on_click(cx.listener(move |this, _, window, cx| {
+                            if !edit_token.as_ref().is_some_and(|token| token.matches(&this.terminal_ai, center::Scope::current(this))) {
+                                return;
+                            }
                             if let State::Review(review, _) | State::Production(review, _) = &this.terminal_ai.state {
                                 let input = cx.new(|cx| Input::new("Inspection command", review.command().into(), 128, cx).with_placeholder_vi("Lệnh kiểm tra"));
                                 window.focus(&input.read(cx).focus);
@@ -420,7 +540,7 @@ impl Desktop {
                             },
                             !is_prod,
                         )
-                            .on_click(cx.listener(move |this, _, window, cx| this.insert(production, window, cx)))))
+                            .on_click(cx.listener(move |this, _, window, cx| { if insert_token.as_ref().is_some_and(|token| token.matches(&this.terminal_ai, center::Scope::current(this))) { this.insert(production, window, cx); } }))))
             }
         };
         div()
@@ -438,32 +558,124 @@ impl Desktop {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
                             .flex_1()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(t("On-device AI", "AI trên thiết bị")),
-                    )
-                    .child(
-                        button(
-                            "close-ai",
-                            if matches!(state, State::Loading { .. }) {
-                                t("Cancel", "Hủy")
+                            .child(if center_open {
+                                t("Agent review center", "Trung tâm kiểm tra Agent")
                             } else {
-                                t("Close", "Đóng")
-                            },
-                            false,
+                                t("On-device AI", "AI trên thiết bị")
+                            }),
+                    )
+                    .when(center_open, |header| {
+                        header.children(center::production_badge(self))
+                    })
+                    .when_some(cancel_token, |header, token| {
+                        header.child(
+                            button(
+                                "close-ai",
+                                match state {
+                                    State::Loading { .. } => t("Cancel request", "Hủy yêu cầu"),
+                                    State::Explanation(_) => {
+                                        t("Close explanation", "Đóng giải thích")
+                                    }
+                                    State::Failed(_) => t("Dismiss", "Bỏ qua"),
+                                    State::Ask(..) => t("Discard request", "Bỏ yêu cầu"),
+                                    _ => t("Discard draft", "Bỏ lệnh nháp"),
+                                },
+                                false,
+                            )
+                            .id(("close-ai", token.activity()))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if token
+                                        .matches(&this.terminal_ai, center::Scope::current(this))
+                                    {
+                                        this.terminal_ai.clear_draft();
+                                        if this.accepts_terminal_input() {
+                                            window.focus(&this.terminal_focus);
+                                        } else {
+                                            window.focus(
+                                                &this.route_focus[super::Tab::Terminal as usize],
+                                            );
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.terminal_ai = Default::default();
-                            window.focus(&this.terminal_focus);
-                            cx.notify();
-                        })),
-                    ),
+                    })
+                    .when_some(stale_dismiss, |header, (activity, session)| {
+                        header.child(
+                            button(
+                                "dismiss-stale-draft",
+                                t("Dismiss expired draft", "Bỏ lệnh nháp hết hiệu lực"),
+                                false,
+                            )
+                            .id(("dismiss-stale-draft", activity))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if this.terminal_ai.activity_id == activity
+                                        && this.terminal_ai.session == session
+                                    {
+                                        this.terminal_ai.clear_draft();
+                                        if this.accepts_terminal_input() {
+                                            window.focus(&this.terminal_focus);
+                                        } else {
+                                            window.focus(
+                                                &this.route_focus[super::Tab::Terminal as usize],
+                                            );
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                    })
+                    .when(center_open, |header| {
+                        header.child(
+                            button("hide-agent-center", t("Hide center", "Ẩn trung tâm"), false)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.terminal_ai.center_open
+                                        && center::Scope::current(this) == scope_at_render
+                                    {
+                                        this.terminal_ai.center_open = false;
+                                        if this.accepts_terminal_input() {
+                                            window.focus(&this.terminal_focus);
+                                        } else {
+                                            window.focus(
+                                                &this.route_focus[super::Tab::Terminal as usize],
+                                            );
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
             )
-            .child(body)
+            .when_some(center_stage, |panel, stage| {
+                panel.child(
+                    div()
+                        .id("agent-review-center-scroll")
+                        .max_h(px(center::MAX_CENTER_HEIGHT))
+                        .overflow_y_scroll()
+                        .child(center::view(self, stage)),
+                )
+            })
+            .when(
+                self.terminal_ai.open() && stage != center::Stage::Stale,
+                |panel| panel.child(body),
+            )
+            .when(!center_open && stage == center::Stage::Stale, |panel| {
+                panel.child(field_error(t(
+                    "Review expired. Discard this draft and review a new one.",
+                    "Kiểm tra đã hết hiệu lực. Bỏ lệnh nháp này và tạo kiểm tra mới.",
+                )))
+            })
             .children(self.terminal_ai.error.map(field_error))
     }
 }
@@ -471,6 +683,30 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_center_toggle_starts_no_job_and_discard_signals_existing_job() {
+        let mut panel = TerminalPanel::default();
+        panel.toggle_center();
+        assert!(panel.center_open());
+        assert!(!panel.open());
+        assert_eq!(panel.activity_id, 0);
+        assert!(panel.session.is_none());
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let first = next_activity();
+        panel.activity_id = first;
+        panel.session = Some(7);
+        panel.state = State::Loading {
+            _job: Job(cancelled.clone()),
+        };
+        panel.clear_draft();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(panel.center_open());
+        assert!(!panel.open());
+        assert_eq!(panel.activity_id, 0);
+        assert_ne!(first, next_activity());
+    }
 
     #[test]
     fn insertion_requires_production_approval_and_never_submits() {
@@ -502,6 +738,7 @@ mod tests {
                 _job: Job(cancelled.clone()),
             },
             error: None,
+            ..Default::default()
         };
         let review = CommandDraftReview::new(
             CommandDraft::inspection("df").unwrap(),
