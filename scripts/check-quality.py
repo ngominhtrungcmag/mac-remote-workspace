@@ -22,6 +22,7 @@ def main() -> int:
         [sys.executable, "scripts/check-architecture.py"],
         [sys.executable, "scripts/test-architecture.py"],
         [sys.executable, "scripts/test-rdp-interop.py"],
+        [sys.executable, "scripts/test-verify-macos-release.py"],
     ]
     if not args.architecture_only:
         commands += [
