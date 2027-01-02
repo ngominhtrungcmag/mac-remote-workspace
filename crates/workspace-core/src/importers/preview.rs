@@ -474,6 +474,10 @@ fn finish(mut row: PreviewRow, fields: Fields, groups: Vec<String>) -> PreviewRo
         row.report("HostName", FindingKind::InvalidField, true);
         return row;
     };
+    if fields.port == Some(0) {
+        row.report("Port", FindingKind::InvalidField, true);
+        return row;
+    }
     let port = fields.port.unwrap_or(match protocol {
         Protocol::Ssh => 22,
         Protocol::Rdp => 3389,

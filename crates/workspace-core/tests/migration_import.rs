@@ -112,6 +112,10 @@ fn putty_utf16_registry_export_ignores_secrets_and_trust_and_keeps_bad_rows() {
     let result = migration_import::preview(&bytes).unwrap();
     assert_eq!(result.source, SourceFormat::PuttyRegistry);
     assert_eq!(result.default_selection(&[]), [true, false, false, false]);
+    assert!(
+        result.rows[1].profile.is_none(),
+        "invalid port must not appear as a default endpoint"
+    );
     let p = result.rows[0].profile.as_ref().unwrap();
     assert_eq!(
         (&p.name[..], &p.address[..], p.port),

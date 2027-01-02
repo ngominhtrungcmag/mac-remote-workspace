@@ -111,6 +111,7 @@ impl RegistrySession {
                     .and_then(|n| u16::try_from(n).ok())
                     .filter(|n| *n > 0);
                 if self.fields.port.is_none() {
+                    self.fields.port = Some(0);
                     self.row
                         .report("PortNumber", FindingKind::InvalidField, true);
                 }

@@ -230,7 +230,11 @@ fn xml_node<'a>(
             let fields = Fields {
                 protocol,
                 host: effective.hostname.map(str::to_owned),
-                port,
+                port: if effective.port.is_some() && port.is_none() {
+                    Some(0)
+                } else {
+                    port
+                },
                 account: effective.username.map(str::to_owned),
                 domain: effective.domain.map(str::to_owned),
                 ..Default::default()
