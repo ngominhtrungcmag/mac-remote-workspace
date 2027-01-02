@@ -10,6 +10,7 @@ pub mod delegation;
 pub mod file_review;
 pub mod multi_host;
 mod on_device;
+pub mod rdp_observation;
 pub mod task_runtime;
 pub use on_device::OnDeviceProvider;
 
