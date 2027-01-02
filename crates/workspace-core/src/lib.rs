@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod backup;
 pub mod context;
 pub mod diagnostics;
 pub mod fixtures;
@@ -63,6 +64,7 @@ pub mod ssh {
     }
 }
 pub mod ssh_config;
+pub mod sync_preview;
 pub mod terminal;
 pub mod tunnel;
 pub mod vault;
