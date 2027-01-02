@@ -1,3 +1,4 @@
+mod cwd_sync_ui;
 mod local;
 mod navigation;
 mod review;
@@ -372,6 +373,7 @@ pub(super) struct Screen {
     upload_plan: upload_plan::State,
     navigation: navigation::State,
     text_proposal: text_proposal::State,
+    cwd_sync: cwd_sync_ui::State,
     queue_refreshing: bool,
     local_filter: Option<gpui::Entity<Input>>,
     remote_filter: Option<gpui::Entity<Input>>,
@@ -474,6 +476,7 @@ impl Screen {
         self.invalidate_upload_scope();
         self.navigation.clear_remote();
         self.text_proposal.dismiss();
+        self.cwd_sync.clear();
         self.host_generation = self.host_generation.wrapping_add(1);
         // Drop the browser's SftpClient handle without cancelling it so already-queued
         // transfers for the previous host keep running cleanly against that host.
@@ -549,6 +552,7 @@ impl Screen {
         self.invalidate_upload_scope();
         self.navigation.clear_remote();
         self.text_proposal.dismiss();
+        self.cwd_sync.clear();
         self.host_generation = self.host_generation.wrapping_add(1);
         self.sftp = None;
         self.remote_entries = None;
@@ -963,6 +967,7 @@ impl Screen {
             upload_plan: upload_plan::State::default(),
             navigation: navigation::State::default(),
             text_proposal: text_proposal::State::default(),
+            cwd_sync: cwd_sync_ui::State::default(),
             queue_refreshing: false,
             local_filter: {
                 let input = cx.new(|cx| {
@@ -1102,6 +1107,7 @@ impl Screen {
         self.invalidate_upload_scope();
         self.navigation.clear_remote();
         self.text_proposal.dismiss();
+        self.cwd_sync.clear();
         self.host_generation = self.host_generation.wrapping_add(1);
         let generation = self.host_generation;
         self.active_host = Some(target);
@@ -1175,6 +1181,7 @@ impl Screen {
         if self.remote_path != path {
             self.invalidate_upload_scope();
         }
+        self.cwd_sync.clear();
         self.remote_loading = true;
         self.remote_error = None;
         self.navigation.retry = None;
@@ -2135,6 +2142,7 @@ impl Screen {
                 local: self.local_pane(cx),
                 remote: self.remote_pane(cx),
             })
+            .child(self.cwd_sync_controls(cx))
     }
 
     fn remote_controls(&self, hosts: &[Host], cx: &mut Context<Desktop>) -> Div {

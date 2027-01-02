@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code, reason = "OpenSSH child process group cleanup")]
 
+pub mod cwd_sync;
 pub mod metadata;
 pub mod plan;
 pub mod text;
