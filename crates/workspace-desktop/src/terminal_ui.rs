@@ -2299,6 +2299,19 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                         )),
                     )
                 })
+                .child(
+                    button(
+                        "terminal-agent-center",
+                        theme::t("Agent review", "Kiểm tra Agent"),
+                        desktop.terminal_ai.center_open(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.sessions.selected().unwrap_or_default() == id {
+                            this.terminal_ai.toggle_center();
+                            cx.notify();
+                        }
+                    })),
+                )
                 .when(remote.is_some(), |bar| {
                     bar.child(
                         button(
@@ -2315,9 +2328,10 @@ pub(super) fn view(desktop: &Desktop, window: &mut Window, cx: &mut Context<Desk
                 .map(|bar| pane_controls(bar, desktop, id, cx))
                 .child(control),
         )
-        .when(desktop.terminal_ai.open(), |panel| {
-            panel.child(desktop.ai_panel(cx))
-        })
+        .when(
+            desktop.terminal_ai.open() || desktop.terminal_ai.center_open(),
+            |panel| panel.child(desktop.ai_panel(cx)),
+        )
         .when(state == LifecycleState::Interrupted, |panel| {
             panel.child(
                 div()
