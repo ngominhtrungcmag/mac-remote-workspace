@@ -1,6 +1,6 @@
 use super::{
     Desktop, Environment, Host, Screen, SftpClient, button, ellipsis_text, heading, local,
-    modal_overlay, route, t, text_tooltip, theme,
+    modal_overlay, navigation::RemoteScope, route, t, text_tooltip, theme,
 };
 use gpui::{
     Context, Div, FontWeight, PathPromptOptions, Stateful, div, prelude::*, px, rgb, uniform_list,
@@ -18,12 +18,20 @@ use workspace_core::sftp::{
 /// boundary, without probing a host or reading credential/private-key data.
 struct RouteReview {
     scope: Scope,
+    connection: RemoteScope,
     client: Arc<SftpClient>,
     saved: Option<Host>,
     options: crate::home::ConnectionOptions,
 }
 impl RouteReview {
-    fn capture(scope: Scope, client: Arc<SftpClient>) -> Result<Self, &'static str> {
+    fn capture(
+        scope: Scope,
+        connection: RemoteScope,
+        client: Arc<SftpClient>,
+    ) -> Result<Self, &'static str> {
+        if !connection.matches_upload_scope(&scope) {
+            return Err("Reviewed upload connection changed.");
+        }
         let hosts = crate::home::saved_hosts()?;
         let saved = scope
             .host_id
@@ -35,35 +43,22 @@ impl RouteReview {
         {
             return Err("The saved host environment changed. Review the connection again.");
         }
-        let endpoint =
-            workspace_core::ssh::Endpoint::new(&scope.endpoint.address, scope.endpoint.port)?;
-        let planned = route::plan(
-            Ok(hosts),
-            scope.host_id.as_deref(),
-            scope.host_id.is_some(),
-            &endpoint,
-            &scope.username,
-        )?;
-        if !client.matches_metadata_route(
-            &scope.endpoint,
-            &scope.username,
-            planned.identity.as_deref(),
-            planned.chain.as_ref(),
-        ) {
-            return Err(
-                "The active SFTP route no longer matches the saved host. Reconnect before uploading.",
-            );
-        }
+        let planned = connection.plan_route(hosts, &client)?;
         Ok(Self {
             scope,
+            connection,
             client,
             saved,
             options: planned.options,
         })
     }
     fn current(&self) -> bool {
-        Self::capture(self.scope.clone(), self.client.clone())
-            .is_ok_and(|fresh| fresh.saved == self.saved && fresh.options == self.options)
+        Self::capture(
+            self.scope.clone(),
+            self.connection.clone(),
+            self.client.clone(),
+        )
+        .is_ok_and(|fresh| fresh.saved == self.saved && fresh.options == self.options)
     }
 }
 
@@ -164,8 +159,9 @@ impl Screen {
         if !self.can_plan_upload() {
             return;
         }
-        let (Some(scope), Some(client), Some(listing)) = (
+        let (Some(scope), Some(connection), Some(client), Some(listing)) = (
             self.upload_scope(),
+            self.navigation_scope(),
             self.sftp.clone(),
             self.remote_entries.clone(),
         ) else {
@@ -198,7 +194,7 @@ impl Screen {
                             if lease.load(Ordering::Acquire) {
                                 return Ok(None);
                             }
-                            let route = RouteReview::capture(scope.clone(), client)
+                            let route = RouteReview::capture(scope.clone(), connection, client)
                                 .map_err(str::to_owned)?;
                             let plan = UploadPlan::review(scope, paths, &listing)
                                 .map_err(|error| super::format_sftp_error(error).to_owned())?;
@@ -227,6 +223,7 @@ impl Screen {
                 match result {
                     Ok(Some(review)) => {
                         if files.upload_scope().as_ref() == Some(review.plan.scope())
+                            && files.navigation_scope().as_ref() == Some(&review.route.connection)
                             && files
                                 .sftp
                                 .as_ref()
@@ -264,6 +261,7 @@ impl Screen {
             .as_ref()
             .is_some_and(|client| Arc::ptr_eq(client, &review.route.client));
         if scope != *review.plan.scope()
+            || self.navigation_scope().as_ref() != Some(&review.route.connection)
             || !current
             || self.remote_entries.as_ref() != Some(&review.listing)
             || self.remote_loading

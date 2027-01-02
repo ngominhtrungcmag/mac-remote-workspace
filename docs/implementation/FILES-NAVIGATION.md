@@ -27,3 +27,7 @@ The synthetic 10,000-row core projection test exercises name ordering, size orde
 ## Still open
 
 Persistent bookmarks with reviewed schema and identity migrations, explicit safe permission edits and result verification, richer local metadata/sorting/navigation controls, Finder-grade keyboard and context-menu behavior, drag/drop (#13), and live disposable-server symlink/permission fixtures remain follow-up work. Normal remote absolute paths may resolve via server-side symlinks; no claim is made about canonical target identity. macOS UI screenshots, native interaction benchmark, native bundle/signing and release acceptance were not produced here. This implementation does not close the full issue #25.
+
+### Contextual dock integration
+
+A Files connection prepared by the session dock retains its exact `FilesPin` (saved host/profile/revision/account/options). Initial connection, explicit navigation and the reviewed upload workflow all use the same fresh-inventory route-plan boundary; no separate endpoint-only lookup, silent route adoption, or reuse of a changed pin. Navigation and the selected upload plan additionally compare the exact immutable SFTP client, browsing generation, selected host/account/environment and directory. A changed dock pin or saved revision invalidates the new review rather than granting access to a different context. Unrelated transfers retain their existing connection ownership and cancellation semantics.

@@ -82,3 +82,7 @@ used. The local stage's hash comparison is not a remote-transfer hash proof.
   can be independently established. No resume functionality is claimed.
 - Rate/ETA only when the transport provides actual measurements; keep
   external-editor conflict-sync deferred.
+
+### Contextual dock integration
+
+Reviewed batch capture, confirm and each worker reuse the same fresh-inventory route preflight as the scoped navigation browser, including a dock-initiated connection's exact saved host revision, account, options and pinned route. The review also binds the same immutable SFTP client and browsing generation. Stale route/pin or ambiguous shared-endpoint identity refuses the batch; no new network probe or credential access is introduced. Existing queue no-clobber staging and cancellation semantics are unchanged.

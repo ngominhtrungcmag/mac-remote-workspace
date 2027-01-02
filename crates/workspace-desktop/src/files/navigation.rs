@@ -1,7 +1,8 @@
 //! Explicit folder navigation and read-only metadata; no automatic probes.
 use super::{
-    Desktop, HostTarget, Pane, Screen, SftpClient, ShellIcon, button, button_sm, columns_with_icon,
-    focus_ring, format_size, key_value_row, local, route, t, text_tooltip, theme,
+    Desktop, FilesPin, Host, HostTarget, Pane, Screen, SftpClient, ShellIcon, button, button_sm,
+    columns_with_icon, focus_ring, format_size, key_value_row, local, route, t, text_tooltip,
+    theme,
 };
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb, uniform_list};
 use std::{
@@ -16,34 +17,63 @@ use workspace_core::sftp::{
     metadata::{self, ListedEntry, Metadata, Paths, Sort, Visit},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct RemoteScope {
     generation: u64,
     host_id: Option<String>,
     host: HostTarget,
     user: String,
+    dock_pin: Option<FilesPin>,
     /// The live immutable client owns the exact trusted hop chain. A replacement
     /// client cannot reuse these paths even if all display labels are identical.
     client_identity: usize,
 }
 
+impl std::fmt::Debug for RemoteScope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The pin contains key-path metadata, not appropriate for diagnostics.
+        formatter
+            .debug_struct("RemoteScope")
+            .field("generation", &self.generation)
+            .field("host_id", &self.host_id)
+            .field("host", &self.host)
+            .field("user", &self.user)
+            .field("pinned", &self.dock_pin.is_some())
+            .finish_non_exhaustive()
+    }
+}
 impl RemoteScope {
     pub(super) fn validate_route(&self, client: &SftpClient) -> Result<(), String> {
         let hosts = super::super::home::saved_hosts().map_err(str::to_owned)?;
+        self.plan_route(hosts, client)
+            .map(|_| ())
+            .map_err(str::to_owned)
+    }
+    /// One inventory snapshot drives both the dock pin validation and route
+    /// resolution. Browsing and reviewed uploads share the same preflight.
+    pub(super) fn plan_route(
+        &self,
+        hosts: Vec<Host>,
+        client: &SftpClient,
+    ) -> Result<route::Plan, &'static str> {
+        if std::ptr::from_ref(client) as usize != self.client_identity {
+            return Err(t(
+                "The active SFTP client changed. Reconnect first.",
+                "Phiên SFTP đã thay đổi. Kết nối lại.",
+            ));
+        }
         if let Some(id) = &self.host_id {
             let saved = hosts.iter().find(|h| h.id == *id).ok_or_else(|| {
                 t(
                     "Saved host changed; reconnect first.",
                     "Máy chủ đã thay đổi; kết nối lại.",
                 )
-                .to_owned()
             })?;
             if HostTarget::from_host(saved) != self.host {
                 return Err(t(
                     "Saved host context changed; reconnect first.",
-                    "Ngữ cảnh máy chủ đã thay đổi; kết nối lại.",
-                )
-                .into());
+                    "Ngữ cảnh máy chủ đã thay đổi. Kết nối lại.",
+                ));
             }
         } else {
             let mut candidates = hosts.iter().filter(|h| {
@@ -60,23 +90,20 @@ impl RemoteScope {
                     return Err(t(
                         "Open the exact saved host before navigating a shared endpoint.",
                         "Mở đúng máy chủ đã lưu trước khi duyệt địa chỉ dùng chung.",
-                    )
-                    .into());
+                    ));
                 }
             }
         }
-        let target = workspace_core::ssh::Endpoint::new(&self.host.address, self.host.port)
-            .map_err(str::to_owned)?;
-        let plan = route::plan(
+        let target = workspace_core::ssh::Endpoint::new(&self.host.address, self.host.port)?;
+        let plan = super::remote_plan(
             Ok(hosts),
             self.host_id.as_deref(),
-            self.host_id.is_some(),
             &target,
             &self.user,
-        )
-        .map_err(str::to_owned)?;
+            self.dock_pin.as_ref(),
+        )?;
         let endpoint = sftp::Endpoint::new(&self.host.address, self.host.port)
-            .map_err(|_| "Invalid endpoint".to_owned())?;
+            .map_err(|_| "Invalid endpoint")?;
         if !client.matches_metadata_route(
             &endpoint,
             &self.user,
@@ -86,10 +113,21 @@ impl RemoteScope {
             return Err(t(
                 "Saved SSH route changed; reconnect before navigating.",
                 "Tuyến SSH đã thay đổi; kết nối lại trước khi duyệt.",
-            )
-            .into());
+            ));
         }
-        Ok(())
+        Ok(plan)
+    }
+    pub(super) fn matches_upload_scope(&self, scope: &sftp::plan::Scope) -> bool {
+        self.generation == scope.generation
+            && self.host_id == scope.host_id
+            && self.user == scope.username
+            && self
+                .host
+                .environment
+                .map_or("Unclassified", super::Environment::label)
+                == scope.environment
+            && sftp::Endpoint::new(&self.host.address, self.host.port).as_ref()
+                == Ok(&scope.endpoint)
     }
 }
 
@@ -152,6 +190,7 @@ impl Screen {
             host_id: self.host_id.clone(),
             host: self.active_host.clone()?,
             user: self.session_user.clone()?,
+            dock_pin: self.dock_pin.clone(),
             client_identity: Arc::as_ptr(self.sftp.as_ref()?) as usize,
         })
     }
@@ -707,6 +746,71 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinned_navigation_and_upload_preflight_share_exact_dock_route() {
+        use crate::home::{ConnectionOptions, Profile};
+        let mut screen = Screen::default();
+        let host = Host {
+            id: "fixture-prod".into(),
+            revision: 1,
+            favorite: false,
+            profile: Profile {
+                name: "fixture".into(),
+                address: "fixture.invalid".into(),
+                port: 22,
+                protocol: super::super::Protocol::Ssh,
+                environment: super::super::Environment::Production,
+                tags: String::new(),
+            },
+            options: ConnectionOptions::default(),
+        };
+        screen.host_id = Some(host.id.clone());
+        screen.active_host = Some(HostTarget::from_host(&host));
+        screen.session_user = Some("operator".into());
+        screen.sftp = Some(Arc::new(
+            SftpClient::new(
+                sftp::Endpoint::new("fixture.invalid", 22).unwrap(),
+                "operator",
+                "/nonexistent",
+            )
+            .unwrap(),
+        ));
+        screen.dock_pin = Some(FilesPin {
+            host: host.clone(),
+            user: "operator".into(),
+        });
+        let scope = screen.navigation_scope().unwrap();
+        let client = screen.sftp.as_ref().unwrap();
+        assert!(scope.plan_route(vec![host.clone()], client).is_ok());
+        let upload = sftp::plan::Scope {
+            generation: screen.host_generation,
+            host_id: screen.host_id.clone(),
+            endpoint: sftp::Endpoint::new("fixture.invalid", 22).unwrap(),
+            username: "operator".into(),
+            environment: "Production".into(),
+            remote_directory: "/srv".into(),
+        };
+        assert!(scope.matches_upload_scope(&upload));
+        let mut changed = host.clone();
+        changed.revision += 1;
+        assert!(scope.plan_route(vec![changed], client).is_err());
+        let mut changed = host.clone();
+        changed.options.proxy_jump = Some("changed.invalid".into());
+        assert!(scope.plan_route(vec![changed], client).is_err());
+        let mut changed_account = upload.clone();
+        changed_account.username = "other".into();
+        assert!(!scope.matches_upload_scope(&changed_account));
+        let replacement = SftpClient::new(
+            sftp::Endpoint::new("fixture.invalid", 22).unwrap(),
+            "operator",
+            "/nonexistent",
+        )
+        .unwrap();
+        assert!(scope.plan_route(vec![host], &replacement).is_err());
+        screen.dock_pin = None;
+        assert!(screen.navigation_scope().as_ref() != Some(&scope));
+    }
+
     #[test]
     fn replacing_client_host_account_or_environment_hides_bookmarks_and_cancels_browse() {
         let mut screen = Screen::default();
