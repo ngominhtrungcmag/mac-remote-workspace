@@ -7153,6 +7153,8 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "portable-pty",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "vt100",

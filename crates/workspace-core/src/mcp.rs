@@ -1,24 +1,26 @@
-//! Read-only local MCP (Model Context Protocol) policy and JSON-RPC 2.0 handler.
+//! Unlaunched read-only MCP policy and bounded JSON-RPC message helper.
 //!
-//! Security boundaries:
-//! - Default-deny for all hosts; explicit per-host opt-in is required.
-//! - Production hosts are unconditionally denied by default (`allow_production = false`).
-//! - Write/exec tools (`terminal_exec`, `sftp_write`, `sftp_remove`, etc.) are never exposed
-//!   and are explicitly rejected.
-//! - Secrets, credentials, and trust decisions are never returned.
+//! Explicit per-host opt-in is required. Production is denied by default.
+//! No transport, credentials, execution, writes, or live diagnostics are attached.
 
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeSet;
 
 pub const MAX_MCP_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_MCP_HOSTS: usize = 100;
+const MAX_ID_BYTES: usize = 256;
+const MAX_METADATA_BYTES: usize = 512;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum HostEnvironment {
     Development,
     Staging,
     Production,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct McpHostSummary {
     pub id: String,
     pub name: String,
@@ -27,19 +29,10 @@ pub struct McpHostSummary {
     pub environment: HostEnvironment,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct McpHostPolicy {
     pub allowed_host_ids: BTreeSet<String>,
     pub allow_production: bool,
-}
-
-impl Default for McpHostPolicy {
-    fn default() -> Self {
-        Self {
-            allowed_host_ids: BTreeSet::new(),
-            allow_production: false,
-        }
-    }
 }
 
 impl McpHostPolicy {
@@ -51,9 +44,96 @@ impl McpHostPolicy {
     }
 }
 
+// Explicit null is a response ID; absent ID denotes a notification. Floats,
+// objects, booleans and arrays are not accepted as IDs.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(untagged)]
+enum RequestId {
+    #[default]
+    #[serde(skip)]
+    Missing,
+    Null,
+    Signed(i64),
+    Unsigned(u64),
+    String(String),
+}
+
+impl RequestId {
+    fn valid(&self) -> bool {
+        !matches!(self, Self::String(id) if id.len() > MAX_ID_BYTES)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    jsonrpc: String,
+    #[serde(default)]
+    id: RequestId,
+    method: String,
+    // Keep raw JSON until typed method-specific decoding. Decoding to Value
+    // first would silently discard duplicate keys.
+    #[serde(default, deserialize_with = "present_params")]
+    params: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolCall {
+    name: String,
+    arguments: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostArgs {
+    host_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClientInfo {
+    name: String,
+    version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InitializeArgs {
+    protocol_version: String,
+    capabilities: Box<RawValue>,
+    client_info: Box<RawValue>,
+}
+
 pub struct McpServer {
     policy: McpHostPolicy,
     hosts: Vec<McpHostSummary>,
+}
+
+fn present_params<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<RawValue>>, D::Error> {
+    Box::<RawValue>::deserialize(deserializer).map(Some)
+}
+
+fn parse<T: DeserializeOwned>(body: &RawValue) -> Option<T> {
+    // Struct deserialization also accepts positional JSON arrays; reject them.
+    if !body.get().trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(body.get()).ok()
+}
+
+fn valid_metadata(host: &McpHostSummary) -> bool {
+    !host.id.is_empty()
+        && host.id.len() <= MAX_ID_BYTES
+        && host.name.len() <= MAX_METADATA_BYTES
+        && host.hostname.len() <= MAX_METADATA_BYTES
+        && host.port != 0
 }
 
 impl McpServer {
@@ -61,78 +141,118 @@ impl McpServer {
         Self { policy, hosts }
     }
 
+    /// Process one JSON object. A valid notification produces no response.
+    /// No messages trigger any I/O; the caller owns the bounded frame transport.
     pub fn handle_line(&self, line: &str) -> String {
         if line.len() > MAX_MCP_FRAME_BYTES {
-            return json_error("null", -32600, "MCP frame exceeds 64 KiB limit.");
+            return json_error(&RequestId::Null, -32600, "MCP frame exceeds 64 KiB limit.");
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return json_error("null", -32600, "Empty MCP request.");
-        }
-        let id = extract_json_id(trimmed).unwrap_or_else(|| "null".to_owned());
-        let Some(method) = extract_json_string(trimmed, "method") else {
-            return json_error(&id, -32600, "Missing JSON-RPC method.");
+        let raw: &RawValue = match serde_json::from_str(line) {
+            Ok(raw) => raw,
+            Err(_) => return json_error(&RequestId::Null, -32700, "Invalid JSON."),
         };
-
-        match method.as_str() {
-            "initialize" => format!(
-                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"remote-workspace-mcp","version":"0.1.0"}}}}}}"#
-            ),
-            "tools/list" => format!(
-                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"list_hosts","description":"List MCP-authorized hosts (read-only metadata, no secrets)."}},{{"name":"host_diagnostics","description":"Read-only diagnostics summary for an authorized host."}},{{"name":"tunnel_list","description":"List active loopback tunnels for an authorized host."}}]}}}}"#
-            ),
-            "tools/call" => self.handle_tool_call(&id, trimmed),
-            _ => json_error(&id, -32601, "Method not found."),
+        let Some(request) = parse::<Request>(raw) else {
+            return json_error(&RequestId::Null, -32600, "Invalid JSON-RPC request.");
+        };
+        if request.jsonrpc != "2.0" || request.method.is_empty() || !request.id.valid() {
+            return json_error(&RequestId::Null, -32600, "Invalid JSON-RPC request.");
+        }
+        if matches!(request.id, RequestId::Missing) {
+            return String::new();
+        }
+        let id = &request.id;
+        let params = request.params.as_deref();
+        match request.method.as_str() {
+            "initialize" => {
+                // The policy helper supports the original protocol version and
+                // the empty capabilities subset only. No transport/session is enabled.
+                let Some(args) = params.and_then(parse::<InitializeArgs>) else {
+                    return invalid_params(id);
+                };
+                let Some(client) = parse::<ClientInfo>(&args.client_info) else {
+                    return invalid_params(id);
+                };
+                if args.protocol_version != "2024-11-05"
+                    || parse::<EmptyArgs>(&args.capabilities).is_none()
+                    || client.name.is_empty()
+                    || client.version.is_empty()
+                {
+                    return invalid_params(id);
+                }
+                json_result(
+                    id,
+                    json!({
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "remote-workspace-mcp", "version": "0.1.0"}
+                    }),
+                )
+            }
+            "tools/list" => {
+                if params.is_some_and(|p| parse::<EmptyArgs>(p).is_none()) {
+                    return invalid_params(id);
+                }
+                json_result(
+                    id,
+                    json!({"tools": [
+                        {"name":"list_hosts","description":"List explicitly authorized host metadata only.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+                        {"name":"host_diagnostics","description":"Reports that live diagnostics are not attached for an authorized host.","inputSchema":host_schema()},
+                        {"name":"tunnel_list","description":"Reports that live tunnel data is not attached for an authorized host.","inputSchema":host_schema()}
+                    ]}),
+                )
+            }
+            "tools/call" => match params.and_then(parse::<ToolCall>) {
+                Some(call) => self.handle_tool_call(id, call),
+                None => invalid_params(id),
+            },
+            _ => json_error(id, -32601, "Method not found."),
         }
     }
 
-    fn handle_tool_call(&self, id: &str, body: &str) -> String {
-        let Some(tool_name) = extract_json_string(body, "name") else {
-            return json_error(id, -32602, "Missing tool name.");
-        };
+    fn allowed_unique_host(&self, host_id: &str) -> Option<&McpHostSummary> {
+        let mut matches = self.hosts.iter().filter(|host| host.id == host_id);
+        let host = matches.next()?;
+        if matches.next().is_some() || !self.policy.is_host_allowed(host) || !valid_metadata(host) {
+            return None;
+        }
+        Some(host)
+    }
 
-        match tool_name.as_str() {
+    fn handle_tool_call(&self, id: &RequestId, call: ToolCall) -> String {
+        match call.name.as_str() {
             "list_hosts" => {
-                let mut items = Vec::new();
-                for h in &self.hosts {
-                    if self.policy.is_host_allowed(h) {
-                        let env = match h.environment {
-                            HostEnvironment::Development => "development",
-                            HostEnvironment::Staging => "staging",
-                            HostEnvironment::Production => "production",
-                        };
-                        items.push(format!(
-                            r#"{{"id":"{}","name":"{}","hostname":"{}","port":{},"environment":"{}"}}"#,
-                            escape_json(&h.id),
-                            escape_json(&h.name),
-                            escape_json(&h.hostname),
-                            h.port,
-                            env
-                        ));
-                    }
+                if parse::<EmptyArgs>(&call.arguments).is_none() {
+                    return invalid_params(id);
                 }
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"[{}]"}}]}}}}"#,
-                    items.join(",")
-                )
+                let mut items = Vec::new();
+                for host in self
+                    .hosts
+                    .iter()
+                    .filter(|host| self.policy.is_host_allowed(host))
+                {
+                    if items.len() == MAX_MCP_HOSTS || self.allowed_unique_host(&host.id).is_none()
+                    {
+                        return json_error(
+                            id,
+                            -32002,
+                            "Authorized host metadata exceeds limits or is ambiguous.",
+                        );
+                    }
+                    items.push(host);
+                }
+                text_result(id, &items)
             }
             "host_diagnostics" | "tunnel_list" => {
-                let Some(host_id) = extract_json_string(body, "host_id") else {
-                    return json_error(id, -32602, "Missing host_id argument.");
+                let Some(args) = parse::<HostArgs>(&call.arguments) else {
+                    return invalid_params(id);
                 };
-                let Some(host) = self.hosts.iter().find(|h| h.id == host_id) else {
+                let Some(host) = self.allowed_unique_host(&args.host_id) else {
                     return json_error(id, -32001, "Host not found or not authorized.");
                 };
-                if !self.policy.is_host_allowed(host) {
-                    return json_error(
-                        id,
-                        -32001,
-                        "Host is not authorized for MCP access (or is Production).",
-                    );
-                }
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{{\"host_id\":\"{}\",\"status\":\"ready\",\"secrets\":\"REDACTED\"}}"}}]}}}}"#,
-                    escape_json(&host.id)
+                // Do not invent a live status or tunnel list; only metadata is connected.
+                text_result(
+                    id,
+                    &json!({"host_id":host.id,"status":"unavailable","reason":"Live data is not attached."}),
                 )
             }
             "terminal_exec" | "sftp_write" | "sftp_remove" | "terminal_shell_open" => json_error(
@@ -145,65 +265,32 @@ impl McpServer {
     }
 }
 
-fn json_error(id: &str, code: i32, message: &str) -> String {
-    format!(
-        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":"{}"}}}}"#,
-        escape_json(message)
-    )
+fn host_schema() -> Value {
+    json!({"type":"object","properties":{"host_id":{"type":"string","maxLength":MAX_ID_BYTES}},"required":["host_id"],"additionalProperties":false})
 }
 
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
+fn invalid_params(id: &RequestId) -> String {
+    json_error(id, -32602, "Invalid tool or method parameters.")
 }
 
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let pattern = format!("\"{key}\"");
-    let pos = json.find(&pattern)?;
-    let rest = json[pos + pattern.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '"' => return Some(out),
-            c => out.push(c),
-        }
-    }
-    None
+fn json_error(id: &RequestId, code: i32, message: &str) -> String {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}).to_string()
 }
 
-fn extract_json_id(json: &str) -> Option<String> {
-    let pos = json.find("\"id\"")?;
-    let rest = json[pos + 4..].trim_start().strip_prefix(':')?.trim_start();
-    if let Some(s) = rest.strip_prefix('"') {
-        let end = s.find('"')?;
-        return Some(format!("\"{}\"", &s[..end]));
-    }
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit() && c != '-')
-        .unwrap_or(rest.len());
-    if end == 0 {
-        None
+fn json_result(id: &RequestId, result: Value) -> String {
+    let response = json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+    if response.len() > MAX_MCP_FRAME_BYTES {
+        json_error(id, -32002, "MCP result exceeds 64 KiB limit.")
     } else {
-        Some(rest[..end].to_owned())
+        response
+    }
+}
+
+fn text_result(id: &RequestId, result: &impl Serialize) -> String {
+    match serde_json::to_string(result) {
+        Ok(text) if text.len() <= MAX_MCP_FRAME_BYTES => {
+            json_result(id, json!({"content":[{"type":"text","text":text}]}))
+        }
+        _ => json_error(id, -32002, "MCP result exceeds 64 KiB limit."),
     }
 }
